@@ -51,7 +51,7 @@ from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import HTMLResponse
 from sse_starlette.sse import EventSourceResponse
 
-from muse.admin.auth import _err
+from muse.admin.auth import _err, is_trusted_lan_request
 from muse.core import config
 from muse.observability.dashboard_auth import check_dashboard_token, require_dashboard_auth
 from muse.observability.dashboard_html import DASHBOARD_HTML
@@ -156,7 +156,7 @@ def build_dashboard_router(state) -> APIRouter:
         "/v1/telemetry/summary",
         dependencies=[Depends(require_dashboard_auth)],
     )
-    def summary() -> dict:
+    def summary(request: Request) -> dict:
         director = state.director
         gate = getattr(state, "concurrency_gate", None)
         depths = gate.depths() if gate is not None else {}
@@ -207,7 +207,8 @@ def build_dashboard_router(state) -> APIRouter:
             "dropped_events": get_recorder().dropped,
             "resources": latest_sample,
             "event_counts": store_status["counts"],
-            "auth_required": bool(config.get("telemetry.require_auth")),
+            "auth_required": bool(config.get("telemetry.require_auth"))
+            and not is_trusted_lan_request(request),
         }
 
     @router.get(
@@ -278,7 +279,7 @@ def build_dashboard_router(state) -> APIRouter:
         # curl-style clients), which raises the usual 503/401/403.
         # ?access_token=<admin-token> is intentionally NOT accepted here.
         if not (ticket and tickets.validate(ticket)):
-            check_dashboard_token(authorization)
+            check_dashboard_token(authorization, request=request)
         return EventSourceResponse(_stream_model_logs(state.log_hub, model_id, request))
 
     return router

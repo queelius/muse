@@ -144,3 +144,41 @@ def test_lowercase_bearer_scheme_is_accepted(monkeypatch):
     monkeypatch.setenv("MUSE_ADMIN_TOKEN", "secret123")
     config.reset_config()
     assert check_dashboard_token("bearer secret123") is None
+
+
+def test_trusted_cidrs_allows_direct_lan_and_rejects_proxied_or_external(monkeypatch):
+    from types import SimpleNamespace
+
+    from muse.admin.auth import is_trusted_lan_request, verify_admin_token
+
+    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "secret123")
+    monkeypatch.setenv("MUSE_ADMIN_TRUSTED_CIDRS", "127.0.0.0/8,::1/128,192.168.0.0/16")
+    config.reset_config()
+
+    def _req(host: str, headers: dict[str, str] | None = None):
+        return SimpleNamespace(
+            client=SimpleNamespace(host=host),
+            headers=headers or {},
+        )
+
+    # Direct LAN IPv4 and IPv4-mapped IPv6 bypass bearer auth cleanly.
+    assert is_trusted_lan_request(_req("192.168.0.42")) is True
+    assert is_trusted_lan_request(_req("::ffff:192.168.0.42")) is True
+    assert is_trusted_lan_request(_req("127.0.0.1")) is True
+    assert check_dashboard_token(None, request=_req("192.168.0.42")) is None
+    assert verify_admin_token(request=_req("192.168.0.42"), authorization=None) is None
+
+    # External IP still requires Bearer token.
+    assert is_trusted_lan_request(_req("203.0.113.9")) is False
+    with pytest.raises(HTTPException) as exc_ext:
+        check_dashboard_token(None, request=_req("203.0.113.9"))
+    assert exc_ext.value.status_code == 401
+
+    # Reverse-proxied traffic from loopback/LAN must NEVER inherit LAN trust.
+    for hdr in ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip"):
+        proxied = _req("127.0.0.1", headers={hdr: "203.0.113.9"})
+        assert is_trusted_lan_request(proxied) is False
+        with pytest.raises(HTTPException) as exc_proxy:
+            verify_admin_token(request=proxied, authorization=None)
+        assert exc_proxy.value.status_code == 401
+

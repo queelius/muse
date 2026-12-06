@@ -250,6 +250,11 @@ SETTINGS: list[Setting] = [
     Setting("admin.token", "MUSE_ADMIN_TOKEN",
             "opt_str", None, "admin",
             "Bearer token that unlocks /v1/admin/*; unset keeps admin closed."),
+    Setting("admin.trusted_cidrs", "MUSE_ADMIN_TRUSTED_CIDRS",
+            "str", "", "admin",
+            "Comma-separated CIDR ranges (e.g. '127.0.0.0/8,::1/128,192.168.0.0/16') allowed "
+            "direct passwordless dashboard and admin access when no proxy forwarding headers "
+            "are present. Empty disables CIDR trust."),
     # --- client ---
     Setting("client.server_url", "MUSE_SERVER",
             "str", "http://localhost:8000", "client",

@@ -18,11 +18,69 @@ The token is never echoed in error messages or logs.
 """
 from __future__ import annotations
 
+import ipaddress
+import logging
 import secrets
+from typing import Any
 
 from muse.core import config
 
+logger = logging.getLogger(__name__)
+
 ADMIN_TOKEN_ENV = "MUSE_ADMIN_TOKEN"
+
+# Headers set by reverse proxies / tunnels (Cloudflare, nginx, Caddy, etc.).
+# Any request carrying one of these is NOT a direct LAN connection and must
+# never inherit CIDR-based LAN trust.
+_PROXY_HEADERS: tuple[str, ...] = (
+    "x-forwarded-for",
+    "forwarded",
+    "cf-connecting-ip",
+    "x-real-ip",
+)
+
+
+def is_trusted_lan_request(request: Any) -> bool:
+    """Return True iff ``request`` arrives directly from a CIDR in ``admin.trusted_cidrs``.
+
+    Refuses trust whenever proxy-forwarding headers are present so a reverse
+    proxy or tunnel running on loopback/LAN cannot accidentally expose admin
+    or telemetry endpoints to internet clients without a Bearer token.
+    """
+    raw_cidrs = (config.get("admin.trusted_cidrs") or "").strip()
+    if not raw_cidrs or request is None:
+        return False
+
+    headers = getattr(request, "headers", None)
+    if headers is not None:
+        for hdr in _PROXY_HEADERS:
+            if headers.get(hdr):
+                return False
+
+    client = getattr(request, "client", None)
+    host = getattr(client, "host", None)
+    if not host:
+        return False
+
+    try:
+        ip = ipaddress.ip_address(str(host).strip())
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+
+    for part in raw_cidrs.split(","):
+        cidr = part.strip()
+        if not cidr:
+            continue
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            logger.warning("ignoring invalid admin.trusted_cidrs entry: %r", cidr)
+            continue
+        if ip.version == net.version and ip in net:
+            return True
+    return False
 
 
 class BearerAuthError(Exception):
@@ -122,19 +180,24 @@ def http_bearer_check(authorization: str | None, **kwargs) -> None:
 
 
 try:
-    from fastapi import Header
+    from fastapi import Header, Request
 except ImportError:  # light MCP install: check_bearer works without fastapi
     Header = None
+    Request = None
 
 if Header is not None:
     def verify_admin_token(
+        request: Request = None,
         authorization: str | None = Header(default=None),
     ) -> None:
-        """FastAPI dependency: raise unless caller carries the admin bearer.
+        """FastAPI dependency: raise unless caller carries the admin bearer
+        or arrives directly from an ``admin.trusted_cidrs`` peer.
 
         503 admin_disabled with no token configured, 401 missing_token for
         a missing or non-Bearer header, 403 invalid_token for a wrong one.
         """
+        if is_trusted_lan_request(request):
+            return
         http_bearer_check(
             authorization,
             closed_code="admin_disabled",

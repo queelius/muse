@@ -23,25 +23,29 @@ The token is never echoed in error messages or logs.
 """
 from __future__ import annotations
 
-from fastapi import Header
+from typing import Any
 
-from muse.admin.auth import http_bearer_check
+from fastapi import Header, Request
+
+from muse.admin.auth import http_bearer_check, is_trusted_lan_request
 from muse.core import config
 
 
-def check_dashboard_token(bearer: str | None) -> None:
-    """Raise unless the caller presents a valid Authorization header.
+def check_dashboard_token(bearer: str | None, request: Any = None) -> None:
+    """Raise unless the caller presents a valid Authorization header or
+    arrives directly from a trusted CIDR.
 
     ``bearer`` is the raw Authorization header value (None, "Bearer <tok>",
     or malformed). The check is muse.admin.auth's shared `check_bearer`
     (case-insensitive scheme, exact credential, constant-time compare):
       - telemetry.require_auth is false       -> return None
+      - direct peer in admin.trusted_cidrs    -> return None
       - admin.token unset / whitespace-only  -> 503 dashboard_closed
       - no Bearer header supplied             -> 401 missing_token
       - credential mismatches                 -> 403 invalid_token
       - credential matches                    -> return None
     """
-    if not config.get("telemetry.require_auth"):
+    if not config.get("telemetry.require_auth") or is_trusted_lan_request(request):
         return
     http_bearer_check(
         bearer,
@@ -55,7 +59,8 @@ def check_dashboard_token(bearer: str | None) -> None:
 
 
 def require_dashboard_auth(
+    request: Request = None,
     authorization: str | None = Header(default=None),
 ) -> None:
     """FastAPI dependency wrapping check_dashboard_token for route use."""
-    check_dashboard_token(authorization)
+    check_dashboard_token(authorization, request=request)

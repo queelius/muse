@@ -408,7 +408,6 @@ catalogModels.forEach(function(m){if(m.modality)mods[m.modality]=true;});
 sel.innerHTML='<option value="">All modalities</option>';
 Object.keys(mods).sort().forEach(function(k){var o=node("option","",k);o.value=k;sel.appendChild(o);});
 if(mods[prev])sel.value=prev;renderModelsTable();}).catch(function(){});
-if(!token())return;
 api("/v1/admin/workers").then(function(d){var body=el("workers-body");body.innerHTML="";
 var workers=d.workers||d||[];if(!Array.isArray(workers)||!workers.length){emptyRow(body,4,"No active workers");return;}
 workers.forEach(function(w){var tr=node("tr");
