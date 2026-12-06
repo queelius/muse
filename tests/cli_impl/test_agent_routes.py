@@ -63,17 +63,44 @@ def test_openapi_is_cached(gateway_client):
 
 
 def test_root_and_well_known_point_at_capabilities(gateway_client):
-    for path in ("/", "/.well-known/muse.json"):
-        body = gateway_client.get(path).json()
-        assert body == agent_routes.POINTER
-        assert body["capabilities"] == "/v1/capabilities"
+    well_known = gateway_client.get("/.well-known/muse.json").json()
+    assert well_known == agent_routes.POINTER
+    assert well_known["capabilities"] == "/v1/capabilities"
+
+    root = gateway_client.get("/").json()
+    for k, v in agent_routes.POINTER.items():
+        assert root[k] == v
+    assert root["dashboard"] == "/dashboard"
+    assert root["llms_full_txt"] == "/llms-full.txt"
+    assert "modalities" in root
+    assert "summary" in root
+    assert "auth" in root
 
 
-def test_llms_txt_is_markdown(gateway_client):
+def test_root_content_negotiation(gateway_client):
+    html_resp = gateway_client.get(
+        "/", headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
+        follow_redirects=False,
+    )
+    assert html_resp.status_code == 307
+    assert html_resp.headers["location"] == "/dashboard"
+
+    md_resp = gateway_client.get("/", headers={"Accept": "text/markdown"})
+    assert md_resp.status_code == 200
+    assert md_resp.headers["content-type"].startswith("text/markdown")
+    assert md_resp.text.startswith("# muse")
+
+
+def test_llms_txt_and_full_are_markdown(gateway_client):
     r = gateway_client.get("/llms.txt")
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/markdown")
     assert r.text.startswith("#")
+
+    r_full = gateway_client.get("/llms-full.txt")
+    assert r_full.status_code == 200
+    assert r_full.headers["content-type"].startswith("text/markdown")
+    assert len(r_full.text) >= len(r.text)
 
 
 def test_broken_router_is_skipped(monkeypatch, gateway_client):

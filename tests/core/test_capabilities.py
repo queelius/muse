@@ -322,7 +322,7 @@ def test_llms_txt_marks_model_optional_routes():
         {**DISCOVERY["audio/speech"]["routes"][0], "model_optional": True}]}}
     doc = build_document(server=SERVER, discovery=discovery,
                          models=[(_facts(), _state())])
-    assert "`POST /v1/audio/speech` (openai:audio.speech; model optional)" in \
+    assert "`POST /v1/audio/speech` (json; openai:audio.speech; model optional)" in \
         render_llms_txt(doc)
 
 

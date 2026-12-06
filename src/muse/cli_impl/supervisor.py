@@ -257,6 +257,8 @@ class SupervisorState:
     monitor_thread: "threading.Thread | None" = None
     idle_sweeper: "IdleSweeper | None" = None
     idle_sweeper_thread: "threading.Thread | None" = None
+    auto_reload_thread: "threading.Thread | None" = None
+    reload_requested: bool = False
     # Observability. Both are None unless `telemetry.enabled` is
     # true, in which case `_init_telemetry` populates them during
     # `run_supervisor` boot, before the gateway is built, so the mounted
@@ -2895,6 +2897,23 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
         # app rebuild.
         app = build_gateway(state=state)
 
+        auto_reload_thread: threading.Thread | None = None
+        if config.get("server.auto_reload_on_idle"):
+            from muse.cli_impl.auto_reload import IdleAutoReloader  # noqa: PLC0415
+
+            reloader = IdleAutoReloader(
+                state=state,
+                stop_event=stop_event,
+                interval_seconds=float(config.get("server.auto_reload_interval_seconds")),
+            )
+            auto_reload_thread = threading.Thread(
+                target=reloader.run,
+                name="muse-auto-reload",
+                daemon=True,
+            )
+            state.auto_reload_thread = auto_reload_thread
+            auto_reload_thread.start()
+
         logger.info(
             "starting gateway on %s:%d (lazy load: %d unservable model(s))",
             host, port, len(state.unservable_reasons),
@@ -2937,6 +2956,17 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
             cleanup_complete = False
             logger.warning("idle sweeper cleanup failed: %s", e)
         try:
+            reloader_stopped = _join_background_thread(
+                state.auto_reload_thread, name="auto-reload watcher",
+            )
+            if reloader_stopped:
+                state.auto_reload_thread = None
+            else:
+                cleanup_complete = False
+        except Exception as e:  # noqa: BLE001
+            cleanup_complete = False
+            logger.warning("auto-reload watcher cleanup failed: %s", e)
+        try:
             if _shutdown_telemetry(state) is False:
                 cleanup_complete = False
         except Exception as e:  # noqa: BLE001
@@ -2975,4 +3005,9 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
                 "supervisor cleanup incomplete; retained ownership state "
                 "and resource records for retry/repair"
             )
-    return 0 if cleanup_complete else 1
+    if not cleanup_complete:
+        return 1
+    if state.reload_requested:
+        from muse.cli_impl.auto_reload import AUTO_RELOAD_EXIT_CODE  # noqa: PLC0415
+        return AUTO_RELOAD_EXIT_CODE
+    return 0

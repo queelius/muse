@@ -292,6 +292,7 @@ def filter_document(
 
 
 LLMS_SUMMARY_CHARS = 120
+LLMS_MODALITY_SUMMARY_CHARS = 180
 LLMS_MODELS_PER_MODALITY = 8
 _TIER_ORDER = {"best": 0, "good": 1, "draft": 2}
 
@@ -300,6 +301,30 @@ def _one_line(text: Any, limit: int) -> str:
     """``text`` folded onto one line, cut to ``limit`` chars with an ellipsis."""
     flat = " ".join(text.split()) if isinstance(text, str) else ""
     return flat if len(flat) <= limit else flat[:limit - 3].rstrip() + "..."
+
+
+def _route_encoding_note(route: dict) -> str | None:
+    """Compact wire-encoding hint for a route line, e.g. ``json`` or ``multipart: file``."""
+    ctype = str(route.get("request_content_type") or "").lower()
+    if "multipart" in ctype:
+        fields = [str(f) for f in (route.get("file_fields") or []) if f]
+        return f"multipart: {', '.join(fields)}" if fields else "multipart"
+    if "json" in ctype:
+        return "json"
+    return None
+
+
+def _format_route_line(route: dict) -> str:
+    notes: list[str] = []
+    enc = _route_encoding_note(route)
+    if enc:
+        notes.append(enc)
+    if route.get("compat"):
+        notes.append(str(route["compat"]))
+    if route.get("model_optional"):
+        notes.append("model optional")
+    note = f" ({'; '.join(notes)})" if notes else ""
+    return f"`{route['method']} {route['path']}`{note}"
 
 
 def _model_line(entry: dict) -> str:
@@ -326,19 +351,18 @@ def _first_to_try(entry: dict) -> tuple:
             str(entry.get("id")))
 
 
-def render_llms_txt(doc: dict) -> str:
+def render_llms_txt(doc: dict, *, full: bool = False) -> str:
     """The llms.txt page (llmstxt.org shape) generated from the document.
 
     H1, a one-line blockquote, the workflow, then H2 link lists: discovery
     links, MCP, the modalities that have an enabled model (each linked to
     its filtered capabilities document, with routes and models), and an
     Optional section naming the modalities with no model enabled here.
-    Links are relative: behind a TLS or Host-rewriting proxy a base derived
-    from the request would be wrong. Only the MUSE_SERVER install line uses
-    the derived base. Bounded for big catalogs: each model is one line with
-    its summary cut to LLMS_SUMMARY_CHARS, and a modality lists at most
-    LLMS_MODELS_PER_MODALITY models (loaded first, then by tier) plus a
-    pointer to its ?modality= document for the rest.
+
+    When ``full=False`` (default ``/llms.txt``), modality summaries are kept
+    compact (``LLMS_MODALITY_SUMMARY_CHARS``) so agents pay minimal tokens
+    for the top-level index. When ``full=True`` (``/llms-full.txt``), full
+    modality summaries plus ``use_for`` / ``not_for`` guidance are included.
     """
     server = doc.get("server") or {}
     links = server.get("links") or LINKS
@@ -356,19 +380,21 @@ def render_llms_txt(doc: dict) -> str:
         "",
         f"> Self-hosted multi-modality generation server (muse"
         f" {server.get('version', '?')}, node {server.get('node', '?')}):"
-        " speech, transcription, chat, images, pixel art, 3D, video, embeddings"
-        " and more over one HTTP API, OpenAI-compatible where OpenAI has a route.",
+        " speech, transcription, chat, images, documents, pixel art, 3D, video,"
+        " embeddings and more over one HTTP API, OpenAI-compatible where OpenAI has a route.",
         "",
         "How to use it: pick a modality below, read its entry with"
         f" `{links['capabilities']}?modality=<tag>` (what it is for and not for,"
         " request examples, and each model's summary, limits and quality_tier),"
         f" or one model with `?model=<id>`; then POST to the route with that"
-        " `model`. Routes marked \"model optional\" use the modality's first"
-        " enabled model when `model` is omitted. A model that is not `loaded`"
-        " (cold) loads on its first request, which can take seconds to minutes;"
-        " later requests are fast. Request and response schemas are in"
-        f" `{links['openapi']}`. Every response names the model and revision in"
-        " `X-Muse-Model` / `X-Muse-Model-Revision`.",
+        " `model`. Routes show request encoding (`json` or `multipart: <field>`)."
+        " Routes marked \"model optional\" use the modality's first enabled model"
+        " when `model` is omitted. A model that is not `loaded` (cold) loads on its"
+        " first request, which can take seconds to minutes; later requests are fast."
+        " Inference routes require no auth; `/v1/admin/*` and `/v1/telemetry/*`"
+        " require `Authorization: Bearer <MUSE_ADMIN_TOKEN>`. Request and response"
+        f" schemas are in `{links['openapi']}`. Every response names the model and"
+        " revision in `X-Muse-Model` / `X-Muse-Model-Revision`.",
         "",
         "## Discovery",
         "",
@@ -378,6 +404,9 @@ def render_llms_txt(doc: dict) -> str:
         " for every route",
         f"- [Models]({links['models']}): OpenAI-compatible model list with"
         " `loaded`",
+        "- [Full LLM guide](/llms-full.txt): untruncated modality guides with use_for/not_for",
+        "- [Health](/health): server readiness and loaded/enabled model list",
+        "- [Dashboard](/dashboard): live telemetry, VRAM series, request traces, and worker logs",
         "",
         "## MCP",
         "",
@@ -394,19 +423,23 @@ def render_llms_txt(doc: dict) -> str:
         lines.append("- No model is enabled on this server yet.")
     for m in served:
         tag = m["modality"]
-        summary = m.get("summary") or "(no description)"
+        raw_summary = m.get("summary") or "(no description)"
+        summary = (
+            raw_summary if full else _one_line(raw_summary, LLMS_MODALITY_SUMMARY_CHARS)
+        )
         lines.append(f"- [{tag}]({caps}?modality={tag}): {summary}")
+        if full:
+            for item in m.get("use_for") or []:
+                lines.append(f"  - use_for: {item}")
+            for item in m.get("not_for") or []:
+                lines.append(f"  - not_for: {item}")
         for r in m.get("routes") or []:
-            notes = [r["compat"]] if r.get("compat") else []
-            if r.get("model_optional"):
-                notes.append("model optional")
-            note = f" ({'; '.join(notes)})" if notes else ""
-            lines.append(f"  - `{r['method']} {r['path']}`{note}")
+            lines.append(f"  - {_format_route_line(r)}")
         entries = sorted((by_id.get(mid) or {"id": mid} for mid in m["models"]),
                          key=_first_to_try)
-        lines += [f"  - model {_model_line(e)}"
-                  for e in entries[:LLMS_MODELS_PER_MODALITY]]
-        if len(entries) > LLMS_MODELS_PER_MODALITY:
+        limit = len(entries) if full else LLMS_MODELS_PER_MODALITY
+        lines += [f"  - model {_model_line(e)}" for e in entries[:limit]]
+        if not full and len(entries) > LLMS_MODELS_PER_MODALITY:
             lines.append(f"  - and {len(entries) - LLMS_MODELS_PER_MODALITY} more"
                          f" (see {caps}?modality={tag})")
     lines += ["", "## Optional", ""]

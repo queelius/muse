@@ -14,7 +14,7 @@ import logging
 from typing import Awaitable, Callable
 
 from fastapi import FastAPI, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
 from muse.core.discovery import (
     discover_modalities,
@@ -126,6 +126,112 @@ def merge_openapi(base: dict) -> dict:
     return merged
 
 
+def _preferred_root_format(accept_header: str | None) -> str:
+    """Pick 'html', 'markdown', or 'json' from an HTTP Accept header.
+
+    Browsers send ``Accept: text/html,application/xhtml+xml,...`` -> redirect to
+    ``/dashboard``. Agents explicitly asking for ``text/markdown`` or
+    ``text/plain`` receive ``/llms.txt`` inline. Default (``*/*``,
+    ``application/json``, or absent) returns the structured JSON root.
+    """
+    if not accept_header:
+        return "json"
+    lowered = accept_header.lower()
+    parts = [p.strip() for p in lowered.split(",") if p.strip()]
+    best_fmt = "json"
+    best_q = -1.0
+    for idx, part in enumerate(parts):
+        media, *params = [s.strip() for s in part.split(";")]
+        q = 1.0
+        for param in params:
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        if q <= 0.0:
+            continue
+        if media == "application/json":
+            fmt = "json"
+        elif media == "text/html":
+            fmt = "html"
+        elif media in ("text/markdown", "text/plain"):
+            fmt = "markdown"
+        elif media in ("*/*", "application/*", "text/*"):
+            fmt = "json"
+            q -= 0.01  # explicit media types beat wildcards at equal q
+        else:
+            continue
+        if q > best_q or (q == best_q and idx == 0):
+            best_q = q
+            best_fmt = fmt
+    return best_fmt
+
+
+def _build_agent_root(doc: dict) -> dict:
+    """Enriched JSON root built from the live capabilities document.
+
+    Preserves every key in ``POINTER`` while giving an agentic LLM everything
+    it needs in one round-trip: live loaded models, modality route map with
+    wire encoding, auth mode, hardware VRAM summary, and discovery links.
+    """
+    from muse.core import config, memory_probe  # noqa: PLC0415
+    from muse.core.capabilities import _format_route_line  # noqa: PLC0415
+
+    server = doc.get("server") or {}
+    models = [m for m in (doc.get("models") or []) if isinstance(m, dict)]
+    mods = [m for m in (doc.get("modalities") or []) if isinstance(m, dict)]
+
+    loaded_models = [m["id"] for m in models if m.get("loaded") and m.get("id")]
+    unservable_count = sum(1 for m in models if m.get("unservable_reason"))
+    modality_routes: dict[str, list[str]] = {}
+    for m in mods:
+        if not m.get("models"):
+            continue
+        tag = m.get("modality")
+        if not tag:
+            continue
+        modality_routes[tag] = [
+            _format_route_line(r).replace("`", "")
+            for r in (m.get("routes") or [])
+        ]
+
+    admin_enabled = bool(config.get("admin.token"))
+    gpu_total = memory_probe.gpu_total_gb()
+    gpu_free = memory_probe.gpu_free_gb()
+    hardware: dict = {"device": "cuda" if gpu_total is not None else "cpu"}
+    if gpu_total is not None:
+        hardware["vram_total_gb"] = round(gpu_total, 2)
+    if gpu_free is not None:
+        hardware["vram_free_gb"] = round(gpu_free, 2)
+
+    return {
+        **POINTER,
+        "llms_full_txt": "/llms-full.txt",
+        "health": "/health",
+        "dashboard": "/dashboard",
+        "version": server.get("version"),
+        "node": server.get("node"),
+        "auth": {
+            "inference": "none",
+            "admin": "bearer" if admin_enabled else "disabled",
+            "admin_enabled": admin_enabled,
+        },
+        "hardware": hardware,
+        "summary": {
+            "modalities_active": len(modality_routes),
+            "models_enabled": len(models),
+            "models_loaded": loaded_models,
+            "unservable_count": unservable_count,
+        },
+        "modalities": modality_routes,
+        "quickstart": (
+            "Fetch /llms.txt for a compact agent index, /llms-full.txt for full "
+            "modality guides, or /v1/capabilities?modality=<tag> for examples & limits."
+        ),
+    }
+
+
 def install_agent_routes(
     app: FastAPI,
     *,
@@ -133,10 +239,23 @@ def install_agent_routes(
 ) -> None:
     """Mount the discovery entry points; call BEFORE the catch-all proxy."""
 
-    @app.get("/", include_in_schema=False)
     @app.get("/.well-known/muse.json", include_in_schema=False)
-    async def pointer():
+    async def well_known():
         return dict(POINTER)
+
+    @app.get("/", include_in_schema=False)
+    async def root(request: Request):
+        fmt = _preferred_root_format(request.headers.get("accept"))
+        if fmt == "html":
+            return RedirectResponse(url="/dashboard", status_code=307)
+        doc = await capabilities(request)
+        if fmt == "markdown":
+            from muse.core.capabilities import render_llms_txt
+
+            return PlainTextResponse(
+                render_llms_txt(doc), media_type="text/markdown; charset=utf-8",
+            )
+        return JSONResponse(content=_build_agent_root(doc))
 
     @app.get("/llms.txt", include_in_schema=False)
     async def llms_txt(request: Request):
@@ -144,7 +263,18 @@ def install_agent_routes(
 
         doc = await capabilities(request)
         return PlainTextResponse(
-            render_llms_txt(doc), media_type="text/markdown; charset=utf-8",
+            render_llms_txt(doc, full=False),
+            media_type="text/markdown; charset=utf-8",
+        )
+
+    @app.get("/llms-full.txt", include_in_schema=False)
+    async def llms_full_txt(request: Request):
+        from muse.core.capabilities import render_llms_txt
+
+        doc = await capabilities(request)
+        return PlainTextResponse(
+            render_llms_txt(doc, full=True),
+            media_type="text/markdown; charset=utf-8",
         )
 
     gateway_openapi = app.openapi

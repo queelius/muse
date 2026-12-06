@@ -159,6 +159,15 @@ SETTINGS: list[Setting] = [
             "Colocate compatible models (base+LoRA families, llama-server GGUF "
             "proxies, and identical-dep weightless tools) into shared workers to "
             "deduplicate base weights and host RAM/CUDA context overhead."),
+    Setting("server.auto_reload_on_idle", "MUSE_AUTO_RELOAD_ON_IDLE",
+            "bool", False, "server",
+            "When running from an editable git checkout under a process manager "
+            "(e.g. systemd Restart=on-failure), watch git HEAD and exit with "
+            "code 75 once idle so the server reloads onto new commits cleanly."),
+    Setting("server.auto_reload_interval_seconds", "MUSE_AUTO_RELOAD_INTERVAL_SECONDS",
+            "float", 30.0, "server",
+            "Seconds between git HEAD checks when server.auto_reload_on_idle is enabled.",
+            minimum=1.0),
     Setting("server.idle_timeout_seconds", "MUSE_DEFAULT_IDLE_TIMEOUT_SECONDS",
             "opt_float", 600.0, "server",
             "Global default idle timeout (s) before an untouched model is evicted; 0/negative disables."),
