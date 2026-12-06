@@ -51,6 +51,9 @@ MODULE_TO_PYPI: dict[str, str] = {
     "docling": "docling",
     "pymupdf": "pymupdf",
     "gliner": "gliner",
+    "demucs": "demucs",
+    "silero_vad": "silero-vad",
+    "sklearn": "scikit-learn",
 }
 
 # Top-level module names that the audit should skip:

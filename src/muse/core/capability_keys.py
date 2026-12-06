@@ -25,11 +25,11 @@ PUBLIC_KEYS: frozenset[str] = frozenset({
     "calibrated", "lora_adapter", "base_model", "supported_scales", "supported_tile_sizes",
     "safe_labels", "languages", "multi_label", "num_labels", "output_format",
     "output_mime_type", "static_svg_only", "voice_cloning", "pronunciation_kinds",
-    "prompt_prefix", "supported_modes", "supported_time_signatures",
+    "prompt_prefix", "supported_modes", "supported_time_signatures", "stems",
 })
 
 HIDDEN_KEYS: frozenset[str] = frozenset({
-    "pipeline_class",
+    "pipeline_class", "demucs_model",
     "gguf_file", "chat_format", "n_gpu_layers", "n_threads",
     "n_threads_batch", "n_batch", "flash_attn", "use_mlock", "type_k",
     "type_v", "parallel", "cont_batching", "cache_prompt", "no_jinja",
