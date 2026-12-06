@@ -40,7 +40,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MIN_BYTES = 1 << 20
+MIN_BYTES = 64 << 10
 # Files changed this recently may still be mid-install.
 SETTLE_SECONDS = 60.0
 

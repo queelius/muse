@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import collections.abc
 import logging
+import re
 import subprocess
 from pathlib import Path
 
@@ -17,6 +18,123 @@ from muse.core.owned_command import run_owned_command
 from muse.core.venv import _emit_failure_output, _is_verbose, venv_python
 
 logger = logging.getLogger(__name__)
+
+_TORCH_REQ_RE = re.compile(
+    r"^\s*torch(?P<extras>\[[^\]]+\])?(?P<spec>[^;@]*)(?P<marker>;.*)?$",
+    re.IGNORECASE,
+)
+
+
+def _installed_torch_versions(venvs_root: Path) -> list[str]:
+    """Return base torch versions installed across canonical Muse venvs."""
+    if not venvs_root.is_dir():
+        return []
+    versions: list[str] = []
+    try:
+        entries = sorted(venvs_root.iterdir())
+    except OSError:
+        return []
+    for venv in entries:
+        if venv.name.startswith(".") or venv.is_symlink() or not (venv / "pyvenv.cfg").is_file():
+            continue
+        for dist_info in venv.glob("lib/python*/site-packages/torch-*.dist-info"):
+            meta = dist_info / "METADATA"
+            try:
+                for line in meta.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("Version:"):
+                        raw = line.split(":", 1)[1].strip()
+                        if raw:
+                            versions.append(raw)
+                        break
+            except OSError:
+                continue
+    return versions
+
+
+def preferred_torch_version(venvs_root: Path) -> str | None:
+    """Return the newest PyPI base torch version installed across sibling venvs.
+
+    Local tags such as ``+cu132`` are stripped so the returned version is a
+    valid PyPI pin (e.g. ``"2.15.0"``) that pip can satisfy from the active
+    index without forcing a private local version identifier.
+    """
+    from packaging.version import InvalidVersion, Version  # noqa: PLC0415
+
+    parsed: list[tuple[Version, str]] = []
+    for raw in _installed_torch_versions(venvs_root):
+        base = raw.split("+", 1)[0].strip()
+        try:
+            v = Version(base)
+        except InvalidVersion:
+            continue
+        if not v.is_prerelease and not v.is_devrelease:
+            parsed.append((v, base))
+    if not parsed:
+        return None
+    parsed.sort(key=lambda item: item[0], reverse=True)
+    return parsed[0][1]
+
+
+def align_torch_packages(
+    packages: list[str],
+    *,
+    venvs_root: Path | None = None,
+) -> list[str]:
+    """Pin unpinned ``torch`` specs to the newest compatible sibling version.
+
+    Prevents pulls over time from accumulating 5+ distinct multi-GB PyTorch/CUDA
+    minor releases in ``~/.muse/venvs/``, letting post-pull hardlink dedupe
+    share a single PyTorch/CUDA stack across venvs. Exact pins (``torch==...``)
+    and incompatible constraints are left untouched.
+    """
+    from muse.core import config  # noqa: PLC0415
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet  # noqa: PLC0415
+    from packaging.version import Version  # noqa: PLC0415
+
+    if not config.get("install.align_torch_version"):
+        return list(packages)
+    if not any(
+        isinstance(p, str) and not p.startswith("-") and _TORCH_REQ_RE.match(p)
+        for p in packages
+    ):
+        return list(packages)
+
+    root = venvs_root if venvs_root is not None else (
+        Path(config.get("paths.catalog_dir")).expanduser() / "venvs"
+    )
+    preferred = preferred_torch_version(root)
+    if preferred is None:
+        return list(packages)
+    preferred_v = Version(preferred)
+
+    out: list[str] = []
+    for pkg in packages:
+        if not isinstance(pkg, str) or pkg.startswith("-"):
+            out.append(pkg)
+            continue
+        m = _TORCH_REQ_RE.match(pkg)
+        if not m:
+            out.append(pkg)
+            continue
+        raw_spec = (m.group("spec") or "").strip()
+        # Preserve explicit exact/arbitrary pins (==, ===) untouched.
+        if "==" in raw_spec:
+            out.append(pkg)
+            continue
+        try:
+            spec = SpecifierSet(raw_spec)
+        except InvalidSpecifier:
+            out.append(pkg)
+            continue
+        if preferred_v in spec:
+            extras = m.group("extras") or ""
+            marker = m.group("marker") or ""
+            aligned = f"torch{extras}=={preferred}{marker}"
+            logger.info("aligning %r -> %r to share installed torch stack", pkg, aligned)
+            out.append(aligned)
+        else:
+            out.append(pkg)
+    return out
 
 
 # 30 minutes: long enough for a slow PyPI mirror to finish a torch
@@ -78,7 +196,9 @@ def pip_install_commands(
     """
     from muse.core import config, llama_cuda
 
-    plan = llama_cuda.install_plan(list(packages), config.get("install.llama_cpp_wheel"))
+    venvs_root = Path(python).parent.parent.parent if python else None
+    aligned_packages = align_torch_packages(list(packages), venvs_root=venvs_root)
+    plan = llama_cuda.install_plan(aligned_packages, config.get("install.llama_cpp_wheel"))
     base = [python, "-m", "pip", "install"]
     if quiet:
         base.append("-q")

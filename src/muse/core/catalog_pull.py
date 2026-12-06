@@ -859,6 +859,8 @@ def _pull_bundled_transaction(
                 catalog.get(model_id),
             )
             _write_catalog(catalog)
+        from muse.core.weights_dedupe import dedupe_weights_after_pull
+        dedupe_weights_after_pull(Path(local_dir))
     _reset_known_models_cache()
 
 
@@ -1180,4 +1182,6 @@ def _pull_resolved_transaction(
                 catalog.get(model_id),
             )
             _write_catalog(catalog)
+        from muse.core.weights_dedupe import dedupe_weights_after_pull
+        dedupe_weights_after_pull(Path(local_dir))
     _reset_known_models_cache()

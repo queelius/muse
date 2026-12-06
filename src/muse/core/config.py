@@ -290,6 +290,10 @@ SETTINGS: list[Setting] = [
             "bool", True, "storage",
             "After each pull/refresh, hardlink that venv's large package files to identical "
             "copies in other model venvs (`muse storage dedupe` does all venvs)."),
+    Setting("storage.dedupe_weights", "MUSE_STORAGE_DEDUPE_WEIGHTS",
+            "bool", True, "storage",
+            "After each Hugging Face pull, hardlink SHA-256 weight blobs identical to "
+            "sibling Muse-owned repositories (`muse storage dedupe` sweeps all repos)."),
     # --- install ---
     Setting("install.llama_cpp_wheel", "MUSE_LLAMA_CPP_WHEEL",
             "opt_str", None, "install",
@@ -297,6 +301,11 @@ SETTINGS: list[Setting] = [
             "NVIDIA's pip CUDA runtime, instead of building it from source; applies "
             "on the next `muse pull` / `muse models refresh`.",
             choices=("cu130",)),
+    Setting("install.align_torch_version", "MUSE_INSTALL_ALIGN_TORCH_VERSION",
+            "bool", True, "install",
+            "When a model specifies an unpinned torch requirement, prefer the newest "
+            "torch version already installed in sibling Muse venvs (when compatible) "
+            "so post-pull hardlink dedupe shares one PyTorch/CUDA stack."),
     # --- fetch ---
     Setting("fetch.allow_private", "MUSE_ALLOW_PRIVATE_FETCH",
             "bool", False, "fetch",

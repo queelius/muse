@@ -310,34 +310,57 @@ def run_storage_prune(
 
 
 def run_storage_dedupe(*, dry_run: bool = False, json_output: bool = False) -> int:
-    """Hardlink identical package files across every model venv."""
+    """Hardlink identical package files across venvs and SHA-256 weight blobs across repos."""
     from pathlib import Path
 
     from muse.core.venv_dedupe import dedupe_venvs, digest_cache_path
+    from muse.core.weights_dedupe import dedupe_weights, weights_digest_cache_path
 
-    root = Path(config.get("paths.catalog_dir")).expanduser() / "venvs"
+    catalog_dir = Path(config.get("paths.catalog_dir")).expanduser()
+    venvs_root = catalog_dir / "venvs"
+    weights_root = catalog_dir / "weights"
     try:
-        result = dedupe_venvs(root, dry_run=dry_run, cache=digest_cache_path(root))
+        result = dedupe_venvs(
+            venvs_root, dry_run=dry_run, cache=digest_cache_path(venvs_root),
+        )
+        weights_result = dedupe_weights(
+            weights_root, dry_run=dry_run, cache=weights_digest_cache_path(weights_root),
+        )
     except OSError as exc:
         print(f"storage dedupe failed: {exc}", file=sys.stderr)
         return 2
+    total_reclaimed = result.reclaimed_bytes + weights_result.reclaimed_bytes
     if json_output:
         print(json.dumps({
-            "root": str(root),
+            "root": str(venvs_root),
             "dry_run": result.dry_run,
             "scanned_files": result.scanned_files,
             "linked_files": result.linked_files,
             "reclaimed_bytes": result.reclaimed_bytes,
             "skipped_files": result.skipped_files,
+            "weights": {
+                "root": str(weights_root),
+                "scanned_files": weights_result.scanned_files,
+                "linked_files": weights_result.linked_files,
+                "reclaimed_bytes": weights_result.reclaimed_bytes,
+                "skipped_files": weights_result.skipped_files,
+            },
+            "total_reclaimed_bytes": total_reclaimed,
         }, indent=2, sort_keys=True))
         return 0
     verb = "would link" if dry_run else "linked"
+    reclaim = "would reclaim" if dry_run else "reclaimed"
     print(
-        f"{verb} {result.linked_files} of {result.scanned_files} large package "
-        f"file(s) in {root}"
+        f"venvs:   {verb} {result.linked_files} of {result.scanned_files} package "
+        f"file(s) in {venvs_root} ({reclaim} {_human_size(result.reclaimed_bytes)})"
     )
     if result.skipped_files:
-        print(f"skipped {result.skipped_files} file(s) that changed recently or could not be linked")
-    reclaim = "would reclaim" if dry_run else "reclaimed"
-    print(f"{reclaim} {_human_size(result.reclaimed_bytes)}")
+        print(f"         skipped {result.skipped_files} file(s) that changed recently or could not be linked")
+    print(
+        f"weights: {verb} {weights_result.linked_files} of {weights_result.scanned_files} "
+        f"weight blob(s) in {weights_root} ({reclaim} {_human_size(weights_result.reclaimed_bytes)})"
+    )
+    if weights_result.skipped_files:
+        print(f"         skipped {weights_result.skipped_files} blob(s) that changed recently or could not be linked")
+    print(f"total:   {reclaim} {_human_size(total_reclaimed)}")
     return 0
