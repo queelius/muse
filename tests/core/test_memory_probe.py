@@ -301,3 +301,35 @@ def test_available_capacity_preserves_live_nvidia_precedence():
     assert mod.available_capacity_gb(
         live_free_gb=6.0, budget_gb=8.0, headroom_gb=1.0,
     ) == 5.0
+
+
+def test_process_tree_gpu_used_bytes_sums_parent_and_children(monkeypatch):
+    from types import SimpleNamespace
+    import muse.core.memory_probe as mod
+
+    fake_nvml = SimpleNamespace(
+        nvmlDeviceGetHandleByIndex=lambda idx: f"dev-{idx}",
+        nvmlDeviceGetComputeRunningProcesses=lambda handle: [
+            SimpleNamespace(pid=100, usedGpuMemory=200 * 1024**2),
+            SimpleNamespace(pid=101, usedGpuMemory=500 * 1024**2),
+            SimpleNamespace(pid=999, usedGpuMemory=4096 * 1024**2),  # unrelated
+        ],
+        nvmlDeviceGetGraphicsRunningProcesses=lambda handle: [
+            SimpleNamespace(pid=101, usedGpuMemory=500 * 1024**2),  # dup
+        ],
+    )
+    monkeypatch.setattr(mod, "init_pynvml", lambda: True)
+    monkeypatch.setattr(mod, "pynvml", fake_nvml)
+    monkeypatch.setattr(mod, "_process_tree_pids", lambda root: {100, 101})
+
+    used = mod.process_tree_gpu_used_bytes(100)
+    assert used == 700 * 1024**2
+    assert mod.process_tree_gpu_used_gb(100) == pytest.approx(700 / 1024)
+
+
+def test_process_tree_gpu_used_bytes_returns_none_without_nvml(monkeypatch):
+    import muse.core.memory_probe as mod
+
+    monkeypatch.setattr(mod, "init_pynvml", lambda: False)
+    assert mod.process_tree_gpu_used_bytes(100) is None
+    assert mod.process_tree_gpu_used_gb(100) is None

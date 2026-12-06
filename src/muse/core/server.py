@@ -11,7 +11,9 @@ the gateway joins the real load timestamp from its LoadDirector.
 """
 from __future__ import annotations
 
+import gc
 import logging
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any, Mapping
@@ -30,6 +32,49 @@ from muse.core.provenance import lookup_revision
 from muse.core.registry import ModalityRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if ``exc`` is a CUDA/ROCm out-of-memory error.
+
+    Import-light: inspects ``sys.modules["torch"]`` only if torch is already
+    loaded in this process, so worker-light and CLI processes never import
+    PyTorch just to inspect an exception.
+    """
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        oom_cls = getattr(cuda_mod, "OutOfMemoryError", None)
+        if isinstance(oom_cls, type) and isinstance(exc, oom_cls):
+            return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        if (
+            "cuda out of memory" in msg
+            or "hip out of memory" in msg
+            or "cublas_status_alloc_failed" in msg
+        ):
+            return True
+    return False
+
+
+def _reclaim_cuda_memory() -> None:
+    """Best-effort GC + CUDA cache flush after an OOM exception."""
+    try:
+        gc.collect()
+    except Exception:  # noqa: BLE001
+        pass
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    try:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        is_init = getattr(cuda_mod, "is_initialized", None)
+        empty_cache = getattr(cuda_mod, "empty_cache", None)
+        if callable(empty_cache) and (not callable(is_init) or is_init()):
+            empty_cache()
+    except Exception:  # noqa: BLE001
+        logger.debug("torch.cuda.empty_cache() failed after OOM", exc_info=True)
 
 
 def create_app(
@@ -71,6 +116,16 @@ def create_app(
         # matches those specific handlers before an unhandled exception
         # ever reaches this generic one, so this handler only ever sees
         # genuinely unhandled backend/runtime failures.
+        if _is_cuda_oom(exc):
+            _reclaim_cuda_memory()
+            logger.warning(
+                "CUDA out of memory in %s %s; reclaimed cache and returning 503",
+                request.method, request.url.path,
+            )
+            return error_response(
+                503, "cuda_oom",
+                "GPU out of memory; try again or reduce request size",
+            )
         logger.exception(
             "unhandled exception in %s %s", request.method, request.url.path,
         )

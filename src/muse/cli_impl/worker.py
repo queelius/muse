@@ -113,6 +113,18 @@ def _run_worker_with_leases(
     routers: dict = {}
     failures: list[str] = []
 
+    # Install an early SIGTERM handler BEFORE loading models so a worker
+    # terminated during startup (e.g. slow cold load or readiness mismatch)
+    # still closes subprocess-owning backends (such as LlamaServerModel)
+    # instead of exiting abruptly without running `finally:` / `atexit`.
+    # Once `run_uvicorn` starts, uvicorn installs its own graceful shutdown
+    # handler which returns into the `finally: _close_registry_backends` block.
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _startup_sigterm(_signum, _frame):
+            raise SystemExit(143)
+        prev_sigterm = signal.signal(signal.SIGTERM, _startup_sigterm)
+
     catalog = known_models()
     to_load = [m for m in models if m in catalog]
     unknown = [m for m in models if m not in catalog]
@@ -120,21 +132,28 @@ def _run_worker_with_leases(
         log.warning("ignoring unknown models: %s", unknown)
         failures.extend(unknown)
 
-    for model_id in to_load:
-        if not is_pulled(model_id):
-            log.error("model %s not pulled; worker cannot host it", model_id)
-            failures.append(model_id)
-            continue
-        entry = catalog[model_id]
-        log.info("loading %s (%s)", model_id, entry.modality)
-        try:
-            backend = load_backend(model_id, device=device)
-        except Exception as e:
-            log.error("failed to load %s: %s", model_id, e)
-            failures.append(model_id)
-            continue
-        manifest = get_manifest(model_id)
-        registry.register(entry.modality, backend, manifest=manifest)
+    try:
+        for model_id in to_load:
+            if not is_pulled(model_id):
+                log.error("model %s not pulled; worker cannot host it", model_id)
+                failures.append(model_id)
+                continue
+            entry = catalog[model_id]
+            log.info("loading %s (%s)", model_id, entry.modality)
+            try:
+                backend = load_backend(model_id, device=device)
+            except Exception as e:
+                log.error("failed to load %s: %s", model_id, e)
+                failures.append(model_id)
+                continue
+            manifest = get_manifest(model_id)
+            registry.register(entry.modality, backend, manifest=manifest)
+    except BaseException:
+        _close_registry_backends(registry)
+        raise
+    finally:
+        if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
     if failures:
         log.error(

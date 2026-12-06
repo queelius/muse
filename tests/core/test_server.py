@@ -391,3 +391,27 @@ def test_build_model_entry_revision_cannot_be_clobbered():
     e = build_model_entry("m", "audio/speech", {"capabilities": {"revision": "evil"}},
                           loaded=False, last_loaded_at=None, unservable_reason=None)
     assert e["revision"] is None
+
+
+def test_unhandled_cuda_oom_reclaims_cache_and_returns_503(monkeypatch):
+    from fastapi import APIRouter
+    from fastapi.testclient import TestClient
+    from muse.core.registry import ModalityRegistry
+    import muse.core.server as srv
+
+    reclaimed = []
+    monkeypatch.setattr(srv, "_reclaim_cuda_memory", lambda: reclaimed.append(True))
+
+    router = APIRouter()
+
+    @router.post("/v1/oom-test")
+    def boom():
+        raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+
+    app = srv.create_app(registry=ModalityRegistry(), routers={"test": router})
+    client = TestClient(app, raise_server_exceptions=False)
+    resp = client.post("/v1/oom-test")
+    assert resp.status_code == 503
+    body = resp.json()
+    assert body["error"]["code"] == "cuda_oom"
+    assert reclaimed == [True]

@@ -1641,7 +1641,92 @@ async def _route_via_director_inner(
         )
     if trace is not None and not isinstance(response, StreamingResponse):
         trace.finish_forward()
+
+    # OOM recovery: if a worker returned a buffered `503 cuda_oom` (after
+    # flushing its own CUDA cache), try evicting one idle sibling CUDA model
+    # and replaying the request once. Only buffered responses reach here (SSE
+    # streams cannot be replayed safely).
+    if _is_cuda_oom_response(response) and hasattr(state.director, "evict_one_idle_sibling"):
+        evicted = await asyncio.to_thread(
+            state.director.evict_one_idle_sibling, model_id, pool="cuda",
+        )
+        if evicted is not None:
+            logger.info(
+                "retrying %s after evicting idle sibling %r following cuda_oom",
+                model_id, evicted,
+            )
+            retry_slot_taken = False
+            try:
+                retry_slot_taken = await gate.acquire_slot(
+                    model_id, cap, deadline=deadline,
+                    max_queue_depth=_effective_max_queue_depth(manifest),
+                )
+            except (QueueTimeout, QueueFull):
+                return response
+            try:
+                retry_port = await _acquire_off_loop(state, model_id, manifest)
+            except Exception:  # noqa: BLE001
+                if retry_slot_taken:
+                    gate.release_slot(model_id)
+                return response
+            retry_released = False
+
+            def _release_retry() -> None:
+                nonlocal retry_released
+                if retry_released:
+                    return
+                retry_released = True
+                try:
+                    state.director.release(model_id)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "director.release(%r) raised on OOM retry",
+                        model_id, exc_info=True,
+                    )
+                if retry_slot_taken:
+                    try:
+                        gate.release_slot(model_id)
+                    except Exception:  # noqa: BLE001
+                        logger.warning("gate release failed on OOM retry", exc_info=True)
+
+            retry_url = f"http://127.0.0.1:{retry_port}/{full_path}"
+            try:
+                response = await _forward(
+                    request, retry_url, timeout,
+                    release=_release_retry,
+                    extra_headers=rev_headers,
+                    cancel_on_disconnect=request.url.path.rstrip("/") in cancellable_paths,
+                )
+            except ClientDisconnected:
+                response = error_response(499, "client_disconnected", "the client disconnected")
+            except httpx.TimeoutException:
+                return error_response(
+                    504, "worker_timeout",
+                    f"worker for model {model_id!r} timed out",
+                )
+            except httpx.TransportError:
+                return error_response(
+                    502, "worker_unavailable",
+                    f"worker for model {model_id!r} is unavailable",
+                )
+            if trace is not None and not isinstance(response, StreamingResponse):
+                trace.finish_forward()
     return response
+
+
+def _is_cuda_oom_response(response: Response) -> bool:
+    """Return True if ``response`` is a buffered 503 with error.code == 'cuda_oom'."""
+    if isinstance(response, StreamingResponse) or response.status_code != 503:
+        return False
+    raw = getattr(response, "body", None)
+    if not raw:
+        return False
+    try:
+        payload = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return False
+    err = payload.get("error") if isinstance(payload, dict) else None
+    return isinstance(err, dict) and err.get("code") == "cuda_oom"
 
 
 def _modality_from_path(full_path: str) -> str:

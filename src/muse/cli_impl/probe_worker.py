@@ -60,32 +60,49 @@ def _gpu_free_gb():
     return gpu_free_gb()
 
 
+def _process_tree_gpu_used_bytes() -> int | None:
+    """Indirection over memory_probe.process_tree_gpu_used_bytes for tests."""
+    from muse.core.memory_probe import process_tree_gpu_used_bytes
+    return process_tree_gpu_used_bytes(os.getpid())
+
+
 class PynvmlVramMeter:
-    """VRAM measurement via pynvml free-memory deltas (#330, v0.57.1).
+    """VRAM measurement via NVML process-tree lookup with free-delta fallback.
 
-    Fallback for venvs WITHOUT torch (GGUF/llama.cpp, ONNX) whose resolved
-    device is cuda: torch.cuda peak counters are unavailable there, and
-    falling back to RSS mis-records the measurement under `cpu`, which
-    mis-pools the model for admission (a GGUF split got sized against the
-    wrong pool on 2026-07-08). pynvml ships in muse[server] in EVERY venv.
+    Fallback for venvs WITHOUT torch (GGUF/llama.cpp, llama-server, ONNX)
+    whose resolved device is cuda: torch.cuda peak counters are unavailable
+    there, and falling back to RSS mis-records the measurement under `cpu`,
+    which mis-pools the model for admission. pynvml ships in muse[server].
 
-    Approximate by design: free-delta tracks reserved memory, not the true
-    allocation peak, and is monotonic-max across delta_bytes() calls so a
-    post-inference sample cannot shrink the recorded figure.
+    Prefers exact per-process-tree VRAM (this process + child subprocesses
+    such as ``llama-server``) so unrelated GPU workloads on the host cannot
+    contaminate the probe. Falls back to device-wide free-memory deltas when
+    process-level NVML readings are unavailable or zero (e.g. restricted
+    drivers/containers or unit-test doubles that only patch ``_gpu_free_gb``).
     """
 
     def __init__(self) -> None:
         self._baseline: float | None = None
         self._max_delta_gb = 0.0
+        self._max_tree_bytes = 0
 
     def start(self) -> bool:
         free = _gpu_free_gb()
         if free is None:
             return False
         self._baseline = free
+        tree_bytes = _process_tree_gpu_used_bytes()
+        if isinstance(tree_bytes, int) and tree_bytes > 0:
+            self._max_tree_bytes = tree_bytes
         return True
 
     def delta_bytes(self) -> int:
+        tree_bytes = _process_tree_gpu_used_bytes()
+        if isinstance(tree_bytes, int) and tree_bytes > 0:
+            self._max_tree_bytes = max(self._max_tree_bytes, tree_bytes)
+            return self._max_tree_bytes
+        if self._max_tree_bytes > 0:
+            return self._max_tree_bytes
         if self._baseline is None:
             return 0
         free = _gpu_free_gb()
@@ -177,49 +194,57 @@ def run_probe_worker(*, model_id: str, device: str, run_inference: bool) -> int:
         return 2
     load_seconds = time.time() - t0
 
-    ram_post_load = _process_rss_bytes()
-    vram_post_load = 0
-    if cuda is not None:
-        vram_post_load = cuda.cuda.memory_allocated()
+    try:
+        ram_post_load = _process_rss_bytes()
+        vram_post_load = 0
+        if cuda is not None:
+            vram_post_load = cuda.cuda.memory_allocated()
 
-    if actual_device.startswith("cuda") and cuda is not None:
-        weights_bytes = max(0, vram_post_load - vram_baseline)
-    elif nvml_meter is not None:
-        weights_bytes = nvml_meter.delta_bytes()
-    else:
-        weights_bytes = max(0, ram_post_load - ram_baseline)
+        if actual_device.startswith("cuda") and cuda is not None:
+            weights_bytes = max(0, vram_post_load - vram_baseline)
+        elif nvml_meter is not None:
+            weights_bytes = nvml_meter.delta_bytes()
+        else:
+            weights_bytes = max(0, ram_post_load - ram_baseline)
 
-    print(
-        f"load: {load_seconds:.1f}s, weights={weights_bytes/1024**3:.2f} GB",
-        file=sys.stderr,
-    )
+        print(
+            f"load: {load_seconds:.1f}s, weights={weights_bytes/1024**3:.2f} GB",
+            file=sys.stderr,
+        )
 
-    record: dict = {
-        "model_id": model_id,
-        "modality": entry.modality,
-        "device": actual_device,
-        "weights_bytes": weights_bytes,
-        "peak_bytes": weights_bytes,
-        "load_seconds": load_seconds,
-        "ran_inference": False,
-        "probed_at": _utcnow_iso(),
-    }
+        record: dict = {
+            "model_id": model_id,
+            "modality": entry.modality,
+            "device": actual_device,
+            "weights_bytes": weights_bytes,
+            "peak_bytes": weights_bytes,
+            "load_seconds": load_seconds,
+            "ran_inference": False,
+            "probed_at": _utcnow_iso(),
+        }
 
-    if run_inference:
-        try:
-            shape, peak_bytes = _run_inference(backend, entry, actual_device, cuda)
-            record["ran_inference"] = True
-            record["shape"] = shape
-            record["peak_bytes"] = _inference_peak_bytes(
-                peak_bytes, weights_bytes, nvml_meter)
-        except Exception as e:  # noqa: BLE001
-            detail = _exception_summary(e)
-            print(f"inference probe failed: {detail}", file=sys.stderr)
-            record["inference_error"] = detail
-
-    # Drop references so any GC happens before exit.
-    del backend
-    gc.collect()
+        if run_inference:
+            try:
+                shape, peak_bytes = _run_inference(backend, entry, actual_device, cuda)
+                record["ran_inference"] = True
+                record["shape"] = shape
+                record["peak_bytes"] = _inference_peak_bytes(
+                    peak_bytes, weights_bytes, nvml_meter)
+            except Exception as e:  # noqa: BLE001
+                detail = _exception_summary(e)
+                print(f"inference probe failed: {detail}", file=sys.stderr)
+                record["inference_error"] = detail
+    finally:
+        # Close backends owning subprocesses (e.g. LlamaServerModel) cleanly
+        # before releasing references and exiting.
+        close_fn = getattr(backend, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:  # noqa: BLE001
+                log.debug("error closing probed backend %s", model_id, exc_info=True)
+        del backend
+        gc.collect()
 
     print(json.dumps(record))
     return 0
@@ -244,20 +269,32 @@ def _resolve_device(
     stay in lockstep with load_backend or the probe measures the wrong
     memory pool and records a bogus peak.
     """
+    from pathlib import Path  # noqa: PLC0415
     from muse.core.placement import (
-        effective_device, is_native_gguf, native_gpu_backend, native_gpu_offload,
-        native_placement,
+        LLAMA_SERVER_BACKEND, effective_device, is_native_gguf,
+        native_gpu_backend, native_gpu_offload, native_placement,
     )
     chosen = effective_device(override, entry.extra.get("device"), requested)
-    if is_native_gguf({"backend_path": getattr(entry, "backend_path", "")}):
+    backend_path = getattr(entry, "backend_path", "")
+    if is_native_gguf({"backend_path": backend_path}):
         layers = int(
             gpu_layers_override if gpu_layers_override is not None
             else entry.extra.get("n_gpu_layers", -1)
         )
-        offload = native_gpu_offload() if chosen != "cpu" and layers != 0 else False
+        if chosen != "cpu" and layers != 0:
+            if backend_path == LLAMA_SERVER_BACKEND:
+                from muse.core.llama_server import probe_llama_server  # noqa: PLC0415
+                binary_override = entry.extra.get("binary_path")
+                offload, gpu_backend = probe_llama_server(
+                    Path(binary_override) if binary_override else None,
+                )
+            else:
+                offload = native_gpu_offload()
+                gpu_backend = native_gpu_backend() if offload else None
+        else:
+            offload, gpu_backend = False, None
         return native_placement(
-            chosen, layers, gpu_offload=offload,
-            gpu_backend=native_gpu_backend() if offload else None,
+            chosen, layers, gpu_offload=offload, gpu_backend=gpu_backend,
         ).device
     if chosen and chosen != "auto":
         return chosen

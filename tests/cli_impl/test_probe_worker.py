@@ -228,3 +228,32 @@ def test_probe_worker_reads_modality_probe_defaults_when_present():
     d = _read_probe_defaults("audio/speech")
     assert "shape" in d
     assert callable(d["call"])
+
+
+def test_resolve_device_llama_server_uses_probe_llama_server(monkeypatch):
+    """LlamaServerModel probes must check probe_llama_server, not llama_cpp."""
+    from types import SimpleNamespace
+    from muse.cli_impl.probe_worker import _resolve_device
+    from muse.core import llama_server
+    from muse.core.placement import LLAMA_SERVER_BACKEND
+
+    entry = SimpleNamespace(backend_path=LLAMA_SERVER_BACKEND, extra={"device": "auto"})
+    monkeypatch.setattr(llama_server, "probe_llama_server", lambda _bin=None: (True, "cuda"))
+    assert _resolve_device("auto", entry) == "cuda"
+
+    monkeypatch.setattr(llama_server, "probe_llama_server", lambda _bin=None: (False, None))
+    assert _resolve_device("auto", entry) == "cpu"
+
+
+def test_pynvml_vram_meter_prefers_process_tree_bytes(monkeypatch):
+    """PynvmlVramMeter uses exact process-tree VRAM (catching child llama-server)."""
+    import muse.cli_impl.probe_worker as pw
+
+    samples = iter([0, 690 * 1024**2, 720 * 1024**2])
+    monkeypatch.setattr(pw, "_process_tree_gpu_used_bytes", lambda: next(samples))
+    monkeypatch.setattr(pw, "_gpu_free_gb", lambda: 10.0)
+
+    meter = pw.PynvmlVramMeter()
+    assert meter.start() is True
+    assert meter.delta_bytes() == 690 * 1024**2
+    assert meter.delta_bytes() == 720 * 1024**2

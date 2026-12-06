@@ -63,6 +63,7 @@ from muse.core.owned_process import (
 from muse.core.resource_registry import (
     ResourceProcessExited,
     ResourceRegistryError,
+    prune_dead_resources,
     register_process,
     unregister_process,
 )
@@ -2865,6 +2866,13 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
                 Path(config.get("paths.catalog_dir")).expanduser()
                 / "telemetry.db",
             )
+
+        try:
+            pruned = prune_dead_resources()
+            if pruned:
+                logger.info("pruned %d dead resource registry record(s)", pruned)
+        except ResourceRegistryError as exc:
+            logger.warning("could not prune dead resource registry records: %s", exc)
 
         parent_pid = os.getppid()
         owner_pid = parent_pid if type(parent_pid) is int and parent_pid > 1 else None

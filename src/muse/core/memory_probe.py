@@ -136,6 +136,70 @@ def gpu_total_gb(device_id: int = 0) -> float | None:
     return float(mem.total) / _BYTES_PER_GB
 
 
+def _process_tree_pids(root_pid: int) -> set[int]:
+    """Return ``root_pid`` plus all live descendant PIDs (best-effort)."""
+    pids: set[int] = {int(root_pid)}
+    try:
+        import psutil  # noqa: PLC0415
+        proc = psutil.Process(int(root_pid))
+        for child in proc.children(recursive=True):
+            pids.add(int(child.pid))
+    except Exception:  # noqa: BLE001
+        pass
+    return pids
+
+
+def process_tree_gpu_used_bytes(root_pid: int, device_id: int = 0) -> int | None:
+    """Live NVIDIA VRAM (bytes) held by ``root_pid`` and all descendant processes.
+
+    Sums NVML per-process GPU memory across ``root_pid`` and its children
+    (catching subprocess-backed runtimes such as ``llama-server``). Returns
+    ``None`` when NVML is unavailable or the query fails; returns ``0`` when
+    NVML succeeds and no process in the tree currently holds VRAM.
+    """
+    if not init_pynvml():
+        return None
+    if pynvml is None:  # pragma: no cover - invariant backstop
+        return None
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByIndex(device_id)
+        compute_procs = pynvml.nvmlDeviceGetComputeRunningProcesses(handle) or ()
+    except Exception as e:  # noqa: BLE001
+        logger.debug("pynvml process-tree query for device %s failed: %s", device_id, e)
+        return None
+
+    pids = _process_tree_pids(root_pid)
+    by_pid: dict[int, int] = {}
+    for proc_info in compute_procs:
+        pid = getattr(proc_info, "pid", None)
+        used = getattr(proc_info, "usedGpuMemory", None)
+        if pid in pids and isinstance(used, int) and used >= 0:
+            by_pid[pid] = max(by_pid.get(pid, 0), used)
+
+    # Also include graphics processes if the driver exposes them (rare for
+    # compute runtimes, cheap to check, deduped per PID).
+    graphics_fn = getattr(pynvml, "nvmlDeviceGetGraphicsRunningProcesses", None)
+    if callable(graphics_fn):
+        try:
+            for proc_info in graphics_fn(handle) or ():
+                pid = getattr(proc_info, "pid", None)
+                used = getattr(proc_info, "usedGpuMemory", None)
+                if pid in pids and isinstance(used, int) and used >= 0:
+                    by_pid[pid] = max(by_pid.get(pid, 0), used)
+        except Exception:  # noqa: BLE001
+            pass
+
+    return sum(by_pid.values())
+
+
+def process_tree_gpu_used_gb(root_pid: int, device_id: int = 0) -> float | None:
+    """Live NVIDIA VRAM (GiB) held by ``root_pid`` and its descendants."""
+    used = process_tree_gpu_used_bytes(root_pid, device_id=device_id)
+    if used is None:
+        return None
+    return float(used) / _BYTES_PER_GB
+
+
 def cpu_free_gb() -> float:
     """Live RAM available on the host, in gibibytes.
 

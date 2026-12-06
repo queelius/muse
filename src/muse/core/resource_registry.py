@@ -34,7 +34,7 @@ _SCHEMA_VERSION = 1
 _MAX_REGISTRY_BYTES = 8 * 1024 * 1024
 _MAX_RESOURCE_RECORDS = 4096
 _PROCESS_LOCK = threading.RLock()
-_REPAIRABLE_KINDS = frozenset({"worker", "admin_job", "supervisor"})
+_REPAIRABLE_KINDS = frozenset({"worker", "admin_job", "supervisor", "llama_server"})
 
 
 class ResourceRegistryError(RuntimeError):
@@ -591,6 +591,24 @@ def _terminate_verified(record: ResourceRecord, grace: float) -> str:
     if _wait_until_identity_gone(record, min(max(grace, 0.1), 2.0)):
         return "killed"
     raise ResourceRegistryError("process remained alive after verified termination")
+
+
+def prune_dead_resources(*, catalog_dir: Path | None = None) -> int:
+    """Remove only provably dead or PID-reused registry entries.
+
+    Never signals or alters running, orphaned, or unverifiable processes.
+    Safe to call automatically at ``muse serve`` startup so historical
+    dead records do not accumulate in ``muse doctor resources``.
+    """
+    removed = 0
+    for record in list_resources(catalog_dir=catalog_dir):
+        status = inspect_resource(record)
+        if status.state in {"dead", "pid_reused"}:
+            if unregister_process(
+                record.resource_id, catalog_dir=catalog_dir, expected=record,
+            ):
+                removed += 1
+    return removed
 
 
 def repair_stale_resources(

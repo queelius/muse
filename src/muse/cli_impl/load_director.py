@@ -756,6 +756,64 @@ class LoadDirector:
                 was_blocked=False,
             )
 
+    def evict_one_idle_sibling(
+        self,
+        exclude_model_id: str,
+        *,
+        pool: str = "cuda",
+        reason: str = "oom_recovery",
+    ) -> str | None:
+        """Evict the least-recently-used idle sibling model in ``pool``.
+
+        Used by the gateway when a live worker reports a transient ``cuda_oom``
+        503: freeing one idle sibling worker's VRAM allows a single clean retry
+        without disturbing any in-flight model (``refcount > 0``). Returns the
+        evicted ``model_id``, or ``None`` if no idle sibling exists or teardown
+        failed.
+        """
+        claim: ModelEviction | None = None
+        with self.lock:
+            candidates = [
+                (entry.last_touched_at, mid, entry)
+                for mid, entry in self.loaded.items()
+                if mid != exclude_model_id
+                and entry.pool == pool
+                and entry.refcount == 0
+                and mid not in self._blocked_models
+                and mid not in self._evicting
+                and mid not in self._worker_transitions
+            ]
+            if not candidates:
+                return None
+            candidates.sort(key=lambda item: item[0])
+            _, victim_id, victim_entry = candidates[0]
+            claim = self._begin_eviction_locked(
+                victim_id,
+                entry=victim_entry,
+                reason=reason,
+                keep_blocked=False,
+                was_blocked=False,
+            )
+
+        err: BaseException | None = None
+        try:
+            self.disable_fn(claim.model_id)
+        except BaseException as exc:  # noqa: BLE001
+            err = exc
+            if isinstance(exc, Exception):
+                logger.warning(
+                    "oom-recovery eviction of %r failed: %s",
+                    claim.model_id, exc,
+                )
+            self.finish_eviction(claim, success=False, error=err)
+            if not isinstance(exc, Exception):
+                raise
+            return None
+
+        self.release_eviction_reservation(claim)
+        self.finish_eviction(claim, success=True)
+        return claim.model_id
+
     def _begin_eviction_locked(
         self,
         model_id: str,

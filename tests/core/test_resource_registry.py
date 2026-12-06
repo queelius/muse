@@ -786,3 +786,50 @@ def test_repair_reports_post_termination_record_change_as_refused(monkeypatch):
             "process was terminated but resource record changed during repair",
         )
     ]
+
+
+def test_prune_dead_resources_only_removes_dead_and_reused(monkeypatch):
+    def _rec(rid: str, kind: str = "worker") -> registry.ResourceRecord:
+        return registry.ResourceRecord(
+            resource_id=rid,
+            kind=kind,
+            pid=100,
+            create_time=10.0,
+            owner_pid=10,
+            owner_create_time=1.0,
+            process_group=100,
+            port=None,
+            models=(),
+            created_at=1.0,
+        )
+
+    records = [
+        _rec("dead-1"),
+        _rec("reused-1"),
+        _rec("running-1"),
+        _rec("orphan-1", kind="llama_server"),
+        _rec("unverif-1"),
+    ]
+    states = {
+        "dead-1": "dead",
+        "reused-1": "pid_reused",
+        "running-1": "running",
+        "orphan-1": "orphaned",
+        "unverif-1": "unverifiable",
+    }
+    removed: list[str] = []
+    monkeypatch.setattr(registry, "list_resources", lambda **kw: records)
+    monkeypatch.setattr(
+        registry,
+        "inspect_resource",
+        lambda rec: registry.ResourceStatus(rec, states[rec.resource_id], states[rec.resource_id]),
+    )
+    monkeypatch.setattr(
+        registry,
+        "unregister_process",
+        lambda rid, **kw: (removed.append(rid) or True),
+    )
+
+    assert "llama_server" in registry._REPAIRABLE_KINDS
+    assert registry.prune_dead_resources() == 2
+    assert removed == ["dead-1", "reused-1"]

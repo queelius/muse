@@ -496,6 +496,7 @@ class LlamaServerProcess:
         self._stderr_tail = BoundedTail(_STDERR_TAIL_BYTES)
         self._stderr_thread: threading.Thread | None = None
         self._atexit_registered: bool = False
+        self._resource_id: str | None = None
 
     def build_command(self) -> list[str]:
         cmd = [
@@ -590,6 +591,21 @@ class LlamaServerProcess:
             self._pgid = pgid
             self._pinned = pinned
             self._stopped = False
+
+        if pid is not None:
+            try:
+                from muse.core.resource_registry import register_process  # noqa: PLC0415
+                self._resource_id = register_process(
+                    kind="llama_server",
+                    pid=pid,
+                    owner_pid=os.getpid(),
+                    process_group=pgid,
+                    port=self.port,
+                    models=(self.model_path.name,),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("could not register llama-server pid %s: %s", pid, exc)
+                self._resource_id = None
 
         if proc.stderr is not None:
             thread = threading.Thread(
@@ -714,12 +730,21 @@ class LlamaServerProcess:
                     time.sleep(0.05)
 
             reap_exited_leader(proc, pid, label="llama-server")
+            resource_id = self._resource_id
+            self._resource_id = None
             self._proc = None
             self._pid = None
             self._pgid = None
             self._pinned = False
             self._stopped = True
             self._stderr_thread = None
+
+        if resource_id is not None:
+            try:
+                from muse.core.resource_registry import unregister_process  # noqa: PLC0415
+                unregister_process(resource_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("could not unregister llama-server %s: %s", resource_id, exc)
 
         if stderr_stream is not None:
             try:

@@ -3094,3 +3094,44 @@ class TestTryAcquireLoaded:
         assert director.try_acquire_loaded("m") is None
         assert entry.refcount == 0
         assert entry.last_touched_at == touched
+
+
+def test_evict_one_idle_sibling_evicts_lru_idle_only():
+    from types import SimpleNamespace
+    from muse.cli_impl.load_director import LoadDirector, LoadEntry
+
+    evicted_calls: list[str] = []
+    director = LoadDirector(
+        enable_fn=lambda mid: 9001,
+        disable_fn=lambda mid: evicted_calls.append(mid),
+        memory_probe=SimpleNamespace(
+            gpu_free_gb=lambda: 8.0,
+            cpu_free_gb=lambda: 16.0,
+        ),
+    )
+    with director.lock:
+        director.loaded["active"] = LoadEntry(
+            model_id="active", worker_port=9001, pool="cuda", memory_gb=2.0,
+            refcount=1, loaded_at=1.0, last_touched_at=1.0,
+        )
+        director.loaded["idle-old"] = LoadEntry(
+            model_id="idle-old", worker_port=9002, pool="cuda", memory_gb=3.0,
+            refcount=0, loaded_at=2.0, last_touched_at=2.0,
+        )
+        director.loaded["idle-new"] = LoadEntry(
+            model_id="idle-new", worker_port=9003, pool="cuda", memory_gb=1.0,
+            refcount=0, loaded_at=3.0, last_touched_at=5.0,
+        )
+        director.loaded["cpu-idle"] = LoadEntry(
+            model_id="cpu-idle", worker_port=9004, pool="cpu", memory_gb=1.0,
+            refcount=0, loaded_at=0.5, last_touched_at=0.5,
+        )
+
+    assert director.evict_one_idle_sibling("active", pool="cuda") == "idle-old"
+    assert evicted_calls == ["idle-old"]
+    assert "idle-old" not in director.loaded
+    assert "idle-new" in director.loaded
+    assert "cpu-idle" in director.loaded
+
+    assert director.evict_one_idle_sibling("active", pool="cuda") == "idle-new"
+    assert director.evict_one_idle_sibling("active", pool="cuda") is None
