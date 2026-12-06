@@ -50,6 +50,7 @@ MODULE_TO_PYPI: dict[str, str] = {
     "qwen_tts": "qwen-tts",
     "docling": "docling",
     "pymupdf": "pymupdf",
+    "gliner": "gliner",
 }
 
 # Top-level module names that the audit should skip:
