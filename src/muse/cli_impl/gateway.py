@@ -99,6 +99,7 @@ from muse.cli_impl.supervisor import (
 # trap director.acquire() failures; importing inside a hot-path function
 # pays a re-import cost on every request even though Python caches the
 # module object.
+from muse.admin.auth import BearerAuthError, check_bearer, is_trusted_lan_request
 from muse.admin.operations import OperationError
 
 # Request-queueing primitives (spec 2026-07-08). Module-top because the
@@ -816,6 +817,23 @@ def build_gateway(
         # The aggregated endpoints (/v1/models, /health) are explicit routes
         # registered BEFORE this catch-all, so they win via FastAPI's
         # registration order.
+
+        # Optional shared inference token (for gateway-to-Muse locking):
+        # when unset, inference endpoints stay open; when set, direct peers
+        # in admin.trusted_cidrs bypass while remote/proxied callers must
+        # present Authorization: Bearer <server.inference_token>.
+        inf_token = (config.get("server.inference_token") or "").strip()
+        if inf_token and not is_trusted_lan_request(request):
+            try:
+                check_bearer(
+                    request.headers.get("authorization"),
+                    expected=inf_token,
+                    closed_code="inference_closed",
+                    closed_message="Inference token required",
+                    invalid_message="Invalid inference token",
+                )
+            except BearerAuthError as exc:
+                return error_response(exc.status, exc.code, exc.message)
 
         # RequestBodyLimitMiddleware already bounded (and replays) the body.
         body = await request.body()
@@ -1711,7 +1729,44 @@ async def _route_via_director_inner(
                 )
             if trace is not None and not isinstance(response, StreamingResponse):
                 trace.finish_forward()
+    _attach_metering_headers(
+        response,
+        model_id=model_id,
+        modality=(
+            str(manifest.get("modality") or "")
+            if isinstance(manifest, dict) and manifest.get("modality")
+            else _modality_from_path(full_path)
+        ),
+        trace=trace,
+    )
     return response
+
+
+def _attach_metering_headers(
+    response: Response,
+    *,
+    model_id: str,
+    modality: str,
+    trace: Any,
+) -> None:
+    """Attach lightweight modality-agnostic metering headers for external gateways.
+
+    Lets a separate billing/API-key gateway meter cost by ``(modality, model,
+    forward_ms)`` without parsing individual modality payloads or charging users
+    for cold-load wait.
+    """
+    is_stream = isinstance(response, StreamingResponse)
+    response.headers["X-Muse-Model"] = model_id
+    response.headers["X-Muse-Modality"] = modality
+    if trace is not None:
+        snap = trace.snapshot()
+        response.headers["X-Muse-Request-Id"] = str(snap["request_id"])
+        response.headers["X-Muse-Cold"] = "true" if snap["cold"] else "false"
+        response.headers["X-Muse-Load-Ms"] = f"{float(snap['load_ms']):.1f}"
+        if is_stream:
+            response.headers["X-Muse-Stream"] = "true"
+        else:
+            response.headers["X-Muse-Forward-Ms"] = f"{float(snap['forward_ms']):.1f}"
 
 
 def _is_cuda_oom_response(response: Response) -> bool:

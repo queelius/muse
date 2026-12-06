@@ -677,6 +677,32 @@ def _set_model_enabled(model_id: str, enabled: bool) -> None:
         raise typer.Exit(rc)
 
 
+@models_app.command("pin")
+def models_pin(
+    model_id: Annotated[str, typer.Argument()],
+    warmup: Annotated[
+        bool,
+        typer.Option("--warmup", help="also pre-load the model into memory now"),
+    ] = False,
+) -> None:
+    """Pin a pulled model so LRU and idle-timeout eviction skip it."""
+    from muse.cli_impl.admin_actions import set_model_pinned
+    rc = set_model_pinned(model_id, True, warmup=warmup)
+    if rc:
+        raise typer.Exit(rc)
+
+
+@models_app.command("unpin")
+def models_unpin(
+    model_id: Annotated[str, typer.Argument()],
+) -> None:
+    """Unpin a pulled model so normal LRU and idle eviction apply."""
+    from muse.cli_impl.admin_actions import set_model_pinned
+    rc = set_model_pinned(model_id, False)
+    if rc:
+        raise typer.Exit(rc)
+
+
 @models_app.command("set-device")
 def models_set_device(
     model_id: Annotated[str, typer.Argument()],

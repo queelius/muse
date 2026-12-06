@@ -291,3 +291,45 @@ def run_models_info(model_id: str) -> int:
 
     typer.echo(f"error: unknown model {model_id!r}", err=True)
     return 2
+
+
+def set_model_pinned(model_id: str, pinned: bool, *, warmup: bool = False) -> int:
+    """`muse models pin` / `muse models unpin`: admin-API first, else catalog."""
+    import httpx
+
+    from muse.core import config
+    from muse.core.catalog import set_pinned
+
+    verb = "pin" if pinned else "unpin"
+    server_url = (config.get("client.server_url") or "http://localhost:8000").rstrip("/")
+    token = (config.get("admin.token") or "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    timeout = 300.0 if (pinned and warmup) else 15.0
+    try:
+        resp = httpx.post(
+            f"{server_url}/v1/admin/models/{model_id}/{verb}",
+            json={"warmup": True} if (pinned and warmup) else None,
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            state_note = " (loaded)" if data.get("loaded") else ""
+            typer.echo(f"{verb}ned {model_id}{state_note}")
+            return 0
+        if resp.status_code not in (401, 403, 503):
+            err = (resp.json().get("error") or {}).get("message") if resp.content else resp.text
+            typer.echo(f"error: {err or resp.status_code}", err=True)
+            return 2
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Fallback: mutate catalog.json directly when supervisor is unreachable.
+    try:
+        set_pinned(model_id, pinned)
+    except KeyError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        return 2
+    typer.echo(f"{verb}ned {model_id} in catalog (supervisor not updated live)")
+    return 0
+

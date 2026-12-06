@@ -125,13 +125,16 @@ def _loaded_entry_dict(model_id: str, entry, queue_depth: int | None = None) -> 
     gate is bound) rather than read off `entry`, since queue depth is a
     property of the model's concurrency gate, not of the LoadEntry.
     """
-    return {
+    out = {
         "model_id": model_id,
         "pool": entry.pool,
         "gb": entry.memory_gb,
         "last_used": entry.last_touched_at,
         "queue_depth": queue_depth,
     }
+    if getattr(entry, "pinned", False):
+        out["pinned"] = True
+    return out
 
 
 def _since_ts_for_window(window: float) -> float:

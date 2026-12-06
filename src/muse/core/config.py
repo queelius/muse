@@ -255,6 +255,10 @@ SETTINGS: list[Setting] = [
             "Comma-separated CIDR ranges (e.g. '127.0.0.0/8,::1/128,192.168.0.0/16') allowed "
             "direct passwordless dashboard and admin access when no proxy forwarding headers "
             "are present. Empty disables CIDR trust."),
+    Setting("server.inference_token", "MUSE_INFERENCE_TOKEN",
+            "opt_str", None, "server",
+            "Optional shared Bearer token required on proxied inference endpoints when set "
+            "(bypassed for direct peers matching admin.trusted_cidrs). Unset keeps inference open."),
     # --- client ---
     Setting("client.server_url", "MUSE_SERVER",
             "str", "http://localhost:8000", "client",

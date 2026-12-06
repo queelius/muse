@@ -395,10 +395,12 @@ tr.appendChild(tdSt);
 var cap=m.capabilities||{};cell(tr,typeof cap.memory_gb==="number"?fmtGb(cap.memory_gb):"--");
 var tdAct=node("td"),wrap=node("div","actions");
 var bWarm=node("button","sm","Warmup");bWarm.onclick=function(){adminAction("/v1/admin/models/"+encodeURIComponent(m.id)+"/warmup","warmup "+m.id);};
+var bPin=node("button","sm","Pin");bPin.onclick=function(){adminAction("/v1/admin/models/"+encodeURIComponent(m.id)+"/pin","pin "+m.id);};
+var bUnpin=node("button","sm","Unpin");bUnpin.onclick=function(){adminAction("/v1/admin/models/"+encodeURIComponent(m.id)+"/unpin","unpin "+m.id);};
 var bProbe=node("button","sm","Probe");bProbe.onclick=function(){adminAction("/v1/admin/models/"+encodeURIComponent(m.id)+"/probe","probe "+m.id);};
 var bDis=node("button","sm danger","Disable");bDis.onclick=function(){adminAction("/v1/admin/models/"+encodeURIComponent(m.id)+"/disable","disable "+m.id);};
 var bTry=node("button","sm","Try");bTry.onclick=function(){jumpToPlayground(m.modality,m.id);};
-wrap.appendChild(bWarm);wrap.appendChild(bProbe);wrap.appendChild(bDis);wrap.appendChild(bTry);
+wrap.appendChild(bWarm);wrap.appendChild(bPin);wrap.appendChild(bUnpin);wrap.appendChild(bProbe);wrap.appendChild(bDis);wrap.appendChild(bTry);
 tdAct.appendChild(wrap);tr.appendChild(tdAct);body.appendChild(tr);});}
 function refreshOperator(){
 fetch("/v1/models").then(function(r){return r.json();}).then(function(d){

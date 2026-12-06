@@ -147,6 +147,9 @@ class LoadEntry:
     # callers that construct LoadEntry directly; director-created entries
     # always stamp the resolved pool explicitly.
     pool: str = "cpu"
+    # Pinned models stay resident across LRU pressure, OOM-recovery sibling
+    # eviction, and idle-timeout sweeps until explicitly unpinned or disabled.
+    pinned: bool = False
 
 
 @dataclass
@@ -745,6 +748,7 @@ class LoadDirector:
             if (
                 entry is not expected_entry
                 or entry.refcount > 0
+                or entry.pinned
                 or entry.last_touched_at > idle_before
             ):
                 return None
@@ -779,6 +783,7 @@ class LoadDirector:
                 if mid != exclude_model_id
                 and entry.pool == pool
                 and entry.refcount == 0
+                and not entry.pinned
                 and mid not in self._blocked_models
                 and mid not in self._evicting
                 and mid not in self._worker_transitions
@@ -1131,9 +1136,28 @@ class LoadDirector:
                 last_touched_at=now,
                 loaded_at=now,
                 pool=pool,
+                pinned=self._catalog_pinned(model_id),
             )
             self._inflight_epoch += 1
             return True
+
+    def set_pinned(self, model_id: str, pinned: bool) -> bool:
+        """Update the live pin state of a loaded model. Returns True if loaded."""
+        with self.lock:
+            entry = self.loaded.get(model_id)
+            if entry is None:
+                return False
+            entry.pinned = bool(pinned)
+            return True
+
+    @staticmethod
+    def _catalog_pinned(model_id: str) -> bool:
+        """Whether the catalog pins ``model_id`` against eviction (False on error)."""
+        try:
+            entry = _read_catalog().get(model_id)
+        except Exception:  # noqa: BLE001
+            return False
+        return isinstance(entry, dict) and bool(entry.get("pinned", False))
 
     @staticmethod
     def _catalog_enabled(model_id: str) -> bool:
@@ -1713,6 +1737,7 @@ class LoadDirector:
                     last_touched_at=now,
                     loaded_at=now,
                     pool=claim.pool,
+                    pinned=self._catalog_pinned(model_id),
                 )
                 self.loaded[model_id] = entry
 
@@ -1999,6 +2024,7 @@ class LoadDirector:
                     if (
                         e.pool == target_pool
                         and e.refcount == 0
+                        and not e.pinned
                         and e.model_id not in failed_victims
                         and e.model_id not in self._worker_transitions
                         and e.model_id not in self._eviction_claims

@@ -43,7 +43,7 @@ from muse.cli_impl.supervisor import (
     get_supervisor_state,
     revalidate_servability,
 )
-from muse.core.catalog import _read_catalog, known_models
+from muse.core.catalog import _read_catalog, known_models, set_pinned
 from muse.core.errors import error_response
 
 
@@ -101,6 +101,58 @@ def build_models_router() -> APIRouter:
         """
         state = get_supervisor_state()
         return warmup_model(model_id, state=state)
+
+    @router.post("/models/{model_id}/pin")
+    def pin(model_id: str, body: dict | None = Body(default=None)):
+        """Pin ``model_id`` so LRU and idle-timeout eviction skip it.
+
+        Optional body ``{"warmup": true}`` also pre-loads the model now.
+        """
+        state = get_supervisor_state()
+        if model_id not in known_models():
+            return error_response(
+                404, "model_not_found", f"unknown model {model_id!r}",
+            )
+        try:
+            set_pinned(model_id, True)
+        except KeyError:
+            return error_response(
+                404, "model_not_found", f"model {model_id!r} is not pulled",
+            )
+        loaded = False
+        if state.director is not None and hasattr(state.director, "set_pinned"):
+            loaded = bool(state.director.set_pinned(model_id, True))
+        should_warmup = bool((body or {}).get("warmup", False))
+        out: dict[str, Any] = {
+            "model_id": model_id,
+            "pinned": True,
+            "loaded": loaded,
+        }
+        if should_warmup:
+            warm = warmup_model(model_id, state=state)
+            if isinstance(warm, dict):
+                out["loaded"] = True
+                out["worker_port"] = warm.get("worker_port")
+        return out
+
+    @router.post("/models/{model_id}/unpin")
+    def unpin(model_id: str, _body: dict | None = Body(default=None)):
+        """Remove the eviction pin from ``model_id``."""
+        state = get_supervisor_state()
+        if model_id not in known_models():
+            return error_response(
+                404, "model_not_found", f"unknown model {model_id!r}",
+            )
+        try:
+            set_pinned(model_id, False)
+        except KeyError:
+            return error_response(
+                404, "model_not_found", f"model {model_id!r} is not pulled",
+            )
+        loaded = False
+        if state.director is not None and hasattr(state.director, "set_pinned"):
+            loaded = bool(state.director.set_pinned(model_id, False))
+        return {"model_id": model_id, "pinned": False, "loaded": loaded}
 
     @router.post("/models/{model_id}/probe")
     def probe(model_id: str, body: dict | None = Body(default=None)):
@@ -206,6 +258,7 @@ def build_models_router() -> APIRouter:
             "model_id": model_id,
             "modality": modality,
             "enabled": entry.get("enabled", True) if entry else False,
+            "pinned": bool(entry.get("pinned", False)) if entry else False,
             "loaded": loaded,
             "worker_port": spec.port if spec is not None else None,
             "worker_pid": _get_pid(spec),

@@ -150,7 +150,7 @@ class IdleSweeper:
                 # Operator typo (0 or negative). Defensive skip.
                 continue
 
-            if entry.refcount > 0:
+            if entry.refcount > 0 or getattr(entry, "pinned", False):
                 continue
 
             if now - entry.last_touched_at < idle_timeout_f:
