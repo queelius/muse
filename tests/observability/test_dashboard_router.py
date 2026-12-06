@@ -580,3 +580,17 @@ def test_log_tail_remints_a_ticket_when_the_stream_closes():
 
     assert "EventSource.CLOSED" in DASHBOARD_HTML
     assert "scheduleLogReconnect" in DASHBOARD_HTML
+
+
+def test_dashboard_includes_operator_console_and_playground_tabs(client_with_token):
+    r = client_with_token.get("/dashboard")
+    assert r.status_code == 200
+    body = r.text
+    assert 'id="tab-operator"' in body
+    assert 'id="tab-playground"' in body
+    assert "/v1/admin/workers" in body
+    assert "/v1/admin/jobs" in body
+    assert "/v1/capabilities" in body
+    assert "runPlayground" in body
+    assert "renderPlaygroundJson" in body
+
