@@ -124,6 +124,8 @@ _HOP_BY_HOP_HEADERS = frozenset({
     "trailer",
     "transfer-encoding",
     "upgrade",
+    # Internal supervisor<->worker readiness/control header: never leak to callers.
+    "x-muse-worker-nonce",
 })
 
 
