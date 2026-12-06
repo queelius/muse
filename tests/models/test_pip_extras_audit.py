@@ -48,6 +48,8 @@ MODULE_TO_PYPI: dict[str, str] = {
     "trimesh": "trimesh",
     "tsr": "tsr",
     "qwen_tts": "qwen-tts",
+    "docling": "docling",
+    "pymupdf": "pymupdf",
 }
 
 # Top-level module names that the audit should skip:
@@ -84,6 +86,7 @@ SKIP_NAMES: set[str] = {
     "shutil",
     "signal",
     "socket",
+    "statistics",
     "string",
     "struct",
     "subprocess",
