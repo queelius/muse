@@ -599,7 +599,6 @@ class LlamaServerProcess:
                     kind="llama_server",
                     pid=pid,
                     owner_pid=os.getpid(),
-                    process_group=pgid,
                     port=self.port,
                     models=(self.model_path.name,),
                 )

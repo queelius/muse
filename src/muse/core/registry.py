@@ -73,6 +73,30 @@ class ModalityRegistry:
         )
         self._defaults.setdefault(modality, model.model_id)
 
+    def find(self, model_id: str) -> tuple[str, Any] | None:
+        """Return ``(modality, backend)`` for ``model_id`` if registered, else None."""
+        for modality, models in self._models.items():
+            if model_id in models:
+                return modality, models[model_id]
+        return None
+
+    def unregister(self, modality: str, model_id: str) -> Any | None:
+        """Remove ``(modality, model_id)`` from the registry and return its backend."""
+        models = self._models.get(modality)
+        if not models or model_id not in models:
+            return None
+        backend = models.pop(model_id)
+        manifests = self._manifests.get(modality)
+        if manifests is not None:
+            manifests.pop(model_id, None)
+        if not models:
+            self._models.pop(modality, None)
+            self._manifests.pop(modality, None)
+            self._defaults.pop(modality, None)
+        elif self._defaults.get(modality) == model_id:
+            self._defaults[modality] = next(iter(models))
+        return backend
+
     def get(self, modality: str, model_id: str | None = None) -> Any:
         if modality not in self._models or not self._models[modality]:
             known = sorted(self._models)

@@ -14,7 +14,10 @@ import json
 import logging
 import math
 import os
+import re
 import struct
+import threading
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -255,3 +258,177 @@ def resolve_lora_scale_factor(
     if explicit is not None:
         return positive_factor(explicit)
     return derive_lora_scale_factor(src, model_id=model_id)
+
+
+# ---------------------------------------------------------------------------
+# In-process shared base-pipeline pool (base + multi-LoRA hot-swap)
+# ---------------------------------------------------------------------------
+
+_ADAPTER_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def sanitize_adapter_name(model_id: str) -> str:
+    """Turn a catalog model_id into a diffusers/PEFT-safe adapter identifier."""
+    cleaned = _ADAPTER_SAFE_RE.sub("_", str(model_id or "lora")).strip("_")
+    return cleaned or "lora"
+
+
+@dataclass
+class SharedPipelineEntry:
+    """One loaded base diffusers pipeline shared across a worker process."""
+
+    key: tuple[Any, ...]
+    pipe: Any
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    refcount: int = 1
+    adapters: dict[str, str] = field(default_factory=dict)  # adapter_name -> src
+    active_adapter: str | None = None
+    active_weight: float | None = None
+    lora_disabled: bool = False
+
+
+class SharedPipelinePool:
+    """Process-local pool sharing one loaded base pipeline across base + LoRA models.
+
+    When colocated models in the same worker process share an identical base
+    checkpoint and placement (e.g. ``flux2-klein-4b`` and ``klein-pixel-art``,
+    or multiple LoRAs trained on ``flux2-klein-base-4b``), only one copy of
+    the base weights is loaded into VRAM / host RAM. Each LoRA attaches as a
+    named PEFT adapter and hot-swaps under ``entry.lock`` in milliseconds.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[Any, ...], SharedPipelineEntry] = {}
+
+    def acquire(
+        self,
+        key: tuple[Any, ...],
+        builder: Callable[[], Any],
+    ) -> tuple[SharedPipelineEntry, bool]:
+        """Return ``(entry, reused)`` for ``key``, creating via ``builder`` if absent."""
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None:
+                existing.refcount += 1
+                return existing, True
+        pipe = builder()
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None:
+                existing.refcount += 1
+                return existing, True
+            entry = SharedPipelineEntry(key=key, pipe=pipe, refcount=1)
+            self._entries[key] = entry
+            return entry, False
+
+    def choose_adapter_name(
+        self,
+        entry: SharedPipelineEntry,
+        model_id: str,
+        *,
+        default_name: str = "lora",
+    ) -> str:
+        """Pick ``default_name`` for the first adapter on a pipeline, else sanitized model_id."""
+        with entry.lock:
+            if not entry.adapters:
+                return default_name
+            candidate = sanitize_adapter_name(model_id)
+            if candidate not in entry.adapters:
+                return candidate
+            idx = 2
+            while f"{candidate}_{idx}" in entry.adapters:
+                idx += 1
+            return f"{candidate}_{idx}"
+
+    def attach_adapter(
+        self,
+        entry: SharedPipelineEntry,
+        adapter_name: str,
+        adapter_src: str,
+    ) -> None:
+        """Load a LoRA adapter onto ``entry.pipe`` if not already attached."""
+        with entry.lock:
+            if adapter_name in entry.adapters:
+                return
+            entry.pipe.load_lora_weights(adapter_src, adapter_name=adapter_name)
+            entry.adapters[adapter_name] = adapter_src
+            # Force the next call to explicitly activate its adapter/weight.
+            entry.active_adapter = None
+            entry.active_weight = None
+
+    def activate_adapter(
+        self,
+        entry: SharedPipelineEntry,
+        adapter_name: str | None,
+        weight: float | None,
+    ) -> None:
+        """Switch ``entry.pipe`` to ``adapter_name`` (or disable LoRA for base model).
+
+        Caller MUST hold ``entry.lock``.
+        """
+        if adapter_name is None:
+            if not entry.adapters or entry.lora_disabled:
+                return
+            disable_fn = getattr(entry.pipe, "disable_lora", None)
+            if callable(disable_fn):
+                disable_fn()
+            else:
+                set_fn = getattr(entry.pipe, "set_adapters", None)
+                if callable(set_fn):
+                    names = list(entry.adapters)
+                    set_fn(names, adapter_weights=[0.0] * len(names))
+            entry.lora_disabled = True
+            entry.active_adapter = None
+            entry.active_weight = None
+            return
+
+        if entry.lora_disabled:
+            enable_fn = getattr(entry.pipe, "enable_lora", None)
+            if callable(enable_fn):
+                enable_fn()
+            entry.lora_disabled = False
+
+        if entry.active_adapter != adapter_name or entry.active_weight != weight:
+            entry.pipe.set_adapters([adapter_name], adapter_weights=[weight])
+            entry.active_adapter = adapter_name
+            entry.active_weight = weight
+
+    def release(
+        self,
+        entry: SharedPipelineEntry,
+        *,
+        adapter_name: str | None = None,
+    ) -> None:
+        """Detach an adapter (if any) and drop the base pipeline when refcount reaches 0."""
+        with self._lock:
+            current = self._entries.get(entry.key)
+            if current is not entry:
+                return
+            if adapter_name is not None:
+                with entry.lock:
+                    if adapter_name in entry.adapters:
+                        delete_fn = getattr(entry.pipe, "delete_adapters", None)
+                        if callable(delete_fn):
+                            try:
+                                delete_fn(adapter_name)
+                            except Exception:  # noqa: BLE001
+                                logger.debug(
+                                    "delete_adapters(%r) failed during release",
+                                    adapter_name, exc_info=True,
+                                )
+                        entry.adapters.pop(adapter_name, None)
+                        if entry.active_adapter == adapter_name:
+                            entry.active_adapter = None
+                            entry.active_weight = None
+            entry.refcount -= 1
+            if entry.refcount <= 0:
+                self._entries.pop(entry.key, None)
+
+    def clear(self) -> None:
+        """Drop all cached entries (for tests)."""
+        with self._lock:
+            self._entries.clear()
+
+
+SHARED_REFERENCE_PIPELINES = SharedPipelinePool()

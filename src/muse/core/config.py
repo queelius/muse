@@ -154,6 +154,11 @@ SETTINGS: list[Setting] = [
     Setting("server.idle_sweep_interval_seconds", "MUSE_IDLE_SWEEP_INTERVAL_SECONDS",
             "float", 30.0, "server", "Seconds between idle-eviction sweeps.",
             minimum=0, minimum_exclusive=True),
+    Setting("server.colocate_workers", "MUSE_COLOCATE_WORKERS",
+            "bool", True, "server",
+            "Colocate compatible models (base+LoRA families, llama-server GGUF "
+            "proxies, and identical-dep weightless tools) into shared workers to "
+            "deduplicate base weights and host RAM/CUDA context overhead."),
     Setting("server.idle_timeout_seconds", "MUSE_DEFAULT_IDLE_TIMEOUT_SECONDS",
             "opt_float", 600.0, "server",
             "Global default idle timeout (s) before an untouched model is evicted; 0/negative disables."),

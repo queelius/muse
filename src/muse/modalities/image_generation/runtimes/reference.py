@@ -29,6 +29,7 @@ from muse.core.runtime_helpers import (
 from muse.modalities._common.offload import place_pipeline
 from muse.modalities.image_generation.protocol import ImageResult
 from muse.modalities.image_generation.runtimes._lora import (
+    SHARED_REFERENCE_PIPELINES,
     positive_factor,
     resolve_lora_base,
     resolve_lora_scale_factor,
@@ -140,11 +141,23 @@ class DiffusersReferenceModel:
             )
         else:
             load_src = self._src
-        logger.info(
-            "loading %s from %s (model_id=%s, device=%s, dtype=%s)",
-            pipeline_class, load_src, model_id, self._device, dtype,
+
+        pool_key = (
+            id(cls),
+            pipeline_class,
+            load_src,
+            self._device,
+            dtype,
+            cpu_offload,
+            bool(vae_tiling),
         )
-        with LoadTimer(model_id, logger):
+        self._adapter_name: str | None = None
+
+        def _build_base():
+            logger.info(
+                "loading %s from %s (model_id=%s, device=%s, dtype=%s)",
+                pipeline_class, load_src, model_id, self._device, dtype,
+            )
             pipe = cls.from_pretrained(
                 load_src, torch_dtype=dtype_for_name(dtype, torch),
             )
@@ -156,16 +169,54 @@ class DiffusersReferenceModel:
                     "loading LoRA adapter %s onto base %s", self._src, base_model,
                 )
                 pipe.load_lora_weights(self._src, adapter_name=self._ADAPTER)
-            self._pipe = place_pipeline(
+            return place_pipeline(
                 pipe, self._device,
                 cpu_offload=cpu_offload, vae_tiling=vae_tiling,
                 override_key=None,
             )
+
+        with LoadTimer(model_id, logger):
+            entry, reused = SHARED_REFERENCE_PIPELINES.acquire(pool_key, _build_base)
+            self._pool_entry = entry
+            self._pipe = entry.pipe
+            if self._lora_adapter:
+                if not reused:
+                    # First adapter was loaded inside _build_base before offload placement.
+                    self._adapter_name = self._ADAPTER
+                    with entry.lock:
+                        entry.adapters[self._adapter_name] = self._src
+                else:
+                    self._adapter_name = SHARED_REFERENCE_PIPELINES.choose_adapter_name(
+                        entry, model_id, default_name=self._ADAPTER,
+                    )
+                    logger.info(
+                        "reusing shared %s base pipeline in memory for LoRA %s (adapter=%s)",
+                        pipeline_class, model_id, self._adapter_name,
+                    )
+                    SHARED_REFERENCE_PIPELINES.attach_adapter(
+                        entry, self._adapter_name, self._src,
+                    )
+            elif reused:
+                logger.info(
+                    "reusing shared %s base pipeline in memory for %s",
+                    pipeline_class, model_id,
+                )
         try:
             params = inspect.signature(type(self._pipe).__call__).parameters
         except (TypeError, ValueError):
             params = {}
         self._accepts_negative = "negative_prompt" in params
+        self._closed = False
+
+    def close(self) -> None:
+        """Release our reference (and LoRA adapter) from the shared pipeline pool."""
+        if self._closed:
+            return
+        self._closed = True
+        SHARED_REFERENCE_PIPELINES.release(
+            self._pool_entry,
+            adapter_name=self._adapter_name if self._lora_adapter else None,
+        )
 
     def _run(
         self,
@@ -180,7 +231,6 @@ class DiffusersReferenceModel:
         seed: int | None,
         lora_scale: float | None,
     ) -> ImageResult:
-        lora_weight = self._apply_lora_scale(lora_scale)
         w = width or self.default_size[0]
         h = height or self.default_size[1]
         n_steps = steps if steps is not None else self._default_steps
@@ -199,7 +249,9 @@ class DiffusersReferenceModel:
         if seed is not None:
             # CPU generator: reproducible regardless of offload placement.
             kwargs["generator"] = torch.Generator(device="cpu").manual_seed(seed)
-        img = self._pipe(**kwargs).images[0]
+        with self._pool_entry.lock:
+            lora_weight = self._apply_lora_scale(lora_scale)
+            img = self._pipe(**kwargs).images[0]
         return ImageResult(
             image=img,
             width=img.size[0],
@@ -215,20 +267,16 @@ class DiffusersReferenceModel:
         )
 
     def _apply_lora_scale(self, lora_scale: float | None) -> float | None:
-        """Set the adapter weight for this call; returns the requested scale
-        (None without LoRA). The weight set is scale * lora_scale_factor.
-
-        Callers hold the route's inference lock, so the weight cannot change
-        under a running call. set_adapters only rewrites the PEFT layers'
-        scaling factors, so it is skipped when the weight is unchanged.
-        """
+        """Activate our LoRA adapter (or disable LoRA for the base model) under entry.lock."""
         if not self._lora_adapter:
+            SHARED_REFERENCE_PIPELINES.activate_adapter(self._pool_entry, None, None)
             return None
         scale = float(lora_scale if lora_scale is not None else self._default_lora_scale)
         weight = scale * self._lora_scale_factor
-        if weight != self._applied_lora_weight:
-            self._pipe.set_adapters([self._ADAPTER], adapter_weights=[weight])
-            self._applied_lora_weight = weight
+        SHARED_REFERENCE_PIPELINES.activate_adapter(
+            self._pool_entry, self._adapter_name, weight,
+        )
+        self._applied_lora_weight = weight
         return scale
 
     def generate(

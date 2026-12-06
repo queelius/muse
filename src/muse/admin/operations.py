@@ -53,6 +53,113 @@ from muse.core.ports import find_free_port
 
 logger = logging.getLogger(__name__)
 
+_WORKER_NONCE_HEADER = "X-Muse-Worker-Nonce"
+
+
+def _colocation_group(model_id: str) -> str | None:
+    """Return a deterministic shared-worker group tag for safe colocation, else None.
+
+    Only dependency-compatible families are grouped so isolated runtimes
+    (e.g. Qwen3-TTS, ACE-Step, custom SDKs) never share a process:
+      1. ``lora_base:<base_id>``: a LoRA adapter and its base model (or sibling
+         LoRAs on the same base), enabling SharedPipelinePool in-memory weight
+         sharing and millisecond adapter hot-swap.
+      2. ``llama_server``: thin Python proxies over supervised ``llama-server``
+         GGUF subprocesses (identical ``muse[server]`` deps, zero PyTorch).
+      3. ``weightless:<sorted_extras>``: weightless CPU/DSP models with
+         identical ``pip_extras``.
+    """
+    from muse.core import config  # noqa: PLC0415
+    from muse.core.placement import LLAMA_SERVER_BACKEND  # noqa: PLC0415
+
+    if not config.get("server.colocate_workers"):
+        return None
+    try:
+        catalog_known = known_models()
+        entry = catalog_known.get(model_id)
+        if entry is None:
+            return None
+        manifest = get_manifest(model_id) or {}
+    except Exception:  # noqa: BLE001
+        return None
+
+    caps = manifest.get("capabilities") or {}
+    if isinstance(caps, dict):
+        if caps.get("lora_adapter") and caps.get("base_model"):
+            base_id = str(caps["base_model"]).strip()
+            if base_id and "/" not in base_id:
+                return f"lora_base:{base_id}"
+        # If any known model is a LoRA targeting this model_id as its base,
+        # tag the base so either load order (base-first or LoRA-first) colocates.
+        for other_id, other_entry in catalog_known.items():
+            if other_id == model_id:
+                continue
+            other_extra = getattr(other_entry, "extra", None) or {}
+            if other_extra.get("lora_adapter") and other_extra.get("base_model") == model_id:
+                return f"lora_base:{model_id}"
+
+    backend_path = getattr(entry, "backend_path", "") or manifest.get("backend_path", "")
+    if backend_path == LLAMA_SERVER_BACKEND:
+        return "llama_server"
+
+    if manifest.get("weights") == "none":
+        extras = tuple(sorted(str(x) for x in (getattr(entry, "pip_extras", ()) or ())))
+        return f"weightless:{','.join(extras)}"
+
+    return None
+
+
+def _try_worker_internal_load(spec: WorkerSpec, model_id: str, device: str) -> bool:
+    """Attempt to load ``model_id`` into a running worker in-place via /_internal/load."""
+    if not spec.worker_nonce:
+        return False
+    import httpx  # noqa: PLC0415
+    from muse.core import config  # noqa: PLC0415
+
+    timeout = float(config.get("server.worker_ready_timeout_seconds"))
+    url = f"http://127.0.0.1:{spec.port}/_internal/load"
+    try:
+        resp = httpx.post(
+            url,
+            json={"model_id": model_id, "device": device},
+            headers={_WORKER_NONCE_HEADER: spec.worker_nonce},
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("in-place load of %s into port %d failed: %s", model_id, spec.port, exc)
+        return False
+    if resp.status_code == 200:
+        logger.info("colocated %s in-place into worker on port %d", model_id, spec.port)
+        return True
+    logger.debug(
+        "in-place load of %s into port %d returned %d: %s",
+        model_id, spec.port, resp.status_code, resp.text[:200],
+    )
+    return False
+
+
+def _try_worker_internal_unload(spec: WorkerSpec, model_id: str) -> bool:
+    """Attempt to unload ``model_id`` from a multi-model worker without restarting it."""
+    if not spec.worker_nonce:
+        return False
+    import httpx  # noqa: PLC0415
+
+    url = f"http://127.0.0.1:{spec.port}/_internal/unload"
+    try:
+        resp = httpx.post(
+            url,
+            json={"model_id": model_id},
+            headers={_WORKER_NONCE_HEADER: spec.worker_nonce},
+            timeout=30.0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("in-place unload of %s from port %d failed: %s", model_id, spec.port, exc)
+        return False
+    if resp.status_code == 200:
+        logger.info("unloaded %s in-place from worker on port %d", model_id, spec.port)
+        return True
+    return False
+
 
 def _pick_free_port(
     state: SupervisorState, *, start: int = 9001, end: int = 9999,
@@ -329,6 +436,44 @@ def _load_model_with_ownership(
                         f"model {model_id!r} is disabled",
                         status=409,
                     )
+
+            # Before spawning a brand-new worker process, check whether a
+            # running worker already hosts a compatible colocation sibling
+            # (e.g. base+LoRA family, llama-server proxy, or identical weightless
+            # tools) and supports authenticated in-place /_internal/load.
+            coloc_group = _colocation_group(model_id)
+            if coloc_group is not None:
+                coloc_target: WorkerSpec | None = None
+                with state.lock:
+                    already = next(
+                        (s for s in state.workers if model_id in s.models and s.status == "running"),
+                        None,
+                    )
+                    if already is None:
+                        for cand in state.workers:
+                            if (
+                                cand.status == "running"
+                                and cand.worker_nonce
+                                and cand.job_id is None
+                                and any(_colocation_group(m) == coloc_group for m in cand.models)
+                            ):
+                                coloc_target = cand
+                                break
+                if coloc_target is not None and _try_worker_internal_load(
+                    coloc_target, model_id, state.device,
+                ):
+                    with state.lock:
+                        if (
+                            coloc_target in state.workers
+                            and coloc_target.status == "running"
+                        ):
+                            if model_id not in coloc_target.models:
+                                coloc_target.models = sorted(set(coloc_target.models) | {model_id})
+                            return _LoadOutcome(
+                                port=coloc_target.port,
+                                spawned_new=False,
+                                coalesced_owner=coalesced_owner,
+                            )
 
             transition = _claim_worker_siblings(
                 state, python_path, model_id, loading=True,
@@ -708,6 +853,13 @@ def unload_model_from_worker(model_id: str, *, state: SupervisorState) -> None:
                 return
 
             assert spec_to_restart is not None
+            # Prefer in-place unload when the worker supports it so surviving
+            # colocated siblings keep their loaded weights and CUDA context.
+            if _try_worker_internal_unload(spec_to_restart, model_id):
+                with state.lock:
+                    spec_to_restart.status = "running"
+                    spec_to_restart.job_id = None
+                return
             transition_failed = True
             try:
                 _restart_worker_inplace(
@@ -833,7 +985,7 @@ def _disable_model_worker(model_id: str, *, state: SupervisorState) -> dict:
             retry = False
 
             current_python_path = _catalog_python_path(model_id)
-            if current_python_path is not None and current_python_path != python_path:
+            if initial is None and current_python_path is not None and current_python_path != python_path:
                 continue
 
             transition = _claim_worker_siblings(state, python_path, model_id)
@@ -893,6 +1045,17 @@ def _disable_model_worker(model_id: str, *, state: SupervisorState) -> dict:
                 }
 
             assert spec_to_restart is not None
+            if _try_worker_internal_unload(spec_to_restart, model_id):
+                with state.lock:
+                    spec_to_restart.status = "running"
+                    spec_to_restart.job_id = None
+                return {
+                    "model_id": model_id,
+                    "loaded": False,
+                    "worker_terminated": False,
+                    "worker_port": spec_to_restart.port,
+                    "remaining_models_in_worker": list(planned_models),
+                }
             transition_failed = True
             try:
                 _restart_worker_inplace(

@@ -8,11 +8,16 @@ Can also be run standalone for debugging. Not advertised in top-level help.
 """
 from __future__ import annotations
 
+import asyncio
+import hmac
 import logging
 import os
 import signal
 import threading
 from contextlib import ExitStack
+
+from fastapi import Request
+from fastapi.responses import JSONResponse
 
 from muse.cli_impl.serve_util import run_uvicorn
 from muse.core.catalog import (
@@ -25,7 +30,7 @@ from muse.core.catalog import (
 from muse.core.discovery import discover_modalities, light_hooks, modality_dirs
 from muse.core.light import RegistryLightCatalog
 from muse.core.registry import ModalityRegistry
-from muse.core.server import create_app
+from muse.core.server import _reclaim_cuda_memory, create_app
 
 log = logging.getLogger(__name__)
 
@@ -82,21 +87,37 @@ def run_worker(*, host: str, port: int, models: list[str], device: str) -> int:
     `models == []` is a valid test configuration (empty-registry
     router mounting smoke test); it does not trigger the fail-fast.
     """
-    with ExitStack() as leases:
+    model_leases: dict[str, ExitStack] = {}
+    try:
         # Sorted acquisition prevents two multi-model workers from deadlocking
         # if a future placement strategy gives them overlapping assignments.
         for model_id in sorted(set(models)):
-            leases.enter_context(_model_resource_lease(model_id, wait=True))
+            stack = ExitStack()
+            stack.enter_context(_model_resource_lease(model_id, wait=True))
+            model_leases[model_id] = stack
         return _run_worker_with_leases(
             host=host,
             port=port,
             models=models,
             device=device,
+            model_leases=model_leases,
         )
+    finally:
+        for stack in list(model_leases.values()):
+            try:
+                stack.close()
+            except Exception:  # noqa: BLE001
+                log.debug("error closing model resource lease", exc_info=True)
+        model_leases.clear()
 
 
 def _run_worker_with_leases(
-    *, host: str, port: int, models: list[str], device: str,
+    *,
+    host: str,
+    port: int,
+    models: list[str],
+    device: str,
+    model_leases: dict[str, ExitStack] | None = None,
 ) -> int:
     """Load and serve after acquiring every assigned model resource lease."""
     raw_supervisor_pid = os.environ.get(_SUPERVISOR_PID_ENV)
@@ -182,6 +203,110 @@ def _run_worker_with_leases(
     app = create_app(registry=registry, routers=routers)
     worker_nonce = os.environ.get(_WORKER_NONCE_ENV)
     if worker_nonce:
+        active_leases = model_leases if model_leases is not None else {}
+        lifecycle_lock = threading.Lock()
+
+        def _check_nonce(request: Request) -> JSONResponse | None:
+            provided = request.headers.get(_WORKER_NONCE_HEADER, "")
+            if not hmac.compare_digest(provided, worker_nonce):
+                return JSONResponse(status_code=403, content={"error": "forbidden"})
+            return None
+
+        def _load_one_inplace(target_model_id: str, target_device: str | None) -> tuple[int, dict]:
+            with lifecycle_lock:
+                if registry.find(target_model_id) is not None:
+                    return 200, {
+                        "status": "already_loaded",
+                        "model_id": target_model_id,
+                        "models": [i.model_id for i in registry.list_all()],
+                    }
+                fresh_catalog = known_models()
+                if target_model_id not in fresh_catalog:
+                    return 404, {"error": f"unknown model {target_model_id!r}"}
+                if not is_pulled(target_model_id):
+                    return 409, {"error": f"model {target_model_id!r} is not pulled"}
+                entry = fresh_catalog[target_model_id]
+                lease_stack: ExitStack | None = None
+                if target_model_id not in active_leases:
+                    lease_stack = ExitStack()
+                    lease_stack.enter_context(_model_resource_lease(target_model_id, wait=True))
+                try:
+                    log.info("in-place loading %s (%s)", target_model_id, entry.modality)
+                    backend = load_backend(target_model_id, device=target_device or device)
+                    manifest = get_manifest(target_model_id)
+                    registry.register(entry.modality, backend, manifest=manifest)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("in-place load of %s failed: %s", target_model_id, exc)
+                    if lease_stack is not None:
+                        lease_stack.close()
+                    return 500, {"error": str(exc)}
+                if lease_stack is not None:
+                    active_leases[target_model_id] = lease_stack
+                return 200, {
+                    "status": "loaded",
+                    "model_id": target_model_id,
+                    "models": [i.model_id for i in registry.list_all()],
+                }
+
+        def _unload_one_inplace(target_model_id: str) -> tuple[int, dict]:
+            with lifecycle_lock:
+                found = registry.find(target_model_id)
+                if found is None:
+                    return 200, {
+                        "status": "not_loaded",
+                        "model_id": target_model_id,
+                        "remaining_models": [i.model_id for i in registry.list_all()],
+                    }
+                modality, _ = found
+                backend = registry.unregister(modality, target_model_id)
+                if backend is not None:
+                    close_fn = getattr(backend, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:  # noqa: BLE001
+                            log.exception("error closing unloaded backend %s", target_model_id)
+                    del backend
+                _reclaim_cuda_memory()
+                stack = active_leases.pop(target_model_id, None)
+                if stack is not None:
+                    try:
+                        stack.close()
+                    except Exception:  # noqa: BLE001
+                        log.debug("error releasing lease for %s", target_model_id, exc_info=True)
+                return 200, {
+                    "status": "unloaded",
+                    "model_id": target_model_id,
+                    "remaining_models": [i.model_id for i in registry.list_all()],
+                }
+
+        @app.post("/_internal/load")
+        async def _internal_load(request: Request):
+            denied = _check_nonce(request)
+            if denied is not None:
+                return denied
+            body = await request.json()
+            target_model_id = str(body.get("model_id") or "").strip()
+            if not target_model_id:
+                return JSONResponse(status_code=400, content={"error": "model_id required"})
+            target_device = body.get("device")
+            status, payload = await asyncio.to_thread(
+                _load_one_inplace, target_model_id, target_device,
+            )
+            return JSONResponse(status_code=status, content=payload)
+
+        @app.post("/_internal/unload")
+        async def _internal_unload(request: Request):
+            denied = _check_nonce(request)
+            if denied is not None:
+                return denied
+            body = await request.json()
+            target_model_id = str(body.get("model_id") or "").strip()
+            if not target_model_id:
+                return JSONResponse(status_code=400, content={"error": "model_id required"})
+            status, payload = await asyncio.to_thread(_unload_one_inplace, target_model_id)
+            return JSONResponse(status_code=status, content=payload)
+
         @app.middleware("http")
         async def _worker_identity_header(request, call_next):
             response = await call_next(request)
