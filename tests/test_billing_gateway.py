@@ -67,6 +67,12 @@ def test_full_key_lifecycle_metering_expiry_depletion_and_isolation(tmp_path: Pa
     client = _make_gateway(tmp_path)
     adm = {"Authorization": "Bearer gw-adm"}
 
+    # 0. Root serves the self-contained Billing Console HTML.
+    r_root = client.get("/")
+    assert r_root.status_code == 200
+    assert "Muse Billing Gateway" in r_root.text
+    assert r_root.text.isascii()
+
     # 1. Mint a tiny $0.0006 key (enough for 1 text/extract call, depleted after!)
     r_mint = client.post(
         "/gateway/admin/keys",

@@ -11,6 +11,7 @@ Run locally:
 from __future__ import annotations
 
 import collections
+import ipaddress
 import os
 import secrets
 import sys
@@ -26,7 +27,7 @@ if _HERE not in sys.path:
 
 import httpx
 from fastapi import FastAPI, Header, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ledger import ApiKeyRecord, GatewayLedger, microcents_to_usd
@@ -102,11 +103,41 @@ class TopupRequest(BaseModel):
     amount_usd: float = Field(..., gt=0.0, le=100_000.0)
 
 
+_PROXY_HEADERS = ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip")
+
+
+def _is_trusted_peer(request: Request, trusted_cidrs: str) -> bool:
+    for hdr in _PROXY_HEADERS:
+        if request.headers.get(hdr):
+            return False
+    host = getattr(getattr(request, "client", None), "host", "") or ""
+    if host == "testclient":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    for part in trusted_cidrs.split(","):
+        cidr = part.strip()
+        if not cidr:
+            continue
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        if ip.version == net.version and ip in net:
+            return True
+    return False
+
+
 def create_gateway_app(
     *,
     upstream_url: str | None = None,
     upstream_inference_token: str | None = None,
     admin_token: str | None = None,
+    trusted_cidrs: str | None = None,
     db_path: str | Path | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
@@ -125,6 +156,11 @@ def create_gateway_app(
         if admin_token is not None
         else os.environ.get("GATEWAY_ADMIN_TOKEN", "")
     ).strip()
+    gw_trusted_cidrs = (
+        trusted_cidrs
+        if trusted_cidrs is not None
+        else os.environ.get("GATEWAY_TRUSTED_CIDRS", "127.0.0.0/8,::1/128")
+    ).strip()
     ledger = GatewayLedger(
         db_path or os.environ.get("GATEWAY_DB_PATH") or "~/.muse-gateway/gateway.db"
     )
@@ -142,14 +178,13 @@ def create_gateway_app(
         ledger.close()
 
     def _require_admin(request: Request, authorization: str | None) -> JSONResponse | None:
+        if gw_trusted_cidrs and _is_trusted_peer(request, gw_trusted_cidrs):
+            return None
         if not gw_admin_token:
-            host = getattr(getattr(request, "client", None), "host", "")
-            if host in ("127.0.0.1", "::1", "testclient"):
-                return None
             return _err(
                 503,
                 "gateway_admin_disabled",
-                "Set GATEWAY_ADMIN_TOKEN to access gateway admin remotely",
+                "Set GATEWAY_ADMIN_TOKEN or GATEWAY_TRUSTED_CIDRS to access gateway admin remotely",
             )
         presented = _extract_bearer(authorization)
         if not presented:
@@ -172,6 +207,10 @@ def create_gateway_app(
         return rec, None
 
     # ---- Public & self-service gateway routes ----
+
+    @app.get("/", response_class=HTMLResponse)
+    async def gw_console() -> HTMLResponse:
+        return HTMLResponse(_GATEWAY_CONSOLE_HTML)
 
     @app.get("/gateway/health")
     async def gw_health() -> dict[str, Any]:
@@ -426,6 +465,142 @@ def create_gateway_app(
         )
 
     return app
+
+
+_GATEWAY_CONSOLE_HTML = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse Billing Gateway</title>
+<style>
+:root { --bg:#0b0e13; --panel:#111720; --panel2:#151d28; --line:#263242;
+  --text:#e8edf4; --muted:#8998aa; --cyan:#55d9d0; --gold:#f6bd60; --green:#7bd88f; --red:#ff6b6b; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; }
+header { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:16px 24px;
+  border-bottom:1px solid var(--line); background:#0d121a; flex-wrap:wrap; }
+h1 { margin:0; font:600 18px system-ui,sans-serif; }
+h2 { margin:0 0 10px; font:600 14px system-ui,sans-serif; }
+main { max-width:1320px; margin:auto; padding:20px 24px 40px; }
+.grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-bottom:14px; }
+.panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; }
+.row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+input,button,textarea { color:var(--text); background:var(--panel2); border:1px solid var(--line);
+  border-radius:7px; padding:7px 10px; font:inherit; }
+button { cursor:pointer; } button:hover { border-color:var(--cyan); }
+button.primary { background:#12343a; border-color:var(--cyan); color:var(--cyan); font-weight:600; }
+button.sm { padding:4px 8px; font-size:11px; } button.danger:hover { border-color:var(--red); color:var(--red); }
+.hint { color:var(--muted); font-size:11px; }
+.secret { display:none; padding:10px; border:1px solid var(--green); border-radius:8px; background:#0e2217;
+  margin-bottom:10px; word-break:break-all; }
+.secret.show { display:block; }
+table { width:100%; border-collapse:collapse; font-size:12px; }
+th,td { padding:8px 10px; border-bottom:1px solid var(--line); text-align:left; white-space:nowrap; }
+th { color:var(--muted); font-size:10px; text-transform:uppercase; }
+.scroll { overflow:auto; max-height:360px; }
+.ok { color:var(--green); } .bad { color:var(--red); } .gold { color:var(--gold); }
+pre { margin:0; background:#080a0e; border:1px solid var(--line); border-radius:7px; padding:10px;
+  font-size:12px; overflow:auto; max-height:240px; white-space:pre-wrap; }
+@media (max-width:900px) { .grid { grid-template-columns:1fr; } }
+</style></head><body>
+<header>
+  <div><h1>Muse Billing Gateway</h1><div class="hint" id="gw-info">connecting...</div></div>
+  <div class="row" style="margin:0">
+    <input id="adm-tok" type="password" placeholder="Admin token (if remote)">
+    <button id="refresh" class="primary">Refresh</button>
+  </div>
+</header>
+<main>
+  <div id="new-key-box" class="secret"></div>
+  <div class="grid">
+    <section class="panel">
+      <h2>Mint Expiring API Key</h2>
+      <div class="row">
+        <input id="k-name" placeholder="Name (e.g. demo-user)" value="demo-user" style="flex:1">
+        <input id="k-budget" type="number" step="0.1" value="1.00" style="width:110px" title="Budget USD">
+        <input id="k-hours" type="number" step="1" value="24" style="width:100px" title="Expires in hours">
+        <input id="k-rpm" type="number" step="1" value="60" style="width:90px" title="Rate limit RPM">
+      </div>
+      <div class="row">
+        <input id="k-mods" placeholder="Allowed modalities CSV (blank = all)" style="flex:1">
+        <button id="k-mint" class="primary">Create Key</button>
+      </div>
+      <div class="hint">Fields: name, budget USD, expiry hours, RPM cap, optional modality allowlist.</div>
+    </section>
+    <section class="panel">
+      <h2>Test Metered Call</h2>
+      <div class="row">
+        <input id="t-key" placeholder="sk-muse-..." style="flex:1">
+        <input id="t-path" value="/v1/text/redact" style="width:180px">
+      </div>
+      <div class="row">
+        <textarea id="t-body" rows="3" style="width:100%">{"text": "Dr. Jane Smith emailed jane@example.com from Boston."}</textarea>
+      </div>
+      <div class="row">
+        <button id="t-run" class="primary">Send Metered Request</button>
+        <span id="t-meta" class="hint"></span>
+      </div>
+      <pre id="t-out">Mint a key and run a request to see live X-Gateway-Cost-Usd &amp; X-Gateway-Balance-Usd metering.</pre>
+    </section>
+  </div>
+  <section class="panel" style="margin-bottom:14px">
+    <h2>API Keys</h2>
+    <div class="scroll"><table><thead><tr><th>ID</th><th>Name</th><th>Prefix</th><th>Balance</th><th>Spent</th><th>Status</th><th>Actions</th></tr></thead>
+    <tbody id="keys-body"><tr><td colspan="7" class="hint">Loading...</td></tr></tbody></table></div>
+  </section>
+  <section class="panel">
+    <h2>Recent Metered Usage</h2>
+    <div class="scroll"><table><thead><tr><th>Time</th><th>Key</th><th>Modality</th><th>Model</th><th>Status</th><th>Forward</th><th>Cost</th><th>Balance After</th></tr></thead>
+    <tbody id="usage-body"><tr><td colspan="8" class="hint">Loading...</td></tr></tbody></table></div>
+  </section>
+</main>
+<script>(function(){"use strict";
+function el(id){return document.getElementById(id);}
+function admHeaders(extra){var h=extra?Object.assign({},extra):{};var t=(el("adm-tok").value||"").trim();
+if(t)h["Authorization"]="Bearer "+t;return h;}
+function api(p,opts){opts=opts||{};opts.headers=admHeaders(opts.headers);
+return fetch(p,opts).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error((d.error&&d.error.message)||("HTTP "+r.status));return d;});});}
+function refresh(){
+fetch("/gateway/health").then(function(r){return r.json();}).then(function(h){el("gw-info").textContent="upstream: "+h.upstream;}).catch(function(){});
+api("/gateway/admin/keys").then(function(d){
+var tb=el("keys-body");tb.innerHTML="";var ks=d.keys||[];
+if(!ks.length){tb.innerHTML='<tr><td colspan="7" class="hint">No keys minted yet.</td></tr>';return;}
+ks.forEach(function(k){var tr=document.createElement("tr");
+var st=k.revoked?"revoked":(k.expired?"expired":(k.active?"active":"depleted"));
+tr.innerHTML="<td>"+k.key_id+"</td><td>"+k.name+"</td><td>"+k.key_prefix+"</td><td>$"+k.balance_usd.toFixed(6)+
+"</td><td>$"+k.spent_usd.toFixed(6)+"</td><td class='"+(st==="active"?"ok":"bad")+"'>"+st+"</td><td></td>";
+var td=tr.lastChild;
+var bTop=document.createElement("button");bTop.className="sm";bTop.textContent="+$5";
+bTop.onclick=function(){api("/gateway/admin/keys/"+k.key_id+"/topup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({amount_usd:5})}).then(refresh);};
+var bRev=document.createElement("button");bRev.className="sm danger";bRev.textContent="Revoke";bRev.style.marginLeft="6px";
+bRev.onclick=function(){api("/gateway/admin/keys/"+k.key_id+"/revoke",{method:"POST"}).then(refresh);};
+td.appendChild(bTop);td.appendChild(bRev);tb.appendChild(tr);});
+}).catch(function(e){el("keys-body").innerHTML='<tr><td colspan="7" class="bad">'+e.message+'</td></tr>';});
+api("/gateway/admin/usage?limit=50").then(function(d){
+var tb=el("usage-body");tb.innerHTML="";var rows=d.usage||[];
+if(!rows.length){tb.innerHTML='<tr><td colspan="8" class="hint">No metered requests yet.</td></tr>';return;}
+rows.forEach(function(u){var tr=document.createElement("tr");
+tr.innerHTML="<td>"+new Date(u.created_at*1000).toLocaleTimeString()+"</td><td>"+u.key_id+"</td><td>"+u.modality+
+"</td><td>"+u.model+"</td><td>"+u.status_code+"</td><td>"+u.forward_ms+" ms</td><td class='gold'>$"+u.cost_usd.toFixed(6)+
+"</td><td>$"+u.balance_after_usd.toFixed(6)+"</td>";tb.appendChild(tr);});
+}).catch(function(){});}
+el("k-mint").onclick=function(){
+var mods=(el("k-mods").value||"").split(",").map(function(s){return s.trim();}).filter(Boolean);
+var payload={name:el("k-name").value||"demo",budget_usd:Number(el("k-budget").value)||1,
+expires_in_hours:Number(el("k-hours").value)||null,rate_limit_rpm:Number(el("k-rpm").value)||60,
+allowed_modalities:mods.length?mods:null};
+api("/gateway/admin/keys",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)}).then(function(k){
+var box=el("new-key-box");box.textContent="New API key (shown once): "+k.api_key;box.classList.add("show");
+el("t-key").value=k.api_key;refresh();}).catch(function(e){alert(e.message);});};
+el("t-run").onclick=function(){
+var key=(el("t-key").value||"").trim(), path=el("t-path").value||"/v1/text/redact";
+el("t-meta").textContent="running...";
+fetch(path,{method:"POST",headers:{"Authorization":"Bearer "+key,"Content-Type":"application/json"},body:el("t-body").value})
+.then(function(r){var cost=r.headers.get("x-gateway-cost-usd"),bal=r.headers.get("x-gateway-balance-usd");
+el("t-meta").textContent="HTTP "+r.status+(cost?" | cost $"+cost+" | balance $"+bal:"");
+return r.text();}).then(function(txt){el("t-out").textContent=txt;refresh();})
+.catch(function(e){el("t-meta").textContent="error";el("t-out").textContent=e.message;});};
+el("refresh").onclick=refresh;refresh();
+})();</script></body></html>"""
 
 
 app = create_gateway_app()
