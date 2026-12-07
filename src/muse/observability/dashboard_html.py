@@ -233,11 +233,17 @@ textarea.code { width:100%; min-height:210px; font-size:12px; line-height:1.45; 
         <div class="hint">Auto-populated from live /v1/capabilities and /v1/models</div></div>
         <button id="pg-reload" class="sm">Reload schema</button></div>
         <div class="field"><label for="pg-modality">Modality</label><select id="pg-modality"></select></div>
+        <div class="field" style="display:flex;align-items:center;gap:6px">
+          <input id="pg-show-empty" type="checkbox" style="width:auto">
+          <label for="pg-show-empty" style="margin:0;cursor:pointer">Include modalities with no enabled models</label>
+        </div>
         <div class="field"><label for="pg-route">Endpoint</label><select id="pg-route"></select></div>
-        <div class="field"><label for="pg-model">Model (optional if route has a default)</label><select id="pg-model"></select></div>
-        <div id="pg-summary" class="hint" style="margin-bottom:10px"></div>
+        <div class="field"><label for="pg-model">Model</label><select id="pg-model"></select></div>
+        <div id="pg-summary" class="hint" style="margin-bottom:6px"></div>
+        <div id="pg-model-hint" class="hint" style="margin-bottom:10px;color:var(--cyan)"></div>
+        <div id="pg-path-params"></div>
         <div id="pg-json-wrap" class="field">
-          <label for="pg-body">JSON Request Body</label>
+          <label for="pg-body" id="pg-body-label">JSON Request Body</label>
           <textarea id="pg-body" class="code" spellcheck="false"></textarea>
         </div>
         <div id="pg-form-wrap" style="display:none">
@@ -265,7 +271,7 @@ textarea.code { width:100%; min-height:210px; font-size:12px; line-height:1.45; 
 <script>(function(){"use strict";
 var KEY="muse_dashboard_token", MAX_LOG_LINES=500, LOG_RETRY_MIN_MS=1000, LOG_RETRY_MAX_MS=30000;
 var timer=null, logSource=null, logRetryTimer=null, logRetryMs=LOG_RETRY_MIN_MS, reqSeq=0, ns="http://www.w3.org/2000/svg";
-var activeTab="telemetry", catalogModels=[], capabilitiesDoc=null, activeBlobUrls=[];
+var activeTab="telemetry", catalogModels=[], capabilitiesDoc=null, modalitiesByTag={}, capModelsById={}, pgSampleFiles={}, activeBlobUrls=[];
 function el(id){return document.getElementById(id);}
 function token(){return sessionStorage.getItem(KEY)||"";}
 function headers(extra){var h=extra?Object.assign({},extra):{};var t=token();if(t)h["Authorization"]="Bearer "+t;return h;}
@@ -426,57 +432,153 @@ body.appendChild(tr);});}).catch(function(){});}
 
 /* ---- PLAYGROUND ---- */
 function clearBlobs(){activeBlobUrls.forEach(function(u){try{URL.revokeObjectURL(u);}catch(_){}});activeBlobUrls=[];}
+function makeSamplePngDataUrl(kind){
+var c=document.createElement("canvas");c.width=128;c.height=128;var g=c.getContext("2d");
+if(kind==="mask"){g.fillStyle="#000000";g.fillRect(0,0,128,128);g.fillStyle="#ffffff";g.fillRect(40,40,48,48);}
+else{g.fillStyle="#ffffff";g.fillRect(0,0,128,128);g.fillStyle="#2b6cb0";g.fillRect(24,24,80,80);
+g.fillStyle="#e53e3e";g.beginPath();g.arc(64,64,22,0,Math.PI*2);g.fill();}
+return c.toDataURL("image/png");}
+function dataUrlToBlob(url){var parts=url.split(","),mime=(parts[0].match(/:(.*?);/)||[])[1]||"application/octet-stream";
+var bin=atob(parts[1]),arr=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)arr[i]=bin.charCodeAt(i);
+return new Blob([arr],{type:mime});}
+function makeSampleWavBlob(){
+var sr=16000,dur=1.5,n=Math.floor(sr*dur),buf=new ArrayBuffer(44+n*2),v=new DataView(buf);
+function ws(o,s){for(var i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i));}
+ws(0,"RIFF");v.setUint32(4,36+n*2,true);ws(8,"WAVE");ws(12,"fmt ");v.setUint32(16,16,true);
+v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,sr,true);v.setUint32(28,sr*2,true);
+v.setUint16(32,2,true);v.setUint16(34,16,true);ws(36,"data");v.setUint32(40,n*2,true);
+for(var i=0;i<n;i++){var t=i/sr,env=Math.min(1,t*10,Math.max(0,(dur-t)*10));
+var s=0.25*env*(Math.sin(2*Math.PI*440*t)+0.5*Math.sin(2*Math.PI*554.37*t));
+v.setInt16(44+i*2,Math.max(-32768,Math.min(32767,Math.round(s*32767))),true);}
+return new Blob([buf],{type:"audio/wav"});}
+function makeSamplePdfBlob(){
+var pdf="%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"+
+"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n"+
+"4 0 obj<</Length 52>>stream\nBT /F1 14 Tf 24 120 Td (Muse Sample PDF Document) Tj ET\nendstream\nendobj\n"+
+"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\nxref\n0 6\n0000000000 65535 f \n"+
+"0000000009 00000 n \n0000000054 00000 n \n0000000105 00000 n \n0000000211 00000 n \n0000000313 00000 n \n"+
+"trailer<</Size 6/Root 1 0 R>>\nstartxref\n381\n%%EOF\n";
+return new Blob([pdf],{type:"application/pdf"});}
+function makeSampleFile(modality,fieldName){
+var fn=String(fieldName||"file").replace(/\[\]$/,"").toLowerCase();
+if(fn==="mask"){return {blob:dataUrlToBlob(makeSamplePngDataUrl("mask")),name:"sample_mask.png"};}
+if(modality.indexOf("image/")===0||modality==="3d/generation"||fn==="image"||fn==="a2"||fn==="fill"||fn==="base"){
+return {blob:dataUrlToBlob(makeSamplePngDataUrl("image")),name:"sample_"+fn+".png"};}
+if(modality.indexOf("document/")===0){return {blob:makeSamplePdfBlob(),name:"sample.pdf"};}
+return {blob:makeSampleWavBlob(),name:"sample.wav"};}
 function jumpToPlayground(modality,modelId){switchTab("playground");
-var apply=function(){if(modality&&el("pg-modality").querySelector('option[value="'+modality+'"]')){
-el("pg-modality").value=modality;onPgModalityChange();}
-if(modelId&&el("pg-model").querySelector('option[value="'+modelId+'"]')){
-el("pg-model").value=modelId;onPgRouteChange();}};
+var apply=function(){
+if(modality&&!el("pg-modality").querySelector('option[value="'+modality+'"]')){el("pg-show-empty").checked=true;populatePgModalities();}
+if(modality&&el("pg-modality").querySelector('option[value="'+modality+'"]')){el("pg-modality").value=modality;onPgModalityChange();}
+if(modelId&&el("pg-model").querySelector('option[value="'+modelId+'"]')){el("pg-model").value=modelId;onPgRouteChange();}};
 if(capabilitiesDoc){apply();}else{loadPlaygroundSchema(apply);}}
+function populatePgModalities(){
+var modSel=el("pg-modality"),prev=modSel.value,showEmpty=!!el("pg-show-empty").checked;
+modSel.innerHTML="";
+var tags=Object.keys(modalitiesByTag).sort();
+tags.forEach(function(tag){var mo=modalitiesByTag[tag];var cnt=(mo.models||[]).length;
+if(!showEmpty&&cnt===0)return;
+var o=node("option","",tag+" ("+cnt+(cnt===1?" model":" models")+")");o.value=tag;modSel.appendChild(o);});
+if(prev&&modSel.querySelector('option[value="'+prev+'"]')){modSel.value=prev;}
+else if(modSel.querySelector('option[value="text/extract"]')){modSel.value="text/extract";}
+onPgModalityChange();}
 function loadPlaygroundSchema(cb){
 Promise.all([fetch("/v1/capabilities").then(function(r){return r.json();}),
 fetch("/v1/models").then(function(r){return r.json();})]).then(function(res){
 capabilitiesDoc=res[0];catalogModels=res[1].data||[];
-var modSel=el("pg-modality");modSel.innerHTML="";
-var mods=Object.keys((capabilitiesDoc&&capabilitiesDoc.modalities)||{}).sort();
-mods.forEach(function(m){var o=node("option","",m);o.value=m;modSel.appendChild(o);});
-onPgModalityChange();if(cb)cb();}).catch(function(e){showToast("Failed to load capabilities: "+e.message,true);});}
-function currentModalityObj(){var m=el("pg-modality").value;return (capabilitiesDoc&&capabilitiesDoc.modalities&&capabilitiesDoc.modalities[m])||null;}
+modalitiesByTag={};capModelsById={};
+var modsList=capabilitiesDoc&&capabilitiesDoc.modalities;
+if(Array.isArray(modsList)){modsList.forEach(function(mo){if(mo&&mo.modality)modalitiesByTag[mo.modality]=mo;});}
+else if(modsList&&typeof modsList==="object"){Object.keys(modsList).forEach(function(k){modalitiesByTag[k]=modsList[k];});}
+var capModels=capabilitiesDoc&&capabilitiesDoc.models;
+if(Array.isArray(capModels)){capModels.forEach(function(cm){if(cm&&cm.id)capModelsById[cm.id]=cm;});}
+populatePgModalities();if(cb)cb();}).catch(function(e){showToast("Failed to load capabilities: "+e.message,true);});}
+function currentModalityObj(){var m=el("pg-modality").value;return modalitiesByTag[m]||null;}
 function currentRouteObj(){var mo=currentModalityObj();if(!mo)return null;
 var idx=Number(el("pg-route").value)||0;return (mo.routes||[])[idx]||null;}
+function hydrateExample(ex,rt,chosenModel){
+var out=JSON.parse(JSON.stringify(ex||{}));
+var cm=chosenModel?capModelsById[chosenModel]:null;
+var caps=(cm&&cm.capabilities)||{};
+if(chosenModel){if("model" in out||String(rt.method||"POST").toUpperCase()!=="GET"){out.model=chosenModel;}}
+else if(out.model==="<model>"){delete out.model;}
+if(out.voice==="<voice>"){
+if(Array.isArray(caps.voices)&&caps.voices.length){out.voice=caps.voices[0];}
+else if(caps.supports_instructions){delete out.voice;out.instructions="A warm, clear narrator voice.";}
+else{delete out.voice;}}
+if(Array.isArray(out.input)){out.input=out.input.map(function(v){
+return (typeof v==="string"&&v.indexOf("<base64>")>=0)?makeSamplePngDataUrl("image"):v;});}
+return out;}
+function resolveRoutePath(rt){
+var p=rt.path||"";
+var inputs=el("pg-path-params").querySelectorAll("input[data-param]");
+for(var i=0;i<inputs.length;i++){var k=inputs[i].dataset.param,val=inputs[i].value||"sample";
+p=p.replace("{"+k+"}",encodeURIComponent(val));}
+return p;}
 function onPgModalityChange(){var m=el("pg-modality").value,mo=currentModalityObj();
 var rSel=el("pg-route");rSel.innerHTML="";
 var routes=(mo&&mo.routes)||[];
 routes.forEach(function(rt,i){var o=node("option","",(rt.method||"POST")+" "+rt.path);o.value=String(i);rSel.appendChild(o);});
-var mSel=el("pg-model");mSel.innerHTML='<option value="">(default enabled model)</option>';
+var mSel=el("pg-model");mSel.innerHTML="";
 var matching=catalogModels.filter(function(x){return x.modality===m;});
+if(matching.length){
 matching.forEach(function(x){var o=node("option","",x.id+(x.loaded?" [loaded]":""));o.value=x.id;mSel.appendChild(o);});
+var defOpt=node("option","","(omit model / server default)");defOpt.value="";mSel.appendChild(defOpt);
+mSel.value=matching[0].id;
+}else{var noneOpt=node("option","","(no enabled models for this modality)");noneOpt.value="";mSel.appendChild(noneOpt);}
 el("pg-summary").textContent=(mo&&mo.summary)||"";
 onPgRouteChange();}
 function onPgRouteChange(){var rt=currentRouteObj();if(!rt)return;
-var chosenModel=el("pg-model").value;
+pgSampleFiles={};
+var chosenModel=el("pg-model").value, cm=chosenModel?capModelsById[chosenModel]:null;
+el("pg-model-hint").textContent=cm?(cm.summary||"")+(typeof cm.memory_gb==="number"?" ("+fmtGb(cm.memory_gb)+")":""):"";
+var method=(rt.method||"POST").toUpperCase();
 var isMultipart=String(rt.request_content_type||"").indexOf("multipart")>=0;
+var isNoBody=(method==="GET"||method==="DELETE");
+var ex=hydrateExample(rt.example||{},rt,chosenModel);
+var ppDiv=el("pg-path-params");ppDiv.innerHTML="";
+var matches=(rt.path||"").match(/\{([^}]+)\}/g)||[];
+matches.forEach(function(tok){var key=tok.slice(1,-1);var wrap=node("div","field");
+wrap.appendChild(node("label","","Path param: {"+key+"}"));
+var inp=document.createElement("input");inp.type="text";inp.dataset.param=key;
+inp.value=(ex[key]!==undefined)?String(ex[key]):"sample";
+delete ex[key];inp.oninput=updateCurlPreview;wrap.appendChild(inp);ppDiv.appendChild(wrap);});
 el("pg-json-wrap").style.display=isMultipart?"none":"block";
 el("pg-form-wrap").style.display=isMultipart?"block":"none";
-var ex=JSON.parse(JSON.stringify(rt.example||{}));
-if(chosenModel){ex.model=chosenModel;}else if(ex.model==="<model>"){delete ex.model;}
+el("pg-body-label").textContent=isNoBody?"Query Parameters (JSON object)":"JSON Request Body";
 if(isMultipart){
 var filesDiv=el("pg-files");filesDiv.innerHTML="";
 var ffields=(rt.file_fields&&rt.file_fields.length)?rt.file_fields:["file"];
-ffields.forEach(function(fn){var wrap=node("div","field");
+var modTag=el("pg-modality").value;
+ffields.forEach(function(rawFn){var fn=rawFn.replace(/\[\]$/,"");var wrap=node("div","field");
 var lbl=node("label","","File field: "+fn);lbl.htmlFor="pg-file-"+fn;
+var row=node("div","toolbar");row.style.marginBottom="0";
 var inp=document.createElement("input");inp.type="file";inp.id="pg-file-"+fn;inp.dataset.field=fn;
-wrap.appendChild(lbl);wrap.appendChild(inp);filesDiv.appendChild(wrap);});
+var st=node("span","hint","");
+var btnS=node("button","sm","Use sample");
+btnS.onclick=function(){var sf=makeSampleFile(modTag,fn);pgSampleFiles[fn]=sf;st.textContent="sample ready: "+sf.name;updateCurlPreview();};
+inp.onchange=function(){if(inp.files&&inp.files[0]){delete pgSampleFiles[fn];st.textContent=inp.files[0].name;}};
+row.appendChild(inp);row.appendChild(btnS);row.appendChild(st);
+wrap.appendChild(lbl);wrap.appendChild(row);filesDiv.appendChild(wrap);});
 el("pg-fields").value=JSON.stringify(ex,null,2);
 }else{el("pg-body").value=JSON.stringify(ex,null,2);}
 updateCurlPreview();}
 function updateCurlPreview(){var rt=currentRouteObj();if(!rt)return;
-var url=location.origin+rt.path, method=(rt.method||"POST").toUpperCase();
+var path=resolveRoutePath(rt), method=(rt.method||"POST").toUpperCase();
 var isMultipart=String(rt.request_content_type||"").indexOf("multipart")>=0;
-if(method==="GET"){el("pg-curl").textContent="curl -s "+url;return;}
+if(method==="GET"||method==="DELETE"){
+var qs="";try{var qobj=JSON.parse(el("pg-body").value||"{}");var sp=new URLSearchParams();
+Object.keys(qobj).forEach(function(k){if(qobj[k]!==null&&qobj[k]!==undefined&&qobj[k]!=="")sp.set(k,String(qobj[k]));});
+qs=sp.toString();}catch(_){}
+var fullUrl=location.origin+path+(qs?"?"+qs:"");
+el("pg-curl").textContent="curl -s"+(method==="DELETE"?" -X DELETE":"")+" '"+fullUrl+"'";return;}
+var url=location.origin+path;
 if(isMultipart){
 var parts=["curl -s -X "+method+" "+url];
 var ffields=(rt.file_fields&&rt.file_fields.length)?rt.file_fields:["file"];
-ffields.forEach(function(fn){parts.push("  -F '"+fn+"=@path/to/"+fn+"'");});
+ffields.forEach(function(rawFn){var fn=rawFn.replace(/\[\]$/,"");
+var name=(pgSampleFiles[fn]&&pgSampleFiles[fn].name)||("path/to/"+fn);
+parts.push("  -F '"+fn+"=@"+name+"'");});
 try{var obj=JSON.parse(el("pg-fields").value||"{}");Object.keys(obj).forEach(function(k){
 parts.push("  -F '"+k+"="+String(obj[k])+"'");});}catch(_){}
 el("pg-curl").textContent=parts.join(" \\\n");
@@ -522,22 +624,28 @@ function runPlayground(){var rt=currentRouteObj();if(!rt)return;
 clearBlobs();var box=el("pg-out"),meta=el("pg-meta"),btn=el("pg-run");
 var method=(rt.method||"POST").toUpperCase();
 var isMultipart=String(rt.request_content_type||"").indexOf("multipart")>=0;
+var reqUrl=resolveRoutePath(rt);
 var fetchOpts={method:method};
-if(method!=="GET"){
-if(isMultipart){
+if(method==="GET"||method==="DELETE"){
+try{var qobj=JSON.parse(el("pg-body").value||"{}");var sp=new URLSearchParams();
+Object.keys(qobj).forEach(function(k){if(qobj[k]!==null&&qobj[k]!==undefined&&qobj[k]!=="")sp.set(k,String(qobj[k]));});
+if(sp.toString())reqUrl=reqUrl+"?"+sp.toString();}catch(e){showToast("Invalid query JSON: "+e.message,true);return;}
+}else if(isMultipart){
 var fd=new FormData();
 var inputs=el("pg-files").querySelectorAll('input[type="file"]');
-for(var i=0;i<inputs.length;i++){if(inputs[i].files&&inputs[i].files[0]){fd.append(inputs[i].dataset.field,inputs[i].files[0]);}}
+for(var i=0;i<inputs.length;i++){var fld=inputs[i].dataset.field;
+if(inputs[i].files&&inputs[i].files[0]){fd.append(fld,inputs[i].files[0]);}
+else if(pgSampleFiles[fld]){fd.append(fld,pgSampleFiles[fld].blob,pgSampleFiles[fld].name);}}
 try{var extras=JSON.parse(el("pg-fields").value||"{}");Object.keys(extras).forEach(function(k){
 if(extras[k]!==null&&extras[k]!==undefined)fd.append(k,String(extras[k]));});}
 catch(e){showToast("Invalid extra form fields JSON: "+e.message,true);return;}
 fetchOpts.body=fd;
 }else{
 try{JSON.parse(el("pg-body").value||"{}");}catch(e){showToast("Invalid JSON body: "+e.message,true);return;}
-fetchOpts.headers={"Content-Type":"application/json"};fetchOpts.body=el("pg-body").value;}}
+fetchOpts.headers={"Content-Type":"application/json"};fetchOpts.body=el("pg-body").value;}
 updateCurlPreview();btn.disabled=true;meta.textContent="running...";box.innerHTML='<div class="empty">Waiting for response...</div>';
 var t0=performance.now();
-fetch(rt.path,fetchOpts).then(function(r){var ct=r.headers.get("content-type")||"";var ms=Math.round(performance.now()-t0);
+fetch(reqUrl,fetchOpts).then(function(r){var ct=r.headers.get("content-type")||"";var ms=Math.round(performance.now()-t0);
 meta.textContent="HTTP "+r.status+" in "+ms+" ms";
 if(ct.indexOf("audio/")>=0){return r.blob().then(function(b){box.innerHTML="";var u=URL.createObjectURL(b);activeBlobUrls.push(u);
 var card=node("div","media-card");card.appendChild(node("div","label","Audio ("+ct+")"));
@@ -557,7 +665,8 @@ el("tail").onclick=function(){logRetryMs=LOG_RETRY_MIN_MS;tail();};
 el("model-search").oninput=renderModelsTable;el("model-modality").onchange=renderModelsTable;
 el("model-state").onchange=renderModelsTable;el("refresh-models").onclick=refreshOperator;
 el("refresh-workers").onclick=refreshOperator;el("refresh-jobs").onclick=refreshOperator;
-el("pg-modality").onchange=onPgModalityChange;el("pg-route").onchange=onPgRouteChange;
+el("pg-modality").onchange=onPgModalityChange;el("pg-show-empty").onchange=populatePgModalities;
+el("pg-route").onchange=onPgRouteChange;
 el("pg-model").onchange=onPgRouteChange;el("pg-body").oninput=updateCurlPreview;
 el("pg-fields").oninput=updateCurlPreview;el("pg-run").onclick=runPlayground;
 el("pg-reload").onclick=function(){loadPlaygroundSchema();};

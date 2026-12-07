@@ -593,4 +593,7 @@ def test_dashboard_includes_operator_console_and_playground_tabs(client_with_tok
     assert "/v1/capabilities" in body
     assert "runPlayground" in body
     assert "renderPlaygroundJson" in body
+    assert "modalitiesByTag" in body
+    assert "hydrateExample" in body
+    assert "makeSampleFile" in body
 
