@@ -1097,6 +1097,23 @@ def _capabilities_document(
         if not isinstance(depths, dict):
             depths = None  # unknown is never rendered as 0
 
+    director = getattr(state, "director", None) if state is not None else None
+    loaded_meta: dict[str, tuple[str | None, bool, float | None]] = {}
+    in_flight_loads: list[str] = []
+    if director is not None:
+        dlock = getattr(director, "lock", None)
+        ctx = dlock if hasattr(dlock, "__enter__") else contextlib.nullcontext()
+        with ctx:
+            for mid, ent in (getattr(director, "loaded", None) or {}).items():
+                loaded_meta[mid] = (
+                    getattr(ent, "pool", None),
+                    bool(getattr(ent, "pinned", False)),
+                    getattr(ent, "memory_gb", None),
+                )
+            in_flight_loads = sorted(
+                str(k) for k in (getattr(director, "in_flight_loads", None) or {})
+            )
+
     pairs: list[tuple[ModelFacts, ModelState]] = []
     capacity = None
     for mid in ids:
@@ -1111,15 +1128,35 @@ def _capabilities_document(
                 logger.warning("/v1/capabilities: servability of %s failed: %s", mid, e)
                 reason = getattr(state, "unservable_reasons", {}).get(mid)
         seconds = cold.get(mid) if isinstance(cold, dict) else None
-        pairs.append((cached.get(mid) or fresh[mid], ModelState(
+        cat_entry = catalog.get(mid) if isinstance(catalog.get(mid), dict) else {}
+        l_pool, l_pinned, _ = loaded_meta.get(mid, (None, False, None))
+        is_pinned_now = l_pinned or bool(cat_entry.get("pinned", False))
+        facts_obj = cached.get(mid) or fresh[mid]
+        pool_hint = l_pool
+        if not pool_hint:
+            dev_ov = cat_entry.get("device_override") or facts_obj.capabilities.get("device")
+            if dev_ov in ("cpu", "cuda", "mps"):
+                pool_hint = str(dev_ov)
+        pairs.append((facts_obj, ModelState(
             loaded=is_loaded,
             last_cold_load_seconds=float(seconds) if isinstance(seconds, (int, float)) else None,
             queue_depth=None if depths is None else int(depths.get(mid, 0)),
             unservable_reason=reason,
+            pinned=is_pinned_now,
+            pool=pool_hint,
         )))
+
+    logistics = _build_server_logistics(
+        loaded_meta=loaded_meta,
+        depths=depths,
+        in_flight_loads=in_flight_loads,
+    )
     return build_document(
         server=server_block(
-            version=__version__, node=node_name(state), base_url=base_url,
+            version=__version__,
+            node=node_name(state),
+            base_url=base_url,
+            logistics=logistics,
         ),
         discovery=modality_discovery(),
         models=pairs,
@@ -1127,6 +1164,49 @@ def _capabilities_document(
         model=model,
         options=_model_options([facts for facts, _ in pairs]),
     )
+
+
+def _build_server_logistics(
+    *,
+    loaded_meta: dict[str, tuple[str | None, bool, float | None]],
+    depths: dict | None,
+    in_flight_loads: list[str],
+) -> dict[str, Any]:
+    """Snapshot live VRAM/RAM headroom, warm models, and scheduling knobs."""
+    from muse.core import memory_probe
+
+    gpu_total = memory_probe.gpu_total_gb()
+    gpu_free = memory_probe.gpu_free_gb()
+    ram_free = memory_probe.cpu_free_gb()
+    gpu_headroom = float(config.get("server.gpu_headroom_gb") or 1.0)
+    cpu_headroom = float(config.get("server.cpu_headroom_gb") or 2.0)
+
+    out: dict[str, Any] = {
+        "device": "cuda" if gpu_total is not None else "cpu",
+        "warm_models": [
+            {
+                "id": mid,
+                "pool": pool or "unknown",
+                "memory_gb": round(float(mem_gb), 2) if isinstance(mem_gb, (int, float)) else None,
+                "pinned": pinned,
+                "queue_depth": 0 if depths is None else int(depths.get(mid, 0)),
+            }
+            for mid, (pool, pinned, mem_gb) in sorted(loaded_meta.items())
+        ],
+        "in_flight_loads": list(in_flight_loads),
+        "idle_timeout_seconds": float(config.get("server.idle_timeout_seconds") or 0.0),
+        "colocate_workers": bool(config.get("server.colocate_workers")),
+    }
+    if gpu_total is not None:
+        out["vram_total_gb"] = round(float(gpu_total), 2)
+    if gpu_free is not None:
+        out["vram_free_gb"] = round(float(gpu_free), 2)
+        out["vram_headroom_gb"] = round(gpu_headroom, 2)
+        out["vram_usable_gb"] = round(max(0.0, float(gpu_free) - gpu_headroom), 2)
+    if ram_free is not None:
+        out["ram_free_gb"] = round(float(ram_free), 2)
+        out["ram_headroom_gb"] = round(cpu_headroom, 2)
+    return out
 
 
 def _model_options(facts: list[ModelFacts]) -> dict[str, dict]:

@@ -183,6 +183,7 @@ def _build_agent_root(doc: dict) -> dict:
     mods = [m for m in (doc.get("modalities") or []) if isinstance(m, dict)]
 
     loaded_models = [m["id"] for m in models if m.get("loaded") and m.get("id")]
+    pinned_models = [m["id"] for m in models if m.get("pinned") and m.get("id")]
     unservable_count = sum(1 for m in models if m.get("unservable_reason"))
     modality_routes: dict[str, list[str]] = {}
     for m in mods:
@@ -199,12 +200,18 @@ def _build_agent_root(doc: dict) -> dict:
     admin_enabled = bool(config.get("admin.token"))
     gpu_total = memory_probe.gpu_total_gb()
     gpu_free = memory_probe.gpu_free_gb()
+    ram_free = memory_probe.cpu_free_gb()
+    gpu_headroom = float(config.get("server.gpu_headroom_gb") or 1.0)
     hardware: dict = {"device": "cuda" if gpu_total is not None else "cpu"}
     if gpu_total is not None:
         hardware["vram_total_gb"] = round(gpu_total, 2)
     if gpu_free is not None:
         hardware["vram_free_gb"] = round(gpu_free, 2)
+        hardware["vram_usable_gb"] = round(max(0.0, gpu_free - gpu_headroom), 2)
+    if ram_free is not None:
+        hardware["ram_free_gb"] = round(ram_free, 2)
 
+    logistics = server.get("logistics") if isinstance(server.get("logistics"), dict) else {}
     return {
         **POINTER,
         "llms_full_txt": "/llms-full.txt",
@@ -213,7 +220,7 @@ def _build_agent_root(doc: dict) -> dict:
         "version": server.get("version"),
         "node": server.get("node"),
         "auth": {
-            "inference": "none",
+            "inference": "bearer" if config.get("server.inference_token") else "none",
             "admin": "bearer" if admin_enabled else "disabled",
             "admin_enabled": admin_enabled,
         },
@@ -222,12 +229,14 @@ def _build_agent_root(doc: dict) -> dict:
             "modalities_active": len(modality_routes),
             "models_enabled": len(models),
             "models_loaded": loaded_models,
+            "models_pinned": pinned_models,
+            "in_flight_loads": list(logistics.get("in_flight_loads") or []),
             "unservable_count": unservable_count,
         },
         "modalities": modality_routes,
         "quickstart": (
-            "Fetch /llms.txt for a compact agent index, /llms-full.txt for full "
-            "modality guides, or /v1/capabilities?modality=<tag> for examples & limits."
+            "Fetch /llms.txt for live warm-model status & scheduling guide, /llms-full.txt "
+            "for full modality guides, or /v1/capabilities?modality=<tag> for examples & limits."
         ),
     }
 

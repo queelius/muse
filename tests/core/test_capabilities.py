@@ -298,15 +298,15 @@ def test_llms_txt_modalities_link_to_their_filtered_document():
     mods = _sections(text)["Modalities"]
     assert ("- [audio/speech](/v1/capabilities?modality=audio/speech):"
             " Text-to-speech.") in mods
-    # Each enabled model: tier, live state and summary.
-    assert "kokoro-82m (good; cold, last load 4.5 s): Fast TTS." in mods
+    # Each enabled model: tier, live state, footprint, and summary.
+    assert "kokoro-82m (good; cold, last load 4.5 s; ~0.5 GB): Fast TTS." in mods
 
 
 def test_llms_txt_marks_loaded_and_unservable_models():
     loaded = render_llms_txt(_doc([(_facts(), _state(loaded=True))]))
-    assert "kokoro-82m (good; loaded)" in loaded
+    assert "kokoro-82m (good; loaded; ~0.5 GB)" in loaded
     broken = render_llms_txt(_doc([(_facts(), _state(unservable_reason="too big"))]))
-    assert "kokoro-82m (good; unservable: too big)" in broken
+    assert "kokoro-82m (good; unservable: too big; ~0.5 GB)" in broken
 
 
 def test_llms_txt_moves_modalities_without_models_to_optional():
@@ -383,9 +383,77 @@ def test_worker_app_serves_capabilities(tmp_path, monkeypatch):
 def test_llms_txt_keeps_unservable_reasons_short():
     reason = "model files are missing; re-run `muse pull kokoro-82m` " + "x" * 200
     text = render_llms_txt(_doc([(_facts(), _state(unservable_reason=reason))]))
-    assert "kokoro-82m (good; unservable: model files are missing): Fast TTS." in text
+    assert "kokoro-82m (good; unservable: model files are missing; ~0.5 GB): Fast TTS." in text
     long = render_llms_txt(_doc([(_facts(), _state(unservable_reason="y" * 300))]))
     assert "y" * 78 not in long and "..." in long
+
+
+def test_llms_txt_renders_live_status_scheduling_and_route_caveats():
+    audio_gen_disc = {
+        "audio/generation": {
+            "summary": "Music and SFX generation.",
+            "use_for": [],
+            "not_for": [],
+            "routes": [
+                {"method": "POST", "path": "/v1/audio/music", "request_content_type": "application/json"},
+                {"method": "POST", "path": "/v1/audio/sfx", "request_content_type": "application/json"},
+            ],
+        },
+    }
+    ace = model_facts(
+        "ace-step-v1-3.5b",
+        {
+            "modality": "audio/generation",
+            "summary": "Music generator.",
+            "quality_tier": "best",
+            "capabilities": {"device": "cuda", "supports_music": True, "supports_sfx": False, "memory_gb": 8.0},
+        },
+        revision=ModelRevision(
+            model_id="ace-step-v1-3.5b", revision=REV, components=(), artifacts_digest=None,
+        ),
+        memory_gb=8.0,
+    )
+    sa = model_facts(
+        "stable-audio-open-1.0",
+        {
+            "modality": "audio/generation",
+            "summary": "Music and SFX.",
+            "quality_tier": "good",
+            "capabilities": {"device": "cuda", "supports_music": True, "supports_sfx": True, "memory_gb": 6.0},
+        },
+        revision=ModelRevision(
+            model_id="stable-audio-open-1.0", revision=REV, components=(), artifacts_digest=None,
+        ),
+        memory_gb=6.0,
+    )
+    doc = build_document(
+        server=server_block(
+            version="1.2.3",
+            node="frodo",
+            base_url="http://frodo:8000",
+            logistics={
+                "device": "cuda",
+                "vram_total_gb": 12.0,
+                "vram_free_gb": 5.5,
+                "vram_headroom_gb": 1.5,
+                "vram_usable_gb": 4.0,
+                "ram_free_gb": 18.0,
+                "in_flight_loads": ["flux2-klein-4b"],
+            },
+        ),
+        discovery=audio_gen_disc,
+        models=[
+            (ace, _state(loaded=False, last_cold_load_seconds=18.2, pool="cuda")),
+            (sa, _state(loaded=True, pinned=True, pool="cuda")),
+        ],
+    )
+    text = render_llms_txt(doc)
+    assert "## Live Status & Scheduling" in text
+    assert "GPU 12 GB total, 5.5 GB free (4 GB usable after headroom)" in text
+    assert "Loading right now: flux2-klein-4b" in text
+    assert "Warm now (0 ms load): stable-audio-open-1.0 [cuda, 6 GB, pinned]" in text
+    assert "stable-audio-open-1.0 (good; loaded, pinned; ~6 GB cuda; music+sfx)" in text
+    assert "ace-step-v1-3.5b (best; cold, last load 18.2 s; ~8 GB cuda; music only)" in text
 
 
 def test_llms_txt_folds_model_summaries_to_one_short_line():
