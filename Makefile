@@ -9,6 +9,7 @@ URL ?= http://127.0.0.1:$(PORT)
 .DEFAULT_GOAL := help
 
 .PHONY: help start stop restart status logs health models llms gpu \
+        gpu-stability gpu-stability-undo \
         doctor storage dedupe telemetry test test-all preflight \
         service-install update
 
@@ -52,6 +53,14 @@ gpu: ## Show GPU VRAM usage and active Muse compute processes
 	@nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu --format=csv
 	@echo "---"
 	@nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
+
+POWER_LIMIT ?= 135
+
+gpu-stability: ## Enable pcie_aspm=off + NVIDIA persistence mode + power cap (uses sudo)
+	bash scripts/setup_nvidia_stability.sh --power-limit $(POWER_LIMIT)
+
+gpu-stability-undo: ## Undo pcie_aspm=off and remove nvidia-stability.service (uses sudo)
+	bash scripts/setup_nvidia_stability.sh --undo
 
 doctor: ## Run resource and storage health checks
 	$(PYTHON) -m muse.cli doctor resources
