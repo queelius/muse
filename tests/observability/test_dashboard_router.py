@@ -596,4 +596,5 @@ def test_dashboard_includes_operator_console_and_playground_tabs(client_with_tok
     assert "modalitiesByTag" in body
     assert "hydrateExample" in body
     assert "makeSampleFile" in body
+    assert "modelSupportsRoute" in body
 

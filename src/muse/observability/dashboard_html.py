@@ -470,7 +470,7 @@ function jumpToPlayground(modality,modelId){switchTab("playground");
 var apply=function(){
 if(modality&&!el("pg-modality").querySelector('option[value="'+modality+'"]')){el("pg-show-empty").checked=true;populatePgModalities();}
 if(modality&&el("pg-modality").querySelector('option[value="'+modality+'"]')){el("pg-modality").value=modality;onPgModalityChange();}
-if(modelId&&el("pg-model").querySelector('option[value="'+modelId+'"]')){el("pg-model").value=modelId;onPgRouteChange();}};
+if(modelId&&el("pg-model").querySelector('option[value="'+modelId+'"]')){el("pg-model").value=modelId;onPgRouteChange(true);}};
 if(capabilitiesDoc){apply();}else{loadPlaygroundSchema(apply);}}
 function populatePgModalities(){
 var modSel=el("pg-modality"),prev=modSel.value,showEmpty=!!el("pg-show-empty").checked;
@@ -515,20 +515,36 @@ var inputs=el("pg-path-params").querySelectorAll("input[data-param]");
 for(var i=0;i<inputs.length;i++){var k=inputs[i].dataset.param,val=inputs[i].value||"sample";
 p=p.replace("{"+k+"}",encodeURIComponent(val));}
 return p;}
+function modelSupportsRoute(modelId,rt){
+var cm=capModelsById[modelId], caps=(cm&&cm.capabilities)||{};
+var p=(rt&&rt.path)||"";
+if(p==="/v1/audio/sfx"&&caps.supports_sfx===false)return false;
+if(p==="/v1/audio/music"&&caps.supports_music===false)return false;
+if(p==="/v1/images/depth"&&caps.supports_depth===false)return false;
+if(p==="/v1/images/keypoints"&&caps.supports_keypoints===false)return false;
+if(p==="/v1/images/detect"&&caps.supports_detection===false)return false;
+if(p==="/v1/images/variations"&&caps.supports_variations===false)return false;
+if(p==="/v1/images/edits"&&caps.supports_img2img===false&&caps.supports_inpainting===false&&caps.supports_reference_images!==true)return false;
+return true;}
+function populatePgModelsForRoute(preferredModel){
+var m=el("pg-modality").value, rt=currentRouteObj();
+var mSel=el("pg-model"), prev=preferredModel!==undefined?preferredModel:mSel.value;
+mSel.innerHTML="";
+var matching=catalogModels.filter(function(x){return x.modality===m&&modelSupportsRoute(x.id,rt);});
+if(matching.length){
+matching.forEach(function(x){var o=node("option","",x.id+(x.loaded?" [loaded]":""));o.value=x.id;mSel.appendChild(o);});
+var defOpt=node("option","","(omit model / server default)");defOpt.value="";mSel.appendChild(defOpt);
+mSel.value=(prev&&matching.some(function(x){return x.id===prev;}))?prev:matching[0].id;
+}else{var noneOpt=node("option","","(no enabled model supports this endpoint)");noneOpt.value="";mSel.appendChild(noneOpt);}}
 function onPgModalityChange(){var m=el("pg-modality").value,mo=currentModalityObj();
 var rSel=el("pg-route");rSel.innerHTML="";
 var routes=(mo&&mo.routes)||[];
 routes.forEach(function(rt,i){var o=node("option","",(rt.method||"POST")+" "+rt.path);o.value=String(i);rSel.appendChild(o);});
-var mSel=el("pg-model");mSel.innerHTML="";
-var matching=catalogModels.filter(function(x){return x.modality===m;});
-if(matching.length){
-matching.forEach(function(x){var o=node("option","",x.id+(x.loaded?" [loaded]":""));o.value=x.id;mSel.appendChild(o);});
-var defOpt=node("option","","(omit model / server default)");defOpt.value="";mSel.appendChild(defOpt);
-mSel.value=matching[0].id;
-}else{var noneOpt=node("option","","(no enabled models for this modality)");noneOpt.value="";mSel.appendChild(noneOpt);}
 el("pg-summary").textContent=(mo&&mo.summary)||"";
+populatePgModelsForRoute("");
 onPgRouteChange();}
-function onPgRouteChange(){var rt=currentRouteObj();if(!rt)return;
+function onPgRouteChange(keepModel){var rt=currentRouteObj();if(!rt)return;
+if(!keepModel){populatePgModelsForRoute();}
 pgSampleFiles={};
 var chosenModel=el("pg-model").value, cm=chosenModel?capModelsById[chosenModel]:null;
 el("pg-model-hint").textContent=cm?(cm.summary||"")+(typeof cm.memory_gb==="number"?" ("+fmtGb(cm.memory_gb)+")":""):"";
@@ -666,8 +682,8 @@ el("model-search").oninput=renderModelsTable;el("model-modality").onchange=rende
 el("model-state").onchange=renderModelsTable;el("refresh-models").onclick=refreshOperator;
 el("refresh-workers").onclick=refreshOperator;el("refresh-jobs").onclick=refreshOperator;
 el("pg-modality").onchange=onPgModalityChange;el("pg-show-empty").onchange=populatePgModalities;
-el("pg-route").onchange=onPgRouteChange;
-el("pg-model").onchange=onPgRouteChange;el("pg-body").oninput=updateCurlPreview;
+el("pg-route").onchange=function(){onPgRouteChange(false);};
+el("pg-model").onchange=function(){onPgRouteChange(true);};el("pg-body").oninput=updateCurlPreview;
 el("pg-fields").oninput=updateCurlPreview;el("pg-run").onclick=runPlayground;
 el("pg-reload").onclick=function(){loadPlaygroundSchema();};
 el("pg-clear").onclick=function(){clearBlobs();el("pg-out").innerHTML='<div class="empty">Cleared.</div>';el("pg-meta").textContent="";};
