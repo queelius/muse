@@ -16,3 +16,4 @@ examples-backend.py
 .playwright-mcp/
 node_modules/
 .claude/
+nvidia-bug-report*.log*
