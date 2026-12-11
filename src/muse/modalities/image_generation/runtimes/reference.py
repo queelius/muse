@@ -144,7 +144,7 @@ class DiffusersReferenceModel:
             load_src = self._src
 
         pool_key = (
-            id(cls),
+            cls,
             pipeline_class,
             load_src,
             base_model_revision,

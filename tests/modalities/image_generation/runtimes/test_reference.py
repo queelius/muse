@@ -96,6 +96,19 @@ def test_loads_named_pipeline_class_with_dtype():
     assert m.max_reference_images == 4
 
 
+def test_pool_keeps_pipeline_factory_identity():
+    first, first_pipe, first_factory, _ = _build(local_dir="/w/shared")
+    second, second_pipe, second_factory, _ = _build(local_dir="/w/shared")
+    try:
+        assert first._pool_entry.key[0] is first_factory
+        assert second._pool_entry.key[0] is second_factory
+        assert first._pipe is first_pipe
+        assert second._pipe is second_pipe
+    finally:
+        second.close()
+        first.close()
+
+
 def test_model_offload_used_not_to(monkeypatch):
     monkeypatch.setenv("MUSE_VIDEO_CPU_OFFLOAD", "off")
     m, pipe, _, _ = _build(cpu_offload="model")
