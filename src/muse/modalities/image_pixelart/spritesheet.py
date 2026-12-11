@@ -252,21 +252,23 @@ def _dilate4(mask: np.ndarray) -> np.ndarray:
 # -------------------------------------------------------------- core stages
 
 
-def slice_grid(image: Image.Image, cols: int, rows: int) -> list[Image.Image]:
-    """Slice ``image`` into ``cols * rows`` RGBA cells in row-major order."""
+def slice_grid(
+    image: Image.Image, cols: int, rows: int, *, count: int | None = None,
+) -> list[Image.Image]:
+    """Crop the first ``count`` RGBA cells of a grid in row-major order."""
     c, r = _pair((cols, rows), "grid")
-    rgba = image.convert("RGBA")
-    w, h = rgba.size
+    w, h = image.size
     if w < c or h < r:
         raise ValueError(
             f"image size {w}x{h} is smaller than grid {c}x{r}"
         )
-    xs = [round(i * w / c) for i in range(c + 1)]
-    ys = [round(j * h / r) for j in range(r + 1)]
     cells: list[Image.Image] = []
-    for row in range(r):
-        for col in range(c):
-            cells.append(rgba.crop((xs[col], ys[row], xs[col + 1], ys[row + 1])))
+    for index in range(c * r if count is None else min(count, c * r)):
+        row, col = divmod(index, c)
+        box = (round(col * w / c), round(row * h / r),
+               round((col + 1) * w / c), round((row + 1) * h / r))
+        cell = image.crop(box)
+        cells.append(cell if cell.mode == "RGBA" else cell.convert("RGBA"))
     return cells
 
 
@@ -614,8 +616,9 @@ def bake_spritesheet(image: Image.Image, opts: SpritesheetOptions) -> Spriteshee
     if opts.max_output_side is not None and max(atlas_w, atlas_h) > int(opts.max_output_side):
         raise SpritesheetTooLargeError(atlas_w, atlas_h, int(opts.max_output_side))
 
-    raw_cells = slice_grid(image, cols, rows)
-    active_cells = raw_cells[:5] if opts.mirror_mode == "5to8" else raw_cells
+    active_cells = slice_grid(
+        image, cols, rows, count=5 if opts.mirror_mode == "5to8" else n_out,
+    )
 
     processed: list[Image.Image] = []
     for cell in active_cells:

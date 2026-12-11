@@ -1855,3 +1855,56 @@ class TestColdLoadCoalescing:
         assert sum(isinstance(r, OperationError) and r.status == 503 for r in results) == 4
         assert any(isinstance(r, RuntimeError) for r in results)
         assert state.director.acquire.call_count == 1   # NO retry herd
+
+
+async def test_cancel_during_oom_retry_releases_concurrency_slot():
+    import asyncio
+    import threading
+
+    from fastapi.responses import JSONResponse
+    from muse.cli_impl.gateway import _route_via_director
+    from muse.cli_impl.queueing import ConcurrencyGate
+
+    state = _make_state_with_director()
+    state.concurrency_gate = ConcurrencyGate()
+    retry_started = threading.Event()
+    finish_retry = threading.Event()
+    released = threading.Event()
+    first = True
+
+    def acquire(model, *, manifest):
+        nonlocal first
+        if first:
+            first = False
+        else:
+            retry_started.set()
+            assert finish_retry.wait(10)
+        return 9001
+
+    def release(model):
+        if finish_retry.is_set():
+            released.set()
+
+    async def forward(*args, release, **kwargs):
+        release()
+        return JSONResponse({"error": {"code": "cuda_oom"}}, status_code=503)
+
+    state.director.acquire.side_effect = acquire
+    state.director.release.side_effect = release
+    state.director.evict_one_idle_sibling.return_value = "sibling"
+    manifest = _manifest()
+    manifest["capabilities"]["max_concurrency"] = 1
+    with _patch_get_manifest(manifest), patch("muse.cli_impl.gateway._forward", new=forward):
+        task = asyncio.create_task(_route_via_director(
+            MagicMock(), "v1/audio/speech", "fake-model", state, 1.0,
+        ))
+        try:
+            assert await asyncio.to_thread(retry_started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await state.concurrency_gate.acquire_slot("fake-model", 1, deadline=0.0)
+            state.concurrency_gate.release_slot("fake-model")
+        finally:
+            finish_retry.set()
+        assert await asyncio.to_thread(released.wait, 5)

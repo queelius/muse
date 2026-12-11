@@ -44,6 +44,7 @@ from typing import Any
 
 # Imported names this module does not use itself are re-exported: callers
 # import them from muse.core.catalog.
+from muse.core.hf_repo import LoraBaseSnapshot
 from muse.core.catalog_locks import (
     _model_pull_lock,
     _model_resource_lease,
@@ -248,6 +249,26 @@ def _validate_remote_code_catalog_pins(
     if not capabilities.get("trust_remote_code"):
         return
 
+    from muse.core.curated import find_curated_by_uri
+    from muse.core.resolvers import COMMIT_RE, parse_uri
+
+    if "manifest" in entry_data:
+        approved = find_curated_by_uri(entry_data.get("source"))
+        if (
+            approved is None
+            or approved.capabilities.get("trust_remote_code") is not True
+            or approved.revision != manifest.get("revision")
+            or parse_uri(approved.uri)[1] != manifest.get("hf_repo")
+            or approved.capabilities.get("code_repo") != capabilities.get("code_repo")
+            or approved.code_revision != capabilities.get("code_revision")
+        ):
+            raise RuntimeError(
+                f"publisher Python for {model_id!r} requires current approval "
+                f"for its source and immutable commit before `muse pull {model_id}`"
+            )
+    if not COMMIT_RE.fullmatch(manifest.get("revision") or ""):
+        raise RuntimeError(f"publisher Python for {model_id!r} requires an immutable commit")
+
     mismatches: list[str] = []
     expected_revision = manifest.get("revision")
     if expected_revision and entry_data.get("revision") != expected_revision:
@@ -374,6 +395,19 @@ def _validate_model_provenance(
     model_id: str, entry: CatalogEntry, entry_data: dict, manifest: dict,
 ) -> None:
     """One artifact policy for loader execution and serve preflight."""
+    if str(entry_data.get("source", "")).startswith("file://") and entry.modality == "chat/completion":
+        from muse.core.gguf import gguf_generation
+
+        receipt = entry_data.get("artifact_provenance")
+        local_dir = entry_data.get("local_dir")
+        if not isinstance(local_dir, str) or Path(local_dir).name != gguf_generation(receipt):
+            raise RuntimeError(
+                f"local GGUF {model_id!r} needs an immutable snapshot; re-run `muse pull {model_id}`"
+            )
+    try:
+        LoraBaseSnapshot.from_manifest(manifest)
+    except ValueError as exc:
+        raise RuntimeError(f"{exc}; re-run `muse pull {model_id}`") from exc
     _validate_remote_code_catalog_pins(model_id, manifest, entry_data)
     _validate_resolver_catalog_provenance(model_id, manifest, entry_data)
     _validate_bundled_catalog_provenance(model_id, entry, entry_data)
@@ -458,6 +492,20 @@ def load_backend(model_id: str, **kwargs) -> Any:
     entry_data = catalog[model_id]
     manifest = get_manifest(model_id)
     _validate_model_provenance(model_id, entry, entry_data, manifest)
+    # Callers may opt out of publisher code. Enabling it or choosing its
+    # source always requires the corresponding approved manifest values.
+    if kwargs.get("trust_remote_code", False) is not False and (
+        kwargs["trust_remote_code"] is not True or entry.extra.get("trust_remote_code") is not True
+    ):
+        raise ValueError("trust_remote_code must match the reviewed model manifest")
+    for key in ("code_revision", "code_repo"):
+        if key in kwargs and kwargs[key] != entry.extra.get(key):
+            raise ValueError(f"{key} must match the reviewed model manifest")
+    if entry.extra.get("trust_remote_code") and "revision" in kwargs and kwargs["revision"] != manifest.get("revision"):
+        raise ValueError("revision must match the reviewed model manifest")
+    from muse.core.remote_code import validate_snapshot_code
+
+    validate_snapshot_code(Path(entry_data["local_dir"]), entry.extra)
     module_path, class_name = entry.backend_path.split(":", 1)
     module = _import_backend_module(module_path)
     cls = getattr(module, class_name)
@@ -499,6 +547,11 @@ def load_backend(model_id: str, **kwargs) -> Any:
     gpu_layers = entry_data.get("gpu_layers_override")
     if gpu_layers is not None:
         merged["n_gpu_layers"] = gpu_layers
+    base = LoraBaseSnapshot.from_manifest(manifest)
+    if base is not None:
+        path = base.local_path(catalog)
+        merged["base_model"] = path or base.repo_id
+        merged["base_model_revision"] = None if path else base.revision
     return cls(hf_repo=entry.hf_repo, local_dir=local_dir, **merged)
 
 

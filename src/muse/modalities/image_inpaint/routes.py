@@ -16,7 +16,7 @@ from muse.modalities._common.fields import (
 )
 from muse.modalities._common.images import (
     close_decoded_images,
-    read_and_decode_upload,
+    read_and_decode_uploads,
 )
 from muse.modalities._common.inference import offload_call
 from muse.modalities.image_inpaint.codec import encode_inpaint_result, png_bytes
@@ -50,14 +50,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
 
         backend = registry.get_or_404(MODALITY, model)
 
-        src_img, err = await read_and_decode_upload(image, "image")
+        images, err = await read_and_decode_uploads([("image", image), ("mask", mask)])
         if err is not None:
             return err
-
-        mask_img, err = await read_and_decode_upload(mask, "mask")
-        if err is not None:
-            close_decoded_images([src_img])
-            return err
+        src_img, mask_img = images
 
         opts = InpaintOptions(
             mask_threshold=int(mask_threshold),

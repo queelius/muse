@@ -640,16 +640,14 @@ def test_post_edits_malformed_image_returns_400(client_with_edits_model):
 
 
 def test_post_edits_rejects_aggregate_decoded_pixels_and_closes_inputs(
-    client_with_edits_model, edits_model,
+    client_with_edits_model, edits_model, monkeypatch,
 ):
-    from unittest.mock import AsyncMock, MagicMock, patch
+    from unittest.mock import MagicMock, patch
 
-    decoded_image = MagicMock(size=(20_000_000, 1))
-    decoded_mask = MagicMock(size=(20_000_000, 1))
-    with patch(
-        "muse.modalities._common.images.decode_image_file",
-        new=AsyncMock(side_effect=[decoded_image, decoded_mask]),
-    ):
+    monkeypatch.setenv("MUSE_IMAGE_INPUT_MAX_TOTAL_PIXELS", "100")
+    decoded_image = MagicMock(size=(8, 8))
+    decoded_mask = MagicMock(size=(8, 8))
+    with patch("PIL.Image.open", side_effect=[decoded_image, decoded_mask]):
         response = client_with_edits_model.post(
             "/v1/images/edits",
             files={
@@ -668,6 +666,7 @@ def test_post_edits_rejects_aggregate_decoded_pixels_and_closes_inputs(
     assert "aggregate limit" in response.json()["error"]["message"]
     assert "MUSE_IMAGE_INPUT_MAX_TOTAL_PIXELS" in response.json()["error"]["message"]
     assert edits_model.inpaint_calls == []
+    decoded_mask.load.assert_not_called()
     decoded_image.close.assert_called_once_with()
     decoded_mask.close.assert_called_once_with()
 

@@ -175,3 +175,23 @@ def test_expected_reset_cannot_stop_newer_owner(tmp_path):
         rec.reset_recorder()
         first_store.close()
         second_store.close()
+
+
+def test_failed_flush_rolls_back_and_counts_entire_batch(tmp_path):
+    import sqlite3
+    store = TelemetryStore(tmp_path / "events.db")
+    recorder = rec.TelemetryRecorder(store)
+    store._conn.execute(
+        "CREATE TRIGGER reject_fixture BEFORE INSERT ON events WHEN NEW.model_id='invalid' "
+        "BEGIN SELECT RAISE(ABORT, 'fixture failure'); END"
+    )
+    for name in ("valid", "invalid"):
+        recorder.record("request", model_id=name)
+    with pytest.raises(sqlite3.IntegrityError):
+        recorder.flush()
+    assert recorder.dropped == 2
+    assert store._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+    recorder.record("request", model_id="valid")
+    recorder.flush()
+    assert store._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+    store.close()

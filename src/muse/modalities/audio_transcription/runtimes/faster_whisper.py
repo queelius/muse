@@ -69,15 +69,17 @@ class FasterWhisperModel:
             )
         self.model_id = model_id
         self._device = select_device(device, torch_module=torch)
+        device_type, _, index = self._device.partition(":")
         if compute_type is None:
-            compute_type = "float16" if self._device == "cuda" else "int8"
+            compute_type = "float16" if device_type == "cuda" else "int8"
         src = local_dir or hf_repo
         logger.info(
             "loading faster-whisper from %s (device=%s, compute_type=%s)",
             src, self._device, compute_type,
         )
         self._model = WhisperModel(
-            src, device=self._device, compute_type=compute_type,
+            src, device=device_type, device_index=int(index) if index else 0,
+            compute_type=compute_type,
         )
         self._beam_size = beam_size
 

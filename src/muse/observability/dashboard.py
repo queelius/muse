@@ -147,9 +147,10 @@ def _since_ts_for_window(window: float) -> float:
     return time.time() - window
 
 
-def build_dashboard_router(state) -> APIRouter:
+def build_dashboard_router(state, *, tickets: LogTicketStore | None = None) -> APIRouter:
     router = APIRouter()
-    tickets = LogTicketStore(config.get("telemetry.log_ticket_ttl_seconds"))
+    if tickets is None:
+        tickets = LogTicketStore(config.get("telemetry.log_ticket_ttl_seconds"))
 
     @router.get("/dashboard", response_class=HTMLResponse)
     def dashboard() -> HTMLResponse:

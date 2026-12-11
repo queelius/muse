@@ -93,12 +93,14 @@ class TestSpawnWorker:
         from muse.cli_impl.supervisor import spawn_worker
 
         monkeypatch.setenv("MUSE_ADMIN_TOKEN", "secret-admin-token")
+        monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "secret-inference-token")
         monkeypatch.setenv("MUSE_CATALOG_DIR", "/kept")
         mock_popen.return_value = MagicMock(pid=12345)
         spec = WorkerSpec(models=["m"], python_path="/venv/python", port=9001)
         spawn_worker(spec, device="cpu")
         env = mock_popen.call_args.kwargs["env"]
         assert "MUSE_ADMIN_TOKEN" not in env
+        assert "MUSE_INFERENCE_TOKEN" not in env
         assert env["MUSE_CATALOG_DIR"] == "/kept"
         assert os.environ["MUSE_ADMIN_TOKEN"] == "secret-admin-token"
 
@@ -170,6 +172,9 @@ class TestSpawnWorker:
         assert set(model_values) == {"model-a", "model-b"}
 
 
+from muse.cli_impl.worker_identity import generation_id
+
+
 class TestWaitForReady:
     def test_returns_when_health_responds_200(self):
         from muse.cli_impl.supervisor import wait_for_ready
@@ -190,7 +195,7 @@ class TestWaitForReady:
         )
         response = MagicMock(
             status_code=200,
-            headers={"X-Muse-Worker-Nonce": "current-nonce"},
+            headers={"X-Muse-Worker-Generation": generation_id("current-nonce")},
         )
 
         with patch("muse.cli_impl.supervisor.httpx.get", return_value=response):
@@ -213,7 +218,7 @@ class TestWaitForReady:
         )
         response = MagicMock(
             status_code=200,
-            headers={"X-Muse-Worker-Nonce": "stale-nonce"},
+            headers={"X-Muse-Worker-Generation": generation_id("stale-nonce")},
         )
 
         with patch("muse.cli_impl.supervisor.httpx.get", return_value=response):
@@ -239,7 +244,7 @@ class TestWaitForReady:
         )
         response = MagicMock(
             status_code=200,
-            headers={"X-Muse-Worker-Nonce": "current-nonce"},
+            headers={"X-Muse-Worker-Generation": generation_id("current-nonce")},
         )
 
         def swap_generation(*_args, **_kwargs):

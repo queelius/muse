@@ -25,18 +25,21 @@ work without gateway changes.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import contextlib
 import functools
 import importlib
+import io
 import json
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
+from starlette.routing import Match
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 # Imported at module-top so tests can patch
@@ -55,7 +58,8 @@ from muse.core.capabilities import (
     node_name,
     server_block,
 )
-from muse.core.catalog import CatalogError, _read_catalog, get_manifest, is_enabled, known_models
+from muse.core.catalog_store import read_catalog_snapshot as _read_catalog
+from muse.core.catalog import CatalogError, get_manifest, is_enabled, known_models
 from muse.core.discovery import (
     concurrency_ceilings,
     disconnect_cancellable_paths,
@@ -76,6 +80,8 @@ from muse.core.server import _format_loaded_at, build_model_entry
 # break request forwarding, even if a future change to `record` regresses
 # that guarantee.
 from muse.observability.dashboard import build_dashboard_router
+from muse.observability.dashboard_auth import check_dashboard_token
+from muse.observability.log_tickets import LogTicketStore
 from muse.observability.recorder import record
 from muse.observability.traces import (
     begin_request_trace,
@@ -99,7 +105,7 @@ from muse.cli_impl.supervisor import (
 # trap director.acquire() failures; importing inside a hot-path function
 # pays a re-import cost on every request even though Python caches the
 # module object.
-from muse.admin.auth import BearerAuthError, check_bearer, is_trusted_lan_request
+from muse.admin.auth import BearerAuthError, check_bearer, is_trusted_lan_request, verify_admin_token
 from muse.admin.operations import OperationError
 
 # Request-queueing primitives (spec 2026-07-08). Module-top because the
@@ -107,6 +113,7 @@ from muse.admin.operations import OperationError
 # imports only stdlib + config (no ML deps), so this is safe on the CLI import
 # path.
 from muse.cli_impl.queueing import QueueFull, QueueTimeout
+from muse.cli_impl.worker_identity import ACCESS_HEADER, access_token
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +133,8 @@ _HOP_BY_HOP_HEADERS = frozenset({
     "upgrade",
     # Internal supervisor<->worker readiness/control header: never leak to callers.
     "x-muse-worker-nonce",
+    "x-muse-worker-generation",
+    ACCESS_HEADER.lower(),
 })
 
 
@@ -138,76 +147,104 @@ class RequestBodyLimitMiddleware:
     body parsing and the proxy can consume it normally.
     """
 
-    def __init__(self, app: Any, *, limit: int) -> None:
-        if isinstance(limit, bool) or type(limit) is not int or limit <= 0:
+    def __init__(self, app: Any, *, limit: int, budget: int | None = None,
+                 timeout: float = 60.0, admission: Callable | None = None) -> None:
+        if type(limit) is not int or limit <= 0:
             raise ValueError("request body limit must be a positive integer")
         self.app = app
         self.limit = limit
+        self.budget = budget if budget is not None else 4 * limit
+        self.timeout = timeout
+        self.admission = admission
+        self.used = 0
+        self.lock = threading.Lock()
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-
-        declared: int | None = None
-        for raw_name, raw_value in scope.get("headers", []):
-            if raw_name.lower() != b"content-length":
-                continue
-            try:
-                parsed = int(raw_value)
-            except (TypeError, ValueError):
-                continue
-            if parsed >= 0:
-                declared = parsed if declared is None else max(declared, parsed)
-        if declared is not None and declared > self.limit:
-            await self._reject(scope, receive, send)
-            return
-
-        chunks: list[bytes] = []
-        total = 0
-        terminal_message: dict | None = None
-        while True:
-            message = await receive()
-            if message.get("type") != "http.request":
-                terminal_message = message
-                break
-            chunk = message.get("body", b"")
-            if not isinstance(chunk, bytes):
-                chunk = bytes(chunk)
-            total += len(chunk)
-            if total > self.limit:
-                await self._reject(scope, receive, send)
+        if self.admission is not None:
+            denied = self.admission(scope)
+            if denied is not None:
+                await denied(scope, receive, send)
                 return
-            if chunk:
-                chunks.append(chunk)
-            if not message.get("more_body", False):
-                break
 
-        body = b"".join(chunks)
-        replayed = False
+        async def reject(status: int, code: str, message: str) -> None:
+            await error_response(status, code, message)(scope, receive, send)
 
-        async def replay_receive() -> dict:
-            nonlocal replayed
-            if not replayed:
-                replayed = True
-                if terminal_message is not None:
-                    return terminal_message
-                return {
-                    "type": "http.request",
-                    "body": body,
-                    "more_body": False,
-                }
-            return await receive()
+        too_large = f"request body exceeds the configured {self.limit} byte limit"
+        for name, value in scope.get("headers", []):
+            if name.lower() == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    await reject(400, "invalid_request", "invalid Content-Length")
+                    return
+                if declared > self.limit:
+                    await reject(413, "request_too_large", too_large)
+                    return
 
-        await self.app(scope, replay_receive, send)
+        # Grow one contiguous buffer, reserving each chunk before retaining it.
+        # Hold the reservation while handlers consume the replayed body.
+        buffer = io.BytesIO()
+        retained = 0
 
-    async def _reject(self, scope: dict, receive: Any, send: Any) -> None:
-        response = error_response(
-            413,
-            "request_too_large",
-            f"request body exceeds the configured {self.limit} byte limit",
-        )
-        await response(scope, receive, send)
+        async def read_body() -> dict | Response:
+            nonlocal retained
+            while True:
+                message = await receive()
+                if message["type"] != "http.request":
+                    return message
+                chunk = message.get("body", b"")
+                size = len(chunk)
+                if retained + size > self.limit:
+                    return error_response(413, "request_too_large", too_large)
+                with self.lock:
+                    if self.used + size > self.budget:
+                        return error_response(503, "upload_capacity", "gateway upload buffer is full")
+                    self.used += size
+                    retained += size
+                buffer.write(chunk)
+                if not message.get("more_body", False):
+                    return {"type": "http.request", "body": buffer.getvalue(), "more_body": False}
+
+        try:
+            try:
+                message = await asyncio.wait_for(read_body(), self.timeout)
+            except asyncio.TimeoutError:
+                await reject(408, "upload_timeout", "request body upload timed out")
+                return
+            finally:
+                buffer.close()
+            if isinstance(message, Response):
+                await message(scope, receive, send)
+                return
+
+            async def replay_receive() -> dict:
+                nonlocal message
+                if message is not None:
+                    first, message = message, None
+                    return first
+                return await receive()
+
+            await self.app(scope, replay_receive, send)
+        finally:
+            with self.lock:
+                self.used -= retained
+
+
+def _inference_denial(request: Request) -> Response | None:
+    token = (config.get("server.inference_token") or "").strip()
+    if token and not is_trusted_lan_request(request):
+        try:
+            check_bearer(
+                request.headers.get("authorization"), expected=token,
+                closed_code="inference_closed", closed_message="Inference token required",
+                invalid_message="Invalid inference token",
+            )
+        except BearerAuthError as exc:
+            return error_response(exc.status, exc.code, exc.message)
+    return None
 
 
 class ShutdownCancellationMiddleware:
@@ -419,6 +456,15 @@ class WorkerRoute:
     """
     model_id: str
     worker_url: str
+    worker_access: str | None = field(default=None, repr=False)
+
+
+def _access_for_port(state, port: int) -> str | None:
+    with state.lock:
+        for spec in state.workers:
+            if spec.port == port and spec.status == "running" and spec.worker_nonce:
+                return access_token(spec.worker_nonce)
+    return None
 
 
 async def extract_model_from_request(request: Any) -> Any:
@@ -560,19 +606,6 @@ def build_gateway(
         or app.state.max_request_body_bytes <= 0
     ):
         raise ValueError("max_request_body_bytes must be a positive integer")
-    app.add_middleware(
-        RequestBodyLimitMiddleware,
-        limit=app.state.max_request_body_bytes,
-    )
-    stop_event = getattr(state, "stop_event", None)
-    if callable(getattr(stop_event, "is_set", None)):
-        # Added after the body limiter so it is the outermost user middleware
-        # and covers body reads, queue waits, route dispatch, and response-body
-        # iteration rather than only selected awaits inside the proxy route.
-        app.add_middleware(
-            ShutdownCancellationMiddleware,
-            stop_event=stop_event,
-        )
     # Modality packages cannot change at runtime, so read this seam once.
     app.state.disconnect_cancellable_paths = disconnect_cancellable_paths()
     app.state.aggregation_timeout = (
@@ -592,8 +625,9 @@ def build_gateway(
                 if getattr(spec, "status", None) != "running":
                     continue
                 url = f"http://127.0.0.1:{spec.port}"
+                token = access_token(spec.worker_nonce) if spec.worker_nonce else None
                 for m in spec.models:
-                    out[m] = WorkerRoute(model_id=m, worker_url=url)
+                    out[m] = WorkerRoute(model_id=m, worker_url=url, worker_access=token)
         return out
 
     app.state.routes_now = _routes_now
@@ -601,12 +635,13 @@ def build_gateway(
     @app.get("/v1/models")
     async def list_models():
         cur = app.state.routes_now()
-        worker_urls = {r.worker_url for r in cur.values()}
+        workers = {r.worker_url: r.worker_access for r in cur.values()}
         aggregated: list[dict] = []
-        async with httpx.AsyncClient(timeout=app.state.aggregation_timeout) as client:
-            async def _one(url: str) -> list[dict]:
+        async with httpx.AsyncClient(trust_env=False, timeout=app.state.aggregation_timeout) as client:
+            async def _one(url: str, token: str | None) -> list[dict]:
                 try:
-                    r = await client.get(f"{url}/v1/models")
+                    headers = {ACCESS_HEADER: token} if token else {}
+                    r = await client.get(f"{url}/v1/models", headers=headers)
                     if r.status_code != 200:
                         return []
                     body = r.json()
@@ -631,7 +666,7 @@ def build_gateway(
                     )
                     return []
             results = await asyncio.gather(
-                *[_one(u) for u in worker_urls], return_exceptions=True,
+                *[_one(url, token) for url, token in workers.items()], return_exceptions=True,
             )
         for items in results:
             # _one() already catches everything it can; return_exceptions=True
@@ -671,7 +706,7 @@ def build_gateway(
         modalities: set[str] = set()
         models: set[str] = set()
         any_down = False
-        async with httpx.AsyncClient(timeout=app.state.aggregation_timeout) as client:
+        async with httpx.AsyncClient(trust_env=False, timeout=app.state.aggregation_timeout) as client:
             async def _one(url: str) -> dict | None:
                 try:
                     r = await client.get(f"{url}/health")
@@ -756,6 +791,7 @@ def build_gateway(
             _capabilities_document,
             app.state.routes_state, app.state.routes_now,
             str(request.base_url).rstrip("/"), modality, model,
+            include_options=_inference_denial(request) is None,
         )
 
     # Task 9's /llms.txt renders from the same awaitable.
@@ -792,12 +828,50 @@ def build_gateway(
     # endpoints), gated on telemetry.enabled (a global off-switch). The
     # /dashboard HTML shell itself never touches state; only the gated data
     # endpoints do.
+    tickets = None
     if config.get("telemetry.enabled"):
-        app.include_router(build_dashboard_router(state))
+        tickets = LogTicketStore(config.get("telemetry.log_ticket_ttl_seconds"))
+        app.include_router(build_dashboard_router(state, tickets=tickets))
 
     from muse.cli_impl.agent_routes import install_agent_routes
     install_agent_routes(app, capabilities=capabilities_document)
 
+    # The router order also defines admission. Discovery and administrative
+    # endpoints keep their own policies. Every subsequent modality route,
+    # including model-free handlers and the catch-all, requires inference access.
+    explicit_routes = tuple(app.router.routes)
+
+    def admission(scope: dict) -> Response | None:
+        request = Request(scope)
+        if any(route.matches(scope)[0] == Match.FULL for route in explicit_routes):
+            try:
+                if request.url.path.startswith("/v1/admin/"):
+                    verify_admin_token(request, request.headers.get("authorization"))
+                elif request.url.path.startswith("/v1/telemetry/"):
+                    log_stream = request.method == "GET" and request.url.path.startswith("/v1/telemetry/logs/")
+                    if not (log_stream and tickets and tickets.validate(request.query_params.get("ticket"))):
+                        check_dashboard_token(request.headers.get("authorization"), request)
+            except HTTPException as exc:
+                return JSONResponse(exc.detail, status_code=exc.status_code)
+            return None
+        return _inference_denial(request)
+
+    app.add_middleware(
+        RequestBodyLimitMiddleware,
+        limit=app.state.max_request_body_bytes,
+        budget=int(config.get("server.upload_budget_mb")) * _MB,
+        timeout=float(config.get("server.upload_timeout_seconds")),
+        admission=admission,
+    )
+    stop_event = getattr(state, "stop_event", None)
+    if callable(getattr(stop_event, "is_set", None)):
+        # Added after the body limiter so it is the outermost user middleware
+        # and covers body reads, queue waits, route dispatch, and response-body
+        # iteration rather than only selected awaits inside the proxy route.
+        app.add_middleware(
+            ShutdownCancellationMiddleware,
+            stop_event=stop_event,
+        )
     # Light routes (muse.core.light): model-free routes a modality exports
     # beside its router, answered here from disk ahead of the catch-all, so
     # they never acquire, spawn or cold-load. Left out of the gateway's own
@@ -819,23 +893,6 @@ def build_gateway(
         # The aggregated endpoints (/v1/models, /health) are explicit routes
         # registered BEFORE this catch-all, so they win via FastAPI's
         # registration order.
-
-        # Optional shared inference token (for gateway-to-Muse locking):
-        # when unset, inference endpoints stay open; when set, direct peers
-        # in admin.trusted_cidrs bypass while remote/proxied callers must
-        # present Authorization: Bearer <server.inference_token>.
-        inf_token = (config.get("server.inference_token") or "").strip()
-        if inf_token and not is_trusted_lan_request(request):
-            try:
-                check_bearer(
-                    request.headers.get("authorization"),
-                    expected=inf_token,
-                    closed_code="inference_closed",
-                    closed_message="Inference token required",
-                    invalid_message="Invalid inference token",
-                )
-            except BearerAuthError as exc:
-                return error_response(exc.status, exc.code, exc.message)
 
         # RequestBodyLimitMiddleware already bounded (and replays) the body.
         body = await request.body()
@@ -1042,6 +1099,7 @@ def _capabilities_document(
     base_url: str,
     modality: str | None,
     model: str | None,
+    *, include_options: bool = True,
 ) -> dict:
     """Gather facts and live state, then build the document (blocking).
 
@@ -1056,7 +1114,7 @@ def _capabilities_document(
     except Exception as e:  # noqa: BLE001
         logger.warning("/v1/capabilities: catalog read failed: %s", e)
         catalog = {}
-    if not isinstance(catalog, dict):
+    if not isinstance(catalog, Mapping):
         catalog = {}
     resident = _resident_ids(state, routes_now)
     ids = [
@@ -1123,7 +1181,7 @@ def _capabilities_document(
             try:
                 if capacity is None:
                     capacity = servability_capacity(state)
-                reason = revalidate_servability(state, mid, capacity=capacity)
+                reason = revalidate_servability(state, mid, capacity=capacity, catalog=catalog)
             except Exception as e:  # noqa: BLE001
                 logger.warning("/v1/capabilities: servability of %s failed: %s", mid, e)
                 reason = getattr(state, "unservable_reasons", {}).get(mid)
@@ -1162,7 +1220,7 @@ def _capabilities_document(
         models=pairs,
         modality=modality,
         model=model,
-        options=_model_options([facts for facts, _ in pairs]),
+        options=_model_options([facts for facts, _ in pairs]) if include_options else {},
     )
 
 
@@ -1260,7 +1318,7 @@ def _unloaded_catalog_entries(state: Any, loaded: list[dict]) -> list[dict]:
         if capacity is None:
             # One live reading for the whole listing (psutil + NVML).
             capacity = servability_capacity(state)
-        reason = revalidate_servability(state, model_id, capacity=capacity)
+        reason = revalidate_servability(state, model_id, capacity=capacity, catalog=catalog)
         try:
             manifest = get_manifest(model_id)
         except (CatalogError, KeyError):
@@ -1377,22 +1435,18 @@ async def _route_via_director(
     `cancellable_paths` is the CANCEL_ON_DISCONNECT_PATHS set, computed once
     by build_gateway.
     """
-    if not config.get("telemetry.enabled"):
-        return await _route_via_director_inner(
-            request, full_path, model_id, state, timeout,
-            trace=None, cancellable_paths=cancellable_paths,
-        )
+    persist = config.get("telemetry.enabled")
     modality = _modality_from_path(full_path)
     trace, trace_token = begin_request_trace(model_id, modality)
     response: Response | None = None
     raised_status: int | None = None
     finished = False
     deferred = False
-    vram_tracker = _start_vram_tracking(state, trace.request_id)
+    vram_tracker = _start_vram_tracking(state, trace.request_id) if persist else None
 
     def _finish_trace() -> None:
         nonlocal finished
-        if finished:
+        if finished or not persist:
             return
         finished = True
         peak_vram_gb = _finish_vram_tracking(vram_tracker, trace.request_id)
@@ -1654,7 +1708,11 @@ async def _route_via_director_inner(
             worker_port, _ = await _acquire_with_capacity_wait(
                 lambda: _acquire_coalesced(state, model_id, manifest),
                 state.capacity_notifier, deadline=deadline, model_id=model_id,
+                waiter=lambda: gate.capacity_waiter(model_id, _effective_max_queue_depth(manifest)),
             )
+    except QueueFull as exc:
+        _release_slot()
+        return error_response(503, "queue_full", str(exc))
     except QueueTimeout:
         _release_slot()
         return error_response(
@@ -1723,6 +1781,7 @@ async def _route_via_director_inner(
         response = await _forward(
             request, target_url, timeout,
             release=_release,
+            worker_access=_access_for_port(state, worker_port),
             extra_headers=rev_headers,
             cancel_on_disconnect=request.url.path.rstrip("/") in cancellable_paths,
         )
@@ -1765,6 +1824,10 @@ async def _route_via_director_inner(
                 return response
             try:
                 retry_port = await _acquire_off_loop(state, model_id, manifest)
+            except asyncio.CancelledError:
+                if retry_slot_taken:
+                    gate.release_slot(model_id)
+                raise
             except Exception:  # noqa: BLE001
                 if retry_slot_taken:
                     gate.release_slot(model_id)
@@ -1794,6 +1857,7 @@ async def _route_via_director_inner(
                 response = await _forward(
                     request, retry_url, timeout,
                     release=_release_retry,
+                    worker_access=_access_for_port(state, retry_port),
                     extra_headers=rev_headers,
                     cancel_on_disconnect=request.url.path.rstrip("/") in cancellable_paths,
                 )
@@ -1961,7 +2025,7 @@ def _configured_max_concurrency(manifest: dict) -> int | None:
 
 
 async def _acquire_with_capacity_wait(acquire_once, notifier, *, deadline,
-                                      model_id: str) -> tuple[int, float]:
+                                      model_id: str, waiter=contextlib.nullcontext) -> tuple[int, float]:
     """Bounded retry around one acquire attempt (spec 2026-07-08).
 
     `acquire_once` is a zero-arg async callable (the coalesced acquire).
@@ -1991,7 +2055,8 @@ async def _acquire_with_capacity_wait(acquire_once, notifier, *, deadline,
                 raise  # zero-budget: surface today's immediate 503
             wait_t0 = time.monotonic()
             try:
-                await asyncio.wait_for(event.wait(), timeout=remaining)
+                with waiter():
+                    await asyncio.wait_for(event.wait(), timeout=remaining)
             except asyncio.TimeoutError:
                 raise QueueTimeout(model_id) from None
             finally:
@@ -2074,7 +2139,8 @@ async def _acquire_coalesced(state, model_id, manifest) -> int:
     # waiter cannot cancel the shared gate and poison the whole group.
     wait_t0 = time.monotonic()
     try:
-        await asyncio.shield(gate)
+        with state.concurrency_gate.capacity_waiter(model_id, _effective_max_queue_depth(manifest)):
+            await asyncio.shield(gate)
     finally:
         note_queued_ms((time.monotonic() - wait_t0) * 1000.0)
     failure = gate.result()
@@ -2111,6 +2177,7 @@ async def _forward(
     timeout: float,
     *,
     release: "Callable[[], None]",
+    worker_access: str | None = None,
     cancel_on_disconnect: bool = False,
     extra_headers: list[tuple[bytes, bytes]] | None = None,
 ) -> Response:
@@ -2185,14 +2252,17 @@ async def _forward(
         # gateway proxy has normally cached it already; if not, the read can
         # fail on a client disconnect, so it sits inside the cleanup guard.
         body = await request.body()
-        client = httpx.AsyncClient(timeout=timeout)
+        client = httpx.AsyncClient(trust_env=False, timeout=timeout)
+        headers = _proxy_headers(
+            request.headers,
+            exclude=frozenset({"host", "content-length", "authorization", "cookie"}),
+        )
+        if worker_access:
+            headers.append((ACCESS_HEADER.lower().encode(), worker_access.encode()))
         stream_ctx = client.stream(
             method=request.method,
             url=target_url,
-            headers=_proxy_headers(
-                request.headers,
-                exclude=frozenset({"host", "content-length"}),
-            ),
+            headers=headers,
             content=body,
             params=dict(request.query_params),
         )

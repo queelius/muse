@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from muse.core import config
 from muse.core.owned_process import (
     MANAGED_JOB_GROUP_ENV,
     REAL_POPEN_TYPE,
@@ -164,6 +165,10 @@ class JobStore:
             self._reap_expired()
             return self._jobs.get(job_id)
 
+    def has_active_jobs(self) -> bool:
+        with self._lock:
+            return any(job.state in ("pending", "running") for job in self._jobs.values())
+
     def list_recent(self) -> list[Job]:
         """Return jobs newest-first, capped at `max_jobs`."""
         with self._lock:
@@ -229,7 +234,8 @@ class JobStore:
             child_env[_MANAGED_JOB_GROUP_ENV] = "1"
             # Admin children run pip builds and Hub code; none needs the
             # admin token, which often also authenticates other nodes (R10).
-            child_env.pop("MUSE_ADMIN_TOKEN", None)
+            for name in config.SENSITIVE_ENV:
+                child_env.pop(name, None)
             popen_kwargs["env"] = child_env
 
             popen_kwargs.update(new_process_group_kwargs(

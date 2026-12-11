@@ -1,30 +1,21 @@
 """Wire encoding, PDF validation, and synthetic probe PDF helper for document/parse."""
 from __future__ import annotations
 
-import os
 import secrets
 from typing import Any
 
+from muse.core import config
 from muse.modalities.document_parse.protocol import (
     DocumentParseResult,
     InvalidDocumentError,
 )
 
-DEFAULT_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024  # 50 MiB
 VALID_OUTPUT_FORMATS = frozenset({"markdown", "text", "json"})
 
 
 def max_document_bytes() -> int:
     """Upper bound on uploaded document size (env ``MUSE_DOCUMENT_INPUT_MAX_BYTES``)."""
-    raw = os.environ.get("MUSE_DOCUMENT_INPUT_MAX_BYTES")
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_MAX_DOCUMENT_BYTES
+    return config.get_positive("limits.document_input_max_bytes")
 
 
 def validate_pdf_bytes(data: bytes) -> None:

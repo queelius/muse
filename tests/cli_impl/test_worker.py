@@ -38,7 +38,7 @@ def test_worker_starts_parent_watchdog_from_supervisor_env(
 
 @patch("muse.cli_impl.worker.run_uvicorn")
 @patch("muse.cli_impl.worker.discover_modalities", return_value={})
-def test_worker_adds_spawn_nonce_to_response_headers(
+def test_worker_health_only_exposes_public_generation(
     _mock_discover, mock_run_uvicorn, monkeypatch,
 ):
     from starlette.responses import Response
@@ -55,10 +55,14 @@ def test_worker_adds_spawn_nonce_to_response_headers(
         if "dispatch" in middleware.kwargs
     )
     call_next = AsyncMock(return_value=Response())
-    response = asyncio.run(dispatch(MagicMock(), call_next))
+    request = MagicMock()
+    request.url.path = "/health"
+    response = asyncio.run(dispatch(request, call_next))
 
     call_next.assert_awaited_once()
-    assert response.headers["X-Muse-Worker-Nonce"] == "spawn-nonce"
+    from muse.cli_impl.worker_identity import generation_id
+    assert response.headers["X-Muse-Worker-Generation"] == generation_id("spawn-nonce")
+    assert "spawn-nonce" not in response.headers.values()
 
 
 def _collect_route_paths(app) -> set:
@@ -80,6 +84,30 @@ def _collect_route_paths(app) -> set:
                 if hasattr(sub, "path"):
                     paths.add(sub.path)
     return paths
+
+
+def test_supervised_worker_requires_gateway_access_for_model_routes(monkeypatch):
+    from fastapi.testclient import TestClient
+    from muse.cli_impl import worker
+    from muse.cli_impl.worker_identity import ACCESS_HEADER, GENERATION_HEADER, access_token
+
+    control = "test-worker-control"
+    monkeypatch.setenv("MUSE_WORKER_NONCE", control)
+    monkeypatch.delenv("MUSE_SUPERVISOR_PID", raising=False)
+    run = MagicMock()
+    monkeypatch.setattr(worker, "run_uvicorn", run)
+    worker.run_worker(host="127.0.0.1", port=9999, models=[], device="cpu")
+    client = TestClient(run.call_args.args[0])
+    public_id = client.get("/health").headers[GENERATION_HEADER]
+    for headers in ({}, {ACCESS_HEADER: public_id}, {ACCESS_HEADER: control}):
+        assert client.get("/v1/models", headers=headers).status_code == 403
+
+    token = access_token(control)
+    reply = client.get("/v1/models", headers={ACCESS_HEADER: token})
+    assert reply.status_code == 200
+    assert GENERATION_HEADER not in reply.headers and ACCESS_HEADER not in reply.headers
+    denied = client.post("/_internal/load", headers={"X-Muse-Worker-Nonce": token})
+    assert denied.status_code == 403
 
 
 @patch("muse.cli_impl.worker.run_uvicorn")
@@ -297,3 +325,29 @@ def test_worker_modality_dirs_are_just_bundled_when_env_unset(
     dirs_arg = mock_discover.call_args.args[0]
     assert len(dirs_arg) == 1
     assert dirs_arg[0].name == "modalities"
+
+
+def test_worker_control_replays_one_result_and_rejects_superseded_load(monkeypatch):
+    from fastapi.testclient import TestClient
+    from muse.cli_impl import worker
+
+    monkeypatch.setenv("MUSE_WORKER_NONCE", "test-worker-key")
+    monkeypatch.delenv("MUSE_SUPERVISOR_PID", raising=False)
+    run = MagicMock()
+    catalog = MagicMock(return_value={})
+    monkeypatch.setattr(worker, "run_uvicorn", run)
+    monkeypatch.setattr(worker, "known_models", catalog)
+    worker.run_worker(host="127.0.0.1", port=9999, models=[], device="cpu")
+    client = TestClient(run.call_args.args[0])
+    public_id = client.get("/health").headers["X-Muse-Worker-Generation"]
+    body = {"model_id": "fixture", "operation": 1}
+    header = "X-Muse-Worker-Nonce"
+    assert client.post("/_internal/load", json=body, headers={header: public_id}).status_code == 403
+    headers = {header: "test-worker-key"}
+    catalog.reset_mock()
+    for _ in range(2):
+        assert client.post("/_internal/load", json=body, headers=headers).status_code == 404
+    assert catalog.call_count == 1
+    assert client.post("/_internal/unload", json={**body, "operation": 2}, headers=headers).status_code == 200
+    assert client.post("/_internal/load", json=body, headers=headers).status_code == 409
+    assert catalog.call_count == 1

@@ -165,6 +165,25 @@ def test_explicit_id_cannot_take_a_bundled_script_id(_isolate, resolver, no_inst
     assert resolver.downloads == []
 
 
+def test_implicit_curated_collision_is_refused_before_install(_isolate, resolver, no_install):
+    curated = CuratedEntry(id="foo", uri="hf://trusted/Foo", bundled=False, modality="chat/completion",
+                           size_gb=None, description=None, tags=())
+    with patch("muse.core.catalog_pull.find_curated",
+               side_effect=lambda key: curated if key == "foo" else None):
+        with pytest.raises(ModelIdConflictError, match="reserved for curated"):
+            pull("hf://another/Foo")
+    assert "foo" not in _read_catalog()
+
+
+def test_repull_preserves_eviction_pin(_isolate, resolver, no_install):
+    from muse.core.catalog import is_pinned, set_pinned
+
+    model_id = pull("hf://example/Foo")
+    set_pinned(model_id, True)
+    pull(model_id)
+    assert is_pinned(model_id)
+
+
 def test_explicit_id_cannot_take_another_curated_id(_isolate, resolver, no_install):
     curated = CuratedEntry(
         id="friendly", bundled=False, uri="hf://carol/Bar", modality=None,
@@ -287,3 +306,12 @@ class TestPullCli:
 
         assert result.exit_code == 2
         assert "invalid model id" in result.output
+
+
+def test_file_source_identity_keeps_case_and_literal_at(tmp_path):
+    from muse.core.catalog_pull import _same_source
+
+    upper = f"file://{tmp_path}/Example@one.gguf"
+    assert _same_source(upper, upper)
+    assert not _same_source(upper, f"file://{tmp_path}/Example@two.gguf")
+    assert not _same_source(upper, f"file://{tmp_path}/example@one.gguf")

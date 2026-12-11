@@ -6,7 +6,10 @@ directory, so every shard must be downloaded and counted.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from collections.abc import Mapping, Sequence
 
 _SHARD_RE = re.compile(r"^(?P<prefix>.*)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$")
 
@@ -26,3 +29,23 @@ def gguf_shard_files(filename: str) -> tuple[str, ...]:
     return tuple(
         f"{m['prefix']}-{i:05d}-of-{total:05d}.gguf" for i in range(1, total + 1)
     )
+
+
+def gguf_generation(receipt: object) -> str | None:
+    """Identity of every shard consumed by a local GGUF snapshot."""
+    if not isinstance(receipt, Sequence) or isinstance(receipt, (str, bytes)) or not receipt:
+        return None
+    files = []
+    for item in receipt:
+        if (
+            not isinstance(item, Mapping)
+            or item.get("kind") != "file"
+            or not isinstance(item.get("filename"), str)
+            or not isinstance(item.get("sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", item["sha256"])
+            or type(item.get("size_bytes")) is not int
+            or item["size_bytes"] <= 0
+        ):
+            return None
+        files.append((item["filename"], item["sha256"], item["size_bytes"]))
+    return hashlib.sha256(json.dumps(files, separators=(",", ":")).encode()).hexdigest()

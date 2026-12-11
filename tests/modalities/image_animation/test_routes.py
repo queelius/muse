@@ -75,6 +75,17 @@ def test_post_returns_webp_by_default(client_text_only):
     assert backend.last_kwargs["frames"] == 16
 
 
+@pytest.mark.parametrize("overrides", [{}, {"size": "512x512"}])
+def test_default_animation_size_counts_toward_budget(client_text_only, monkeypatch, overrides):
+    from muse.modalities.image_animation import routes
+
+    client, backend = client_text_only
+    monkeypatch.setattr(routes, "_MAX_REQUEST_PIXEL_FRAMES", 512 * 512 * 16 - 1)
+    response = client.post("/v1/images/animations", json={"prompt": "clouds", **overrides})
+    assert response.status_code == 422
+    assert backend.last_kwargs is None
+
+
 def test_post_response_format_gif(client_text_only):
     client, _ = client_text_only
     r = client.post("/v1/images/animations", json={

@@ -29,27 +29,19 @@ def _data_url_for_color(color="red", size=8):
 
 
 @pytest.fixture(scope="module")
-def client():
-    from openai import OpenAI
-    base_url = os.environ["MUSE_REMOTE_SERVER"].rstrip("/") + "/v1"
-    return OpenAI(base_url=base_url, api_key="not-used")
-
-
-@pytest.fixture(scope="module")
-def vlm_loaded(client):
+def vlm_loaded(openai_client):
     """Skip if the configured VLM model isn't enabled+loaded on the server."""
-    models = {m.id for m in client.models.list().data}
+    models = {m.id for m in openai_client.models.list().data}
     if VLM_MODEL_ID not in models:
         pytest.skip(f"VLM model {VLM_MODEL_ID} not on server")
 
 
-def test_protocol_vision_capability_gating(client):
+def test_protocol_vision_capability_gating(openai_client, chat_model):
     """Sending an image to a non-VLM chat model returns 400."""
-    text_model = os.environ.get("MUSE_CHAT_MODEL_ID", "qwen3.5-4b-q4")
     from openai import BadRequestError
     with pytest.raises(BadRequestError) as exc:
-        client.chat.completions.create(
-            model=text_model,
+        openai_client.chat.completions.create(
+            model=chat_model,
             messages=[{
                 "role": "user",
                 "content": [
@@ -63,9 +55,9 @@ def test_protocol_vision_capability_gating(client):
     assert "vision_not_supported" in str(exc.value)
 
 
-def test_protocol_data_url_image(client, vlm_loaded):
+def test_protocol_data_url_image(openai_client, vlm_loaded):
     """A small data-URL image to a VLM yields a non-empty response."""
-    r = client.chat.completions.create(
+    r = openai_client.chat.completions.create(
         model=VLM_MODEL_ID,
         messages=[{
             "role": "user",
@@ -81,9 +73,9 @@ def test_protocol_data_url_image(client, vlm_loaded):
     assert r.choices[0].message.content
 
 
-def test_protocol_text_only_with_vlm_works(client, vlm_loaded):
+def test_protocol_text_only_with_vlm_works(openai_client, vlm_loaded):
     """A pure-text request to a VLM model still works."""
-    r = client.chat.completions.create(
+    r = openai_client.chat.completions.create(
         model=VLM_MODEL_ID,
         messages=[{"role": "user", "content": "say hi"}],
         max_tokens=20,
@@ -91,26 +83,25 @@ def test_protocol_text_only_with_vlm_works(client, vlm_loaded):
     assert r.choices[0].message.content
 
 
-def test_protocol_legacy_string_content_unaffected(client):
+def test_protocol_legacy_string_content_unaffected(openai_client, chat_model):
     """`content: "string"` shape works on text chat (regression watchdog)."""
-    text_model = os.environ.get("MUSE_CHAT_MODEL_ID", "qwen3.5-4b-q4")
-    r = client.chat.completions.create(
-        model=text_model,
+    r = openai_client.chat.completions.create(
+        model=chat_model,
         messages=[{"role": "user", "content": "respond with only 'hi'"}],
         max_tokens=10,
     )
     assert r.choices[0].message.content
 
 
-def test_protocol_multi_image_rejected_when_unsupported(client):
+def test_protocol_multi_image_rejected_when_unsupported(openai_client):
     """Sending 2 images to llava-1.5-7b (supports_multi_image=False)
     returns 400 too_many_images. Skip if llava-1.5-7b not loaded."""
-    models = {m.id for m in client.models.list().data}
+    models = {m.id for m in openai_client.models.list().data}
     if "llava-1.5-7b" not in models:
         pytest.skip("llava-1.5-7b not on server")
     from openai import BadRequestError
     with pytest.raises(BadRequestError) as exc:
-        client.chat.completions.create(
+        openai_client.chat.completions.create(
             model="llava-1.5-7b",
             messages=[{
                 "role": "user",
@@ -124,10 +115,10 @@ def test_protocol_multi_image_rejected_when_unsupported(client):
     assert "too_many_images" in str(exc.value)
 
 
-def test_observe_smolvlm_describes_simple_image(client, vlm_loaded):
+def test_observe_smolvlm_describes_simple_image(openai_client, vlm_loaded):
     """Watchdog: not a hard assertion. Logs the description so a human
     can spot quality drift across runs."""
-    r = client.chat.completions.create(
+    r = openai_client.chat.completions.create(
         model=VLM_MODEL_ID,
         messages=[{
             "role": "user",
@@ -143,9 +134,9 @@ def test_observe_smolvlm_describes_simple_image(client, vlm_loaded):
     print(f"\n[observed VLM description]: {r.choices[0].message.content}")
 
 
-def test_observe_streaming_with_image(client, vlm_loaded):
+def test_observe_streaming_with_image(openai_client, vlm_loaded):
     """Streaming response with an image input. Watchdog only."""
-    stream = client.chat.completions.create(
+    stream = openai_client.chat.completions.create(
         model=VLM_MODEL_ID,
         messages=[{
             "role": "user",

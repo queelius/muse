@@ -130,6 +130,7 @@ class DiffusersText2ImageModel:
         default_guidance: float = 0.0,
         lora_adapter: bool = False,
         base_model: str | None = None,
+        base_model_revision: str | None = None,
         lora_scale: float = 1.0,
         lora_scale_factor: float | None = None,
         **_: Any,
@@ -196,6 +197,7 @@ class DiffusersText2ImageModel:
             load_src,
             torch_dtype=torch_dtype,
             variant="fp16" if use_fp16_variant else None,
+            **({"revision": base_model_revision} if base_model_revision else {}),
         )
         if self._lora_adapter:
             # Unfused: fuse_lora would bake the adapter into the base

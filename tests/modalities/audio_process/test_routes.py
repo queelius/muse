@@ -123,6 +123,53 @@ def test_process_loop_mode_metrics():
     assert metrics["peak_dbfs"] == pytest.approx(-6.0, abs=0.1)
 
 
+@pytest.mark.parametrize(("channels", "samples", "target_rate"), [
+    (2, 200, None),   # channel limit, even if requested output is mono
+    (1, 50, None),    # decoded samples
+    (1, 100, 48000),  # resampled samples only
+])
+def test_sample_limits_reject_before_wav_read_or_processing(monkeypatch, channels, samples, target_rate):
+    wav = _make_wav_bytes(sr=16000, duration_s=0.005, channels=channels)
+    monkeypatch.setenv("MUSE_AUDIO_PROCESS_MAX_SAMPLES", str(samples))
+    monkeypatch.setenv("MUSE_AUDIO_PROCESS_MAX_CHANNELS", "1")
+    data = {"sample_rate": str(target_rate)} if target_rate else {}
+    data["mono"] = "true"
+    with patch.object(wave.Wave_read, "readframes", side_effect=AssertionError) as read:
+        r = _make_client().post("/v1/audio/process", files={"file": ("clip.wav", wav)}, data=data)
+    assert r.status_code == 413
+    read.assert_not_called()
+
+
+@pytest.mark.parametrize("unknown_frames", [-1, (1 << 63) - 1])
+def test_soundfile_reader_bounds_unknown_length(monkeypatch, unknown_frames):
+    from unittest.mock import MagicMock
+    from muse.modalities.audio_process import codec
+
+    monkeypatch.setenv("MUSE_AUDIO_PROCESS_MAX_SAMPLES", "12")
+    reader = MagicMock(channels=2, samplerate=16000, frames=unknown_frames)
+    reader.read.side_effect = lambda count, **kw: np.zeros((count, 2), dtype=np.float32)
+    sf = MagicMock()
+    sf.SoundFile.return_value.__enter__.return_value = reader
+    monkeypatch.setattr(codec, "_try_import_soundfile", lambda: sf)
+    with pytest.raises(codec.AudioSampleLimitError):
+        codec.decode_audio_bytes(b"compressed audio")
+    reader.read.assert_called_once_with(7, dtype="float32")
+
+
+def test_flac_decode_at_sample_limit(monkeypatch):
+    sf = pytest.importorskip("soundfile")
+    samples = np.linspace(-0.25, 0.25, 64, dtype=np.float32).reshape(32, 2)
+    buffer = io.BytesIO()
+    sf.write(buffer, samples, 16000, format="FLAC")
+    monkeypatch.setenv("MUSE_AUDIO_PROCESS_MAX_SAMPLES", "64")
+    waveform, rate = decode_audio_bytes(buffer.getvalue())
+    assert rate == 16000
+    np.testing.assert_allclose(waveform, samples, atol=0.0001)
+    monkeypatch.setenv("MUSE_AUDIO_PROCESS_MAX_SAMPLES", "63")
+    r = _make_client().post("/v1/audio/process", files={"file": ("clip.flac", buffer.getvalue())})
+    assert r.status_code == 413
+
+
 def test_process_404_unknown_model_envelope():
     client = _make_client()
     wav = _make_wav_bytes(duration_s=0.1)

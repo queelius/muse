@@ -18,6 +18,7 @@ state is registered by `run_supervisor` and cleared on its way out.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 import math
 import os
@@ -37,8 +38,10 @@ from muse.cli_impl.serve_util import run_uvicorn
 
 from muse.cli_impl.idle_sweeper import IdleSweeper
 from muse.cli_impl.queueing import CapacityNotifier, ConcurrencyGate
+from muse.cli_impl.worker_identity import GENERATION_HEADER, generation_id
 from muse.core import config
-from muse.core.catalog import CatalogError, _read_catalog, get_manifest, model_load_blocker
+from muse.core.catalog_store import read_catalog_snapshot as _read_catalog
+from muse.core.catalog import CatalogError, get_manifest, model_load_blocker
 
 from muse.core.memory_probe import (
     auto_uses_cuda,
@@ -77,11 +80,10 @@ logger = logging.getLogger(__name__)
 
 _SUPERVISOR_PID_ENV = "MUSE_SUPERVISOR_PID"
 _WORKER_NONCE_ENV = "MUSE_WORKER_NONCE"
-_WORKER_NONCE_HEADER = "X-Muse-Worker-Nonce"
 # Secrets a worker never needs. Workers run third-party model code
 # (trust_remote_code models, arbitrary pip_extras), so the admin bearer
 # token stays in the supervisor.
-_WORKER_SECRET_ENV = ("MUSE_ADMIN_TOKEN",)
+_WORKER_SECRET_ENV = config.SENSITIVE_ENV
 _WORKER_LOG_READ_BYTES = 16 * 1024
 _WORKER_LOG_LINE_BYTES = 64 * 1024
 _WORKER_LOG_TRUNCATION = b"...[truncated]\n"
@@ -133,6 +135,8 @@ class WorkerSpec:
     # Per-generation readiness identity. A different service already bound to
     # the numeric port cannot satisfy this worker's health check.
     worker_nonce: str | None = None
+    control_sequence: int = 0
+    pending_loads: dict[str, int] = field(default_factory=dict)
     # Reader thread paired with exactly ``process`` when worker stdout is
     # piped into the observability LogHub. Kept so teardown can join it after
     # that exact child reaches EOF instead of abandoning a daemon thread.
@@ -298,6 +302,7 @@ class SupervisorState:
     # cannot be mistaken for a later transition with the same owner label.
     worker_operations: dict[str, WorkerOperation] = field(default_factory=dict)
     worker_operation_generations: dict[str, int] = field(default_factory=dict)
+    job_store: Any | None = None
 
 
 def claim_worker_operation(
@@ -506,6 +511,7 @@ def spawn_worker(spec: WorkerSpec, *, device: str, log_hub: "Any | None" = None)
                 "resource records"
             )
 
+        spec.pending_loads.clear()  # prior generation has been reaped
         spec.device = device
         cmd = [
             spec.python_path, "-m", "muse.cli", "_worker",
@@ -726,13 +732,13 @@ def wait_for_ready(
         if worker is not None:
             _require_worker_generation_alive(worker, expected_process)
         try:
-            r = httpx.get(url, timeout=2.0)
+            r = httpx.get(url, timeout=2.0, trust_env=False)
             if r.status_code == 200:
                 if worker is not None:
                     _require_worker_generation_alive(worker, expected_process)
                 if expected_nonce is not None:
-                    observed_nonce = r.headers.get(_WORKER_NONCE_HEADER)
-                    if observed_nonce != expected_nonce:
+                    observed_nonce = r.headers.get(GENERATION_HEADER)
+                    if observed_nonce != generation_id(expected_nonce):
                         raise WorkerIdentityError(
                             f"port {port} is occupied by a stale or unrelated "
                             "service (worker readiness nonce mismatch)"
@@ -763,12 +769,12 @@ def check_worker_health(
     Used by the monitor thread's periodic liveness check.
     """
     try:
-        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=timeout)
+        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=timeout, trust_env=False)
         return bool(
             r.status_code == 200
             and (
                 expected_nonce is None
-                or r.headers.get(_WORKER_NONCE_HEADER) == expected_nonce
+                or r.headers.get(GENERATION_HEADER) == generation_id(expected_nonce)
             )
         )
     except httpx.HTTPError:
@@ -2315,6 +2321,7 @@ def revalidate_servability(
     state: SupervisorState,
     model_id: str,
     *,
+    catalog: Mapping[str, dict] | None = None,
     memory_probe: "Any | None" = None,
     capacity: "tuple[float, float | None, bool] | None" = None,
 ) -> str | None:
@@ -2342,7 +2349,8 @@ def revalidate_servability(
     `state.unservable_reasons` are made under `state.lock`; the probe read
     and `_servability_reason` run outside the lock.
     """
-    catalog = _read_catalog()
+    if catalog is None:
+        catalog = _read_catalog()
     entry = catalog.get(model_id)
     if entry is None:
         # Removed from the catalog since boot. Clear the now-stale stamp and
@@ -2799,7 +2807,7 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
         # supervisor re-entry gets a fresh store, and this exact instance is
         # retained so every startup failure can close it in the outer finally.
         reset_default_store()
-        job_store = get_default_store()
+        job_store = state.job_store = get_default_store()
 
         state.director = _build_load_director(state)
         # A release-to-zero or completed eviction wakes queued capacity

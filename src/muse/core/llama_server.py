@@ -628,7 +628,7 @@ class LlamaServerProcess:
     def _wait_until_ready(self, timeout: float) -> None:
         deadline = time.monotonic() + max(0.1, timeout)
         health_url = f"{self.base_url}/health"
-        with httpx.Client(timeout=2.0) as client:
+        with httpx.Client(timeout=2.0, trust_env=False) as client:
             while True:
                 if not self.is_alive():
                     tail = self.stderr_tail()

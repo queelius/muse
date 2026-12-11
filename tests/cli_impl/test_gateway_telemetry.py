@@ -213,15 +213,12 @@ class TestRequestTelemetry:
         assert fields["stream"] is True
         assert fields["peak_vram_gb"] == 5.5
 
-    def test_disabled_telemetry_skips_trace_creation(self, monkeypatch):
+    def test_disabled_telemetry_still_meters_without_sampling_or_recording(self, monkeypatch):
         monkeypatch.setenv("MUSE_TELEMETRY_ENABLED", "false")
         config.reset_config()
-        monkeypatch.setattr(
-            "muse.cli_impl.gateway.begin_request_trace",
-            lambda *_args: (_ for _ in ()).throw(
-                AssertionError("trace must not be created when telemetry is disabled")
-            ),
-        )
+        captured = _capture_records(monkeypatch)
+        monkeypatch.setattr("muse.cli_impl.gateway._start_vram_tracking",
+                            lambda *_: pytest.fail("unexpected sampling"))
         state = _make_state_with_director(acquire_port=9001)
         client = TestClient(build_gateway(state=state))
         with _patch_get_manifest(), patch(
@@ -233,6 +230,9 @@ class TestRequestTelemetry:
                 json={"model": "fake-model", "messages": []},
             )
         assert response.status_code == 200
+
+        assert not captured
+        assert float(response.headers["X-Muse-Forward-Ms"]) >= 0
 
     def test_worker_timeout_records_forward_ms(self, monkeypatch):
         import time

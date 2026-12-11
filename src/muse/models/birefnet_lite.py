@@ -40,6 +40,7 @@ MANIFEST = {
     "system_packages": (),
     "capabilities": {
         "device": "auto",
+        "trust_remote_code": True,
         "memory_gb": 1.5,
         "input_size": 1024,
         "supports_defringe": True,

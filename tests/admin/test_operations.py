@@ -865,7 +865,6 @@ class TestLoadModelIntoWorkerDeadSpec:
         Closes finding #7 from the v0.32.0 review.
         """
         import threading
-        import time
 
         _seed_catalog({
             "kokoro-82m": {
@@ -877,9 +876,11 @@ class TestLoadModelIntoWorkerDeadSpec:
 
         spawn_started = threading.Event()
 
+        release_spawn = threading.Event()
+
         def _slow_spawn(spec, device, **_kwargs):
             spawn_started.set()
-            time.sleep(0.4)
+            assert release_spawn.wait(15)
 
         monkeypatch.setattr("muse.admin.operations.spawn_worker", _slow_spawn)
         monkeypatch.setattr(
@@ -897,27 +898,17 @@ class TestLoadModelIntoWorkerDeadSpec:
             enable_done.set()
 
         threading.Thread(target=_enable).start()
-        assert spawn_started.wait(timeout=1.0), (
-            "enable thread did not enter the mocked spawn window"
-        )
-
-        # Grab the lock and time it. With the bug, this would block
-        # for the full slow-spawn duration (0.3s+).
-        t0 = time.perf_counter()
-        with state.lock:
-            snapshot = list(state.workers)
-        elapsed = time.perf_counter() - t0
-        assert elapsed < 0.05, (
-            f"state.lock was held during spawn for {elapsed:.3f}s; "
-            "should release between append-pending and spawn"
-        )
-        # The pending spec is visible to readers during the spawn
-        # window (auto-restart monitor and admin reads filter by
-        # status; pending workers are harmless).
-        assert len(snapshot) == 1
-        assert snapshot[0].status == "pending"
-
-        enable_done.wait(timeout=2.0)
+        try:
+            assert spawn_started.wait(10)
+            assert state.lock.acquire(timeout=5), "routing lock held during worker spawn"
+            try:
+                assert len(state.workers) == 1
+                assert state.workers[0].status == "pending"
+            finally:
+                state.lock.release()
+        finally:
+            release_spawn.set()
+        assert enable_done.wait(10)
         assert job.state == "done"
         assert state.workers[0].status == "running"
         assert state.workers[0].job_id is None
@@ -958,7 +949,7 @@ class TestWorkerOperationInterleavings:
         assert state.worker_operations == {}
 
     def test_admin_enable_and_director_load_share_one_spawn(
-        self, tmp_catalog, state, store,
+        self, tmp_catalog, state, store, monkeypatch,
     ):
         """Cross-owner same-model loads wait and revalidate one generation."""
         from muse.admin.operations import load_model_into_worker
@@ -974,6 +965,16 @@ class TestWorkerOperationInterleavings:
         spawn_started = threading.Event()
         release_spawn = threading.Event()
         director_entered = threading.Event()
+
+        from muse.admin import operations
+        wait_for_owner = operations._wait_for_worker_operation
+
+        def observe_wait(*args):
+            director_entered.set()
+            return wait_for_owner(*args)
+
+        monkeypatch.setattr(operations, "_wait_for_worker_operation", observe_wait)
+
         director_done = threading.Event()
         spawn_calls: list[WorkerSpec] = []
         director_result: list[int] = []
@@ -982,7 +983,7 @@ class TestWorkerOperationInterleavings:
         def _spawn(spec, **_kwargs):
             spawn_calls.append(spec)
             spawn_started.set()
-            assert release_spawn.wait(timeout=2.0)
+            assert release_spawn.wait(timeout=15)
 
         job = store.create("enable", "kokoro-82m")
         admin_thread = threading.Thread(
@@ -997,7 +998,6 @@ class TestWorkerOperationInterleavings:
         )
 
         def _director_load():
-            director_entered.set()
             try:
                 director_result.append(
                     load_model_into_worker("kokoro-82m", state=state),
@@ -1015,19 +1015,19 @@ class TestWorkerOperationInterleavings:
             "muse.admin.operations.find_free_port", return_value=9123,
         ):
             admin_thread.start()
-            assert spawn_started.wait(timeout=1.0)
+            assert spawn_started.wait(timeout=10)
             director_thread = threading.Thread(
                 target=_director_load, daemon=True,
             )
             director_thread.start()
-            assert director_entered.wait(timeout=1.0)
+            assert director_entered.wait(timeout=10)
             try:
-                assert not director_done.wait(timeout=0.05)
+                assert not director_done.is_set()
                 assert len(spawn_calls) == 1
             finally:
                 release_spawn.set()
-            admin_thread.join(timeout=2.0)
-            director_thread.join(timeout=2.0)
+            admin_thread.join(timeout=10)
+            director_thread.join(timeout=10)
 
         assert not admin_thread.is_alive()
         assert not director_thread.is_alive()
@@ -1041,7 +1041,7 @@ class TestWorkerOperationInterleavings:
 
     @pytest.mark.parametrize("remove_kind", ["disable", "unload"])
     def test_shared_venv_removal_waits_for_immutable_restart_plan(
-        self, tmp_catalog, state, store, remove_kind,
+        self, tmp_catalog, state, store, remove_kind, monkeypatch,
     ):
         """Disable/unload cannot edit the command an enable already owns."""
         from muse.admin.operations import unload_model_from_worker
@@ -1070,6 +1070,16 @@ class TestWorkerOperationInterleavings:
         first_restart_started = threading.Event()
         release_first_restart = threading.Event()
         removal_entered = threading.Event()
+
+        from muse.admin import operations
+        wait_for_owner = operations._wait_for_worker_operation
+
+        def observe_wait(*args):
+            removal_entered.set()
+            return wait_for_owner(*args)
+
+        monkeypatch.setattr(operations, "_wait_for_worker_operation", observe_wait)
+
         removal_done = threading.Event()
         restart_models: list[tuple[str, ...]] = []
         removal_errors: list[BaseException] = []
@@ -1078,7 +1088,7 @@ class TestWorkerOperationInterleavings:
             restart_models.append(tuple(models))
             if len(restart_models) == 1:
                 first_restart_started.set()
-                assert release_first_restart.wait(timeout=2.0)
+                assert release_first_restart.wait(timeout=15)
             worker_spec.status = "running"
 
         enable_job = store.create("enable", "soprano-80m")
@@ -1094,7 +1104,6 @@ class TestWorkerOperationInterleavings:
         )
 
         def _remove_first_model():
-            removal_entered.set()
             try:
                 if remove_kind == "disable":
                     disable_model("kokoro-82m", state=state)
@@ -1110,22 +1119,22 @@ class TestWorkerOperationInterleavings:
             side_effect=_restart,
         ):
             enable_thread.start()
-            assert first_restart_started.wait(timeout=1.0)
+            assert first_restart_started.wait(timeout=10)
             removal_thread = threading.Thread(
                 target=_remove_first_model, daemon=True,
             )
             removal_thread.start()
-            assert removal_entered.wait(timeout=1.0)
+            assert removal_entered.wait(timeout=10)
             try:
-                assert not removal_done.wait(timeout=0.05)
+                assert not removal_done.is_set()
                 assert spec.models == ["kokoro-82m", "soprano-80m"]
                 assert restart_models == [
                     ("kokoro-82m", "soprano-80m"),
                 ]
             finally:
                 release_first_restart.set()
-            enable_thread.join(timeout=2.0)
-            removal_thread.join(timeout=2.0)
+            enable_thread.join(timeout=10)
+            removal_thread.join(timeout=10)
 
         assert not enable_thread.is_alive()
         assert not removal_thread.is_alive()

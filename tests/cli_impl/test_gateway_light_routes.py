@@ -259,3 +259,29 @@ def test_extract_model_reads_json_body_on_patch_and_post(method, headers, body):
     scope = {"type": "http", "method": method, "path": "/x", "query_string": b"",
              "headers": [(k.encode(), v.encode()) for k, v in headers.items()]}
     assert asyncio.run(extract_model_from_request(Request(scope, receive))) == "m1"
+
+
+@pytest.mark.parametrize(("method", "suffix"), [
+    ("GET", ""), ("GET", "/private-voice"), ("GET", "/private-voice/audio"),
+    ("PATCH", "/private-voice"), ("DELETE", "/private-voice"),
+])
+def test_inference_token_guards_voice_operations_and_discovery(
+    client, _env, monkeypatch, method, suffix,
+):
+    _voice(_env, "private-voice", category="private-category")
+    monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "voice-reader")
+    config.reset_config()
+    path = "/v1/audio/speech/voices" + suffix
+    kwargs = {"params": {"model": "fake-clone"}}
+    if method == "PATCH":
+        kwargs["json"] = {"category": "changed"}
+    for headers, status in [({}, 401), ({"Authorization": "Bearer incorrect"}, 403)]:
+        assert client.request(method, path, headers=headers, **kwargs).status_code == status
+        doc = client.get("/v1/capabilities?model=fake-clone", headers=headers)
+        assert doc.status_code == 200
+        assert "private-voice" not in doc.text
+        assert "private-category" not in client.get("/llms-full.txt", headers=headers).text
+    headers = {"Authorization": "Bearer voice-reader"}
+    doc = client.get("/v1/capabilities?model=fake-clone", headers=headers)
+    assert "private-category" in doc.text
+    assert client.request(method, path, headers=headers, **kwargs).status_code == 200

@@ -54,6 +54,7 @@ class Setting:
     minimum_exclusive: bool = False
     maximum_exclusive: bool = False
     choices: tuple[str, ...] | None = None
+    sensitive: bool = False
 
 
 _TRUE = {"1", "true", "yes", "on"}
@@ -154,6 +155,10 @@ SETTINGS: list[Setting] = [
     Setting("server.idle_sweep_interval_seconds", "MUSE_IDLE_SWEEP_INTERVAL_SECONDS",
             "float", 30.0, "server", "Seconds between idle-eviction sweeps.",
             minimum=0, minimum_exclusive=True),
+    Setting("server.upload_budget_mb", "MUSE_UPLOAD_BUDGET_MB", "int", 256, "server",
+            "Combined MiB of inbound request bodies retained by one gateway.", minimum=1),
+    Setting("server.upload_timeout_seconds", "MUSE_UPLOAD_TIMEOUT_SECONDS", "float", 60.0, "server",
+            "Maximum elapsed seconds to receive an entire request body.", minimum=0, minimum_exclusive=True),
     Setting("server.colocate_workers", "MUSE_COLOCATE_WORKERS",
             "bool", True, "server",
             "Colocate compatible models (base+LoRA families, llama-server GGUF "
@@ -249,7 +254,7 @@ SETTINGS: list[Setting] = [
     # --- admin ---
     Setting("admin.token", "MUSE_ADMIN_TOKEN",
             "opt_str", None, "admin",
-            "Bearer token that unlocks /v1/admin/*; unset keeps admin closed."),
+            "Bearer token that unlocks /v1/admin/*; unset keeps admin closed.", sensitive=True),
     Setting("admin.trusted_cidrs", "MUSE_ADMIN_TRUSTED_CIDRS",
             "str", "", "admin",
             "Comma-separated CIDR ranges (e.g. '127.0.0.0/8,::1/128,192.168.0.0/16') allowed "
@@ -258,7 +263,7 @@ SETTINGS: list[Setting] = [
     Setting("server.inference_token", "MUSE_INFERENCE_TOKEN",
             "opt_str", None, "server",
             "Optional shared Bearer token required on proxied inference endpoints when set "
-            "(bypassed for direct peers matching admin.trusted_cidrs). Unset keeps inference open."),
+            "(bypassed for direct peers matching admin.trusted_cidrs). Unset keeps inference open.", sensitive=True),
     # --- client ---
     Setting("client.server_url", "MUSE_SERVER",
             "str", "http://localhost:8000", "client",
@@ -345,6 +350,22 @@ SETTINGS: list[Setting] = [
             "out_path. Relative to the MCP process cwd, or to the home directory "
             "when the cwd is / (as Claude Desktop launches it)."),
     # --- limits (per-modality request caps) ---
+    Setting("limits.document_input_max_bytes", "MUSE_DOCUMENT_INPUT_MAX_BYTES",
+            "int", 50 * _MB, "limits", "Max bytes per PDF upload.", minimum=0,
+            minimum_exclusive=True),
+    Setting("limits.document_max_pages", "MUSE_DOCUMENT_MAX_PAGES",
+            "int", 1000, "limits", "Max pages per document conversion.", minimum=0,
+            minimum_exclusive=True),
+    Setting("limits.audio_process_max_samples", "MUSE_AUDIO_PROCESS_MAX_SAMPLES",
+            "int", 16 * 1024 * 1024, "limits",
+            "Max scalar samples in either the decoded or resampled audio buffer.",
+            minimum=0, minimum_exclusive=True),
+    Setting("limits.audio_process_max_channels", "MUSE_AUDIO_PROCESS_MAX_CHANNELS",
+            "int", 32, "limits", "Max channels per audio processing input.",
+            minimum=0, minimum_exclusive=True),
+    Setting("limits.spritesheet_max_frames", "MUSE_SPRITESHEET_MAX_FRAMES",
+            "int", 1024, "limits", "Max output frames per sprite sheet.",
+            minimum=0, minimum_exclusive=True),
     Setting("limits.image_input_max_bytes", "MUSE_IMAGE_INPUT_MAX_BYTES",
             "opt_int", 10 * _MB, "limits", "Max bytes per image upload / data URL.",
             minimum=0),
@@ -459,6 +480,7 @@ for _setting in SETTINGS:
     _validate_value(_setting, _setting.default)
 
 SETTINGS_BY_KEY: dict[str, Setting] = {s.key: s for s in SETTINGS}
+SENSITIVE_ENV = frozenset(s.env for s in SETTINGS if s.sensitive)
 SETTINGS_BY_ENV: dict[str, Setting] = {s.env: s for s in SETTINGS}
 
 # Bootstrap keys: env+default ONLY. config.yaml lives at

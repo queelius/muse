@@ -469,6 +469,22 @@ def test_validate_total_image_pixels_rejects_aggregate_and_closes_cleanly():
     second.close.assert_called_once_with()
 
 
+def test_batch_reserves_before_raster_load(monkeypatch):
+    from muse.modalities._common import images
+
+    monkeypatch.setenv("MUSE_IMAGE_INPUT_MAX_TOTAL_PIXELS", "100")
+    budget = images.ImagePixelBudget()
+    accepted = MagicMock(size=(8, 8))
+    rejected = MagicMock(size=(8, 8))
+    with patch("PIL.Image.open", side_effect=[accepted, rejected]):
+        assert images._bytes_to_pil(b"header", budget=budget) is accepted
+        with pytest.raises(images.ImageDimensionsError, match="aggregate limit 100"):
+            images._bytes_to_pil(b"header", budget=budget)
+    accepted.load.assert_called_once_with()
+    rejected.load.assert_not_called()
+    rejected.close.assert_called_once_with()
+
+
 def test_close_decoded_images_deduplicates_aliased_images():
     from muse.modalities._common.images import close_decoded_images
 

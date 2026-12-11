@@ -124,7 +124,7 @@ def test_birefnet_loads_with_runtime_helpers_cpu_and_cuda(monkeypatch):
     assert fake_model.inference_mode_called is True
     fake_auto.from_pretrained.assert_called_once_with(
         "/tmp/fake-birefnet",
-        trust_remote_code=True,
+        trust_remote_code=False,
         torch_dtype="torch.float32",
     )
 
@@ -141,7 +141,7 @@ def test_birefnet_loads_with_runtime_helpers_cpu_and_cuda(monkeypatch):
     assert rt_gpu._dtype_name == "float16"
     fake_auto.from_pretrained.assert_called_once_with(
         "ZhengPeng7/BiRefNet_lite",
-        trust_remote_code=True,
+        trust_remote_code=False,
         torch_dtype="torch.float16",
     )
 

@@ -123,9 +123,21 @@ Routes the URI through the matching resolver:
    on the next call (no restart needed for that part; `muse serve`
    still needs a restart to load the new model into a worker).
 
-Bundled scripts always win on `model_id` collision: a malicious or
-careless resolver pull cannot silently shadow a bundled script that
-ships with muse.
+Bundled scripts and curated entries own their model IDs. A resolver URI
+for another source needs a different ID, which you can select with
+`muse pull <uri> --id <new-id>`.
+
+Models that require publisher Python need a reviewed manifest authorizing
+the exact repository and immutable commit. Curated entries pin a separate
+Transformers code repository with `code_revision` and `capabilities.code_repo`.
+Muse checks these pins before constructing the backend.
+
+A LoRA pull records the base repository and commit alongside the adapter.
+When several revisions of a repository are installed, select the desired
+catalog ID with `--base`. A local `file://` GGUF pull copies every shard into
+one private snapshot identified by their names, sizes and SHA-256 hashes.
+Re-pull older LoRA and local GGUF entries with `muse pull <id>` to record
+the required snapshots before loading them.
 
 ## Writing a new resolver
 

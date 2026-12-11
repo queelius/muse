@@ -26,6 +26,7 @@ from muse.admin.jobs import (
     JobStoreFullError,
     JobStoreShuttingDownError,
 )
+from muse.cli_impl.worker_identity import GENERATION_HEADER, generation_id
 from muse.cli_impl.supervisor import (
     SupervisorState,
     WorkerOperation,
@@ -121,13 +122,18 @@ def _try_worker_internal_load(spec: WorkerSpec, model_id: str, device: str) -> b
     try:
         resp = httpx.post(
             url,
-            json={"model_id": model_id, "device": device},
+            json={"model_id": model_id, "device": device, "operation": spec.pending_loads[model_id]},
             headers={_WORKER_NONCE_HEADER: spec.worker_nonce},
+            trust_env=False,
             timeout=timeout,
         )
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("in-place load of %s into port %d failed: %s", model_id, spec.port, exc)
-        return False
+    except httpx.RequestError as exc:
+        raise OperationError(
+            "worker_load_unconfirmed", f"worker has not confirmed the load of {model_id!r}",
+            status=503,
+        ) from exc
+    if resp.headers.get(GENERATION_HEADER) != generation_id(spec.worker_nonce):
+        raise OperationError("worker_load_unconfirmed", "worker generation did not confirm the load", status=503)
     if resp.status_code == 200:
         logger.info("colocated %s in-place into worker on port %d", model_id, spec.port)
         return True
@@ -144,21 +150,88 @@ def _try_worker_internal_unload(spec: WorkerSpec, model_id: str) -> bool:
         return False
     import httpx  # noqa: PLC0415
 
+    spec.control_sequence += 1
     url = f"http://127.0.0.1:{spec.port}/_internal/unload"
     try:
         resp = httpx.post(
             url,
-            json={"model_id": model_id},
+            json={"model_id": model_id, "operation": spec.control_sequence},
             headers={_WORKER_NONCE_HEADER: spec.worker_nonce},
+            trust_env=False,
             timeout=30.0,
         )
     except Exception as exc:  # noqa: BLE001
         logger.debug("in-place unload of %s from port %d failed: %s", model_id, spec.port, exc)
         return False
-    if resp.status_code == 200:
+    if resp.status_code == 200 and resp.headers.get(GENERATION_HEADER) == generation_id(spec.worker_nonce):
         logger.info("unloaded %s in-place from worker on port %d", model_id, spec.port)
         return True
     return False
+
+
+def _load_on_shared_worker(
+    state: SupervisorState, model_id: str, operation: WorkerOperation,
+) -> WorkerSpec | None:
+    with state.lock:
+        target = next((s for s in state.workers if model_id in s.pending_loads), None)
+        # Snapshot candidate memberships under the lock. Computing groups can
+        # read the catalog and import model metadata, so do it outside the lock.
+        candidates = [
+            (s, tuple(s.models)) for s in state.workers
+            if s.status == "running" and s.worker_nonce and s.job_id is None
+        ]
+        already_hosted = any(model_id in s.models for s in state.workers)
+    original_members = None
+    if target is None:
+        if already_hosted or not candidates:
+            return None
+        group = _colocation_group(model_id)
+        if group is None:
+            return None
+        match = next(((s, models) for s, models in candidates
+                      if any(_colocation_group(model) == group for model in models)), None)
+        if match is None:
+            return None
+        target, original_members = match
+    with state.lock:
+        if model_id not in target.pending_loads:
+            if (target not in state.workers or target.job_id is not None
+                    or target.status != "running" or tuple(target.models) != original_members):
+                return None
+        if target.status != "running" or not target.worker_nonce:
+            raise OperationError("worker_load_unconfirmed", "waiting for the prior worker generation", status=503)
+        # Own both environments during the request. Never wait for a second
+        # claim while holding the first: simultaneous cross-loads can cycle.
+        second = None
+        if target.python_path != operation.python_path:
+            second, claimed = claim_worker_operation(
+                state, python_path=target.python_path, owner=operation.owner,
+            )
+            if not claimed:
+                if model_id in target.pending_loads:
+                    raise OperationError("worker_load_unconfirmed", "prior worker is busy", status=503)
+                return None
+        if model_id not in target.pending_loads:
+            target.control_sequence += 1
+            target.pending_loads[model_id] = target.control_sequence
+        target.job_id = operation.token
+
+    try:
+        # The same sequence is replayed after a lost acknowledgement. While
+        # pending, this generation remains the only possible owner, including
+        # when colocation is subsequently disabled.
+        loaded = _try_worker_internal_load(target, model_id, state.device)
+        with state.lock:
+            target.pending_loads.pop(model_id, None)
+            if loaded:
+                target.models = sorted(set(target.models) | {model_id})
+                return target
+        return None
+    finally:
+        with state.lock:
+            target.job_id = None
+            if second is not None:
+                finish_worker_operation(state, second)
 
 
 def _pick_free_port(
@@ -441,39 +514,9 @@ def _load_model_with_ownership(
             # running worker already hosts a compatible colocation sibling
             # (e.g. base+LoRA family, llama-server proxy, or identical weightless
             # tools) and supports authenticated in-place /_internal/load.
-            coloc_group = _colocation_group(model_id)
-            if coloc_group is not None:
-                coloc_target: WorkerSpec | None = None
-                with state.lock:
-                    already = next(
-                        (s for s in state.workers if model_id in s.models and s.status == "running"),
-                        None,
-                    )
-                    if already is None:
-                        for cand in state.workers:
-                            if (
-                                cand.status == "running"
-                                and cand.worker_nonce
-                                and cand.job_id is None
-                                and any(_colocation_group(m) == coloc_group for m in cand.models)
-                            ):
-                                coloc_target = cand
-                                break
-                if coloc_target is not None and _try_worker_internal_load(
-                    coloc_target, model_id, state.device,
-                ):
-                    with state.lock:
-                        if (
-                            coloc_target in state.workers
-                            and coloc_target.status == "running"
-                        ):
-                            if model_id not in coloc_target.models:
-                                coloc_target.models = sorted(set(coloc_target.models) | {model_id})
-                            return _LoadOutcome(
-                                port=coloc_target.port,
-                                spawned_new=False,
-                                coalesced_owner=coalesced_owner,
-                            )
+            colocated = _load_on_shared_worker(state, model_id, operation)
+            if colocated is not None:
+                return _LoadOutcome(colocated.port, False, coalesced_owner)
 
             transition = _claim_worker_siblings(
                 state, python_path, model_id, loading=True,
@@ -788,7 +831,7 @@ def unload_model_from_worker(model_id: str, *, state: SupervisorState) -> None:
     while True:
         with state.lock:
             initial = next(
-                (s for s in state.workers if model_id in s.models), None,
+                (s for s in state.workers if model_id in s.models or model_id in s.pending_loads), None,
             )
             if initial is None:
                 return
@@ -815,7 +858,7 @@ def unload_model_from_worker(model_id: str, *, state: SupervisorState) -> None:
 
             with state.lock:
                 spec = next(
-                    (s for s in state.workers if model_id in s.models), None,
+                    (s for s in state.workers if model_id in s.models or model_id in s.pending_loads), None,
                 )
                 if spec is None:
                     return
@@ -857,6 +900,7 @@ def unload_model_from_worker(model_id: str, *, state: SupervisorState) -> None:
             # colocated siblings keep their loaded weights and CUDA context.
             if _try_worker_internal_unload(spec_to_restart, model_id):
                 with state.lock:
+                    spec_to_restart.pending_loads.pop(model_id, None)
                     spec_to_restart.status = "running"
                     spec_to_restart.job_id = None
                 return
@@ -945,7 +989,7 @@ def _disable_model_worker(model_id: str, *, state: SupervisorState) -> dict:
         catalog_python_path = _catalog_python_path(model_id)
         with state.lock:
             initial = next(
-                (s for s in state.workers if model_id in s.models), None,
+                (s for s in state.workers if model_id in s.models or model_id in s.pending_loads), None,
             )
         python_path = (
             initial.python_path if initial is not None else catalog_python_path
@@ -996,7 +1040,7 @@ def _disable_model_worker(model_id: str, *, state: SupervisorState) -> dict:
 
             with state.lock:
                 spec = next(
-                    (s for s in state.workers if model_id in s.models), None,
+                    (s for s in state.workers if model_id in s.models or model_id in s.pending_loads), None,
                 )
                 if spec is not None and spec.python_path != python_path:
                     retry = True
@@ -1047,6 +1091,7 @@ def _disable_model_worker(model_id: str, *, state: SupervisorState) -> dict:
             assert spec_to_restart is not None
             if _try_worker_internal_unload(spec_to_restart, model_id):
                 with state.lock:
+                    spec_to_restart.pending_loads.pop(model_id, None)
                     spec_to_restart.status = "running"
                     spec_to_restart.job_id = None
                 return {
@@ -1225,7 +1270,7 @@ def remove_model(model_id: str, *, state: SupervisorState, purge: bool) -> dict:
     catalog_python_path = _catalog_python_path(model_id)
     with state.lock:
         initial = next(
-            (s for s in state.workers if model_id in s.models), None,
+            (s for s in state.workers if model_id in s.models or model_id in s.pending_loads), None,
         )
     python_path = (
         initial.python_path if initial is not None else catalog_python_path
@@ -1268,7 +1313,7 @@ def remove_model(model_id: str, *, state: SupervisorState, purge: bool) -> dict:
                 live_host = next(
                     (
                         s for s in state.workers
-                        if model_id in s.models
+                        if (model_id in s.models or model_id in s.pending_loads)
                         and _spec_may_hold_worker_resources(s)
                     ),
                     None,

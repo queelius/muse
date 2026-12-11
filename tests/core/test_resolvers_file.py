@@ -4,7 +4,6 @@ from __future__ import annotations
 import errno
 import hashlib
 import importlib
-import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -78,7 +77,8 @@ def test_resolve_single_gguf_file_and_stage(tmp_path):
 
     weights_cache = tmp_path / "weights"
     staged_dir = rm.download(weights_cache)
-    assert staged_dir == weights_cache / "local-gguf" / f"my-model.q4-k-m-{expected_sha[:12]}"
+    assert staged_dir.parent == weights_cache / "local-gguf"
+    assert len(staged_dir.name) == 64
     staged_file = staged_dir / src.name
     assert staged_file.exists()
     assert staged_file.read_bytes() == payload
@@ -132,6 +132,29 @@ def test_resolve_split_shards_from_shard_or_directory(tmp_path):
         staged = rm.download(tmp_path / "cache")
         assert (staged / s1.name).read_bytes() == b"GGUF-shard-1"
         assert (staged / s2.name).read_bytes() == b"GGUF-shard-2"
+
+
+def test_split_generation_survives_source_edits_and_failed_repull(tmp_path):
+    src = tmp_path / "model-00001-of-00002.gguf"
+    secondary = tmp_path / "model-00002-of-00002.gguf"
+    src.write_bytes(b"first")
+    secondary.write_bytes(b"second")
+    cache = tmp_path / "cache"
+    old = resolve(f"file://{src}")
+    first = old.download(cache)
+    assert len(old.artifact_provenance) == 2
+    secondary.write_bytes(b"updated")
+    newer = resolve(f"file://{src}")
+    second = newer.download(cache)
+    assert first != second
+    assert (first / secondary.name).read_bytes() == b"second"
+    assert (second / secondary.name).read_bytes() == b"updated"
+    secondary.write_bytes(b"next")
+    interrupted = resolve(f"file://{src}")
+    secondary.write_bytes(b"changed while installing")
+    with pytest.raises(ResolverError, match="changed during pull"):
+        interrupted.download(cache)
+    assert set(first.parent.iterdir()) == {first, second}
 
 
 def test_resolve_missing_split_shard_raises(tmp_path):
@@ -293,6 +316,11 @@ def test_file_pull_persists_catalog_without_hf_seed(tmp_path, monkeypatch):
     entry = catalog["local-npc"]
     assert entry["source"] == f"file://{src}"
     assert "hf_repo" not in entry
+    from muse.core.provenance import model_revision, revision_headers
+
+    revision = model_revision(pulled_id, entry, entry["manifest"])
+    assert revision.components[0].revision == entry["artifact_provenance"][0]["sha256"]
+    assert dict(revision_headers(revision))[b"x-muse-model-artifacts"] == Path(entry["local_dir"]).name[:16].encode()
     assert entry["artifact_provenance"][0]["kind"] == "file"
     assert entry["artifact_provenance"][0]["size_bytes"] == len(b"GGUF-local-model-bytes")
     assert Path(entry["local_dir"], "local-npc.gguf").exists()

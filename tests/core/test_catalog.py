@@ -1407,7 +1407,7 @@ def _write_persisted_resolver_entry(
         "venv_path": str(tmp_catalog / "venvs" / model_id),
         "python_path": str(tmp_catalog / "venvs" / model_id / "bin" / "python"),
         "enabled": True,
-        "source": f"hf://{hf_repo}@variant",
+        "source": f"hf://{hf_repo}",
         "manifest": {
             "model_id": model_id,
             "modality": modality,
@@ -2209,7 +2209,7 @@ def test_repull_resolver_model_by_bare_id_routes_through_resolver(tmp_catalog):
     mock_bundled.assert_not_called()
     mock_resolver.assert_called_once()
     # Routed back through the stored source URI, keyed to the same id.
-    assert mock_resolver.call_args.args[0] == "hf://unsloth/Qwen3-8B-GGUF@variant"
+    assert mock_resolver.call_args.args[0] == "hf://unsloth/Qwen3-8B-GGUF"
     assert mock_resolver.call_args.kwargs.get("model_id_override") == (
         "qwen3-8b-gguf-q4-k-m"
     )
@@ -2341,7 +2341,11 @@ def test_load_backend_capability_device_overrides_caller_kwargs(tmp_catalog):
          patch("muse.core.catalog._reset_known_models_cache"):
         from muse.core.catalog import _reset_known_models_cache
         _reset_known_models_cache()
-        load_backend("test-cpu-model", device="cuda")
+        with pytest.raises(ValueError, match="trust_remote_code"):
+            load_backend("test-cpu-model", trust_remote_code=True)
+        fake_class.assert_not_called()
+        load_backend("test-cpu-model", device="cuda", trust_remote_code=False)
+        assert fake_class.call_args.kwargs["trust_remote_code"] is False
 
     # Verify the runtime got device="cpu" (capability wins over kwargs)
     assert fake_class.call_args.kwargs["device"] == "cpu"
@@ -3779,7 +3783,8 @@ class TestBaseOverrideDurability:
         data["pixel-art-xl"]["base_override"] = "sdxl-turbo-pinned"
         # The override target must itself be "pulled" for
         # _validate_lora_capabilities to accept the preserved override.
-        data["sdxl-turbo-pinned"] = {"local_dir": "/w/sdxl-turbo-pinned", "enabled": True}
+        data["sdxl-turbo-pinned"] = {"local_dir": "/w/sdxl-turbo-pinned", "enabled": True,
+                                     "hf_repo": "example/turbo", "revision": "7" * 40}
         p.write_text(json.dumps(data))
         _reset_read_catalog_cache()
         _reset_known_models_cache()
@@ -4277,7 +4282,8 @@ def test_pull_curated_klein_lora_lands_curated_capabilities(tmp_catalog):
 
     curated = find_curated("klein-pixel-art")
     # The LoRA pull is refused until its muse-id base is pulled.
-    _write_catalog({"flux2-klein-4b": {"local_dir": str(tmp_catalog / "klein"), "enabled": True}})
+    _write_catalog({"flux2-klein-4b": {"local_dir": str(tmp_catalog / "klein"), "enabled": True,
+                                        "hf_repo": "black-forest-labs/FLUX.2-klein-4B", "revision": "b" * 40}})
     _reset_read_catalog_cache()
 
     info = _limbic_info()
@@ -4316,3 +4322,38 @@ def test_pull_curated_klein_lora_lands_curated_capabilities(tmp_catalog):
     assert persisted["backend_path"].endswith("runtimes.reference:DiffusersReferenceModel")
     # The runtime reads the same merged view.
     assert get_manifest("klein-pixel-art")["capabilities"]["lora_scale_factor"] == 0.0625
+
+
+def test_resolver_requesting_publisher_code_requires_explicit_approval(tmp_catalog):
+    from muse.core.resolvers import ResolvedModel, ResolverError
+
+    download = MagicMock()
+    resolved = ResolvedModel(
+        manifest={"model_id": "custom", "modality": "image/matting", "hf_repo": "org/custom",
+                  "revision": "a" * 40, "capabilities": {"trust_remote_code": True}},
+        backend_path="example.module:Runtime",
+        download=download,
+    )
+    with patch("muse.core.resolvers.resolve", return_value=resolved), \
+         patch("muse.core.catalog_pull.create_venv") as install, \
+         pytest.raises(ResolverError, match="explicit trust_remote_code approval"):
+        pull("hf://org/custom")
+    install.assert_not_called()
+    download.assert_not_called()
+
+
+def test_unapproved_stored_code_is_refused_before_backend_import(tmp_catalog):
+    from muse.core.catalog import _write_catalog
+
+    _write_catalog({"custom": {
+        "source": "hf://org/custom", "revision": "a" * 40, "hf_repo": "org/custom",
+        "local_dir": str(tmp_catalog), "manifest": {
+            "model_id": "custom", "modality": "audio/embedding", "hf_repo": "org/custom",
+            "backend_path": "example.module:Runtime", "revision": "a" * 40,
+            "capabilities": {"trust_remote_code": True},
+        },
+    }})
+    with patch("muse.core.catalog._import_backend_module") as load, \
+         pytest.raises(RuntimeError, match="current approval"):
+        load_backend("custom")
+    load.assert_not_called()

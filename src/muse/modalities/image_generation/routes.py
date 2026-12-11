@@ -441,9 +441,7 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         ]
         if mask is not None:
             uploads.append(("mask", mask))
-        decoded_images, error = await read_and_decode_uploads(
-            uploads, check_total_pixels=True,
-        )
+        decoded_images, error = await read_and_decode_uploads(uploads)
         if error is not None:
             return error
         mask_image = decoded_images[1] if mask is not None else None

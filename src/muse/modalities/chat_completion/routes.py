@@ -48,7 +48,8 @@ from muse.modalities._common.images import (
     close_decoded_images,
     decode_image_input,
     image_error_response,
-    validate_total_image_pixels,
+    ImageDimensionsError,
+    ImagePixelBudget,
 )
 
 
@@ -400,6 +401,7 @@ async def _decode_image_parts(
             f"got {total_image_count}",
         )
 
+    budget = ImagePixelBudget() if total_image_count else None
     has_any_image = False
     new_messages: list[dict] = []
     for msg in messages:
@@ -442,8 +444,10 @@ async def _decode_image_parts(
                     )
                 # 4. decode.
                 try:
-                    img = await decode_image_input(url)
+                    img = await decode_image_input(url, budget=budget)
                 except ImageInputError as ie:
+                    if isinstance(ie, ImageDimensionsError) and ie.limit == "total_pixels":
+                        _abort("image_budget_exceeded", str(ie))
                     # The shared table: 413 for byte/pixel caps, 400
                     # invalid_image for undecodable input.
                     _abort(ie.code, str(ie), image_error_response(ie))
@@ -456,10 +460,6 @@ async def _decode_image_parts(
                     close_decoded_images(decoded_images)
                     raise
                 decoded_images.append(img)
-                try:
-                    validate_total_image_pixels(decoded_images)
-                except ValueError as ve:
-                    _abort("image_budget_exceeded", str(ve))
                 new_content.append({"type": "image", "image": img})
             elif ptype is None:
                 new_content.append(part)

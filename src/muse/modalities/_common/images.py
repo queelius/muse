@@ -30,6 +30,7 @@ import base64
 import io
 import logging
 import re
+import threading
 from typing import Any
 
 from muse.core import config
@@ -142,21 +143,34 @@ def validate_total_image_pixels(
     images: list[Any], *, max_total_pixels: int | None = None,
 ) -> int:
     """Return aggregate pixels, rejecting batches above the configured cap."""
-    cap = (
-        max_total_pixels
-        if max_total_pixels is not None
-        else _default_max_total_pixels()
-    )
-    if cap <= 0:
-        raise ValueError("max_total_pixels must be positive")
     total = sum(int(image.size[0]) * int(image.size[1]) for image in images)
-    if total > cap:
-        raise ImageDimensionsError(
-            f"image batch too large: {total} decoded pixels exceeds "
-            f"aggregate limit {cap}",
-            limit="total_pixels",
-        )
+    ImagePixelBudget(max_total_pixels).reserve(total)
     return total
+
+
+class ImagePixelBudget:
+    """One request's shared pixel allowance, reserved before each raster load.
+
+    All images live until the batch succeeds or fails. A failed decode ends
+    the batch, so reservations need no per-image refund.
+    """
+
+    def __init__(self, max_total_pixels: int | None = None) -> None:
+        self.limit = _default_max_total_pixels() if max_total_pixels is None else max_total_pixels
+        if self.limit <= 0:
+            raise ValueError("max_total_pixels must be positive")
+        self._used = 0
+        self._lock = threading.Lock()
+
+    def reserve(self, pixels: int) -> None:
+        with self._lock:
+            total = self._used + pixels
+            if total > self.limit:
+                raise ImageDimensionsError(
+                    f"image batch too large: {total} decoded pixels exceeds "
+                    f"aggregate limit {self.limit}", limit="total_pixels",
+                )
+            self._used = total
 
 
 def close_decoded_images(images: list[Any]) -> None:
@@ -189,6 +203,7 @@ async def decode_image_input(
     *,
     max_bytes: int | None = None,
     max_pixels: int | None = None,
+    budget: ImagePixelBudget | None = None,
 ) -> Any:
     """Parse a data URL or HTTP(S) URL into a PIL.Image.
 
@@ -200,12 +215,12 @@ async def decode_image_input(
     pixel_cap = max_pixels if max_pixels is not None else _default_max_pixels()
     if value.startswith("data:"):
         return await run_native_offload(
-            lambda: _decode_data_url(value, max_bytes=cap, max_pixels=pixel_cap),
+            lambda: _decode_data_url(value, max_bytes=cap, max_pixels=pixel_cap, budget=budget),
             cleanup_abandoned=lambda img: close_decoded_images([img]),
         )
     if value.startswith(("http://", "https://")):
         raw = await _fetch_http_url(value, max_bytes=cap)
-        return await _decode_off_loop(raw, max_pixels=pixel_cap)
+        return await _decode_off_loop(raw, max_pixels=pixel_cap, budget=budget)
     raise ImageDecodeError(
         f"image must be a data: URL or http(s):// URL; got {value[:30]!r}..."
     )
@@ -217,6 +232,7 @@ async def decode_image_file(
     max_bytes: int | None = None,
     max_side: int | None = None,
     max_pixels: int | None = None,
+    budget: ImagePixelBudget | None = None,
 ) -> Any:
     """Read a multipart upload (bounded, on the loop) and decode it in a
     worker thread. Raises ``ImageInputError`` subclasses.
@@ -225,7 +241,7 @@ async def decode_image_file(
     or Starlette at import time: anything with an async ``.read()`` works.
     """
     raw = await read_image_file(file, max_bytes=max_bytes)
-    return await _decode_off_loop(raw, max_side=max_side, max_pixels=max_pixels)
+    return await _decode_off_loop(raw, max_side=max_side, max_pixels=max_pixels, budget=budget)
 
 
 async def read_and_decode_upload(
@@ -236,12 +252,13 @@ async def read_and_decode_upload(
     max_side: int | None = None,
     side_setting: str | None = None,
     bytes_setting: str = _BYTES_SETTING,
+    budget: ImagePixelBudget | None = None,
 ):
     """Read and decode one upload; returns ``(image, None)`` or
     ``(None, error_response)`` per the module's error table."""
     try:
         image = await decode_image_file(
-            upload, max_bytes=max_bytes, max_side=max_side,
+            upload, max_bytes=max_bytes, max_side=max_side, budget=budget,
         )
     except ImageInputError as e:
         return None, image_error_response(
@@ -256,27 +273,24 @@ async def read_and_decode_uploads(
     *,
     max_side: int | None = None,
     side_setting: str | None = None,
-    check_total_pixels: bool = False,
 ):
     """Decode ``(field, upload)`` pairs in order; returns
     ``(images, None)`` or ``(None, error_response)``.
 
     On any failure or cancellation the images decoded so far are closed.
-    With ``check_total_pixels`` the batch must fit
-    MUSE_IMAGE_INPUT_MAX_TOTAL_PIXELS.
+    The batch must fit MUSE_IMAGE_INPUT_MAX_TOTAL_PIXELS.
     """
     images: list[Any] = []
+    budget = ImagePixelBudget()
     try:
         for field, upload in uploads:
             image, error = await read_and_decode_upload(
-                upload, field, max_side=max_side, side_setting=side_setting,
+                upload, field, max_side=max_side, side_setting=side_setting, budget=budget,
             )
             if error is not None:
                 close_decoded_images(images)
                 return None, error
             images.append(image)
-        if check_total_pixels:
-            validate_total_image_pixels(images)
     except ImageInputError as e:
         close_decoded_images(images)
         return None, image_error_response(e)
@@ -317,7 +331,9 @@ def decode_image_bytes(
     return _bytes_to_pil(raw, max_side=max_side, max_pixels=max_pixels)
 
 
-def _decode_data_url(value: str, *, max_bytes: int, max_pixels: int):
+def _decode_data_url(
+    value: str, *, max_bytes: int, max_pixels: int, budget: ImagePixelBudget | None = None,
+):
     m = _DATA_URL_RE.match(value)
     if not m:
         raise ImageDecodeError("malformed data URL")
@@ -343,7 +359,7 @@ def _decode_data_url(value: str, *, max_bytes: int, max_pixels: int):
         raise ImageTooLargeError(
             f"image bytes exceeds max ({len(raw)} > {max_bytes})"
         )
-    return _bytes_to_pil(raw, max_pixels=max_pixels)
+    return _bytes_to_pil(raw, max_pixels=max_pixels, budget=budget)
 
 
 async def _fetch_http_url(value: str, *, max_bytes: int) -> bytes:
@@ -367,6 +383,7 @@ def _bytes_to_pil(
     *,
     max_side: int | None = None,
     max_pixels: int | None = None,
+    budget: ImagePixelBudget | None = None,
 ):
     from PIL import Image, UnidentifiedImageError
     img = None
@@ -391,6 +408,8 @@ def _bytes_to_pil(
                 f"exceeds max input pixels {pixel_cap}",
                 limit="pixels",
             )
+        if budget is not None:
+            budget.reserve(pixels)
         img.load()  # force decode now so errors surface here, not later
     except UnidentifiedImageError as e:
         if img is not None:

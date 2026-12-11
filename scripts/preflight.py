@@ -21,6 +21,7 @@ import importlib
 import importlib.metadata
 import subprocess
 import sys
+from pathlib import Path
 
 try:
     from packaging.requirements import Requirement
@@ -28,6 +29,22 @@ try:
 except ImportError:  # handled as an actionable missing dev dependency below
     Requirement = None  # type: ignore[assignment,misc]
     InvalidVersion = ValueError  # type: ignore[assignment,misc]
+
+def declared_requirement(extra: str, name: str) -> str:
+    """Use the checkout's declared interval for an SDK used at runtime."""
+    if Requirement is None:
+        return name
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        try:
+            import tomli as tomllib
+        except ImportError:
+            return name  # missing_deps will report tomli for Python 3.10
+    with (Path(__file__).resolve().parents[1] / "pyproject.toml").open("rb") as f:
+        deps = tomllib.load(f)["project"]["optional-dependencies"][extra]
+    return next(dep for dep in deps if Requirement(dep).name == name)
+
 
 # (import_name, extra, requirement). Import name != distribution name for
 # several packages, hence the explicit mapping. Keep this in sync with
@@ -67,7 +84,7 @@ REQUIRED: list[tuple[str, str, str]] = [
     (
         "mcp.server.streamable_http_manager",
         "server",
-        "mcp>=1.8.0,<2",
+        declared_requirement("server", "mcp"),
     ),
     ("pytest", "dev", "pytest"),
     ("pytest_cov", "dev", "pytest-cov"),

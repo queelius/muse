@@ -226,3 +226,14 @@ def test_configured_prefixes_still_write_default_output(tmp_path, monkeypatch):
     # Paths outside both the list and the output dir are still refused.
     with pytest.raises(ValueError, match="not within an allowed prefix"):
         write_output(b"z", "image/png", out_path=str(tmp_path / "x.png"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_outputs_private_on_create_and_replace(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = Path(write_output(b"first", "application/json", out_path="spill.json").path)
+    assert path.stat().st_mode & 0o077 == 0
+    path.chmod(0o400)
+    write_output(b"second", "application/json", out_path="spill.json")
+    assert path.read_bytes() == b"second"
+    assert path.stat().st_mode & 0o777 == 0o400

@@ -449,21 +449,20 @@ class _RaisingSegmenter:
         raise self._exc
 
 
-def test_runtime_error_is_500_not_400():
-    """L11: a bare RuntimeError (e.g. CUDA OOM) is a server fault, not a
-    client 'invalid_parameter'. It must be 500, so clients retry rather
-    than treating a valid request as malformed."""
-    model = _RaisingSegmenter(RuntimeError("CUDA out of memory"))
+@pytest.mark.parametrize(("message", "status", "code"), [
+    ("segmenter failed", 500, "internal_error"),
+    ("CUDA out of memory", 503, "cuda_oom"),
+])
+def test_runtime_error_classification(message, status, code):
+    model = _RaisingSegmenter(RuntimeError(message))
     client = _build_client(model, raise_server_exceptions=False)
     r = client.post(
         "/v1/images/segment",
         files={"image": ("src.png", _png_bytes(), "image/png")},
         data={"model": "raiser-seg", "mode": "auto"},
     )
-    assert r.status_code == 500, r.text
-    body = r.json()
-    assert "error" in body  # OpenAI envelope, not a bare Starlette 500
-    assert body["error"]["code"] != "invalid_parameter"
+    assert r.status_code == status, r.text
+    assert r.json()["error"]["code"] == code
 
 
 def test_capability_error_is_400():

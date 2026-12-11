@@ -39,7 +39,7 @@ from muse.modalities._common.images import (
     close_decoded_images,
     decode_image_input,
     image_error_response,
-    validate_total_image_pixels,
+    ImagePixelBudget,
 )
 from muse.modalities._common.inference import offload_call
 from muse.modalities.image_embedding.codec import encode_embedding_list
@@ -104,11 +104,12 @@ async def _decode_all(items: list[str]) -> list[Any]:
     ImageFetchError when the batch misses the overall deadline.
     """
     gate = asyncio.Semaphore(_decode_concurrency())
+    budget = ImagePixelBudget()
     deadline = _decode_deadline_seconds()
 
     async def _one(item: str) -> Any:
         async with gate:
-            return await decode_image_input(item)
+            return await decode_image_input(item, budget=budget)
 
     tasks = [asyncio.ensure_future(_one(item)) for item in items]
 
@@ -169,11 +170,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         try:
             images = await _decode_all(items)
         except ImageInputError as e:
-            return image_error_response(e)
-        try:
-            validate_total_image_pixels(images)
-        except ImageInputError as e:
-            close_decoded_images(images)
             return image_error_response(e)
 
         result = await offload_call(

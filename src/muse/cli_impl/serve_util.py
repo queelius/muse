@@ -52,6 +52,11 @@ class _ShutdownAwareServer(uvicorn.Server):
         if self._muse_shutdown_event is not None:
             self._muse_shutdown_event.set()
         super().handle_exit(sig, frame)
+        if self.force_exit:
+            # Newer asyncio servers wait for active transports on wait_closed.
+            # Cancel the handlers too so force-quit can reach supervisor cleanup.
+            for task in tuple(self.server_state.tasks):
+                task.cancel()
 
     @contextmanager
     def capture_signals(self) -> Iterator[None]:

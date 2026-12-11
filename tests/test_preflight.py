@@ -38,7 +38,7 @@ def test_missing_dep_exits_nonzero_and_prints_install_cmd(monkeypatch, capsys):
 def test_required_covers_mcp_transport_and_sse_versions():
     pf = _load()
     requirements = {import_name: requirement for import_name, _, requirement in pf.REQUIRED}
-    assert requirements["mcp.server.streamable_http_manager"] == "mcp>=1.8.0,<2"
+    assert requirements["mcp.server.streamable_http_manager"] == "mcp>=1.19,<2"
     assert requirements["sse_starlette"] == "sse-starlette>=3.0.0,<3.1.0"
 
 
@@ -48,26 +48,26 @@ def test_importable_but_incompatible_version_is_reported(monkeypatch):
     monkeypatch.setattr(
         pf,
         "_requirement_satisfied",
-        lambda requirement: requirement != "mcp>=1.8.0,<2",
+        lambda requirement: requirement != "mcp>=1.19,<2",
     )
 
     assert (
         "mcp.server.streamable_http_manager",
         "server",
-        "mcp>=1.8.0,<2",
+        "mcp>=1.19,<2",
     ) in pf.missing_deps()
 
 
 @pytest.mark.parametrize(
     ("installed", "satisfied"),
-    [("1.7.9", False), ("1.8.0", True), ("1.27.2", True), ("2.0.0", False)],
+    [("1.18.9", False), ("1.19.0", True), ("1.27.2", True), ("2.0.0", False)],
 )
 def test_requirement_satisfied_enforces_mcp_interval(
     monkeypatch, installed, satisfied,
 ):
     pf = _load()
     monkeypatch.setattr(pf.importlib.metadata, "version", lambda _name: installed)
-    assert pf._requirement_satisfied("mcp>=1.8.0,<2") is satisfied
+    assert pf._requirement_satisfied("mcp>=1.19,<2") is satisfied
 
 
 def test_missing_packaging_is_reported_without_version_checks(monkeypatch):

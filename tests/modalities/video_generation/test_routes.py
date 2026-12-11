@@ -296,6 +296,23 @@ def test_post_excessive_pixel_frame_workload_rejected(client_default):
     assert backend.last_kwargs is None
 
 
+@pytest.mark.parametrize("overrides", [{}, {"size": "720x480"}, {"fps": 5},
+                                      {"duration_seconds": 1, "fps": 5, "size": "720x480"}])
+def test_model_default_size_and_timing_count_toward_budget(client_default, monkeypatch, overrides):
+    from muse.modalities.video_generation import routes
+
+    client, backend = client_default
+    pixels = 720 * 480 * 5
+    monkeypatch.setattr(routes, "_MAX_REQUEST_PIXEL_FRAMES", pixels - 1)
+    body = {"prompt": "clouds", "response_format": "frames_b64", **overrides}
+    assert client.post("/v1/video/generations", json=body).status_code == 422
+    assert backend.last_kwargs is None
+    monkeypatch.setattr(routes, "_MAX_REQUEST_PIXEL_FRAMES", pixels)
+    assert client.post("/v1/video/generations", json=body).status_code == 200
+    assert (backend.last_kwargs["width"], backend.last_kwargs["height"]) == (720, 480)
+    assert (backend.last_kwargs["duration_seconds"], backend.last_kwargs["fps"]) == (1.0, 5)
+
+
 def test_post_seed_offset_per_n(client_default):
     """For n>1, each result gets seed + offset."""
     backend = RecordingModel()

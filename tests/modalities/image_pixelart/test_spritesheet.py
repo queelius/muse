@@ -344,6 +344,29 @@ def test_bake_spritesheet_max_output_side_raises():
         )
 
 
+def test_mirroring_crops_only_five_source_cells(monkeypatch):
+    source = _make_3x2_white_sheet()
+    boxes = []
+    crop = source.crop
+
+    def record(box):
+        boxes.append(box)
+        return crop(box)
+
+    monkeypatch.setattr(source, "crop", record)
+    result = bake_spritesheet(source, SpritesheetOptions(grid=(8, 4), mirror_mode="5to8"))
+    assert len(boxes) == 5
+    assert len(result.cells) == 8
+
+
+def test_spritesheet_frame_limit_precedes_decoding(client, monkeypatch):
+    monkeypatch.setenv("MUSE_SPRITESHEET_MAX_FRAMES", "5")
+    r = client.post("/v1/images/spritesheet", files={"image": ("image", b"unused")},
+                    data={"grid": "3x2"})
+    assert r.status_code == 413
+    assert r.json()["error"]["code"] == "input_too_large"
+
+
 # ----------------------------------------------------------- HTTP route tests
 
 

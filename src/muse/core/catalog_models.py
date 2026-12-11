@@ -23,7 +23,7 @@ from muse.core.catalog_store import (
     _CatalogFileKey,
     _catalog_file_key,
     _catalog_path,
-    _read_catalog,
+    read_catalog_snapshot as _read_catalog,
     _validated_persisted_manifest,
 )
 from muse.core.curated import find_curated, find_curated_by_uri
@@ -221,10 +221,11 @@ def _apply_manifest_overlays(model_id: str, manifest: dict, entry_data: dict) ->
     manifest = dict(manifest)
 
     curated = find_curated(model_id)
-    if curated is None:
-        source = entry_data.get("source")
-        if source:
-            curated = find_curated_by_uri(source)
+    source = entry_data.get("source")
+    if curated is not None and curated.uri != source:
+        raise ValueError(f"model {model_id!r} conflicts with its curated source; re-pull by id")
+    if curated is None and source:
+        curated = find_curated_by_uri(source)
     if curated is not None:
         if curated.capabilities or curated.code_revision:
             merged_caps = dict(manifest.get("capabilities") or {})

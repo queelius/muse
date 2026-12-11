@@ -14,6 +14,11 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 
+def clip_frame_count(duration_seconds: float, fps: int) -> int:
+    """Frame count used by admission and the generation pipelines."""
+    return max(1, round(duration_seconds * fps))
+
+
 @dataclass
 class VideoResult:
     """One generated video clip plus timing + provenance.

@@ -16,7 +16,7 @@ from typing import Any
 
 from muse.core.runtime_helpers import dtype_for_name, select_device
 from muse.modalities.video_generation.codec import frame_dimensions
-from muse.modalities.video_generation.protocol import VideoResult
+from muse.modalities.video_generation.protocol import VideoResult, clip_frame_count
 from muse.modalities._common.offload import place_pipeline
 
 
@@ -144,7 +144,7 @@ class WanRuntime:
         h = height or self._default_size[1]
         n_steps = steps if steps is not None else self._default_steps
         cfg = guidance if guidance is not None else self._default_guidance
-        n_frames = max(1, round(dur * out_fps))
+        n_frames = clip_frame_count(dur, out_fps)
 
         gen = None
         if seed is not None:

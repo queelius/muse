@@ -121,14 +121,7 @@ def is_supervisor_idle(state: Any) -> bool:
             if any(entry.refcount > 0 for entry in director.loaded.values()):
                 return False
     job_store = getattr(state, "job_store", None)
-    if job_store is not None:
-        try:
-            for job in job_store.list_jobs():
-                if getattr(job, "state", None) in ("pending", "running"):
-                    return False
-        except Exception:  # noqa: BLE001
-            return False
-    return True
+    return job_store is None or not job_store.has_active_jobs()
 
 
 class IdleAutoReloader:

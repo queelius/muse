@@ -68,3 +68,9 @@ def pricing_table() -> dict[str, dict[str, float]]:
         "per_compute_second_usd": DEFAULT_PRICE.per_compute_second_usd,
     }
     return out
+
+
+def affordable_seconds(modality: str, credit: int) -> float:
+    rule = MODALITY_PRICING.get(modality, DEFAULT_PRICE)
+    return max(0.0, (credit - usd_to_microcents(rule.base_usd)) /
+               usd_to_microcents(rule.per_compute_second_usd))

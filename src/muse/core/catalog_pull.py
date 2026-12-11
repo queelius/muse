@@ -14,7 +14,7 @@ import logging
 import os
 import shutil
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
 from pathlib import Path
@@ -49,7 +49,8 @@ from muse.core.curated import find_curated, find_curated_by_uri
 from muse.core.hf_seed import drop_unused_seeds, seed_repo
 from muse.core.pip_install import install_into_venv
 from muse.core.python_sources import install_python_sources
-from muse.core.resolvers import COMMIT_RE
+from muse.core.remote_code import validate_snapshot_code
+from muse.core.resolvers import COMMIT_RE, ResolverError, parse_uri
 from muse.core.venv_dedupe import dedupe_after_install
 from muse.core.venv import (
     _is_verbose,
@@ -198,8 +199,6 @@ def _validate_lora_capabilities(manifest: dict) -> None:
     curated/--base capabilities overlay merge so a --base override can
     satisfy a tagless adapter repo.
     """
-    from muse.core.resolvers import ResolverError
-
     caps = manifest.get("capabilities") or {}
     if not caps.get("lora_adapter"):
         return
@@ -417,7 +416,7 @@ def _pull_uri_as(uri: str, model_id: str, *, base_override: str | None) -> str:
     _validate_model_id_for_fs(model_id)
     curated_owner = find_curated(model_id)
     if curated_owner is not None and not (
-        curated_owner.uri and _same_source(curated_owner.uri, uri)
+        curated_owner.uri == uri
     ):
         raise ModelIdConflictError(
             f"model id {model_id!r} is a curated id for "
@@ -451,13 +450,11 @@ def _curated_resolver_kwargs(entry) -> dict[str, Any]:
 
 
 def _source_key(uri: str) -> tuple[str, str]:
-    """Case-insensitive (scheme, repo) of a resolver URI (Hub ids are).
+    """Hub variants share an owner. Local ownership follows the full filesystem path."""
+    if uri.startswith("file://"):
+        from muse.core.resolvers_file import _parse_file_uri
 
-    The variant is ignored: switching one repo's variant under the same id
-    is an update, not another publisher taking the id.
-    """
-    from muse.core.resolvers import parse_uri
-
+        return "file", os.path.normcase(str(_parse_file_uri(uri)))
     scheme, ref, _variant = parse_uri(uri)
     return scheme.lower(), ref.lower()
 
@@ -483,6 +480,12 @@ def _check_resolver_target(
         raise ModelIdConflictError(
             f"{uri} resolves to model id {model_id!r}, which is a bundled "
             f"model script; pull it with `muse pull {uri} --id <new-id>`"
+        )
+    curated = find_curated(model_id)
+    if curated is not None and curated.uri != uri:
+        raise ModelIdConflictError(
+            f"model id {model_id!r} is reserved for curated source "
+            f"{curated.uri or 'bundled script'}; choose another --id"
         )
     if allow_source_change:
         return
@@ -740,6 +743,7 @@ def _bundled_download_spec(
 
 _OPERATOR_STATE_FIELDS = (
     "enabled",
+    "pinned",
     "device_override",
     "gpu_layers_override",
 )
@@ -835,6 +839,7 @@ def _pull_bundled_transaction(
                     local_dir = snapshot_download(**download_kwargs)
             finally:
                 drop_unused_seeds(seeded)
+        validate_snapshot_code(Path(local_dir), entry.extra)
         # Keep the storage lock through the catalog commit. Otherwise a
         # concurrent cleaner can observe a fully-downloaded repository before
         # its catalog reference exists and misclassify it as unreferenced.
@@ -1018,15 +1023,11 @@ def _pull_via_resolver(
         if not isinstance(resolved_revision, str) or not (
             COMMIT_RE.fullmatch(resolved_revision)
         ):
-            from muse.core.resolvers import ResolverError
-
             raise ResolverError(
                 f"refusing to enable trust_remote_code for {model_id!r} "
                 "without an immutable Hugging Face commit"
             )
         if revision_override is not None and resolved_revision != revision_override:
-            from muse.core.resolvers import ResolverError
-
             raise ResolverError(
                 f"resolver did not honor reviewed revision {revision_override} "
                 f"for {model_id!r}; got {resolved_revision!r}"
@@ -1036,21 +1037,28 @@ def _pull_via_resolver(
             not isinstance(code_revision, str)
             or not COMMIT_RE.fullmatch(code_revision)
         ):
-            from muse.core.resolvers import ResolverError
-
             raise ResolverError(
                 f"refusing to enable external remote code for {model_id!r} "
                 "without an immutable code commit"
             )
-        if revision_override is None:
-            logger.warning(
-                "model %s enables trust_remote_code at discovered commit %s; "
-                "this code was not selected by Muse's curated review pins",
-                model_id,
-                resolved_revision,
+        approved = capabilities_overlay or {}
+        if (
+            revision_override is None
+            or approved.get("trust_remote_code") is not True
+            or parse_uri(uri)[1] != manifest.get("hf_repo")
+            or capabilities.get("code_repo") != approved.get("code_repo")
+            or code_revision != code_revision_override
+        ):
+            raise ResolverError(
+                f"publisher Python for {model_id!r} requires a reviewed source "
+                "and commit with explicit trust_remote_code approval"
             )
 
     _validate_lora_capabilities(manifest)
+    if capabilities.get("lora_adapter"):
+        from muse.core.hf_repo import pin_lora_base
+
+        manifest["base_snapshot"] = asdict(pin_lora_base(capabilities["base_model"], _read_catalog()))
 
     venvs_root = _catalog_dir() / "venvs"
     _ensure_owned_directory(venvs_root, private=True)
@@ -1105,14 +1113,10 @@ def _pull_resolved_transaction(
 
     raw_receipt = getattr(resolved, "artifact_provenance", ())
     if isinstance(raw_receipt, (str, bytes)) or not isinstance(raw_receipt, Sequence):
-        from muse.core.resolvers import ResolverError
-
         raise ResolverError("resolver artifact provenance must be a sequence")
     artifact_provenance: list[dict[str, Any]] = []
     for index, raw_item in enumerate(raw_receipt):
         if not isinstance(raw_item, Mapping):
-            from muse.core.resolvers import ResolverError
-
             raise ResolverError(
                 f"resolver artifact provenance item {index} is not an object"
             )
@@ -1152,6 +1156,7 @@ def _pull_resolved_transaction(
         finally:
             if seeded:
                 drop_unused_seeds(seeded)
+        validate_snapshot_code(Path(local_dir), manifest.get("capabilities") or {})
         # Commit the reference before releasing the storage lock; see the
         # bundled path above for the cleaner race this prevents.
         with _CATALOG_WRITE_LOCK:

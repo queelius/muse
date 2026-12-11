@@ -4,6 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, File, Form, UploadFile
 from fastapi.responses import JSONResponse
 
+from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
 from muse.modalities._common.inference import offload_call
@@ -16,9 +17,6 @@ from muse.modalities.document_parse.codec import (
 from muse.modalities.document_parse.protocol import InvalidDocumentError
 
 MODALITY = "document/parse"
-
-_HARD_MAX_PAGES = 1000
-
 
 async def _read_bounded_upload(upload: UploadFile, limit: int) -> tuple[bytes | None, JSONResponse | None]:
     chunks: list[bytes] = []
@@ -57,11 +55,12 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 "invalid_parameter",
                 f"output_format must be one of {sorted(VALID_OUTPUT_FORMATS)}; got {output_format!r}",
             )
-        if max_pages is not None and (max_pages < 1 or max_pages > _HARD_MAX_PAGES):
+        page_limit = config.get_positive("limits.document_max_pages")
+        if max_pages is not None and not 1 <= max_pages <= page_limit:
             return error_response(
                 400,
                 "invalid_parameter",
-                f"max_pages must be in [1, {_HARD_MAX_PAGES}]; got {max_pages}",
+                f"max_pages must be in [1, {page_limit}]; got {max_pages}",
             )
 
         backend = registry.get_or_404(MODALITY, model)
@@ -80,13 +79,12 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         kwargs: dict = {
             "filename": filename,
             "output_format": fmt,
+            "max_pages": page_limit if max_pages is None else max_pages,
         }
         if ocr is not None:
             kwargs["ocr"] = ocr
         if formula_enrichment is not None:
             kwargs["formula_enrichment"] = formula_enrichment
-        if max_pages is not None:
-            kwargs["max_pages"] = max_pages
 
         try:
             result = await offload_call(

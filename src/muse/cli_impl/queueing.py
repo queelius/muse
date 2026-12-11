@@ -7,6 +7,8 @@ threads via call_soon_threadsafe.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import asyncio
 import threading
 import time
@@ -51,6 +53,7 @@ class ConcurrencyGate:
     def __init__(self) -> None:
         self._sems: dict[str, asyncio.Semaphore] = {}
         self._caps: dict[str, int] = {}
+        self._parked: dict[str, int] = {}
         self._entered: dict[str, int] = {}
         # Permits still to retire after a live cap decrease (see class doc).
         self._retire: dict[str, int] = {}
@@ -77,17 +80,40 @@ class ConcurrencyGate:
         with self._mutex:
             entered = self._entered.get(model_id, 0)
             cap = self._caps.get(model_id, 0)
-            return max(0, entered - cap)
+            return max(0, entered - cap) + self._parked.get(model_id, 0)
 
     def depths(self) -> dict[str, int]:
         with self._mutex:
             result = {}
-            for model_id, entered in self._entered.items():
+            for model_id in self._entered.keys() | self._parked.keys():
+                entered = self._entered.get(model_id, 0)
                 cap = self._caps.get(model_id, 0)
-                d = max(0, entered - cap)
+                d = max(0, entered - cap) + self._parked.get(model_id, 0)
                 if d > 0:
                     result[model_id] = d
             return result
+
+    @contextmanager
+    def capacity_waiter(self, model_id: str, max_queue_depth: int | None):
+        """Account for requests parked on capacity or another model loader."""
+        with self._mutex:
+            depth = max(0, self._entered.get(model_id, 0) - self._caps.get(model_id, 0))
+            depth += self._parked.get(model_id, 0)
+            self._check_depth(model_id, depth, max_queue_depth)
+            self._parked[model_id] = self._parked.get(model_id, 0) + 1
+        try:
+            yield
+        finally:
+            with self._mutex:
+                self._parked[model_id] -= 1
+                if self._parked[model_id] == 0:
+                    del self._parked[model_id]
+
+    @staticmethod
+    def _check_depth(model_id: str, depth: int, max_queue_depth: int | None) -> None:
+        for limit in (config.get("server.max_queue_depth"), max_queue_depth):
+            if limit and limit > 0 and depth >= limit:
+                raise QueueFull(model_id, depth)
 
     def _sem(self, model_id: str, cap: int) -> asyncio.Semaphore:
         sem = self._sems.get(model_id)
@@ -141,12 +167,8 @@ class ConcurrencyGate:
         """
         entered = self._entered.get(model_id, 0)
         excess = entered - cap
-        limits = [
-            n for n in (config.get("server.max_queue_depth") or 0, max_queue_depth or 0)
-            if n > 0
-        ]
-        if limits and excess >= min(limits):
-            raise QueueFull(model_id, excess)
+        if excess >= 0:
+            self._check_depth(model_id, excess + self._parked.get(model_id, 0), max_queue_depth)
         self._entered[model_id] = entered + 1
 
     async def _acquire_permit(

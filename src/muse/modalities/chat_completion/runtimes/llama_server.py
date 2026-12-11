@@ -150,7 +150,7 @@ class LlamaServerModel:
         )
         self._server.start()
         self._client = httpx.Client(
-            base_url=self._server.base_url,
+            base_url=self._server.base_url, trust_env=False,
             timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=30.0),
         )
 

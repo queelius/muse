@@ -153,13 +153,13 @@ def test_protocol_metadata_carries_duration_seconds(remote_url, video_model):
     assert 0.5 <= body["metadata"]["duration_seconds"] <= 30.0
 
 
-def test_protocol_validation_rejects_out_of_range(remote_url):
+def test_protocol_validation_rejects_out_of_range(remote_url, video_model):
     """Pydantic validation rejects out-of-range parameters."""
     r = _post_video(
         remote_url,
         {
             "prompt": "x",
-            "model": "wan2-1-t2v-1-3b",
+            "model": video_model,
             "duration_seconds": 100.0,
         },
         timeout=10.0,

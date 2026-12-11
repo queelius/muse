@@ -126,6 +126,17 @@ def test_device_cpu_uses_int8_compute_type():
     assert captured_kwargs["compute_type"] == "int8"
 
 
+def test_indexed_cuda_uses_separate_ctranslate_device_index(monkeypatch):
+    import muse.modalities.audio_transcription.runtimes.faster_whisper as mod
+
+    monkeypatch.setattr(mod, "torch", MagicMock())
+    monkeypatch.setattr(mod, "WhisperModel", MagicMock())
+    mod.FasterWhisperModel(model_id="whisper", hf_repo="local", device="cuda:2")
+    mod.WhisperModel.assert_called_once_with(
+        "local", device="cuda", device_index=2, compute_type="float16",
+    )
+
+
 def test_raises_when_faster_whisper_not_installed(monkeypatch):
     """If faster_whisper import fails, constructor raises a clear error."""
     import muse.modalities.audio_transcription.runtimes.faster_whisper as mod

@@ -49,3 +49,15 @@ curl -s -X POST http://127.0.0.1:8080/gateway/admin/keys/<key_id>/revoke
    `muse models pin gliner-multi-pii --warmup`
 2. Optionally set `muse config set server.inference_token "<shared-secret>"` and pass `MUSE_UPSTREAM_INFERENCE_TOKEN="<shared-secret>"` to this gateway so only the gateway (and your `admin.trusted_cidrs` LAN) can call Muse directly.
 3. Set `GATEWAY_ADMIN_TOKEN` before exposing the gateway beyond localhost.
+
+## Admission and settlement
+
+The proxy reads the configured Muse origin's `/v1/capabilities` route catalog and caches it for 30 seconds. It checks the HTTP method, canonical path and modality before dispatching. For scoped keys it also checks any supplied model against that catalog. Set `allowed_modalities` to `null` for unrestricted inference or `[]` for discovery only. The two discovery endpoints return a free projection of the same catalog. Modality and model filters run within the key scope. The projection includes model identities and route signatures and omits saved voices, operator notes and worker logistics for every tenant.
+
+Each gateway process admits up to eight simultaneous requests with a 16 MiB body limit and a 30-second upload deadline. `create_gateway_app` accepts `max_concurrent_requests`, `max_body_bytes`, `upload_seconds` and `max_request_seconds` for deployments that need different limits. The process bound includes streaming responses.
+
+SQLite reserves the maximum affordable charge before contacting an inference endpoint. The maximum duration is 300 seconds or the time affordable after the modality's base fee, whichever is shorter. This duration includes upstream wait and delivery. A small prepaid balance therefore gives a short upstream deadline. Concurrent requests share the remaining unreserved funds. Admitted work and RPM are coordinated across processes using the same database. After a gateway process crash its outstanding holds automatically stop reducing available credit after the configured maximum duration plus 30 seconds.
+
+A successful buffered response uses Muse's reported forward time. If the measurement is missing, the base fee applies. Streams use the reported forward time plus time waiting for subsequent upstream chunks. Client backpressure, cold loads and queue time are excluded. Once Muse responds with successful headers, a delivery failure or client disconnect settles the base fee and measured work up to the reserved amount, including when the first downstream send fails. The usage row records the delivery status separately. An upstream rejection or a timeout before any confirmed result releases the hold without a charge. Large responses and streams settle after delivery. Their final charge appears in `/gateway/me`.
+
+The gateway closes its upstream connection when the prepaid deadline expires. Compute cancellation inside Muse depends on the backend supporting disconnect cancellation. The ledger caps what the tenant pays. Host operators should account for backend work that continues after disconnect.

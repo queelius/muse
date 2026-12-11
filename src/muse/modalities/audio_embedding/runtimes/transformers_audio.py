@@ -225,6 +225,7 @@ class AudioEmbeddingRuntime:
         dimensions: int | None = None,
         trust_remote_code: bool = False,
         revision: str | None = None,
+        code_revision: str | None = None,
         **_: Any,
     ) -> None:
         _ensure_deps()
@@ -253,6 +254,8 @@ class AudioEmbeddingRuntime:
             "loading audio embedder from %s (device=%s, dtype=%s, sr=%d)",
             src, self._device, dtype, self._sample_rate,
         )
+        if code_revision:
+            hub_kwargs["code_revision"] = code_revision
         self._processor = _load_processor(
             src, trust_remote_code=self._trust_remote_code, **hub_kwargs,
         )

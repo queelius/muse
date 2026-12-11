@@ -16,13 +16,14 @@ import threading
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field
 
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
-from muse.modalities._common.fields import parse_bounded_size
+from muse.modalities._common.fields import FieldError, parse_bounded_size
 from muse.modalities._common.inference import offload_call, produce_each
+from muse.modalities.video_generation.protocol import clip_frame_count
 from muse.modalities.video_generation.codec import (
     UnsupportedFormatError,
     encode_frames_b64,
@@ -67,30 +68,6 @@ class VideoGenerationRequest(BaseModel):
     )
     n: int = Field(default=1, ge=1, le=2)
 
-    @field_validator("size")
-    @classmethod
-    def _bounded_size(cls, value: str | None) -> str | None:
-        if value is not None:
-            parse_bounded_size(
-                value, max_side=_MAX_SIDE, max_pixels=_MAX_PIXELS_PER_FRAME,
-            )
-        return value
-
-    @model_validator(mode="after")
-    def _bounded_workload(self):
-        if self.size is None:
-            return self
-        width, height = map(int, self.size.split("x"))
-        duration = self.duration_seconds if self.duration_seconds is not None else 5.0
-        fps = self.fps if self.fps is not None else 8
-        pixel_frames = width * height * duration * fps * self.n
-        if pixel_frames > _MAX_REQUEST_PIXEL_FRAMES:
-            raise ValueError(
-                "requested n × duration × fps × width × height exceeds the video "
-                f"budget of {_MAX_REQUEST_PIXEL_FRAMES} pixel-frames"
-            )
-        return self
-
 
 class _FramesCapExceeded(Exception):
     def __init__(self, total: int):
@@ -115,29 +92,38 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
     async def generations(req: VideoGenerationRequest):
         model = registry.get_or_404(MODALITY, req.model)
 
-        # Reject what can be rejected before minutes of GPU work: a format
-        # whose encoder is missing, and a frames_b64 clip whose frame count
-        # is already known to exceed the cap.
+        caps = registry.capabilities(MODALITY, model.model_id)
+        duration = (req.duration_seconds if req.duration_seconds is not None
+                    else caps.get("default_duration_seconds", 5.0))
+        fps = req.fps if req.fps is not None else caps.get("default_fps", 8)
+        if type(duration) not in (float, int) or not 0.5 <= duration <= 30:
+            return error_response(422, "invalid_parameter", "duration_seconds must be in [0.5, 30]")
+        if type(fps) is not int or not 1 <= fps <= 60:
+            return error_response(422, "invalid_parameter", "fps must be in [1, 60]")
+        size = req.size if req.size is not None else caps.get("default_size", (768, 432))
+        try:
+            width, height = parse_bounded_size(
+                size, max_side=_MAX_SIDE, max_pixels=_MAX_PIXELS_PER_FRAME,
+            )
+        except FieldError as exc:
+            return error_response(422, "invalid_parameter", str(exc))
+        frame_count = clip_frame_count(duration, fps) * req.n
+        if width * height * frame_count > _MAX_REQUEST_PIXEL_FRAMES:
+            return error_response(422, "invalid_parameter", "requested clip exceeds the video pixel-frame budget")
+        max_frames = _max_frames_b64()
+        frames_b64 = req.response_format == "frames_b64"
+        if frames_b64 and frame_count > max_frames:
+            return _frames_cap_error(frame_count, max_frames)
         try:
             require_imageio(req.response_format)
         except UnsupportedFormatError as e:
             return error_response(400, "invalid_parameter", str(e))
-        max_frames = _max_frames_b64()
-        frames_b64 = req.response_format == "frames_b64"
-        if frames_b64 and req.duration_seconds is not None and req.fps is not None:
-            predicted = max(1, round(req.duration_seconds * req.fps)) * req.n
-            if predicted > max_frames:
-                return _frames_cap_error(predicted, max_frames)
-
-        width = height = None
-        if req.size is not None:
-            width, height = map(int, req.size.split("x"))
 
         def _produce(seed_offset: int):
             kwargs = {
                 "negative_prompt": req.negative_prompt,
-                "duration_seconds": req.duration_seconds,
-                "fps": req.fps,
+                "duration_seconds": duration,
+                "fps": fps,
                 "width": width,
                 "height": height,
                 "steps": req.steps,
@@ -153,8 +139,7 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             nonlocal emitted
             if frames_b64:
                 # frames_b64 inlines every frame; guard the response size
-                # (model defaults decide the count when duration/fps are
-                # omitted, so it is only known now).
+                # in case the backend emits a different frame count.
                 emitted += len(r.frames)
                 if emitted > max_frames:
                     raise _FramesCapExceeded(emitted)

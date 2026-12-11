@@ -782,6 +782,8 @@ class TestRunSupervisorLazyBoot:
             supervisor.config,
             "get",
             side_effect=lambda key: False if key == "telemetry.enabled" else None,
+        ), patch.object(
+            supervisor, "prune_dead_resources",
         ), patch(
             "muse.admin.jobs.reset_default_store",
         ), patch(

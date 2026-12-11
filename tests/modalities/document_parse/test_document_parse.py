@@ -170,6 +170,17 @@ def test_route_payload_too_large(monkeypatch):
     assert resp.json()["error"]["code"] == "payload_too_large"
 
 
+def test_default_page_limit_applies_when_client_omits_it(monkeypatch):
+    monkeypatch.setenv("MUSE_DOCUMENT_MAX_PAGES", "1")
+    client, backend = _client_with_fake()
+    result = client.post("/v1/documents/parse", files={
+        "file": ("paper.pdf", minimal_probe_pdf(), "application/pdf"),
+    })
+    assert backend.calls[0]["max_pages"] == 1
+    assert result.status_code == 400
+    assert result.json()["error"]["code"] == "invalid_document"
+
+
 def test_docling_runtime_mocked_parse(monkeypatch):
     fake_doc = MagicMock()
     fake_doc.export_to_markdown.return_value = "# Paper\n\n$$E = mc^2$$"
@@ -186,6 +197,7 @@ def test_docling_runtime_mocked_parse(monkeypatch):
     )
     monkeypatch.setattr(docling_rt, "torch", MagicMock(cuda=SimpleNamespace(is_available=lambda: False)))
     monkeypatch.setattr(docling_rt, "pymupdf", None)
+    monkeypatch.setattr(docling_rt, "_inspect_pdf_metadata", lambda _document: (None, {}))
     monkeypatch.setattr(docling_rt, "docling_converter_cls", fake_converter_cls)
     monkeypatch.setattr(docling_rt, "docling_input_format", SimpleNamespace(PDF="pdf"))
     monkeypatch.setattr(docling_rt, "docling_pdf_options_cls", lambda: fake_opts)
@@ -193,13 +205,27 @@ def test_docling_runtime_mocked_parse(monkeypatch):
     monkeypatch.setattr(docling_rt, "docling_accel_options_cls", None)
 
     model = docling_rt.DoclingParseModel(model_id="docling-pdf", device="cpu")
-    res = model.parse(minimal_probe_pdf(), filename="paper.pdf", output_format="json")
+    res = model.parse(minimal_probe_pdf(), filename="paper.pdf", output_format="json", max_pages=5)
+    assert fake_converter.convert.call_args.kwargs == {"max_num_pages": 5}
     assert res.model_id == "docling-pdf"
     assert res.page_count == 2
     assert "$$E = mc^2$$" in res.markdown
     assert res.metadata["document"] == {"schema": "docling"}
     assert res.metadata["formula_enrichment"] is True
     assert res.metadata["ocr"] is False
+
+
+def test_pymupdf_route_enforces_server_page_limit(monkeypatch):
+    pymupdf = pytest.importorskip("pymupdf")
+    monkeypatch.setenv("MUSE_DOCUMENT_MAX_PAGES", "1")
+    client, _ = _client_with_fake(pymupdf_rt.PyMuPDFParseModel())
+    with pymupdf.open() as document:
+        document.new_page()
+        document.new_page()
+        raw = document.tobytes()
+    response = client.post("/v1/documents/parse", files={"file": ("paper.pdf", raw)})
+    assert response.status_code == 400
+    assert "2 pages, exceeding max_pages=1" in response.json()["error"]["message"]
 
 
 def test_pymupdf_runtime_mocked_parse(monkeypatch):

@@ -209,7 +209,9 @@ class DoclingParseModel:
         try:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(document)
-            doc_result = converter.convert(tmp_path)
+            # Docling enforces this even when PyMuPDF metadata is unavailable.
+            options = {"max_num_pages": max_pages} if max_pages is not None else {}
+            doc_result = converter.convert(tmp_path, **options)
         finally:
             try:
                 os.unlink(tmp_path)

@@ -11,15 +11,14 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import shutil
 import stat
-import uuid
+import tempfile
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, BinaryIO, Iterable
 
 from muse.core import config
 from muse.core.chat_formats import lookup_chat_format
-from muse.core.gguf import gguf_shard_files
+from muse.core.gguf import gguf_generation, gguf_shard_files
 from muse.core.resolvers import (
     ResolvedModel,
     Resolver,
@@ -154,38 +153,31 @@ def _locate_gguf_shards(target: Path) -> tuple[Path, ...]:
     return _resolve_shard_paths(target.parent, target.name)
 
 
-def _hash_file(path: Path) -> tuple[str, int]:
-    """Stream-hash ``path`` in 1 MiB chunks; return ``(sha256_hex, size_bytes)``."""
+def _hash_file(path: Path, output: BinaryIO | None = None) -> tuple[str, int]:
+    """Digest the opened regular file, optionally copying exactly the bytes hashed."""
     h = hashlib.sha256()
     total = 0
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
     try:
-        with path.open("rb") as fh:
-            while True:
-                chunk = fh.read(_HASH_CHUNK_BYTES)
-                if not chunk:
-                    break
+        with os.fdopen(os.open(path, flags), "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise ResolverError(f"GGUF shard is not a regular file: {path}")
+            for chunk in iter(lambda: fh.read(_HASH_CHUNK_BYTES), b""):
                 h.update(chunk)
                 total += len(chunk)
+                if output is not None:
+                    output.write(chunk)
     except OSError as exc:
-        raise ResolverError(f"cannot read GGUF file {path}: {exc}") from None
+        raise ResolverError(f"cannot read GGUF file {path}: {exc}") from exc
+    if not total:
+        raise ResolverError(f"GGUF file is empty: {path}")
     return h.hexdigest(), total
 
 
-def _atomic_stage_file(src: Path, dst: Path) -> None:
-    """Link (or copy) ``src`` into ``dst`` atomically without mutating ``src``."""
-    tmp = dst.parent / f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    try:
-        try:
-            os.link(src, tmp)
-        except OSError:
-            shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
-    except BaseException:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+def _file_receipt(path: Path) -> dict[str, Any]:
+    digest, size = _hash_file(path)
+    return {"kind": "file", "path": str(path.resolve()), "filename": path.name,
+            "sha256": digest, "size_bytes": size}
 
 
 class FileResolver(Resolver):
@@ -208,10 +200,7 @@ class FileResolver(Resolver):
         target = _parse_file_uri(uri)
         shard_paths = _locate_gguf_shards(target)
         primary = shard_paths[0]
-        resolved_path = primary.resolve()
-        digest, size_bytes = _hash_file(primary)
-        if size_bytes <= 0:
-            raise ResolverError(f"GGUF file is empty: {primary}")
+        provenance = tuple(_file_receipt(path) for path in shard_paths)
         slug = _slugify_stem(primary.stem)
 
         capabilities: dict[str, Any] = {
@@ -239,22 +228,31 @@ class FileResolver(Resolver):
             "capabilities": capabilities,
         }
 
-        provenance = (
-            {
-                "kind": "file",
-                "path": str(resolved_path),
-                "filename": primary.name,
-                "sha256": digest,
-                "size_bytes": size_bytes,
-            },
-        )
-
         def _download(weights_cache: Path) -> Path:
-            dest_dir = weights_cache / "local-gguf" / f"{slug}-{digest[:12]}"
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            for src in shard_paths:
-                _atomic_stage_file(src, dest_dir / src.name)
-            return dest_dir
+            from muse.core.catalog_store import _ensure_owned_directory
+
+            root = weights_cache / "local-gguf"
+            _ensure_owned_directory(root, private=True)
+            generation = gguf_generation(provenance)
+            assert generation is not None  # produced by _file_receipt for every shard
+            target = root / generation
+            if target.exists():
+                for item in provenance:
+                    if _hash_file(target / item["filename"]) != (item["sha256"], item["size_bytes"]):
+                        raise ResolverError(f"cached GGUF shard does not match its receipt: {target}")
+                return target
+            # The caller serializes cache writers. Rename only after the
+            # complete copy matches the receipt seen during resolution.
+            with tempfile.TemporaryDirectory(dir=root, prefix=".staging-") as workspace:
+                stage = Path(workspace) / "snapshot"
+                stage.mkdir()
+                for src, item in zip(shard_paths, provenance):
+                    with (stage / src.name).open("xb") as out:
+                        copied = _hash_file(src, out)
+                    if copied != (item["sha256"], item["size_bytes"]):
+                        raise ResolverError(f"GGUF shard changed during pull: {src}")
+                stage.rename(target)
+            return target
 
         return ResolvedModel(
             manifest=manifest,

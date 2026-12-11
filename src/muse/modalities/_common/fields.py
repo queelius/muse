@@ -44,13 +44,23 @@ def check_choice(name: str, value: Any, choices: Iterable[Any]) -> None:
 
 
 def parse_bounded_size(
-    value: str, *, max_side: int, max_pixels: int, min_side: int = 1,
+    value: str | list[int] | tuple[int, int], *,
+    max_side: int, max_pixels: int, min_side: int = 1,
 ) -> tuple[int, int]:
-    """Parse ``"WxH"`` and bound each side and the pixel count."""
-    m = _WXH_RE.match(value) if isinstance(value, str) else None
-    if m is None:
-        raise FieldError(f"size must be 'WIDTHxHEIGHT'; got {value!r}")
-    width, height = int(m.group(1)), int(m.group(2))
+    """Validate request dimensions or a model's structured default."""
+    if isinstance(value, str):
+        match = _WXH_RE.fullmatch(value)
+        if match is None:
+            raise FieldError(f"size must be 'WIDTHxHEIGHT'; got {value!r}")
+        try:
+            width, height = map(int, match.groups())
+        except ValueError as exc:
+            raise FieldError("size dimensions exceed the supported range") from exc
+    elif (isinstance(value, (list, tuple)) and len(value) == 2
+          and all(type(v) is int for v in value)):
+        width, height = value
+    else:
+        raise FieldError("size must contain integer width and height")
     if width < min_side or height < min_side:
         raise FieldError(
             "size dimensions must be positive" if min_side <= 1

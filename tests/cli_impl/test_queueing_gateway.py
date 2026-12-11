@@ -380,3 +380,29 @@ class TestGatewayQueueEnvelopesAsync:
             release.set()
             await holder
             await waiter
+
+
+async def test_uncapped_model_rejects_excess_capacity_waiters():
+    from muse.cli_impl.gateway import _acquire_with_capacity_wait
+    from muse.cli_impl.queueing import QueueFull
+
+    gate, notifier = ConcurrencyGate(), CapacityNotifier()
+    parked = asyncio.Event()
+    async def pressure():
+        parked.set()
+        raise OperationError("pressure", "busy", status=503, retryable=True)
+
+    def request():
+        return _acquire_with_capacity_wait(
+            pressure, notifier, deadline=time.monotonic() + 5, model_id="model",
+            waiter=lambda: gate.capacity_waiter("model", 1),
+        )
+    first = asyncio.create_task(request())
+    await parked.wait()
+    assert gate.depths() == {"model": 1}
+    with pytest.raises(QueueFull):
+        await request()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert gate.depths() == {}

@@ -103,6 +103,7 @@ class DiffusersReferenceModel:
         max_reference_images: int = 4,
         lora_adapter: bool = False,
         base_model: str | None = None,
+        base_model_revision: str | None = None,
         lora_scale: float = 1.0,
         lora_scale_factor: float | None = None,
         **_: Any,
@@ -146,6 +147,7 @@ class DiffusersReferenceModel:
             id(cls),
             pipeline_class,
             load_src,
+            base_model_revision,
             self._device,
             dtype,
             cpu_offload,
@@ -160,6 +162,7 @@ class DiffusersReferenceModel:
             )
             pipe = cls.from_pretrained(
                 load_src, torch_dtype=dtype_for_name(dtype, torch),
+                **({"revision": base_model_revision} if base_model_revision else {}),
             )
             if self._lora_adapter:
                 # Unfused, and before placement: offload hooks then wrap

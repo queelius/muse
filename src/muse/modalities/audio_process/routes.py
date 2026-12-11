@@ -120,6 +120,7 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             return raw
 
         from muse.modalities.audio_process.codec import (
+            AudioSampleLimitError,
             UnsupportedFormatError,
             content_type_for,
             decode_audio_bytes,
@@ -141,7 +142,7 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         )
 
         def _work():
-            audio, src_sr = decode_audio_bytes(raw)
+            audio, src_sr = decode_audio_bytes(raw, target_rate=sample_rate, mono=mono)
             result = backend.process(audio, src_sr, options)
             encoded = encode_audio(
                 result.audio, result.sample_rate, result.channels, output_format,
@@ -159,6 +160,8 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             out = await offload_call(
                 _work, lock=getattr(backend, "_inference_lock", None),
             )
+        except AudioSampleLimitError as exc:
+            return error_response(413, "input_too_large", str(exc))
         except AudioDecodeError as exc:
             return error_response(415, "unsupported_media_type", str(exc))
         except UnsupportedFormatError as exc:

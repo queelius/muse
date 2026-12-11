@@ -32,9 +32,11 @@ class MuseClient:
         admin_token: str | None = None,
         timeout: float = 600.0,
         transport: httpx.BaseTransport | None = None,
+        *, inference_token: str | None = None,
     ) -> None:
         self.server_url = (server_url or config.get("client.server_url")).rstrip("/")
         self.admin_token = admin_token or config.get("admin.token")
+        self.inference_token = inference_token if inference_token is not None else config.get("server.inference_token")
         self.timeout = timeout
         self.transport = transport
         self.admin = AdminClient(
@@ -43,9 +45,20 @@ class MuseClient:
             timeout=30.0,
         )
 
+    def _target(self, path: str) -> tuple[str, dict[str, str]]:
+        if not path.startswith("/") or path.startswith("//"):
+            raise ValueError("Muse routes must be absolute paths on the configured server")
+        base = httpx.URL(self.server_url)
+        url = httpx.URL(f"{self.server_url}{path}")
+        if (url.scheme, url.host, url.port) != (base.scheme, base.host, base.port):
+            raise ValueError("Muse route changed server origin")
+        headers = {"Authorization": f"Bearer {self.inference_token}"} if self.inference_token else {}
+        return str(url), headers
+
     def _get_json(self, path: str, params: dict | None = None) -> Any:
         with httpx.Client(timeout=_DISCOVERY_TIMEOUT, transport=self.transport) as c:
-            r = c.get(f"{self.server_url}{path}", params=params)
+            url, headers = self._target(path)
+            r = c.get(url, headers=headers, params=params)
         r.raise_for_status()
         return r.json()
 
@@ -97,8 +110,8 @@ class MuseClient:
         if data:
             kwargs["data"] = data
         with httpx.Client(timeout=self.timeout, transport=self.transport) as c:
-            r = c.request(route["method"].upper(),
-                          f"{self.server_url}{path}", **kwargs)
+            url, headers = self._target(path)
+            r = c.request(route["method"].upper(), url, headers=headers, **kwargs)
         r.raise_for_status()
         return r
 

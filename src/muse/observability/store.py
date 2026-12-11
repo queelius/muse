@@ -255,8 +255,8 @@ class TelemetryStore:
             return
         with self._lock:
             self._require_open_locked()
-            self._conn.executemany(_INSERT_SQL, rows)
-            self._conn.commit()
+            with self._conn:
+                self._conn.executemany(_INSERT_SQL, rows)
 
     def prune(self, older_than_ts: float) -> int:
         cutoff = _finite_float(older_than_ts, "older_than_ts")

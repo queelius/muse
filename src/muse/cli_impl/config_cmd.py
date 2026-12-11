@@ -22,11 +22,6 @@ import typer
 
 from muse.core import config as cfg
 
-# admin.token must never leak its raw value to `muse config show`
-# output (JSON or table). This is the one setting-level exception to
-# "show renders config.get(key) verbatim".
-_REDACTED_KEY = "admin.token"
-
 
 def run_path() -> int:
     typer.echo(str(cfg.config_path()))
@@ -99,21 +94,14 @@ def run_show(as_json: bool) -> int:
 
 
 def _redacted_value(key: str, value):
-    """The ONE place that decides admin.token redaction.
-
-    admin.token must never leak its raw value through any `muse config`
-    surface (`show` table, `show --json`, or `get`). Both `_display_value`
-    (get/set) and `_build_rows` (show) funnel through this helper so
-    there is exactly one redaction site to audit; a second, independent
-    copy is how a drift/regression could leak the real token.
-    """
-    if key == _REDACTED_KEY:
+    """Redact every setting marked sensitive in the registry."""
+    if cfg.SETTINGS_BY_KEY[key].sensitive:
         return "set" if value else "unset"
     return value
 
 
 def _display_value(key: str, value) -> str:
-    """String form of a setting's value, redacting admin.token."""
+    """String form suitable for config get and set."""
     return str(_redacted_value(key, value))
 
 

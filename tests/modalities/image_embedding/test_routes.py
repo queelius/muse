@@ -163,7 +163,7 @@ def test_batch_decode_closes_prior_images_on_unexpected_error(monkeypatch):
     decoded.size = (32, 32)
     calls = 0
 
-    async def fail_second(_value):
+    async def fail_second(_value, *, budget):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -456,7 +456,7 @@ def test_url_inputs_are_decoded_concurrently(monkeypatch):
     running = 0
     peak = 0
 
-    async def slow_decode(_value):
+    async def slow_decode(_value, *, budget):
         nonlocal running, peak
         running += 1
         peak = max(peak, running)
@@ -483,7 +483,7 @@ def test_url_batch_deadline_is_400_and_closes_decoded(monkeypatch):
     fast = MagicMock()
     fast.size = (4, 4)
 
-    async def decode(value):
+    async def decode(value, *, budget):
         if value.endswith("slow"):
             await asyncio.sleep(10)
         return fast
@@ -515,7 +515,7 @@ def test_decode_concurrency_is_a_setting(monkeypatch):
     monkeypatch.setenv("MUSE_IMAGE_EMBEDDINGS_DECODE_CONCURRENCY", "2")
     active = peak = 0
 
-    async def decode(value):
+    async def decode(value, *, budget):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)

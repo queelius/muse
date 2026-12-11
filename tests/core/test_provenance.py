@@ -38,7 +38,8 @@ def test_lora_adds_base_component_and_digest():
         "pixel-art-xl",
         {"local_dir": "/w/models--nerijs--pixel-art-xl/snapshots/" + "c" * 40,
          "hf_repo": "nerijs/pixel-art-xl"},
-        {"capabilities": {"lora_adapter": True, "base_model": "sdxl-turbo"}}, catalog)
+        {"base_snapshot": {"reference": "sdxl-turbo", "repo_id": "stabilityai/sdxl-turbo", "revision": "b" * 40},
+         "capabilities": {"lora_adapter": True, "base_model": "sdxl-turbo"}}, catalog)
     assert [c.role for c in r.components] == ["weights", "base"]
     assert r.components[1].revision == "b" * 40
     assert len(r.artifacts_digest) == 16
@@ -47,11 +48,11 @@ def test_lora_adds_base_component_and_digest():
     assert h[b"x-muse-model-revision"] == b"c" * 40
 
 
-def test_base_override_wins():
-    catalog = {"other": {"revision": "9" * 40, "hf_repo": "x/other"}}
-    r = model_revision("l", {"revision": "1" * 40, "hf_repo": "o/l", "base_override": "other"},
-                       {"capabilities": {"lora_adapter": True, "base_model": "sdxl-turbo"}}, catalog)
-    assert r.components[1].revision == "9" * 40
+def test_changed_base_override_does_not_claim_another_revision():
+    r = model_revision("l", {"revision": "1" * 40, "hf_repo": "o/l"},
+                       {"capabilities": {"lora_adapter": True, "base_model": "other"},
+                        "base_snapshot": {"reference": "old", "repo_id": "o/old", "revision": "b" * 40}})
+    assert all(c.role != "base" for c in r.components)
 
 
 def test_provenance_items_and_code():
@@ -88,27 +89,30 @@ def test_hex_fields_reject_trailing_newline():
     assert r.revision is None
 
 
-def test_lora_base_matched_by_repo_case_insensitively():
-    catalog = {"flux2-klein-4b": {
-        "revision": "b" * 40, "hf_repo": "black-forest-labs/flux.2-klein-4b"}}
-    r = model_revision(
-        "lora", {"revision": "1" * 40, "hf_repo": "o/lora"},
-        {"capabilities": {"lora_adapter": True,
-                          "base_model": "hf://black-forest-labs/FLUX.2-klein-4B@main"}},
-        catalog)
-    assert r.components[1].revision == "b" * 40
-    assert r.components[1].repo == "black-forest-labs/flux.2-klein-4b"
+def test_lora_base_pins_named_snapshot_across_catalog_updates(tmp_path):
+    from dataclasses import asdict
 
+    import pytest
+    from muse.core.hf_repo import LoraBaseSnapshot, pin_lora_base
+    from muse.core.resolvers import ResolverError
 
-def test_lora_base_matched_by_persisted_manifest_repo():
-    catalog = {"k": {"revision": "b" * 40,
-                     "manifest": {"hf_repo": "Black-Forest-Labs/FLUX.2-klein-4B"}}}
-    r = model_revision(
-        "lora", {"revision": "1" * 40, "hf_repo": "o/lora"},
-        {"capabilities": {"lora_adapter": True,
-                          "base_model": "black-forest-labs/FLUX.2-klein-4B"}},
-        catalog)
-    assert r.components[1].revision == "b" * 40
+    repo = "org/base"
+    catalog = {}
+    for model_id, revision in (("base-v1", "a" * 40), ("base-v2", "b" * 40)):
+        directory = tmp_path / "models--org--base" / "snapshots" / revision
+        directory.mkdir(parents=True)
+        catalog[model_id] = {"hf_repo": repo, "revision": revision, "local_dir": str(directory)}
+
+    with pytest.raises(ResolverError, match="multiple snapshots"):
+        pin_lora_base(repo, catalog)
+    pin = pin_lora_base("base-v2", catalog)
+    manifest = {"base_snapshot": asdict(pin), "capabilities": {
+        "lora_adapter": True, "base_model": "base-v2"}}
+    assert LoraBaseSnapshot.from_manifest(manifest).local_path(catalog) == catalog["base-v2"]["local_dir"]
+    del catalog["base-v2"]
+    assert pin.local_path(catalog) is None
+    r = model_revision("lora", {"hf_repo": "o/lora", "revision": "1" * 40}, manifest, catalog)
+    assert r.components[1] == provenance.ArtifactComponent("base", repo, "b" * 40)
 
 
 def test_fingerprint_format():
@@ -155,7 +159,7 @@ def test_lookup_revision_cache_never_stores_result_for_old_mtime(monkeypatch, tm
         release.wait(5)
         return {"m": {"manifest": {}}}
 
-    monkeypatch.setattr(catalog_store, "_read_catalog", slow_read)
+    monkeypatch.setattr(catalog_store, "read_catalog_snapshot", slow_read)
     t = threading.Thread(target=provenance.lookup_revision, args=("m",))
     t.start()
     assert entered.wait(5)
@@ -163,7 +167,7 @@ def test_lookup_revision_cache_never_stores_result_for_old_mtime(monkeypatch, tm
     import os
     st = path.stat()
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
-    monkeypatch.setattr(catalog_store, "_read_catalog", lambda: {})
+    monkeypatch.setattr(catalog_store, "read_catalog_snapshot", lambda: {})
     provenance.lookup_revision("other")  # observes the new mtime, resets cache
     release.set()
     t.join(5)

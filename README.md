@@ -694,6 +694,8 @@ muse mcp --filter admin                   # only admin tools (control panel)
 muse mcp --server http://other:8000       # connect to a remote muse server
 ```
 
+For a server with inference authentication enabled, set `MUSE_INFERENCE_TOKEN` in the MCP process environment. The client uses it for discovery and inference at the configured Muse server. `MUSE_ADMIN_TOKEN` grants access to admin tools.
+
 Claude Desktop config (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
 
 ```json

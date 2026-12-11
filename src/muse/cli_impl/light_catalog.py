@@ -16,6 +16,7 @@ from fastapi import Request, Response
 
 from muse.core import catalog as _catalog
 from muse.core.catalog import CatalogError
+from muse.core.catalog_store import read_catalog_snapshot
 from muse.core.light import LightModel, LightRequestError
 
 
@@ -38,7 +39,7 @@ class GatewayLightCatalog:
                 "`model` must be a non-empty string of at most "
                 f"{gw._MAX_MODEL_ID_CHARS} characters without control characters")
         try:
-            entry = _catalog._read_catalog().get(model_id)
+            entry = read_catalog_snapshot().get(model_id)
         except CatalogError as exc:
             raise LightRequestError(
                 503, "catalog_unavailable",

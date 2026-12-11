@@ -154,6 +154,9 @@ class BiRefNetRuntime:
         dtype: str = "auto",
         model_id: str = "birefnet-lite",
         input_size: int = 1024,
+        trust_remote_code: bool = False,
+        revision: str | None = None,
+        code_revision: str | None = None,
         **_: Any,
     ) -> None:
         _ensure_deps()
@@ -183,7 +186,11 @@ class BiRefNetRuntime:
             self._dtype_name,
         )
 
-        load_kwargs: dict[str, Any] = {"trust_remote_code": True}
+        load_kwargs: dict[str, Any] = {"trust_remote_code": trust_remote_code}
+        if code_revision:
+            load_kwargs["code_revision"] = code_revision
+        if revision and not local_dir:
+            load_kwargs["revision"] = revision
         if self._torch_dtype is not None:
             load_kwargs["torch_dtype"] = self._torch_dtype
 

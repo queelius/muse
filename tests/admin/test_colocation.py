@@ -175,3 +175,40 @@ def test_unload_model_uses_inplace_unload_without_restarting_worker(monkeypatch)
     assert spec.models == ["npc-a"]
     assert spec.status == "running"
     assert spec.job_id is None
+
+
+def test_lost_load_reply_keeps_generation_until_reconciled(monkeypatch):
+    import httpx
+    from muse.cli_impl.worker_identity import GENERATION_HEADER, generation_id
+
+    spec = WorkerSpec(models=["first"], python_path="/worker", port=9001,
+                      worker_nonce="test-key", status="running")
+    state = SupervisorState(workers=[spec])
+    monkeypatch.setattr(ops, "_require_model_python_path", lambda _: "/other")
+    monkeypatch.setattr(ops, "_colocation_group", lambda _: "shared")
+    monkeypatch.setattr(ops, "_read_catalog", lambda: {})
+    sequence = []
+    resident = {"first"}
+
+    def worker(url, *, json, trust_env, **kwargs):
+        assert trust_env is False
+        sequence.append(json["operation"])
+        if url.endswith("/load"):
+            resident.add(json["model_id"])
+            if len(sequence) == 1:
+                raise httpx.ReadTimeout("reply lost")
+        else:
+            resident.remove(json["model_id"])
+        return httpx.Response(200, headers={GENERATION_HEADER: generation_id("test-key")})
+
+    monkeypatch.setattr(httpx, "post", worker)
+    with pytest.raises(ops.OperationError, match="not confirmed"):
+        ops._load_model_with_ownership("second", state=state, owner="load", enable_in_catalog=False)
+    assert spec.models == ["first"] and "second" in spec.pending_loads
+    monkeypatch.setattr(ops, "_colocation_group", lambda _: None)
+    outcome = ops._load_model_with_ownership("second", state=state, owner="retry", enable_in_catalog=False)
+    assert outcome.port == spec.port and state.workers == [spec]
+    assert set(spec.models) == resident and not spec.pending_loads
+    ops.unload_model_from_worker("second", state=state)
+    assert resident == {"first"} and spec.models == ["first"]
+    assert sequence[0] == sequence[1] < sequence[2]

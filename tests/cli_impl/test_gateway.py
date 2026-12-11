@@ -15,6 +15,7 @@ from muse.cli_impl.gateway import (
     WorkerRoute,
 )
 from muse.cli_impl.supervisor import SupervisorState, WorkerSpec
+from muse.cli_impl.worker_identity import ACCESS_HEADER, access_token
 
 
 # Models served by the most recent `_gateway`; the autouse fixture below
@@ -452,6 +453,7 @@ class TestProxy:
     def test_proxy_forwards_post_to_matching_worker(self):
         routes = [WorkerRoute(model_id="soprano-80m", worker_url="http://127.0.0.1:9001")]
         app = _gateway(routes)
+        app.state.routes_state.workers[0].worker_nonce = "fixture-control"
         client = TestClient(app)
 
         with patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_client_cls:
@@ -462,7 +464,7 @@ class TestProxy:
 
             mock_response = MagicMock()
             mock_response.status_code = 200
-            mock_response.headers = {"content-type": "application/json"}
+            mock_response.headers = {"content-type": "application/json", ACCESS_HEADER: "private"}
             mock_response.aiter_raw = _RawResponse(
                 [b'{"ok": true}'],
             ).aiter_raw
@@ -474,14 +476,21 @@ class TestProxy:
 
             mock_client_cls.return_value = mock_client
 
-            r = client.post("/v1/audio/speech", json={
-                "input": "hi", "model": "soprano-80m",
-            })
+            r = client.post(
+                "/v1/audio/speech",
+                headers={"Authorization": "Bearer fixture", "Cookie": "private=test", ACCESS_HEADER: "caller"},
+                json={"input": "hi", "model": "soprano-80m"},
+            )
 
         assert r.status_code == 200
         assert r.json() == {"ok": True}
+        assert ACCESS_HEADER not in r.headers
         # The stream() call should have targeted the worker url
         call_kwargs = mock_client.stream.call_args.kwargs
+        assert {b"authorization", b"cookie"}.isdisjoint(key.lower() for key, _ in call_kwargs["headers"])
+        assert [v for k, v in call_kwargs["headers"] if k.lower() == ACCESS_HEADER.lower().encode()] == [
+            access_token("fixture-control").encode()
+        ]
         call_args = mock_client.stream.call_args.args
         target_url = call_args[1] if len(call_args) > 1 else call_kwargs.get("url")
         assert target_url == "http://127.0.0.1:9001/v1/audio/speech"
@@ -1032,7 +1041,7 @@ class TestAggregationTimeout:
 
             client.get("/v1/models")
 
-        mock_client_cls.assert_called_once_with(timeout=5.0)
+        mock_client_cls.assert_called_once_with(trust_env=False, timeout=5.0)
 
     def test_v1_models_uses_configured_aggregation_timeout(self):
         routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
@@ -1054,7 +1063,7 @@ class TestAggregationTimeout:
 
             client.get("/v1/models")
 
-        mock_client_cls.assert_called_once_with(timeout=12.5)
+        mock_client_cls.assert_called_once_with(trust_env=False, timeout=12.5)
 
     def test_health_uses_configured_aggregation_timeout(self):
         routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
@@ -1078,7 +1087,7 @@ class TestAggregationTimeout:
 
             client.get("/health")
 
-        mock_client_cls.assert_called_once_with(timeout=12.5)
+        mock_client_cls.assert_called_once_with(trust_env=False, timeout=12.5)
 
     def test_aggregation_timeout_reads_config_when_not_passed(self, monkeypatch):
         """The `None` sentinel (build_gateway's default) resolves through
@@ -1103,7 +1112,7 @@ class TestAggregationTimeout:
 
             client.get("/v1/models")
 
-        mock_client_cls.assert_called_once_with(timeout=9.0)
+        mock_client_cls.assert_called_once_with(trust_env=False, timeout=9.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1269,3 +1278,55 @@ class TestForwardCleanup:
             await h.forward()
         assert info.value is error
         assert h.events == ["release", "aclose"]  # stream never entered: no __aexit__
+
+
+@pytest.mark.asyncio
+async def test_upload_reservations_release_on_capacity_timeout_and_cancellation():
+    entered = asyncio.Event()
+    hold = asyncio.Event()
+    sent = []
+    scope = {"type": "http", "method": "POST", "path": "/", "headers": []}
+
+    async def downstream(scope, receive, send):
+        assert (await receive())["body"] == b"abcd"
+        entered.set()
+        await hold.wait()
+
+    async def body():
+        return {"type": "http.request", "body": b"abcd"}
+
+    async def send(message):
+        sent.append(message)
+
+    limiter = RequestBodyLimitMiddleware(downstream, limit=6, budget=6, timeout=0.2)
+    first = asyncio.create_task(limiter(scope, body, send))
+    await asyncio.wait_for(entered.wait(), 2)
+    await limiter(scope, body, send)
+    assert sent[0]["status"] == 503
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert limiter.used == 0
+
+    async def stalled():
+        if limiter.used == 0:
+            return {"type": "http.request", "body": b"a", "more_body": True}
+        await hold.wait()
+    sent.clear()
+    await limiter(scope, stalled, send)
+    assert sent[0]["status"] == 408 and limiter.used == 0
+
+
+@pytest.mark.asyncio
+async def test_auth_rejection_precedes_first_body_read(monkeypatch):
+    from muse.core import config
+
+    monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "fixture")
+    config.reset_config()
+    app = _gateway([])
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "method": "PATCH",
+             "path": "/v1/audio/speech/voices/sample", "query_string": b"",
+             "scheme": "http", "client": ("192.0.2.1", 1234), "headers": []}
+    send = AsyncMock()
+    await app(scope, AsyncMock(side_effect=AssertionError("body read before authentication")), send)
+    assert send.await_args_list[0].args[0]["status"] == 401

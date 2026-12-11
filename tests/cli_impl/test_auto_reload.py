@@ -34,6 +34,8 @@ def test_read_git_head_sha_loose_detached_and_packed(tmp_path):
 
 
 def test_is_supervisor_idle_checks_refcounts_inflight_and_jobs():
+    from muse.admin.jobs import JobStore
+
     lock = threading.Lock()
     state = SimpleNamespace(
         director=SimpleNamespace(
@@ -41,7 +43,7 @@ def test_is_supervisor_idle_checks_refcounts_inflight_and_jobs():
             in_flight_loads={},
             loaded={"m1": SimpleNamespace(refcount=0)},
         ),
-        job_store=SimpleNamespace(list_jobs=lambda: [SimpleNamespace(state="done")]),
+        job_store=JobStore(),
     )
     assert is_supervisor_idle(state) is True
 
@@ -56,8 +58,10 @@ def test_is_supervisor_idle_checks_refcounts_inflight_and_jobs():
     state.director.in_flight_loads.clear()
 
     # Running admin job -> busy
-    state.job_store = SimpleNamespace(list_jobs=lambda: [SimpleNamespace(state="running")])
+    job = state.job_store.create(op="pull", model_id="m2")
     assert is_supervisor_idle(state) is False
+    state.job_store.update(job.job_id, state="done")
+    assert is_supervisor_idle(state) is True
 
 
 def test_auto_reloader_waits_for_idle_and_quiet_checks(tmp_path):

@@ -940,7 +940,9 @@ class TestLoraLoading:
                 model_id="pixel-art-xl",
                 lora_adapter=True,
                 base_model="stabilityai/stable-diffusion-xl-base-1.0",
+                base_model_revision="a" * 40,
             )
+        assert fake_class.from_pretrained.call_args.kwargs["revision"] == "a" * 40
         assert fake_class.from_pretrained.call_args.args[0] == (
             "stabilityai/stable-diffusion-xl-base-1.0"
         )

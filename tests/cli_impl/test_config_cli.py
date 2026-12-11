@@ -198,3 +198,12 @@ def test_config_unset_unknown_key_nonzero(monkeypatch, tmp_path):
     cfg.reset_config()
     r = runner.invoke(app, ["config", "unset", "no.such.key"])
     assert r.exit_code != 0
+
+
+def test_config_never_prints_inference_bearer(monkeypatch, tmp_path):
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    for args in (["set", "server.inference_token", "test-private-token"],
+                 ["get", "server.inference_token"], ["show"], ["show", "--json"]):
+        result = runner.invoke(app, ["config", *args])
+        assert result.exit_code == 0
+        assert "test-private-token" not in result.output

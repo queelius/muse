@@ -60,9 +60,9 @@ class TelemetryRecorder:
         # time. Only one owner may drain the queue into the store at once.
         self._flush_lock = threading.Lock()
 
-    def _mark_dropped(self) -> None:
+    def _mark_dropped(self, count: int = 1) -> None:
         with self._dropped_lock:
-            self.dropped += 1
+            self.dropped += count
 
     def record(self, type: str, **fields: Any) -> None:
         # event_to_row() raises ValueError on an unknown field name (a
@@ -96,7 +96,11 @@ class TelemetryRecorder:
                 except queue.Empty:
                     break
             if rows:
-                self._store.insert_many(rows)
+                try:
+                    self._store.insert_many(rows)
+                except Exception:
+                    self._mark_dropped(len(rows))
+                    raise
 
     def start(self) -> bool:
         """Start the flush thread; return whether it is running."""

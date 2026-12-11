@@ -13,6 +13,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ MICROCENTS_PER_USD = 1_000_000
 
 
 def usd_to_microcents(usd: float) -> int:
-    return int(round(float(usd) * MICROCENTS_PER_USD))
+    return round(float(usd) * MICROCENTS_PER_USD)
 
 
 def microcents_to_usd(mc: int) -> float:
@@ -62,6 +63,19 @@ class ApiKeyRecord:
             "active": (not self.revoked) and (not expired) and self.balance_microcents > 0,
             "created_at": self.created_at,
         }
+
+
+@dataclass(frozen=True)
+class Reservation:
+    id: str
+    credit: int
+
+
+class AdmissionDenied(Exception):
+    def __init__(self, status: int, code: str):
+        super().__init__(code.replace("_", " "))
+        self.status = status
+        self.code = code
 
 
 class GatewayLedger:
@@ -106,10 +120,27 @@ class GatewayLedger:
                     balance_after_microcents INTEGER NOT NULL,
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS reservations (
+                    id TEXT PRIMARY KEY,
+                    key_id TEXT NOT NULL,
+                    credit INTEGER NOT NULL,
+                    admitted REAL NOT NULL,
+                    expires REAL NOT NULL,
+                    charged INTEGER,
+                    balance_after INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS idx_hold_key ON reservations(key_id, admitted);
+                CREATE INDEX IF NOT EXISTS idx_pending_key ON reservations(key_id, expires) WHERE charged IS NULL;
                 CREATE INDEX IF NOT EXISTS idx_usage_key_ts ON usage_ledger(key_id, created_at DESC);
                 """
             )
             self._conn.commit()
+
+    @contextmanager
+    def _write(self):
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield
 
     def close(self) -> None:
         with self._lock:
@@ -148,8 +179,8 @@ class GatewayLedger:
         prefix = raw_key[:14] + "..."
         now = time.time()
         bal = usd_to_microcents(budget_usd)
-        mods_json = json.dumps(list(allowed_modalities)) if allowed_modalities else None
-        with self._lock:
+        mods_json = json.dumps(list(allowed_modalities)) if allowed_modalities is not None else None
+        with self._write():
             self._conn.execute(
                 """
                 INSERT INTO api_keys (
@@ -170,7 +201,6 @@ class GatewayLedger:
                     now,
                 ),
             )
-            self._conn.commit()
             row = self._conn.execute(
                 "SELECT * FROM api_keys WHERE key_id = ?", (key_id,),
             ).fetchone()
@@ -203,14 +233,13 @@ class GatewayLedger:
         if amount_usd <= 0:
             raise ValueError("amount_usd must be > 0")
         delta = usd_to_microcents(amount_usd)
-        with self._lock:
+        with self._write():
             cur = self._conn.execute(
                 "UPDATE api_keys SET balance_microcents = balance_microcents + ? WHERE key_id = ?",
                 (delta, key_id),
             )
             if cur.rowcount == 0:
                 raise KeyError(f"unknown key_id {key_id!r}")
-            self._conn.commit()
             row = self._conn.execute(
                 "SELECT * FROM api_keys WHERE key_id = ?", (key_id,),
             ).fetchone()
@@ -218,23 +247,52 @@ class GatewayLedger:
         return self._row_to_record(row)
 
     def revoke(self, key_id: str) -> ApiKeyRecord:
-        with self._lock:
+        with self._write():
             cur = self._conn.execute(
                 "UPDATE api_keys SET revoked = 1 WHERE key_id = ?", (key_id,),
             )
             if cur.rowcount == 0:
                 raise KeyError(f"unknown key_id {key_id!r}")
-            self._conn.commit()
             row = self._conn.execute(
                 "SELECT * FROM api_keys WHERE key_id = ?", (key_id,),
             ).fetchone()
         assert row is not None
         return self._row_to_record(row)
 
-    def debit_and_record(
+    def reserve(self, key_id: str, *, minimum: int, maximum: int, lifetime: float) -> Reservation:
+        """Serialize authorization, RPM and prepaid admission across gateway processes."""
+        with self._write():
+            now = time.time()
+            row = self._conn.execute("SELECT * FROM api_keys WHERE key_id=?", (key_id,)).fetchone()
+            if row is None or row["revoked"]:
+                raise AdmissionDenied(401, "key_revoked")
+            if row["expires_at"] is not None and row["expires_at"] <= now:
+                raise AdmissionDenied(401, "key_expired")
+            recent = self._conn.execute(
+                "SELECT COUNT(*) FROM reservations WHERE key_id=? AND admitted>?",
+                (key_id, now - 60),
+            ).fetchone()[0]
+            if recent >= row["rate_limit_rpm"]:
+                raise AdmissionDenied(429, "rate_limit_exceeded")
+            held = self._conn.execute(
+                "SELECT COALESCE(SUM(credit),0) FROM reservations "
+                "WHERE key_id=? AND charged IS NULL AND expires>?",
+                (key_id, now),
+            ).fetchone()[0]
+            credit = min(maximum, row["balance_microcents"] - held)
+            if credit < minimum:
+                raise AdmissionDenied(402, "insufficient_balance")
+            reservation = Reservation(secrets.token_hex(16), credit)
+            self._conn.execute(
+                "INSERT INTO reservations(id,key_id,credit,admitted,expires) VALUES (?,?,?,?,?)",
+                (reservation.id, key_id, credit, now, now + lifetime),
+            )
+            return reservation
+
+    def settle(
         self,
+        reservation: Reservation,
         *,
-        key_id: str,
         request_id: str | None,
         path: str,
         modality: str,
@@ -244,52 +302,53 @@ class GatewayLedger:
         load_ms: float,
         cold: bool,
         cost_microcents: int,
-    ) -> int:
-        """Atomically debit ``cost_microcents`` and append to ``usage_ledger``."""
-        charge = max(0, int(cost_microcents))
-        now = time.time()
-        with self._lock:
+    ) -> tuple[int, int]:
+        """Charge once, release unused credit and record usage in the same transaction."""
+        with self._write():
+            now = time.time()
             row = self._conn.execute(
-                "SELECT balance_microcents FROM api_keys WHERE key_id = ?",
-                (key_id,),
+                "SELECT * FROM reservations WHERE id=?", (reservation.id,)
             ).fetchone()
             if row is None:
-                raise KeyError(f"unknown key_id {key_id!r}")
-            new_bal = int(row["balance_microcents"]) - charge
+                raise KeyError("unknown reservation")
+            if row["charged"] is not None:
+                return row["charged"], row["balance_after"]
+            # Expired holds have already become available to new admissions.
+            charge = min(row["credit"], max(0, cost_microcents)) if now < row["expires"] else 0
+            key_id = row["key_id"]
             self._conn.execute(
-                """
-                UPDATE api_keys
-                   SET balance_microcents = ?,
-                       spent_microcents = spent_microcents + ?
-                 WHERE key_id = ?
-                """,
-                (new_bal, charge, key_id),
+                "UPDATE api_keys SET balance_microcents=balance_microcents-?, "
+                "spent_microcents=spent_microcents+? WHERE key_id=?",
+                (charge, charge, key_id),
             )
+            balance = self._conn.execute(
+                "SELECT balance_microcents FROM api_keys WHERE key_id=?",
+                (key_id,),
+            ).fetchone()[0]
             self._conn.execute(
-                """
-                INSERT INTO usage_ledger (
-                    key_id, request_id, path, modality, model, status_code,
-                    forward_ms, load_ms, cold, cost_microcents,
-                    balance_after_microcents, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                "INSERT INTO usage_ledger (key_id,request_id,path,modality,model,status_code,"
+                "forward_ms,load_ms,cold,cost_microcents,balance_after_microcents,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     key_id,
                     request_id,
                     path,
                     modality,
                     model,
-                    int(status_code),
-                    float(forward_ms),
-                    float(load_ms),
-                    1 if cold else 0,
+                    status_code,
+                    forward_ms,
+                    load_ms,
+                    int(cold),
                     charge,
-                    new_bal,
+                    balance,
                     now,
                 ),
             )
-            self._conn.commit()
-        return new_bal
+            self._conn.execute(
+                "UPDATE reservations SET charged=?,balance_after=? WHERE id=?",
+                (charge, balance, reservation.id),
+            )
+            return charge, balance
 
     def recent_usage(
         self, *, key_id: str | None = None, limit: int = 50,

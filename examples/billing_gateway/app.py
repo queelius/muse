@@ -10,13 +10,13 @@ Run locally:
 """
 from __future__ import annotations
 
-import collections
 import ipaddress
+import math
 import os
 import secrets
 import sys
-import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -25,13 +25,15 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import anyio
 import httpx
 from fastapi import FastAPI, Header, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from ledger import AdmissionDenied, ApiKeyRecord, GatewayLedger, microcents_to_usd
+from pricing import affordable_seconds, compute_cost_microcents, pricing_table
 from pydantic import BaseModel, Field
-
-from ledger import ApiKeyRecord, GatewayLedger, microcents_to_usd
-from pricing import compute_cost_microcents, pricing_table
+from routing import RouteDiscovery, ScopeError, canonical_path, is_discovery
+from transport import AdmissionMiddleware, SettledStream
 
 _HOP_BY_HOP = frozenset({
     "connection",
@@ -64,24 +66,12 @@ def _extract_bearer(authorization: str | None) -> str | None:
     return token.strip() or None
 
 
-class _SlidingRateLimiter:
-    """In-memory per-key 60-second sliding window rate limiter."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._hits: dict[str, collections.deque[float]] = {}
-
-    def allow(self, key_id: str, rpm: int) -> bool:
-        now = time.monotonic()
-        cutoff = now - 60.0
-        with self._lock:
-            q = self._hits.setdefault(key_id, collections.deque())
-            while q and q[0] < cutoff:
-                q.popleft()
-            if len(q) >= rpm:
-                return False
-            q.append(now)
-            return True
+def _timing(value: str | None) -> float:
+    try:
+        ms = float(value or 0)
+    except ValueError:
+        return 0.0
+    return ms if math.isfinite(ms) and 0 <= ms < 1e12 else 0.0
 
 
 class CreateKeyRequest(BaseModel):
@@ -108,11 +98,9 @@ _PROXY_HEADERS = ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip
 
 def _is_trusted_peer(request: Request, trusted_cidrs: str) -> bool:
     for hdr in _PROXY_HEADERS:
-        if request.headers.get(hdr):
+        if hdr in request.headers:
             return False
     host = getattr(getattr(request, "client", None), "host", "") or ""
-    if host == "testclient":
-        return True
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -140,6 +128,10 @@ def create_gateway_app(
     trusted_cidrs: str | None = None,
     db_path: str | Path | None = None,
     http_client: httpx.AsyncClient | None = None,
+    max_body_bytes: int = 16 * 1024 * 1024,
+    max_concurrent_requests: int = 8,
+    upload_seconds: float = 30.0,
+    max_request_seconds: float = 300.0,
 ) -> FastAPI:
     upstream = (
         upstream_url
@@ -164,18 +156,36 @@ def create_gateway_app(
     ledger = GatewayLedger(
         db_path or os.environ.get("GATEWAY_DB_PATH") or "~/.muse-gateway/gateway.db"
     )
-    limiter = _SlidingRateLimiter()
-    client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
+    client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0), trust_env=False)
     owns_client = http_client is None
+    origin = httpx.URL(upstream)
+    if (
+        origin.scheme not in ("http", "https") or not origin.host
+        or origin.userinfo or origin.query or origin.fragment
+    ):
+        raise ValueError("MUSE_UPSTREAM_URL must be an HTTP(S) origin with an optional path prefix")
+    if any(type(n) is not int or n <= 0 for n in (max_body_bytes, max_concurrent_requests)):
+        raise ValueError("gateway body and concurrency limits must be positive integers")
+    if any(not math.isfinite(n) or n <= 0 for n in (upload_seconds, max_request_seconds)):
+        raise ValueError("gateway time limits must be positive finite seconds")
+    auth_headers = {"Authorization": f"Bearer {upstream_token}"} if upstream_token else {}
 
-    app = FastAPI(title="Muse Billing Gateway", version="0.1.0")
+    def destination(path: str, query: bytes = b"") -> httpx.URL:
+        return origin.copy_with(path=origin.path.rstrip("/") + path, query=query or None)
+
+    discovery = RouteDiscovery(client, destination("/v1/capabilities"), auth_headers)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            if owns_client:
+                await client.aclose()
+            ledger.close()
+
+    app = FastAPI(title="Muse Billing Gateway", version="0.1.0", lifespan=lifespan)
     app.state.ledger = ledger
-
-    @app.on_event("shutdown")
-    async def _shutdown() -> None:
-        if owns_client:
-            await client.aclose()
-        ledger.close()
 
     def _require_admin(request: Request, authorization: str | None) -> JSONResponse | None:
         if gw_trusted_cidrs and _is_trusted_peer(request, gw_trusted_cidrs):
@@ -192,6 +202,10 @@ def create_gateway_app(
         if not secrets.compare_digest(presented.encode(), gw_admin_token.encode()):
             return _err(403, "invalid_admin_token", "Invalid gateway admin token")
         return None
+
+    app.add_middleware(AdmissionMiddleware, admin_check=_require_admin,
+                       max_body=max_body_bytes, concurrency=max_concurrent_requests,
+                       upload_seconds=upload_seconds)
 
     def _authenticate_key(authorization: str | None) -> tuple[ApiKeyRecord | None, JSONResponse | None]:
         raw = _extract_bearer(authorization)
@@ -245,6 +259,8 @@ def create_gateway_app(
         exp = req.expires_at
         if exp is None and req.expires_in_hours is not None:
             exp = time.time() + float(req.expires_in_hours) * 3600.0
+        if exp is not None and not math.isfinite(exp):
+            return _err(422, "invalid_expiry", "Expiry must be a finite Unix timestamp")
         rec, raw_key = ledger.create_key(
             name=req.name,
             budget_usd=req.budget_usd,
@@ -317,152 +333,197 @@ def create_gateway_app(
         methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
     )
     async def metered_proxy(request: Request, subpath: str):
-        # Never expose Muse's internal admin or telemetry routes through the tenant gateway.
-        norm = subpath.lstrip("/")
-        if norm.startswith("admin/") or norm == "admin" or norm.startswith("telemetry/") or norm == "telemetry":
-            return _err(403, "forbidden", "Admin and telemetry endpoints are not exposed via the billing gateway")
-
+        path = canonical_path(request.scope["raw_path"])
+        if path is None or path != request.url.path:
+            return _err(403, "forbidden", "Endpoint is outside the tenant API")
         rec, err = _authenticate_key(request.headers.get("authorization"))
         if err is not None:
             return err
         assert rec is not None
-
-        # Read-only discovery routes (/v1/models, /v1/capabilities) don't charge credits.
-        is_discovery = request.method == "GET" and norm in ("models", "capabilities")
-        if not is_discovery:
-            if not limiter.allow(rec.key_id, rec.rate_limit_rpm):
-                return _err(429, "rate_limit_exceeded", f"Rate limit of {rec.rate_limit_rpm} req/min exceeded")
-            if rec.balance_microcents <= 0:
-                return _err(402, "insufficient_balance", "API key balance depleted; top up credits to continue")
-
-        target_url = f"{upstream}/v1/{norm}"
-        if request.url.query:
-            target_url = f"{target_url}?{request.url.query}"
-
-        fwd_headers = {
-            k: v
-            for k, v in request.headers.items()
-            if k.lower() not in _HOP_BY_HOP and k.lower() != "authorization"
-        }
-        if upstream_token:
-            fwd_headers["Authorization"] = f"Bearer {upstream_token}"
+        try:
+            with anyio.fail_after(10):
+                catalog = await discovery.catalog()
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, TimeoutError):
+            return _err(503, "routes_unavailable", "Muse route discovery is unavailable")
+        if is_discovery(request.method, path):
+            try:
+                return catalog.tenant_document(
+                    path,
+                    rec.allowed_modalities,
+                    request.query_params.get("modality"),
+                    request.query_params.get("model"),
+                )
+            except ScopeError as exc:
+                return _err(exc.status, exc.code, str(exc))
+        route = catalog.match(request.method, path)
+        if route is None:
+            return _err(403, "forbidden", "Endpoint is outside the tenant API")
+        if rec.allowed_modalities is not None and route.modality not in rec.allowed_modalities:
+            return _err(403, "modality_not_allowed", "Key is outside this route's modality scope")
+        if rec.balance_microcents <= 0:
+            return _err(402, "insufficient_balance", "API key balance depleted")
 
         body = await request.body()
-        t0 = time.monotonic()
+        if rec.allowed_modalities is not None:
+            try:
+                await catalog.check_selectors(route, request, body)
+            except ScopeError as exc:
+                return _err(exc.status, exc.code, str(exc))
+
+        modality = route.modality
+        seconds = max_request_seconds
         try:
-            upstream_req = client.build_request(
-                request.method,
-                target_url,
-                headers=fwd_headers,
-                content=body if body else None,
+            # Reserve at least one billable clock tick. A smaller balance cannot
+            # pay for a request. Unused credit becomes available at settlement.
+            base = compute_cost_microcents(modality=modality, status_code=200, forward_ms=0)
+            maximum = compute_cost_microcents(
+                modality=modality, status_code=200, forward_ms=seconds * 1000
             )
-            upstream_resp = await client.send(upstream_req, stream=True)
-        except httpx.HTTPError as exc:
-            return _err(502, "upstream_unavailable", f"Could not reach Muse upstream: {exc}")
-
-        muse_modality = upstream_resp.headers.get("x-muse-modality", "unknown")
-        muse_model = upstream_resp.headers.get("x-muse-model", "unknown")
-        muse_req_id = upstream_resp.headers.get("x-muse-request-id")
-        muse_cold = upstream_resp.headers.get("x-muse-cold", "").lower() == "true"
-        try:
-            muse_load_ms = float(upstream_resp.headers.get("x-muse-load-ms", "0") or 0.0)
-        except ValueError:
-            muse_load_ms = 0.0
-        is_stream = upstream_resp.headers.get("x-muse-stream", "").lower() == "true"
-
-        if (
-            not is_discovery
-            and rec.allowed_modalities
-            and muse_modality != "unknown"
-            and muse_modality not in rec.allowed_modalities
-        ):
-            await upstream_resp.aclose()
-            return _err(
-                403,
-                "modality_not_allowed",
-                f"API key is not authorized for modality {muse_modality!r}",
+            reservation = ledger.reserve(
+                rec.key_id, minimum=base + 1, maximum=maximum, lifetime=seconds + 30
             )
+        except AdmissionDenied as exc:
+            return _err(exc.status, exc.code, str(exc))
+        seconds = min(seconds, affordable_seconds(modality, reservation.credit))
 
-        out_headers = {
-            k: v
-            for k, v in upstream_resp.headers.items()
-            if k.lower() not in _HOP_BY_HOP
-        }
+        deadline = time.monotonic() + seconds
+        upstream_resp = None
+        request_id = None
+        model = "unknown"
+        status = 499
+        load_ms = forward_ms = 0.0
+        cold = streaming = handed_off = False
+        accepted_status = None
+        upstream_wait_ms = 0.0
 
-        if is_stream:
-            stream_t0 = time.monotonic()
-
-            async def _gen():
-                try:
-                    async for chunk in upstream_resp.aiter_bytes():
-                        yield chunk
-                finally:
+        async def finalize(delivery_status: int | None = None):
+            # Billing describes work accepted by Muse. A subsequent client
+            # disconnect or transport failure is recorded independently.
+            ms = forward_ms + upstream_wait_ms
+            cost = compute_cost_microcents(
+                modality=modality, status_code=accepted_status or 502, forward_ms=ms
+            )
+            try:
+                return ledger.settle(
+                    reservation,
+                    request_id=request_id,
+                    path=path,
+                    modality=modality,
+                    model=model,
+                    status_code=delivery_status or status,
+                    forward_ms=ms,
+                    load_ms=load_ms,
+                    cold=cold,
+                    cost_microcents=cost,
+                )
+            finally:
+                if upstream_resp is not None:
                     await upstream_resp.aclose()
-                    if not is_discovery:
-                        fwd_ms = (time.monotonic() - stream_t0) * 1000.0
-                        cost_mc = compute_cost_microcents(
-                            modality=muse_modality,
-                            status_code=upstream_resp.status_code,
-                            forward_ms=fwd_ms,
+
+        finalized = False
+        try:
+            with anyio.fail_after(seconds):
+                headers = {
+                    k: v
+                    for k, v in request.headers.items()
+                    if k in ("accept", "accept-encoding", "content-type", "content-encoding")
+                }
+                upstream_req = client.build_request(
+                    request.method,
+                    destination(path, request.scope["query_string"]),
+                    headers={**headers, **auth_headers},
+                    content=body,
+                )
+                upstream_req.headers.pop("cookie", None)
+                upstream_resp = await client.send(upstream_req, stream=True, follow_redirects=False)
+                h = upstream_resp.headers
+                model = h.get("x-muse-model", "unknown")
+                request_id = h.get("x-muse-request-id")
+                cold = h.get("x-muse-cold", "").lower() == "true"
+                load_ms = _timing(h.get("x-muse-load-ms"))
+                forward_ms = _timing(h.get("x-muse-forward-ms"))
+                reported = h.get("x-muse-modality")
+                if reported is not None and reported != modality:
+                    status = 502
+                    return _err(
+                        502,
+                        "upstream_modality_mismatch",
+                        "Muse returned inconsistent metering data",
+                    )
+                accepted_status = upstream_resp.status_code
+                streaming = (
+                    h.get("x-muse-stream", "").lower() == "true"
+                    or h.get("content-type", "").partition(";")[0].strip().lower()
+                    == "text/event-stream"
+                )
+                blocked = (
+                    _HOP_BY_HOP
+                    | {"set-cookie", "trailer"}
+                    | {name.strip().lower() for name in h.get("connection", "").split(",")}
+                )
+                out_headers = {
+                    k: v
+                    for k, v in h.items()
+                    if k not in blocked and not k.startswith("x-gateway-")
+                }
+                # Preserve Content-Encoding by relaying the wire representation.
+                chunks = upstream_resp.aiter_raw()
+                prefix = bytearray()
+                if not streaming:
+                    async for chunk in chunks:
+                        prefix.extend(chunk)
+                        if len(prefix) > 1024 * 1024:
+                            break
+                    else:
+                        status = upstream_resp.status_code
+                        amounts = await finalize()
+                        finalized = True
+                        if amounts is not None:
+                            out_headers["X-Gateway-Cost-Usd"] = (
+                                f"{microcents_to_usd(amounts[0]):.6f}"
+                            )
+                            out_headers["X-Gateway-Balance-Usd"] = (
+                                f"{microcents_to_usd(amounts[1]):.6f}"
+                            )
+                        return Response(
+                            content=bytes(prefix), status_code=status, headers=out_headers
                         )
-                        ledger.debit_and_record(
-                            key_id=rec.key_id,
-                            request_id=muse_req_id,
-                            path=f"/v1/{norm}",
-                            modality=muse_modality,
-                            model=muse_model,
-                            status_code=upstream_resp.status_code,
-                            forward_ms=fwd_ms,
-                            load_ms=muse_load_ms,
-                            cold=muse_cold,
-                            cost_microcents=cost_mc,
-                        )
+                status = upstream_resp.status_code
 
-            return StreamingResponse(
-                _gen(),
-                status_code=upstream_resp.status_code,
-                headers=out_headers,
-                media_type=upstream_resp.headers.get("content-type"),
-            )
+                async def relay():
+                    nonlocal upstream_wait_ms
+                    if prefix:
+                        yield bytes(prefix)
+                    while True:
+                        start = time.monotonic()
+                        try:
+                            chunk = await anext(chunks)
+                        except StopAsyncIteration:
+                            return
+                        finally:
+                            if streaming:
+                                upstream_wait_ms += (time.monotonic() - start) * 1000
+                        yield chunk
 
-        raw_content = await upstream_resp.aread()
-        await upstream_resp.aclose()
-
-        if not is_discovery:
-            raw_fwd = upstream_resp.headers.get("x-muse-forward-ms")
-            if raw_fwd is not None:
-                try:
-                    fwd_ms = float(raw_fwd)
-                except ValueError:
-                    fwd_ms = max(0.0, (time.monotonic() - t0) * 1000.0 - muse_load_ms)
-            else:
-                fwd_ms = max(0.0, (time.monotonic() - t0) * 1000.0 - muse_load_ms)
-            cost_mc = compute_cost_microcents(
-                modality=muse_modality,
-                status_code=upstream_resp.status_code,
-                forward_ms=fwd_ms,
-            )
-            new_bal_mc = ledger.debit_and_record(
-                key_id=rec.key_id,
-                request_id=muse_req_id,
-                path=f"/v1/{norm}",
-                modality=muse_modality,
-                model=muse_model,
-                status_code=upstream_resp.status_code,
-                forward_ms=fwd_ms,
-                load_ms=muse_load_ms,
-                cold=muse_cold,
-                cost_microcents=cost_mc,
-            )
-            out_headers["X-Gateway-Cost-Usd"] = f"{microcents_to_usd(cost_mc):.6f}"
-            out_headers["X-Gateway-Balance-Usd"] = f"{microcents_to_usd(new_bal_mc):.6f}"
-
-        return Response(
-            content=raw_content,
-            status_code=upstream_resp.status_code,
-            headers=out_headers,
-            media_type=upstream_resp.headers.get("content-type"),
-        )
+                response = SettledStream(
+                    relay(),
+                    finalize=finalize,
+                    deadline=deadline,
+                    status_code=status,
+                    headers=out_headers,
+                )
+                handed_off = True
+                return response
+        except TimeoutError:
+            status = 504
+            return _err(status, "upstream_timeout", "Request exceeded its prepaid time limit")
+        except httpx.HTTPError:
+            status = 502
+            return _err(status, "upstream_unavailable", "Could not read the Muse response")
+        finally:
+            if not handed_off and not finalized:
+                with anyio.CancelScope(shield=True):
+                    await finalize()
 
     return app
 
@@ -559,29 +620,30 @@ function admHeaders(extra){var h=extra?Object.assign({},extra):{};var t=(el("adm
 if(t)h["Authorization"]="Bearer "+t;return h;}
 function api(p,opts){opts=opts||{};opts.headers=admHeaders(opts.headers);
 return fetch(p,opts).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error((d.error&&d.error.message)||("HTTP "+r.status));return d;});});}
+function cell(tr,value,css){var td=tr.insertCell();td.textContent=String(value);if(css)td.className=css;return td;}
+function message(tb,columns,text,css){tb.replaceChildren();cell(tb.insertRow(),text,css).colSpan=columns;}
 function refresh(){
 fetch("/gateway/health").then(function(r){return r.json();}).then(function(h){el("gw-info").textContent="upstream: "+h.upstream;}).catch(function(){});
 api("/gateway/admin/keys").then(function(d){
-var tb=el("keys-body");tb.innerHTML="";var ks=d.keys||[];
-if(!ks.length){tb.innerHTML='<tr><td colspan="7" class="hint">No keys minted yet.</td></tr>';return;}
+var tb=el("keys-body");tb.replaceChildren();var ks=d.keys||[];
+if(!ks.length){message(tb,7,"No keys minted yet.","hint");return;}
 ks.forEach(function(k){var tr=document.createElement("tr");
 var st=k.revoked?"revoked":(k.expired?"expired":(k.active?"active":"depleted"));
-tr.innerHTML="<td>"+k.key_id+"</td><td>"+k.name+"</td><td>"+k.key_prefix+"</td><td>$"+k.balance_usd.toFixed(6)+
-"</td><td>$"+k.spent_usd.toFixed(6)+"</td><td class='"+(st==="active"?"ok":"bad")+"'>"+st+"</td><td></td>";
-var td=tr.lastChild;
+cell(tr,k.key_id);cell(tr,k.name);cell(tr,k.key_prefix);cell(tr,"$"+k.balance_usd.toFixed(6));
+cell(tr,"$"+k.spent_usd.toFixed(6));cell(tr,st,st==="active"?"ok":"bad");var td=tr.insertCell();
 var bTop=document.createElement("button");bTop.className="sm";bTop.textContent="+$5";
 bTop.onclick=function(){api("/gateway/admin/keys/"+k.key_id+"/topup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({amount_usd:5})}).then(refresh);};
 var bRev=document.createElement("button");bRev.className="sm danger";bRev.textContent="Revoke";bRev.style.marginLeft="6px";
 bRev.onclick=function(){api("/gateway/admin/keys/"+k.key_id+"/revoke",{method:"POST"}).then(refresh);};
 td.appendChild(bTop);td.appendChild(bRev);tb.appendChild(tr);});
-}).catch(function(e){el("keys-body").innerHTML='<tr><td colspan="7" class="bad">'+e.message+'</td></tr>';});
+}).catch(function(e){message(el("keys-body"),7,e.message,"bad");});
 api("/gateway/admin/usage?limit=50").then(function(d){
-var tb=el("usage-body");tb.innerHTML="";var rows=d.usage||[];
-if(!rows.length){tb.innerHTML='<tr><td colspan="8" class="hint">No metered requests yet.</td></tr>';return;}
+var tb=el("usage-body");tb.replaceChildren();var rows=d.usage||[];
+if(!rows.length){message(tb,8,"No metered requests yet.","hint");return;}
 rows.forEach(function(u){var tr=document.createElement("tr");
-tr.innerHTML="<td>"+new Date(u.created_at*1000).toLocaleTimeString()+"</td><td>"+u.key_id+"</td><td>"+u.modality+
-"</td><td>"+u.model+"</td><td>"+u.status_code+"</td><td>"+u.forward_ms+" ms</td><td class='gold'>$"+u.cost_usd.toFixed(6)+
-"</td><td>$"+u.balance_after_usd.toFixed(6)+"</td>";tb.appendChild(tr);});
+cell(tr,new Date(u.created_at*1000).toLocaleTimeString());cell(tr,u.key_id);cell(tr,u.modality);cell(tr,u.model);
+cell(tr,u.status_code);cell(tr,u.forward_ms+" ms");cell(tr,"$"+u.cost_usd.toFixed(6),"gold");
+cell(tr,"$"+u.balance_after_usd.toFixed(6));tb.appendChild(tr);});
 }).catch(function(){});}
 el("k-mint").onclick=function(){
 var mods=(el("k-mods").value||"").split(",").map(function(s){return s.trim();}).filter(Boolean);
@@ -593,8 +655,10 @@ var box=el("new-key-box");box.textContent="New API key (shown once): "+k.api_key
 el("t-key").value=k.api_key;refresh();}).catch(function(e){alert(e.message);});};
 el("t-run").onclick=function(){
 var key=(el("t-key").value||"").trim(), path=el("t-path").value||"/v1/text/redact";
+var target=new URL(path,location.origin);
+if(target.origin!==location.origin||!target.pathname.startsWith("/v1/")){el("t-meta").textContent="Choose a local /v1/ route";return;}
 el("t-meta").textContent="running...";
-fetch(path,{method:"POST",headers:{"Authorization":"Bearer "+key,"Content-Type":"application/json"},body:el("t-body").value})
+fetch(target,{method:"POST",redirect:"error",headers:{"Authorization":"Bearer "+key,"Content-Type":"application/json"},body:el("t-body").value})
 .then(function(r){var cost=r.headers.get("x-gateway-cost-usd"),bal=r.headers.get("x-gateway-balance-usd");
 el("t-meta").textContent="HTTP "+r.status+(cost?" | cost $"+cost+" | balance $"+bal:"");
 return r.text();}).then(function(txt){el("t-out").textContent=txt;refresh();})

@@ -94,6 +94,7 @@ def _sniff(info: Any) -> bool:
 def _resolve(repo_id: str, variant: str | None, info: Any) -> ResolvedModel:
     capabilities = {
         "device": "auto",
+        "trust_remote_code": True,  # required by this runtime, authorized by the catalog
         "supports_defringe": True,
         "supports_hard_alpha": True,
         "supports_crop": True,

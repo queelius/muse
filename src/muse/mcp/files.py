@@ -168,7 +168,12 @@ def write_output(data: bytes, mime: str, *, out_path: str | None) -> WrittenFile
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-            os.fchmod(f.fileno(), 0o644)
+            try:
+                previous_mode = os.stat(target, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                pass  # mkstemp already honors umask and is owner-only
+            else:
+                os.fchmod(f.fileno(), os.fstat(f.fileno()).st_mode & previous_mode & 0o600)
             f.flush()
             os.fsync(f.fileno())
         # Re-check immediately before the replace: an ancestor swapped for a

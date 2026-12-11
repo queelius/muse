@@ -14,10 +14,12 @@ from __future__ import annotations
 import base64
 import io
 import wave
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
+from muse.core import config
 from muse.modalities._common.audio_codec import (
     FfmpegUnavailableError,
     pcm16_wav_bytes,
@@ -31,6 +33,39 @@ ALLOWED_OUTPUT_FORMATS = ("wav", "flac", "opus")
 
 class UnsupportedFormatError(Exception):
     """Raised when an output_format requires deps that aren't installed."""
+
+
+class AudioSampleLimitError(ValueError):
+    """The decoded or resampled waveform exceeds the processing budget."""
+
+
+@dataclass(frozen=True)
+class _DecodeLimits:
+    max_samples: int
+    max_channels: int
+    target_rate: int | None
+    mono: bool
+
+    def frame_limit(self, channels: int, rate: int) -> int:
+        if channels < 1 or rate < 1:
+            raise AudioDecodeError("invalid channel count or sample rate")
+        if channels > self.max_channels:
+            raise AudioSampleLimitError(f"audio exceeds the {self.max_channels}-channel limit")
+        input_frames = self.max_samples // channels
+        output_channels = 1 if self.mono else channels
+        output_frames = self.max_samples // output_channels
+        if self.target_rate and self.target_rate != rate:
+            # Also bound the rational resampling filter built by resample_poly,
+            # whose size grows with the input/output sampling rates.
+            if rate > 768_000:
+                raise AudioSampleLimitError("source sample rate is too high for resampling")
+            input_frames = min(input_frames, output_frames * rate // self.target_rate)
+        return input_frames
+
+
+def _check_frames(frames: int, limit: int) -> None:
+    if frames > limit:
+        raise AudioSampleLimitError("decoded or resampled audio exceeds the sample limit")
 
 
 def _try_import_soundfile() -> Any:
@@ -56,13 +91,14 @@ def _decode_pcm24(raw: bytes) -> np.ndarray:
     return (signed.astype(np.float32) / 8388608.0)
 
 
-def _decode_wav_stdlib(data: bytes) -> tuple[np.ndarray, int]:
+def _decode_wav_stdlib(data: bytes, limits: _DecodeLimits) -> tuple[np.ndarray, int]:
     """Decode uncompressed PCM WAV via stdlib ``wave``."""
     with wave.open(io.BytesIO(data), "rb") as w:
         nchannels = w.getnchannels()
         sampwidth = w.getsampwidth()
         framerate = w.getframerate()
         nframes = w.getnframes()
+        _check_frames(nframes, limits.frame_limit(nchannels, framerate))
         raw = w.readframes(nframes)
 
     if framerate <= 0 or nchannels <= 0:
@@ -90,7 +126,9 @@ def _decode_wav_stdlib(data: bytes) -> tuple[np.ndarray, int]:
     return np.ascontiguousarray(samples, dtype=np.float32), int(framerate)
 
 
-def decode_audio_bytes(data: bytes) -> tuple[np.ndarray, int]:
+def decode_audio_bytes(
+    data: bytes, *, target_rate: int | None = None, mono: bool = False,
+) -> tuple[np.ndarray, int]:
     """Decode raw uploaded bytes into ``(float32_audio, sample_rate)``.
 
     Tries stdlib ``wave`` first for PCM WAV payloads, then falls back to
@@ -99,11 +137,15 @@ def decode_audio_bytes(data: bytes) -> tuple[np.ndarray, int]:
     """
     if not data:
         raise AudioDecodeError("audio payload is empty")
+    limits = _DecodeLimits(
+        config.get_positive("limits.audio_process_max_samples"),
+        config.get_positive("limits.audio_process_max_channels"), target_rate, mono,
+    )
 
     # Fast path: stdlib wave for standard RIFF/WAVE PCM files.
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
         try:
-            return _decode_wav_stdlib(data)
+            return _decode_wav_stdlib(data, limits)
         except (wave.Error, EOFError, AudioDecodeError):
             # Fall through to soundfile (e.g. IEEE float WAV / extensible WAV).
             pass
@@ -111,7 +153,29 @@ def decode_audio_bytes(data: bytes) -> tuple[np.ndarray, int]:
     sf = _try_import_soundfile()
     if sf is not None:
         try:
-            audio, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
+            with sf.SoundFile(io.BytesIO(data)) as reader:
+                sr = reader.samplerate
+                limit = limits.frame_limit(reader.channels, sr)
+                # libsndfile uses the maximum signed sf_count_t for unknown
+                # lengths on some formats. Count those frames as we read.
+                if 0 <= reader.frames < (1 << 63) - 1:
+                    _check_frames(reader.frames, limit)
+                # Some containers have unknown or inaccurate frame counts.
+                # Limit each decoder read, including a final overflow probe.
+                blocks = []
+                total = 0
+                while True:
+                    block = reader.read(min(16_384, limit - total + 1), dtype="float32")
+                    if not len(block):
+                        break
+                    total += len(block)
+                    _check_frames(total, limit)
+                    blocks.append(block)
+            if not blocks:
+                raise AudioDecodeError("audio file contains no frames")
+            audio = np.concatenate(blocks) if len(blocks) > 1 else blocks[0]
+        except (AudioSampleLimitError, AudioDecodeError):
+            raise
         except Exception as exc:  # noqa: BLE001
             raise AudioDecodeError("could not decode audio file") from exc
         arr = np.asarray(audio, dtype=np.float32)

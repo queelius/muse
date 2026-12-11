@@ -371,6 +371,12 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
 
         cap = _max_input_side()
         n_frames = 8 if mirror_mode == "5to8" else grid_value[0] * grid_value[1]
+        max_frames = config.get_positive("limits.spritesheet_max_frames")
+        if n_frames > max_frames:
+            return error_response(
+                413, "input_too_large",
+                f"sprite sheet has {n_frames} frames, exceeding limit {max_frames}",
+            )
         out_cols = (
             output_cols
             if output_cols is not None

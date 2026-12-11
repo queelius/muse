@@ -321,3 +321,20 @@ def test_catalog_file_key_is_replacement_sensitive(tmp_path, monkeypatch):
     os.utime(tmp, ns=(10**18, 10**18))
     os.replace(tmp, path)  # same size, same mtime, new inode
     assert gateway._catalog_file_key() != before
+
+
+def test_discovery_never_deep_copies_all_catalog_rows(state, monkeypatch):
+    client = TestClient(build_gateway(state=state))
+    from muse.core import catalog_store
+    whole_copies = []
+    copy_rows = catalog_store._deep_copy_catalog
+
+    def track(data):
+        if set(CATALOG) <= data.keys():
+            whole_copies.append(len(data))
+        return copy_rows(data)
+
+    monkeypatch.setattr(catalog_store, "_deep_copy_catalog", track)
+    for endpoint in ("/v1/models", "/v1/capabilities"):
+        assert client.get(endpoint).status_code == 200
+    assert whole_copies == []

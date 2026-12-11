@@ -15,6 +15,7 @@ import os
 import re
 import stat
 import threading
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -556,7 +557,7 @@ def _catalog_read_failure(
             path,
             reason,
         )
-        return _deep_copy_catalog(cached[1])
+        return cached[1]
     logger.error(
         "catalog at %s corrupt (%s); no cached copy to fall back to",
         path,
@@ -568,11 +569,36 @@ def _catalog_read_failure(
     )
 
 
+class CatalogSnapshot(Mapping[str, dict]):
+    """Stable catalog generation. Copy only rows the caller actually reads."""
+
+    def __init__(self, rows: dict) -> None:
+        self._rows = rows
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._rows)
+
+    def __getitem__(self, key: str) -> dict:
+        return _deep_copy_catalog(self._rows[key])
+
+
+def read_catalog_snapshot() -> CatalogSnapshot:
+    return CatalogSnapshot(_cached_rows())
+
+
 def _read_catalog() -> dict:
+    """Return a detached mutable copy for catalog transactions."""
+    return _deep_copy_catalog(_cached_rows())
+
+
+def _cached_rows() -> dict:
     """Return the parsed catalog.json contents, with mtime-based caching.
 
-    Hot path. Returns a fresh dict each call (deep copy of the cached
-    parse) so callers can mutate without polluting the cache.
+    The cache owns the returned rows. Consumers access detached copies
+    through read_catalog_snapshot() or _read_catalog().
 
     A corrupt (invalid-JSON) catalog file does NOT silently degrade to
     an empty dict, which would look like a valid "no models" catalog to
@@ -610,10 +636,7 @@ def _read_catalog() -> dict:
         cached is not None
         and cached[0] == path_key
     ):
-        # Deep copy: callers (`pull`, `remove`, `set_enabled`) mutate the
-        # returned dict in-place, then write back. Sharing the cached
-        # reference would let those mutations bleed into later cache hits.
-        return _deep_copy_catalog(cached[1])
+        return cached[1]
 
     try:
         descriptor = _open_catalog_regular_file(p, os.O_RDONLY)
@@ -650,7 +673,7 @@ def _read_catalog() -> dict:
     # Non-destructive: only affects the in-memory dict on read.
     for entry in data.values():
         entry.setdefault("enabled", True)
-    _read_catalog_cache = (opened_key, _deep_copy_catalog(data))
+    _read_catalog_cache = (opened_key, data)
     return data
 
 

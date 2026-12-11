@@ -23,8 +23,9 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from muse.core.gguf import gguf_generation
 from muse.core.hf_receipt import SHA256_HEX_RE
-from muse.core.hf_repo import catalog_entries_for_repo
+from muse.core.hf_repo import LoraBaseSnapshot
 from muse.core.resolvers import COMMIT_RE
 
 _SNAP = re.compile(r"/snapshots/([0-9a-f]{40})(?:/|$)")
@@ -65,23 +66,13 @@ def _str(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _base_component(entry, manifest, catalog) -> ArtifactComponent | None:
-    caps = manifest.get("capabilities")
-    if not isinstance(caps, Mapping) or not caps.get("lora_adapter"):
+def _base_component(manifest: Mapping) -> ArtifactComponent | None:
+    try:
+        pin = LoraBaseSnapshot.from_manifest(manifest)
+    except ValueError:
+        # A historical row without a receipt cannot identify its runtime weights.
         return None
-    base = _str(entry.get("base_override")) or _str(caps.get("base_model"))
-    if base is None:
-        return None
-    base_entry = (catalog or {}).get(base)
-    if not isinstance(base_entry, Mapping):
-        matches = catalog_entries_for_repo(base, catalog or {})
-        base_entry = matches[0][1] if matches else None
-    if isinstance(base_entry, Mapping):
-        stored = base_entry.get("manifest")
-        base_manifest = stored if isinstance(stored, Mapping) else {}
-        repo = _str(base_entry.get("hf_repo")) or _str(base_manifest.get("hf_repo")) or base
-        return ArtifactComponent("base", repo, _primary(base_entry, base_manifest))
-    return ArtifactComponent("base", base, None)
+    return ArtifactComponent("base", pin.repo_id, pin.revision) if pin else None
 
 
 def _running_muse_version() -> str:
@@ -116,6 +107,13 @@ def model_revision(model_id: str, entry: Mapping, manifest: Mapping,
     manifest = manifest if isinstance(manifest, Mapping) else {}
     if entry.get("weights") == "none":
         return _weightless_revision(model_id, entry)
+    if str(entry.get("source", "")).startswith("file://"):
+        receipt = entry.get("artifact_provenance")
+        digest = gguf_generation(receipt)
+        # A historical path may still be hardlinked to a mutable source.
+        if digest and str(entry.get("local_dir", "")).rsplit("/", 1)[-1] == digest:
+            shards = tuple(ArtifactComponent("weights", row["filename"], row["sha256"]) for row in receipt)
+            return ModelRevision(model_id, None, shards, digest[:16])
     primary = _primary(entry, manifest)
     repo = _str(entry.get("hf_repo")) or _str(manifest.get("hf_repo")) or ""
     components: list[ArtifactComponent] = []
@@ -135,7 +133,7 @@ def model_revision(model_id: str, entry: Mapping, manifest: Mapping,
         # The code lives in the auto_map repo when it differs from the
         # primary one (capabilities.code_repo).
         components.append(ArtifactComponent("code", _str(caps.get("code_repo")) or repo, code))
-    base = _base_component(entry, manifest, catalog)
+    base = _base_component(manifest)
     if base is not None:
         components.append(base)
     digest = None
@@ -180,7 +178,7 @@ def lookup_revision(model_id: str) -> ModelRevision:
             hit = _cache.get(model_id)
         if hit is not None:
             return hit
-        catalog = catalog_store._read_catalog()
+        catalog = catalog_store.read_catalog_snapshot()
         entry = catalog.get(model_id)
         if not isinstance(entry, Mapping):
             return ModelRevision(model_id, None, (), None)

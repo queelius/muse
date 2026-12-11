@@ -9,11 +9,11 @@ import threading
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
-from muse.modalities._common.fields import parse_bounded_size
+from muse.modalities._common.fields import FieldError, parse_bounded_size
 from muse.modalities._common.images import (
     ImageInputError,
     decode_image_input,
@@ -54,31 +54,6 @@ class AnimationsRequest(BaseModel):
     response_format: str = Field(default="webp", pattern="^(webp|gif|mp4|frames_b64)$")
     size: str | None = Field(default=None, pattern=r"^\d+x\d+$")
 
-    @field_validator("size")
-    @classmethod
-    def _bounded_size(cls, value: str | None) -> str | None:
-        if value is not None:
-            parse_bounded_size(
-                value, max_side=_MAX_SIDE, max_pixels=_MAX_PIXELS_PER_FRAME,
-            )
-        return value
-
-    @model_validator(mode="after")
-    def _bounded_workload(self):
-        if self.size is None:
-            return self
-        width, height = map(int, self.size.split("x"))
-        # ``frames`` has an API-level default, so the admitted count is the
-        # exact value forwarded to every backend rather than an estimate of a
-        # custom backend's potentially larger private default.
-        pixel_frames = width * height * self.frames * self.n
-        if pixel_frames > _MAX_REQUEST_PIXEL_FRAMES:
-            raise ValueError(
-                "requested n × frames × width × height exceeds the animation "
-                f"budget of {_MAX_REQUEST_PIXEL_FRAMES} pixel-frames"
-            )
-        return self
-
 
 def build_router(registry: ModalityRegistry) -> APIRouter:
     router = APIRouter(prefix="/v1/images", tags=["image/animation"])
@@ -87,6 +62,16 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
     async def animations(req: AnimationsRequest):
         model = registry.get_or_404(MODALITY, req.model)
         capabilities = registry.capabilities(MODALITY, model.model_id)
+
+        size = req.size if req.size is not None else capabilities.get("default_size", (512, 512))
+        try:
+            width, height = parse_bounded_size(
+                size, max_side=_MAX_SIDE, max_pixels=_MAX_PIXELS_PER_FRAME,
+            )
+        except FieldError as exc:
+            return error_response(422, "invalid_parameter", str(exc))
+        if width * height * req.frames * req.n > _MAX_REQUEST_PIXEL_FRAMES:
+            return error_response(422, "invalid_parameter", "requested clip exceeds the animation pixel-frame budget")
 
         # Reject a format whose encoder is missing before the GPU work.
         try:
@@ -107,10 +92,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 init_image = await decode_image_input(req.image)
             except ImageInputError as e:
                 return image_error_response(e, field="image")
-
-        width = height = None
-        if req.size is not None:
-            width, height = map(int, req.size.split("x"))
 
         def _produce(seed_offset: int):
             kwargs = {
