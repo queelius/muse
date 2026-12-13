@@ -460,6 +460,9 @@ that needs space can evict idle models earlier.
 queue depth and pool, plus the space available for another load. The
 [agent benchmark](docs/benchmarks/2026-12-12-agent-residency.md)
 compares clients making the same requests with different information.
+For multi-agent workloads, Muse pairs locality-aware capacity queueing on
+sync routes with an async `POST /v1/submit` batch/DAG scheduler; see
+[AI-first API design and scheduling](docs/SCHEDULING.md).
 
 `muse models list` shows a five-state status indicator: `enabled_loaded`
 (filled circle) for resident workers, `enabled_unloaded` (half circle)
@@ -714,6 +717,21 @@ sibling request makes the operation fail with `503 model_in_use`; retry after
 that request finishes. An incompletely cleaned-up startup remains accounted
 and blocked until an explicit disable successfully releases it.
 
+### Async batch and DAG submit
+
+Submit multi-step or multi-agent workloads to `/v1/submit` so Muse can schedule
+ready steps for VRAM locality across all callers and pipe binary outputs
+(`files.<field>.from_step`) server-side without base64 round-trips. See
+[docs/SCHEDULING.md](docs/SCHEDULING.md).
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/submit` | Enqueue 1–100 heterogeneous modality steps (with optional `depends_on`, `priority`, and `files.<field>.from_step` chaining). Returns `202` with a `batch_id`. |
+| `GET /v1/submit` | List recent batches newest-first with aggregate `queued_steps` and `running_steps`. |
+| `GET /v1/submit/{batch_id}` | Inspect batch state, per-step timings, inline JSON results, and binary output URLs. |
+| `GET /v1/submit/{batch_id}/steps/{step_id}/output` | Download a finished step's raw output bytes with its original `Content-Type`. |
+| `DELETE /v1/submit/{batch_id}` | Cancel all queued steps (and downstream dependents) in a batch. |
+
 ### Live status and diagnostics
 
 When telemetry is enabled, `/.well-known/muse.json` advertises `status`
@@ -821,7 +839,8 @@ and probe return a `job_id` to poll with `muse_get_jobs`.
   capabilities to a model ID. [Resolvers](docs/RESOLVERS.md) can create
   entries from a URI.
 
-See [internals](docs/INTERNALS.md), [modality notes](docs/MODALITIES.md),
+See [internals](docs/INTERNALS.md), [scheduling](docs/SCHEDULING.md),
+[modality notes](docs/MODALITIES.md),
 [writing a model script](docs/MODEL_SCRIPTS.md) and the
 [contributor guide](AGENTS.md).
 

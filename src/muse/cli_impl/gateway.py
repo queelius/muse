@@ -630,6 +630,12 @@ def build_gateway(
             # executor. Without this early signal, Ctrl+C can appear to finish
             # Uvicorn while the supervisor stays hidden for a whole readiness wait.
             state.stop_event.set()
+            sched = getattr(_app.state, "submit_scheduler", None)
+            if sched is not None:
+                try:
+                    await sched.shutdown()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("submit scheduler shutdown failed: %s", e)
             try:
                 from muse.admin.jobs import get_default_store
                 get_default_store().shutdown(timeout=5.0)
@@ -934,6 +940,32 @@ def build_gateway(
             ShutdownCancellationMiddleware,
             stop_event=stop_event,
         )
+    # Async locality-scheduled batch/DAG submission (/v1/submit*). Mounted
+    # AFTER `explicit_routes` so it inherits inference admission (`MUSE_API_KEY`
+    # / `server.inference_token`), and included in OpenAPI so agents & MCP
+    # autodiscover it.
+    from muse.cli_impl.submit import (
+        SubmitScheduler,
+        build_submit_router,
+        make_asgi_dispatcher,
+    )
+    raw_dispatcher = make_asgi_dispatcher(app, timeout=timeout)
+
+    async def _submit_dispatch(req):
+        tok = (config.get("server.inference_token") or "").strip()
+        if tok and "authorization" not in {k.lower() for k in req.headers}:
+            req.headers["Authorization"] = f"Bearer {tok}"
+        return await raw_dispatcher(req)
+
+    submit_scheduler = SubmitScheduler(
+        dispatch_fn=_submit_dispatch,
+        state=state,
+    )
+    app.state.submit_scheduler = submit_scheduler
+    if state is not None:
+        state.submit_scheduler = submit_scheduler
+    app.include_router(build_submit_router(submit_scheduler))
+
     # Light routes (muse.core.light): model-free routes a modality exports
     # beside its router, answered here from disk ahead of the catch-all, so
     # they never acquire, spawn or cold-load. Left out of the gateway's own
@@ -1951,6 +1983,9 @@ async def _route_via_director_inner(
     # (#319). _acquire_with_capacity_wait parks on a retryable capacity 503
     # until a release/eviction fires capacity_notifier or the deadline lapses.
     fast_port = state.director.try_acquire_loaded(model_id) if hot else None
+    raw_mem = (manifest.get("capabilities") or {}).get("memory_gb") if isinstance(manifest, dict) else None
+    required_gb = float(raw_mem) if isinstance(raw_mem, (int, float)) and not isinstance(raw_mem, bool) else None
+    priority = _parse_priority_header(request.headers.get("x-muse-priority"))
     try:
         if fast_port is not None:
             worker_port = fast_port
@@ -1959,6 +1994,8 @@ async def _route_via_director_inner(
                 lambda: _acquire_coalesced(state, model_id, manifest),
                 state.capacity_notifier, deadline=deadline, model_id=model_id,
                 waiter=lambda: gate.capacity_waiter(model_id, _effective_max_queue_depth(manifest)),
+                required_gb=required_gb,
+                priority=priority,
             )
     except QueueFull as exc:
         _release_slot()
@@ -2369,26 +2406,44 @@ def _configured_max_concurrency(manifest: dict) -> int | None:
     return config.get("server.default_max_concurrency") or None
 
 
-async def _acquire_with_capacity_wait(acquire_once, notifier, *, deadline,
-                                      model_id: str, waiter=contextlib.nullcontext) -> tuple[int, float]:
+def _parse_priority_header(raw: str | None) -> int:
+    if not raw:
+        return 0
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return 0
+    return max(-10, min(10, val))
+
+
+async def _acquire_with_capacity_wait(
+    acquire_once,
+    notifier,
+    *,
+    deadline,
+    model_id: str,
+    waiter=contextlib.nullcontext,
+    required_gb: float | None = None,
+    priority: int = 0,
+) -> tuple[int, float]:
     """Bounded retry around one acquire attempt (spec 2026-07-08).
 
     `acquire_once` is a zero-arg async callable (the coalesced acquire).
-    On a retryable capacity OperationError: park on the notifier's
-    generation event (armed BEFORE the attempt, so a release that lands
-    mid-attempt still wakes us), bounded by the shared deadline, then
-    retry. Non-retryable errors and every other exception propagate
-    unchanged. Deadline exhaustion raises QueueTimeout.
-
-    Returns `(worker_port, waited_seconds)`, where `waited_seconds` is the
-    total time spent parked in `event.wait()` across all retries (0.0 if
-    the first attempt succeeds). This excludes the time spent inside
-    `acquire_once()` itself (e.g. a successful cold load), so callers can
-    report queue delay separately from load time.
+    When `notifier` supports locality-biased `arm_waiter()`, waiters register
+    `(model_id, required_gb, priority)` BEFORE attempting acquire so wakeups
+    prefer resident and zero-eviction co-resident models (with anti-starvation
+    aging for competing evictors). Legacy/stub notifiers without `arm_waiter`
+    fall back to `notifier.snapshot()`.
     """
     waited_seconds = 0.0
+    use_locality = callable(getattr(notifier, "arm_waiter", None))
     while True:
-        event = notifier.snapshot()  # arm first: no missed wakeup
+        handle = (
+            notifier.arm_waiter(model_id, required_gb=required_gb, priority=priority)
+            if use_locality
+            else None
+        )
+        event = None if use_locality else notifier.snapshot()  # arm first: no missed wakeup
         try:
             port = await acquire_once()
             return port, waited_seconds
@@ -2401,13 +2456,19 @@ async def _acquire_with_capacity_wait(acquire_once, notifier, *, deadline,
             wait_t0 = time.monotonic()
             try:
                 with waiter():
-                    await asyncio.wait_for(event.wait(), timeout=remaining)
+                    if handle is not None:
+                        await handle.wait(timeout=remaining)
+                    else:
+                        await asyncio.wait_for(event.wait(), timeout=remaining)
             except asyncio.TimeoutError:
                 raise QueueTimeout(model_id) from None
             finally:
                 elapsed = time.monotonic() - wait_t0
                 waited_seconds += elapsed
                 note_queued_ms(elapsed * 1000.0)
+        finally:
+            if handle is not None:
+                handle.close()
 
 
 async def _acquire_off_loop(state, model_id, manifest, *, on_settle=None) -> int:

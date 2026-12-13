@@ -145,6 +145,10 @@ a configured budget can supply an estimate. Missing measurements and
 rounded estimates cannot guarantee admission. A request that cannot fit
 within the total device capacity or configured budget can fail immediately with 503.
 
+For multi-agent coordination, locality-aware capacity queueing, and async
+multi-step DAG execution with server-side binary chaining (`POST /v1/submit`),
+see [AI-first API design and locality-aware scheduling](SCHEDULING.md).
+
 ## Build a request
 
 `response_content_type` describes the default output. Look in the

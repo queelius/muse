@@ -763,6 +763,14 @@ def render_llms_txt(
     else:
         lines.append(f"- [Full guide]({links.get('llms_full_txt', '/llms-full.txt')}{query}): "
                      "Unfiltered dump of all request examples, MCP tools and matching models.")
+    if links.get("submit"):
+        lines.append(
+            f"- [Async batch / DAG submit]({links['submit']}): Submit 1–100 heterogeneous "
+            "steps (`POST /v1/submit`) for cross-agent VRAM-locality scheduling and "
+            "server-side binary chaining (`files.<field>.from_step`), avoiding cold-load "
+            "thrashing across concurrent agents. Poll `GET /v1/submit/{batch_id}` or "
+            "cancel with `DELETE /v1/submit/{batch_id}`."
+        )
     if links.get("health"):
         lines.append(f"- [Health]({links['health']}): Reports status and enabled models.")
     if links.get("status"):

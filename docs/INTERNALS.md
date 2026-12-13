@@ -343,6 +343,11 @@ models. `GET /v1/admin/memory` reports those models with `loaded: false`.
 When no gate is bound, the admin breakdown omits `queue_depth` and
 capabilities reports `null`.
 
+See [AI-first API design and locality-aware scheduling](SCHEDULING.md) for
+how locality-aware capacity ordering (`CapacityNotifier.wait_for_capacity`)
+and the async `POST /v1/submit` batch/DAG scheduler coordinate multi-agent
+workloads across shared memory pools.
+
 ## Observability
 
 When `telemetry.enabled` is true, the supervisor initializes the SQLite

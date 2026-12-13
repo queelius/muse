@@ -36,6 +36,7 @@ POINTER = {
     **LINKS,
     "llms_full_txt": "/llms-full.txt",
     "health": "/health",
+    "submit": "/v1/submit",
 }
 
 _DIAGNOSTICS = {

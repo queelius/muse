@@ -2833,8 +2833,36 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
 
         state.director = _build_load_director(state)
         # A release-to-zero or completed eviction wakes queued capacity
-        # waiters so they can re-run admission promptly.
-        state.director.capacity_listener = state.capacity_notifier.notify
+        # waiters (with live locality hints) and the async submit scheduler.
+        def _on_capacity_change() -> None:
+            loaded_models: list[str] | None = None
+            free_gb: float | None = None
+            director = state.director
+            if director is not None:
+                try:
+                    with director.lock:
+                        loaded_models = list(director.loaded.keys())
+                    probe = getattr(director, "memory_probe", None)
+                    if probe is not None:
+                        gpu_fn = getattr(probe, "gpu_free_gb", None)
+                        free_gb = gpu_fn() if callable(gpu_fn) else None
+                        if free_gb is None:
+                            cpu_fn = getattr(probe, "cpu_free_gb", None)
+                            free_gb = cpu_fn() if callable(cpu_fn) else None
+                except Exception:  # noqa: BLE001
+                    pass
+            state.capacity_notifier.notify(
+                loaded_models=loaded_models,
+                free_gb=free_gb,
+            )
+            sched = getattr(state, "submit_scheduler", None)
+            if sched is not None:
+                try:
+                    sched.notify()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        state.director.capacity_listener = _on_capacity_change
 
         # Permanent servability validation belongs inside the transaction:
         # malformed catalogs or capacity probes must not strand the singleton
