@@ -427,8 +427,12 @@ def test_listing_copies_the_full_catalog_once(path):
     ) as copy:
         response = TestClient(app).get(path)
     assert response.status_code == 200
-    full_reads = [c for c in copy.call_args_list if len(c.args[0]) > 1]
-    assert len(full_reads) == 1
+    full_reads = [
+        c for c in copy.call_args_list
+        if isinstance(c.args[0], dict)
+        and {"dead-model-0", "dead-model-1", "dead-model-2"} <= set(c.args[0])
+    ]
+    assert full_reads == []
 
 
 def test_listing_probes_capacity_once_per_request():

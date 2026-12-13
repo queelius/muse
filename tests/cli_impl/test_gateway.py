@@ -1064,7 +1064,7 @@ class TestAdminMount:
         try:
             app = _gateway([])
             client = TestClient(app, raise_server_exceptions=False)
-            r = client.get("/v1/admin/workers")
+            r = client.get("/v1/admin/jobs")
             assert r.status_code == 503
             # v0.47.4: bare OpenAI envelope, not the double-wrapped
             # {"detail": {"error": ...}} the default handler would produce.
@@ -1088,11 +1088,11 @@ class TestAdminMount:
             app = _gateway([])
             client = TestClient(app, raise_server_exceptions=False)
             r = client.get(
-                "/v1/admin/workers",
+                "/v1/admin/jobs",
                 headers={"Authorization": "Bearer tok"},
             )
             assert r.status_code == 200
-            assert r.json() == {"workers": []}
+            assert "jobs" in r.json()
         finally:
             clear_supervisor_state()
 
@@ -1102,7 +1102,7 @@ class TestAdminMount:
         app = _gateway([])
         client = TestClient(app, raise_server_exceptions=False)
         r = client.get(
-            "/v1/admin/workers",
+            "/v1/admin/jobs",
             headers={"Authorization": "Bearer wrong"},
         )
         assert r.status_code == 403

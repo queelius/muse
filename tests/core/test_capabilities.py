@@ -313,7 +313,7 @@ def test_llms_txt_states_the_workflow():
 def test_llms_txt_modalities_link_to_their_filtered_document():
     text = render_llms_txt(_doc([(_facts(), _state(last_cold_load_seconds=4.5))]))
     mods = _sections(text)["Modalities"]
-    assert ("- [audio/speech](/llms-full.txt?modality=audio/speech):"
+    assert ("- [audio/speech](/llms.txt?modality=audio/speech):"
             " Text-to-speech.") in mods
     assert "Models: kokoro-82m" in mods
     mods = render_llms_txt(_doc([(_facts(), _state(last_cold_load_seconds=4.5))]),
@@ -354,7 +354,8 @@ def test_model_guide_targets_the_requested_id_even_when_the_example_omits_model(
     )
     text = render_llms_txt(doc, full=True, model="chat+2")
     assert '"model": "chat+2"' in text
-    assert "](/llms.txt?model=chat%2B2)" in text
+    assert "](/v1/capabilities?model=chat%2B2)" in text
+    assert "](/llms.txt)" in text
     assert "model" not in doc["modalities"][0]["routes"][0]["example"]
 
 
@@ -610,17 +611,20 @@ def _many(n, modality="audio/speech"):
     return out
 
 
-def test_llms_txt_caps_models_per_modality():
+def test_llms_txt_caps_index_and_expands_filtered_modality():
+    # Unfiltered index caps displayed models to 8 per modality;
+    # filtering by modality auto-expands all matching models in tier order.
+    index = _sections(render_llms_txt(_doc(_many(20))))["Modalities"]
+    assert "and 12 more" in index
     text = render_llms_txt(_doc(_many(20)), modality="audio/speech")
     mods = _sections(text)["Modalities"]
     model_lines = [l for l in mods.splitlines() if l.startswith("  - model ")]
-    assert len(model_lines) == 8
+    assert len(model_lines) == 20
     # Loaded first, then by tier (best, good, draft, untiered).
     assert model_lines[0].startswith("  - model m005 ")
     tiers = [l.split("(", 1)[1].split(";")[0] for l in model_lines[1:]]
     order = {"best": 0, "good": 1, "draft": 2, "untiered": 3}
     assert tiers == sorted(tiers, key=order.get)
-    assert ("  - and 12 more (see /v1/capabilities?modality=audio/speech)") in mods
 
 
 def test_llms_txt_keeps_servable_models_visible_and_bounds_live_lists():

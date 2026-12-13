@@ -15,12 +15,12 @@ import pytest
 
 from muse.cli_impl.load_director import EvictingReservation
 
-from muse.admin.routes.memory import _per_model_breakdown
 from muse.cli_impl import supervisor
 from muse.cli_impl.load_director import LoadDirector, LoadEntry
 from muse.cli_impl.probe_worker import _resolve_device
 from muse.cli_impl.supervisor import SupervisorState, WorkerSpec, backfill_manifest_memory
 from muse.core import catalog
+from muse.observability.status import capture as capture_status
 
 
 MODEL = "placement-test"
@@ -134,26 +134,29 @@ def test_probe_resolves_native_runtime_instead_of_torch_cuda(monkeypatch):
     assert _resolve_device("auto", entry) == "cpu"
 
 
-def test_memory_view_uses_resident_pool_not_manifest_guess(native_entry):
+def test_status_view_uses_resident_pool_not_manifest_guess(native_entry):
     _, _, _ = native_entry
     state = SupervisorState(device="auto")
     state.director = LoadDirector(enable_fn=lambda _: 9001, disable_fn=lambda _: None, memory_probe=Probe())
+    state.telemetry_store = SimpleNamespace(last_costs=lambda *a, **kw: {}, recent_events=lambda **kw: [])
     now = time.monotonic()
     state.director.loaded[MODEL] = LoadEntry(MODEL, 9001, 1.0, 0, now, now, pool="cpu")
     state.workers.append(WorkerSpec(
         models=[MODEL], python_path=sys.executable, port=9001, status="running",
         process=SimpleNamespace(pid=424242, returncode=None, poll=lambda: None),
     ))
-    supervisor.set_supervisor_state(state)
-    assert [r["model_id"] for r in _per_model_breakdown("cpu", "cpu")] == [MODEL]
-    assert _per_model_breakdown("cuda", "gpu") == []
+    snap = capture_status(state, dict, recent=0)
+    assert [m["id"] for m in snap["models"] if m["loaded"] and m["pool"] == "cpu"] == [MODEL]
+    assert [m["id"] for m in snap["models"] if m["loaded"] and m["pool"] == "cuda"] == []
 
 
-def test_memory_view_excludes_retained_dead_worker(native_entry):
+def test_status_view_excludes_retained_dead_worker_from_loaded(native_entry):
     state = SupervisorState(device="cpu")
+    state.director = LoadDirector(enable_fn=lambda _: 9001, disable_fn=lambda _: None, memory_probe=Probe())
+    state.telemetry_store = SimpleNamespace(last_costs=lambda *a, **kw: {}, recent_events=lambda **kw: [])
     state.workers.append(WorkerSpec(models=[MODEL], python_path=sys.executable, port=9001, status="dead"))
-    supervisor.set_supervisor_state(state)
-    assert _per_model_breakdown("cpu", "cpu") == []
+    snap = capture_status(state, dict, recent=0)
+    assert [m for m in snap["models"] if m["loaded"]] == []
 
 
 @pytest.mark.parametrize("device,layers", [("cpu", -1), ("auto", 0), ("cuda", 0)])
@@ -193,16 +196,16 @@ def test_capability_cache_refreshes_when_interpreter_changes(native_entry):
     assert observed["calls"] == 2
 
 
-def test_memory_view_excludes_exited_running_worker(native_entry):
+def test_status_view_excludes_exited_running_worker_from_loaded(native_entry):
     state = SupervisorState(device="cpu")
+    state.director = LoadDirector(enable_fn=lambda _: 9001, disable_fn=lambda _: None, memory_probe=Probe())
+    state.telemetry_store = SimpleNamespace(last_costs=lambda *a, **kw: {}, recent_events=lambda **kw: [])
     state.workers.append(WorkerSpec(
         models=[MODEL], python_path=sys.executable, port=9001, status="running",
-        # A test double with a concrete pid: the memory view now observes it
-        # through the supervisor's identity-checked state helper.
         process=SimpleNamespace(pid=4242, returncode=None, poll=lambda: 1),
     ))
-    supervisor.set_supervisor_state(state)
-    assert _per_model_breakdown("cpu", "cpu") == []
+    snap = capture_status(state, dict, recent=0)
+    assert [m for m in snap["models"] if m["loaded"]] == []
 
 
 def test_zero_operator_gpu_layers_override_pools_on_cpu(native_entry):

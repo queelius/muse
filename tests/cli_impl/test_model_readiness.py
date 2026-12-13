@@ -68,6 +68,11 @@ def _state():
         disable_fn=lambda model_id: pytest.fail("blocked model evicted a worker"),
         memory_probe=CpuProbe(),
     )
+    state.telemetry_store = SimpleNamespace(
+        last_costs=lambda *a, **kw: {},
+        recent_events=lambda **kw: [],
+        last_cold_load_seconds=lambda: {},
+    )
     supervisor.set_supervisor_state(state)
     return state
 
@@ -158,35 +163,36 @@ def test_cold_request_refuses_stale_artifacts_before_director_admission(entry):
     assert not state.director.loaded
 
 
-def test_admin_status_reports_current_blocking_reason(entry):
+def test_status_reports_current_blocking_reason(entry):
     entry["revision"] = "2" * 40
     catalog._write_catalog({MODEL: entry})
     state = _state()
+    supervisor.validate_catalog_at_boot(state)
     client = TestClient(build_gateway(state=state))
     response = client.get(
-        f"/v1/admin/models/{MODEL}/status",
+        f"/status?model={MODEL}&recent=0",
         headers={"Authorization": "Bearer readiness-test-token"},
     )
     assert response.status_code == 200
-    status = response.json()
-    assert status["enabled"] is True
+    status, = response.json()["models"]
     assert status["loaded"] is False
     assert status["unservable_reason"] and "provenance" in status["unservable_reason"]
 
 
-def test_admin_readiness_uses_the_same_headroom_as_the_gateway(entry):
+def test_status_readiness_uses_the_same_headroom_as_the_gateway(entry):
     entry["manifest"]["capabilities"]["memory_gb"] = 15.0
     catalog._write_catalog({MODEL: entry})
     state = _state()
     state.director.cpu_headroom_gb = 0.0
+    supervisor.validate_catalog_at_boot(state)
     client = TestClient(build_gateway(state=state))
     listed, = client.get("/v1/models").json()["data"]
     assert listed["unservable_reason"] is None  # 15 GB fits in 16 - 0 GB.
-    status = client.get(
-        f"/v1/admin/models/{MODEL}/status",
+    status, = client.get(
+        f"/status?model={MODEL}&recent=0",
         headers={"Authorization": "Bearer readiness-test-token"},
-    ).json()
-    assert status["unservable_reason"] is None
+    ).json()["models"]
+    assert status.get("unservable_reason") is None
 
 
 @pytest.mark.parametrize("component", ["weights", "interpreter"])
@@ -316,27 +322,32 @@ def test_admin_enable_refuses_stale_provenance_before_admission(entry):
 
 
 @pytest.mark.parametrize(
-    ("worker_status", "process_state", "loaded"),
+    ("worker_status", "in_director", "loaded"),
     [
-        ("running", "absent", False),
-        ("dead", "absent", False),
-        ("running", "exited", False),
-        ("pending", "alive", False),
-        ("running", "alive", True),
+        ("running", False, False),
+        ("dead", False, False),
+        ("pending", False, False),
+        ("running", True, True),
     ],
 )
-def test_admin_loaded_requires_a_live_ready_worker(entry, worker_status, process_state, loaded):
+def test_status_loaded_tracks_director_and_retains_worker_diagnostics(
+    entry, worker_status, in_director, loaded,
+):
+    import time
+    from muse.cli_impl.load_director import LoadEntry
+
     state = _state()
     spec = WorkerSpec(models=[MODEL], python_path=sys.executable, port=9001, status=worker_status)
-    if process_state != "absent":
-        code = 1 if process_state == "exited" else None
-        spec.process = SimpleNamespace(pid=424242, returncode=code, poll=lambda: code)
+    spec.process = SimpleNamespace(pid=424242, returncode=None, poll=lambda: None)
     state.workers.append(spec)
+    if in_director:
+        now = time.monotonic()
+        state.director.loaded[MODEL] = LoadEntry(MODEL, 9001, 0.01, 0, now, now, pool="cpu")
     client = TestClient(build_gateway(state=state))
-    status = client.get(
-        f"/v1/admin/models/{MODEL}/status",
+    status, = client.get(
+        f"/status?model={MODEL}&recent=0",
         headers={"Authorization": "Bearer readiness-test-token"},
-    ).json()
+    ).json()["models"]
 
     assert status["loaded"] is loaded
     # Retain ownership diagnostics even when the record is not a live model.

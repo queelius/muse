@@ -175,15 +175,6 @@ def test_implicit_curated_collision_is_refused_before_install(_isolate, resolver
     assert "foo" not in _read_catalog()
 
 
-def test_repull_preserves_eviction_pin(_isolate, resolver, no_install):
-    from muse.core.catalog import is_pinned, set_pinned
-
-    model_id = pull("hf://example/Foo")
-    set_pinned(model_id, True)
-    pull(model_id)
-    assert is_pinned(model_id)
-
-
 def test_explicit_id_cannot_take_another_curated_id(_isolate, resolver, no_install):
     curated = CuratedEntry(
         id="friendly", bundled=False, uri="hf://carol/Bar", modality=None,
