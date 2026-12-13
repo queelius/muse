@@ -259,6 +259,29 @@ TELEMETRY_LOGS_OP = OperationSpec(
     response_kind="stream_or_json",
 )
 
+TELEMETRY_PROFILES_OP = OperationSpec(
+    operation_id="telemetry_profiles",
+    cli_path=("telemetry", "profiles"),
+    method="GET",
+    path="/v1/telemetry/profiles",
+    summary="Inspect durable per-model cold/hot latency and VRAM profiles",
+    description=(
+        "Durable per-model, per-pool performance metadata combining probe "
+        "measurements and observed live request traces (retained beyond the "
+        "rolling telemetry window)."
+    ),
+    params=(
+        ParamSpec(
+            name="model",
+            location="query",
+            kind="str",
+            default=None,
+            description="Optional exact model ID filter.",
+        ),
+    ),
+    offline_capable=True,
+)
+
 TELEMETRY_SNAPSHOT_OP = OperationSpec(
     operation_id="telemetry_snapshot",
     cli_path=("telemetry", "snapshot"),
@@ -275,6 +298,7 @@ OBSERVABILITY_OPS: tuple[OperationSpec, ...] = (
     TELEMETRY_REPORT_OP,
     TELEMETRY_TRACES_OP,
     TELEMETRY_SERIES_OP,
+    TELEMETRY_PROFILES_OP,
     TELEMETRY_LOGS_OP,
     TELEMETRY_SNAPSHOT_OP,
 )

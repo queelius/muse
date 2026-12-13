@@ -509,7 +509,7 @@ def _model_line(entry: dict, *, loading: bool = False) -> str:
         state = "loading"
     else:
         seconds = entry.get("last_cold_load_seconds")
-        state = "cold" + (f", last load {seconds:g} s"
+        state = "cold" + (f", last load {round(seconds, 1):g} s"
                           if isinstance(seconds, (int, float)) else "")
     depth = entry.get("queue_depth")
     if isinstance(depth, int) and depth > 0:
@@ -523,10 +523,21 @@ def _model_line(entry: dict, *, loading: bool = False) -> str:
         if isinstance(caps, Mapping) and caps.get("device") in ("cpu", "cuda", "mps"):
             pool = str(caps["device"])
     if isinstance(mem, (int, float)) and mem > 0:
-        mem_str = f"~{mem:g} GiB" + (f" {pool}" if pool else "")
+        mem_str = f"~{round(mem, 2):g} GiB" + (f" {pool}" if pool else "")
         bits.append(mem_str)
     elif pool:
         bits.append(pool)
+    prof = entry.get("profile")
+    if isinstance(prof, Mapping):
+        perf_parts: list[str] = []
+        hot_ms = prof.get("hot_p50_ms") or prof.get("hot_latency_ms")
+        if isinstance(hot_ms, (int, float)) and hot_ms > 0:
+            perf_parts.append(f"hot ~{hot_ms / 1000.0:.1f}s" if hot_ms >= 1000 else f"hot ~{hot_ms:.0f}ms")
+        actual_gb = prof.get("actual_vram_gb")
+        if isinstance(actual_gb, (int, float)) and actual_gb > 0:
+            perf_parts.append(f"measured {actual_gb:g} GiB")
+        if perf_parts:
+            bits.append(", ".join(perf_parts))
     hint = _route_capability_hint(entry)
     if hint:
         bits.append(hint)
@@ -757,6 +768,7 @@ def render_llms_txt(
     if links.get("status"):
         report_link = links.get("telemetry_report", "/v1/telemetry/report")
         series_link = links.get("telemetry_series", "/v1/telemetry/series")
+        profiles_link = links.get("telemetry_profiles", "/v1/telemetry/profiles")
         traces_link = links.get("telemetry_traces", "/v1/telemetry/traces")
         logs_link = links.get("telemetry_logs", "/v1/telemetry/logs/{model}")
         lines.extend([
@@ -768,7 +780,9 @@ def render_llms_txt(
             "- `idle_remaining_seconds` measures time to idle eligibility. Inference resets it. "
             "Status reads and warmup of a resident model preserve it. A new Muse load can evict "
             "idle models sooner. A busy worker protects its colocated models.",
-            f"- [Latency & eviction report]({report_link}?window=24h) compares cold/hot latency and peak VRAM; "
+            f"- [Measured profiles]({profiles_link}) keeps durable per-model cold/hot latency and "
+            f"actual/peak VRAM from probes and live runs. "
+            f"[Latency & eviction report]({report_link}?window=24h) compares rolling 24h runs; "
             f"[Time series]({series_link}?metric=vram&window=1h) returns bucketed metrics (`vram`, `ram`, "
             "`latency`, `request_rate`, `load_evict`). Duration windows accept `1h`, `24h`, `7d` or seconds.",
             f"- [SQLite snapshot]({links['snapshot']}) for local queries. See `metadata` for coverage, "

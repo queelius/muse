@@ -127,7 +127,7 @@ def test_telemetry_commands_expose_view_export_and_management_surface():
     root = typer.main.get_command(app)
     assert "status" in root.commands
     telemetry = root.commands["telemetry"]
-    for command in ("db", "report", "traces", "series", "logs", "snapshot", "export", "prune"):
+    for command in ("db", "report", "traces", "series", "profiles", "logs", "snapshot", "export", "prune"):
         assert command in telemetry.commands
 
 

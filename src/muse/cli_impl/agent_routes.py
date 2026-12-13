@@ -45,6 +45,7 @@ _DIAGNOSTICS = {
     "telemetry_report": "/v1/telemetry/report",
     "telemetry_traces": "/v1/telemetry/traces",
     "telemetry_series": "/v1/telemetry/series",
+    "telemetry_profiles": "/v1/telemetry/profiles",
     "telemetry_logs": "/v1/telemetry/logs/{model}",
 }
 

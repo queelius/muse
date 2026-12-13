@@ -11,6 +11,7 @@ from muse.core import config
 from muse.core.capabilities import node_name
 from muse.core.memory_probe import available_capacity_gb, optional_probe_gb, resolve_memory_pool
 from muse.core.model_notes import operator_notes
+from muse.observability.profiles import load_profiles, profile_for_model
 from muse.observability.recorder import get_recorder
 
 
@@ -34,6 +35,7 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
     depths = gate.depths() if gate is not None else {}
     catalog = inventory()
     notes = operator_notes()
+    all_profiles = load_profiles()
     with getattr(state, "lock", contextlib.nullcontext()):
         reasons = dict(getattr(state, "unservable_reasons", {}))
         now_mono = time.monotonic()
@@ -135,6 +137,8 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
             row["operator_note"] = notes[mid]
         if row.get("pool"):
             row.update(store.last_costs(mid, row["pool"]))
+        if prof := profile_for_model(mid, row.get("pool"), all_profiles=all_profiles):
+            row["profile"] = prof
         rows.append(row)
     return {
         "node": node_name(state),

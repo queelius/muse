@@ -163,6 +163,11 @@ def _run_offline_operation(op: OperationSpec, values: dict[str, Any]) -> dict[st
                 )
         return {"window_seconds": seconds, **data}
 
+    if op.operation_id == "telemetry_profiles":
+        from muse.observability.profiles import load_profiles
+
+        return {"profiles": load_profiles(model=values.get("model"))}
+
     raise ValueError(f"operation {op.operation_id!r} requires a live Muse server")
 
 
@@ -350,6 +355,33 @@ def _render_series(payload: dict[str, Any], values: dict[str, Any]) -> None:
     _print_table(["UTC", *keys], table)
 
 
+def _render_profiles(payload: dict[str, Any]) -> None:
+    profiles = payload.get("profiles") or {}
+    rows: list[list[Any]] = []
+    for mid, by_pool in sorted(profiles.items()):
+        for pool, p in sorted(by_pool.items()):
+            cold_ms = p.get("cold_load_ms")
+            cold_s = f"{cold_ms / 1000.0:.1f}s" if isinstance(cold_ms, (int, float)) else "--"
+            rows.append([
+                mid,
+                pool,
+                cold_s,
+                _fmt_ms(p.get("hot_p50_ms") or p.get("hot_latency_ms")),
+                _fmt_ms(p.get("hot_p95_ms")),
+                _fmt_gb(p.get("actual_vram_gb")),
+                _fmt_gb(p.get("peak_vram_gb")),
+                p.get("samples", 0),
+                p.get("source") or "--",
+            ])
+    if not rows:
+        print("No model profiles recorded yet. Run inference or `muse models probe`.")
+        return
+    _print_table(
+        ["Model", "Pool", "Cold load", "Hot p50 ms", "Hot p95 ms", "VRAM GB", "Peak GB", "Samples", "Source"],
+        rows,
+    )
+
+
 def _render_logs(payload: dict[str, Any]) -> None:
     lines = payload.get("lines") or []
     if not lines:
@@ -507,6 +539,8 @@ def _emit_result(
         _render_traces(payload, values)
     elif op.operation_id == "telemetry_series":
         _render_series(payload, values)
+    elif op.operation_id == "telemetry_profiles":
+        _render_profiles(payload)
     elif op.operation_id == "telemetry_logs":
         _render_logs(payload)
     else:

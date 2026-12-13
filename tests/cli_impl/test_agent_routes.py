@@ -329,7 +329,7 @@ def test_markdown_and_root_links_under_mount(gateway_client):
     assert links["snapshot"] == "/tools/muse/snapshot.sqlite"
     assert links["snapshot"] in guide
     assert links["status"] in guide
-    for name in ("report", "traces", "series"):
+    for name in ("report", "traces", "series", "profiles"):
         path = "/tools/muse/v1/telemetry/" + name
         assert links["telemetry_" + name] == path
         assert path in guide

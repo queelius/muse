@@ -1363,9 +1363,18 @@ def _capabilities_document(
     )
 
     notes = operator_notes()
+    from muse.observability.profiles import load_profiles, profile_for_model
+    all_profiles = load_profiles()
     for entry in doc["models"]:
         if note := notes.get(entry["id"]):
             entry["operator_note"] = note
+        if prof := profile_for_model(entry["id"], entry.get("pool"), all_profiles=all_profiles):
+            entry["profile"] = prof
+            if (
+                entry.get("last_cold_load_seconds") is None
+                and isinstance(prof.get("cold_load_ms"), (int, float))
+            ):
+                entry["last_cold_load_seconds"] = round(prof["cold_load_ms"] / 1000.0, 2)
     return doc
 
 
@@ -1630,6 +1639,37 @@ async def _route_via_director(
             record("request", **fields)
         except Exception:  # noqa: BLE001
             logger.warning("telemetry record('request') failed", exc_info=True)
+        try:
+            from muse.observability.profiles import record_request_observation
+
+            director = getattr(state, "director", None)
+            solo_gpu = False
+            pool = fields.get("pool")
+            if director is not None:
+                dlock = getattr(director, "lock", None)
+                with (dlock if dlock is not None else contextlib.nullcontext()):
+                    loaded_map = getattr(director, "loaded", None) or {}
+                    if not pool and model_id in loaded_map:
+                        pool = getattr(loaded_map[model_id], "pool", None)
+                    if pool == "cuda":
+                        loaded_cuda = [
+                            mid for mid, ent in loaded_map.items()
+                            if getattr(ent, "pool", None) == "cuda"
+                        ]
+                        solo_gpu = loaded_cuda == [model_id]
+            record_request_observation(
+                model_id=model_id,
+                pool=pool,
+                status=int(fields.get("status") or 0),
+                cold=fields.get("cold"),
+                load_ms=fields.get("load_ms"),
+                forward_ms=fields.get("forward_ms"),
+                latency_ms=fields.get("latency_ms"),
+                peak_vram_gb=fields.get("peak_vram_gb"),
+                solo_gpu=solo_gpu,
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("durable model profile update failed", exc_info=True)
 
     try:
         response = await _route_via_director_inner(

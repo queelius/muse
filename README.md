@@ -727,6 +727,7 @@ Check `auth.telemetry` at `/` for the access mode on your connection.
 | `GET /dashboard` | Read-only status page with on-demand worker logs. |
 | `GET /v1/telemetry/report` | Compare cold and warm requests by model and modality (`?window=24h`). |
 | `GET /v1/telemetry/series` | Read a time series (`?metric=vram&window=1h`). |
+| `GET /v1/telemetry/profiles` | Durable per-model cold/hot latency and actual/peak VRAM profiles (`?model=<id>`). |
 | `GET /v1/telemetry/traces` | Find individual requests by `request_id`, `model`, `modality` or `errors_only`. |
 | `POST /v1/telemetry/logs-ticket` | Issue a short-lived ticket for a browser log stream. |
 | `GET /v1/telemetry/logs/{model}` | Read buffered worker output as JSON (`?limit=50`) or stream SSE (`?follow=true`). |

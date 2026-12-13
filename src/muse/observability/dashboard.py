@@ -41,10 +41,12 @@ from muse.observability.dashboard_auth import check_dashboard_token, require_das
 from muse.observability.dashboard_html import DASHBOARD_HTML
 from muse.observability.events import decode_evicted_models
 from muse.observability.log_tickets import LogTicketStore
+from muse.observability.profiles import load_profiles
 from muse.observability.snapshot import MEDIA, SnapshotCache, export
 from muse.observability.spec import (
     STATUS_OP,
     TELEMETRY_LOGS_OP,
+    TELEMETRY_PROFILES_OP,
     TELEMETRY_REPORT_OP,
     TELEMETRY_SERIES_OP,
     TELEMETRY_SNAPSHOT_OP,
@@ -264,6 +266,24 @@ def build_dashboard_router(
             if row.get("cold") is not None:
                 row["cold"] = bool(row["cold"])
         return {"window_seconds": seconds, "rows": rows}
+
+    @router.get(
+        TELEMETRY_PROFILES_OP.path,
+        operation_id=TELEMETRY_PROFILES_OP.operation_id,
+        tags=["Observability"],
+        summary=TELEMETRY_PROFILES_OP.summary,
+        dependencies=[Depends(require_dashboard_auth)],
+    )
+    def profiles(
+        response: Response,
+        model: str | None = Query(
+            TELEMETRY_PROFILES_OP.param("model").default,
+            description=TELEMETRY_PROFILES_OP.param("model").description,
+        ),
+    ) -> dict:
+        """Durable per-model, per-pool cold/hot latency and VRAM profiles."""
+        response.headers["Cache-Control"] = "no-store"
+        return {"profiles": load_profiles(model=model)}
 
     @router.post(
         "/v1/telemetry/logs-ticket",

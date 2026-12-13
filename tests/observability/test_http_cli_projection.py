@@ -218,3 +218,74 @@ def test_projected_cli_offline_fallback_matches_http_shape(tmp_path, monkeypatch
     assert r.exit_code == 0, r.output
     traces = json.loads(r.output)
     assert [row["request_id"] for row in traces["rows"]] == ["offline-1"]
+
+
+def test_durable_profiles_persist_sync_and_project_to_cli(tmp_path, monkeypatch):
+    from muse.observability.profiles import (
+        load_profiles,
+        record_probe_profile,
+        record_request_observation,
+        sync_profiles_from_sources,
+    )
+
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    config.reset_config()
+
+    # Probe seeds baseline; live observations enrich with hot p50/p95 and solo VRAM.
+    record_probe_profile(
+        "qwen3-tts-0.6b-base",
+        pool="cuda",
+        load_seconds=16.4,
+        weights_bytes=int(1.71 * (1024 ** 3)),
+        peak_bytes=int(2.42 * (1024 ** 3)),
+    )
+    record_request_observation(
+        model_id="qwen3-tts-0.6b-base",
+        pool="cuda",
+        status=200,
+        cold=True,
+        load_ms=62837.0,
+        latency_ms=65453.0,
+        peak_vram_gb=2.94,
+        solo_gpu=True,
+    )
+    for ms in (637.0, 1033.0, 1406.0):
+        record_request_observation(
+            model_id="qwen3-tts-0.6b-base",
+            pool="cuda",
+            status=200,
+            cold=False,
+            forward_ms=ms,
+            latency_ms=ms + 10.0,
+            peak_vram_gb=2.94,
+            solo_gpu=True,
+        )
+
+    profs = load_profiles(model="qwen3-tts-0.6b-base")
+    cuda = profs["qwen3-tts-0.6b-base"]["cuda"]
+    assert cuda["cold_load_ms"] == 62837.0
+    assert cuda["hot_p50_ms"] == 1033.0
+    assert cuda["actual_vram_gb"] == 2.94
+    assert cuda["hot_samples"] == 3
+
+    # Sync from telemetry.db preserves existing profiles and merges additional models.
+    now = time.time()
+    with TelemetryStore(tmp_path / "telemetry.db") as store:
+        store.insert_many([
+            event_to_row(
+                "request", now - 10, request_id="r1", model_id="qwen3-asr-1.7b",
+                modality="audio/transcription", pool="cuda", cold=False,
+                forward_ms=2095.0, latency_ms=2106.0, peak_vram_gb=6.94, status=200,
+            ),
+        ])
+        synced = sync_profiles_from_sources(catalog={}, telemetry_store=store)
+    assert "qwen3-tts-0.6b-base" in synced
+    assert synced["qwen3-asr-1.7b"]["cuda"]["hot_p50_ms"] == 2095.0
+
+    # Projected CLI reads durable profiles cleanly offline.
+    runner = CliRunner()
+    r = runner.invoke(cli_app, ["telemetry", "profiles", "--offline", "--json"])
+    assert r.exit_code == 0, r.output
+    cli_profs = json.loads(r.output)["profiles"]
+    assert "qwen3-tts-0.6b-base" in cli_profs
+    assert "qwen3-asr-1.7b" in cli_profs

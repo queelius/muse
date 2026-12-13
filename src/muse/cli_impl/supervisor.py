@@ -2889,6 +2889,11 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
             f"{default_idle_timeout:.0f}s" if default_idle_timeout else "off",
         )
 
+        # Silence per-poll httpx INFO chatter ("GET http://127.0.0.1:9001/health")
+        # so systemd journals and logs stay focused on lifecycle and request events.
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
+
         # Telemetry is initialized before gateway construction so dashboard
         # routes observe a complete state from their first request.
         if config.get("telemetry.enabled"):
@@ -2898,6 +2903,15 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
                 Path(config.get("paths.catalog_dir")).expanduser()
                 / "telemetry.db",
             )
+            try:
+                from muse.observability.profiles import sync_profiles_from_sources
+
+                sync_profiles_from_sources(
+                    catalog=_read_catalog(),
+                    telemetry_store=state.telemetry_store,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("durable model profile sync at boot failed: %s", exc)
 
         try:
             pruned = prune_dead_resources()

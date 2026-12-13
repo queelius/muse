@@ -36,6 +36,7 @@ muse telemetry report --window 24h                 # GET /v1/telemetry/report
 muse telemetry traces --window 6h --limit 100      # GET /v1/telemetry/traces
 muse telemetry traces --model kokoro-82m --errors-only --json
 muse telemetry series --metric vram --window 1h    # GET /v1/telemetry/series
+muse telemetry profiles                            # GET /v1/telemetry/profiles
 muse telemetry logs kokoro-82m --limit 50          # GET /v1/telemetry/logs/{model}
 muse telemetry logs kokoro-82m --follow            # live SSE stream
 muse telemetry snapshot ./snapshot.sqlite          # GET /snapshot.sqlite
@@ -84,6 +85,10 @@ all diagnostic links and caller `auth`. The data routes share the
   `window` accepts durations (`1h`, `24h`, `7d`) or seconds.
 - `GET /v1/telemetry/series?metric=vram&window=1h` — bucketed time
   series (`vram`, `ram`, `latency`, `request_rate`, `load_evict`).
+- `GET /v1/telemetry/profiles?model=<id>` — durable per-model, per-pool
+  performance profiles (`cold_load_ms`, `hot_p50_ms`, `hot_p95_ms`,
+  `actual_vram_gb`, `peak_vram_gb`, `samples`) persisted in
+  `<catalog_dir>/model-profiles.json` beyond the rolling telemetry window.
 - `GET /v1/telemetry/traces?window=24h&limit=100&model=<id>&modality=<m>`
   — newest recorded requests. Add `errors_only=true` to find recorded HTTP
   statuses of 400 or above, or `request_id=<X-Muse-Request-Id>` for an exact

@@ -201,6 +201,18 @@ def _run_probe_locked(
             if not _keeps_previous_measurement(previous, record):
                 catalog[model_id]["measurements"][device_key] = record
                 _write_catalog(catalog)
+                try:
+                    from muse.observability.profiles import record_probe_profile
+
+                    record_probe_profile(
+                        model_id,
+                        pool="cuda" if device_key == "cuda" else "cpu",
+                        load_seconds=record.get("load_seconds"),
+                        weights_bytes=record.get("weights_bytes"),
+                        peak_bytes=record.get("peak_bytes"),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
     _reset_known_models_cache()
 
     if as_json:

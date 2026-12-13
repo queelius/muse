@@ -155,6 +155,19 @@ def _run_worker_with_leases(
                 signal.signal(signal.SIGTERM, prev_sigterm)
         if app is None:
             return 2
+        # Suppress routine 200 GET /health polls from uvicorn.access so real
+        # startup, inference, and error lines remain in the worker LogHub buffer.
+        access_logger = logging.getLogger("uvicorn.access")
+
+        class _SkipHealthyPoll(logging.Filter):
+            def filter(self, record: logging.LogRecord) -> bool:
+                args = record.args
+                if isinstance(args, tuple) and len(args) >= 5:
+                    if str(args[1]) == "GET" and str(args[2]) == "/health" and str(args[4]) == "200":
+                        return False
+                return True
+
+        access_logger.addFilter(_SkipHealthyPoll())
         run_uvicorn(app, host=host, port=port)
         return 0
     finally:
