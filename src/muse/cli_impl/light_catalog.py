@@ -64,6 +64,30 @@ class GatewayLightCatalog:
         caps = manifest.get("capabilities")
         return LightModel(model_id=model_id, capabilities=caps if isinstance(caps, dict) else {})
 
+    def list_models(self, modality: str) -> list[LightModel]:
+        try:
+            snapshot = read_catalog_snapshot()
+        except CatalogError as exc:
+            raise LightRequestError(
+                503, "catalog_unavailable",
+                f"model catalog is temporarily unavailable: {exc}") from exc
+        out: list[LightModel] = []
+        for mid, entry in snapshot.items():
+            if not isinstance(entry, dict) or not bool(entry.get("enabled", True)):
+                continue
+            try:
+                manifest = _catalog.get_manifest(mid)
+            except (KeyError, CatalogError):
+                continue
+            if not isinstance(manifest, dict) or manifest.get("modality") != modality:
+                continue
+            caps = manifest.get("capabilities")
+            out.append(LightModel(
+                model_id=mid,
+                capabilities=caps if isinstance(caps, dict) else {},
+            ))
+        return out
+
     async def forward(self, request: Request, model_id: str) -> Response:
         from muse.cli_impl import gateway as gw
 

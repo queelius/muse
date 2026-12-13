@@ -51,7 +51,8 @@ def _manifests_for_routed_models(monkeypatch):
     def get_manifest(model_id):
         if model_id not in _ROUTED:
             raise KeyError(model_id)
-        return {"model_id": model_id, "modality": "audio/speech", "capabilities": {}}
+        modality = "audio/transcription" if "whisper" in model_id else "audio/speech"
+        return {"model_id": model_id, "modality": modality, "capabilities": {}}
 
     monkeypatch.setattr("muse.cli_impl.gateway.get_manifest", get_manifest)
     yield
@@ -496,12 +497,58 @@ class TestBuildGateway:
 
     def test_worker_ports_are_not_exposed(self):
         """R16: /_gateway-info (unauthenticated, listed internal worker
-        ports) is gone; the path is an ordinary proxy request now."""
+        ports) is gone; unknown paths now 404 before routing."""
         routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
         r = TestClient(_gateway(routes)).get("/_gateway-info")
-        assert r.status_code == 400
-        assert r.json()["error"]["code"] == "model_required"
+        assert r.status_code == 404
+        assert r.json()["error"]["code"] == "not_found"
         assert "9001" not in r.text
+
+    def test_favicon_returns_204(self):
+        r = TestClient(_gateway([])).get("/favicon.ico")
+        assert r.status_code == 204
+
+    def test_unknown_route_returns_404_with_suggestion_and_never_acquires(self):
+        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        app = _gateway(routes)
+        client = TestClient(app)
+
+        # Even with a valid model, a typo'd URL must 404 immediately without
+        # triggering director.acquire or a cold load.
+        r = client.post("/v1/audio/align", json={"model": "soprano-80m"})
+        assert r.status_code == 404
+        body = r.json()["error"]
+        assert body["code"] == "not_found"
+        assert "/v1/audio/alignments" in body["message"]
+        app.state.routes_state.director.acquire.assert_not_called()
+
+    def test_wrong_method_returns_405_and_never_acquires(self):
+        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        app = _gateway(routes)
+        client = TestClient(app)
+
+        r = client.get("/v1/audio/speech", params={"model": "soprano-80m"})
+        assert r.status_code == 405
+        assert r.headers.get("allow") == "POST"
+        assert r.json()["error"]["code"] == "method_not_allowed"
+        app.state.routes_state.director.acquire.assert_not_called()
+
+    def test_modality_mismatch_returns_400_and_never_acquires(self):
+        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        app = _gateway(routes)
+        client = TestClient(app)
+
+        r = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("a.wav", b"FAKEWAV", "audio/wav")},
+            data={"model": "soprano-80m"},
+        )
+        assert r.status_code == 400
+        body = r.json()["error"]
+        assert body["code"] == "modality_mismatch"
+        assert "audio/speech" in body["message"]
+        assert "POST /v1/audio/speech" in body["message"]
+        app.state.routes_state.director.acquire.assert_not_called()
 
 
 class TestProxy:

@@ -21,21 +21,26 @@ from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from muse.core.errors import error_response
-from muse.core.light import LightCatalog, LightModel, resolve_light
+from muse.core.light import LightCatalog, LightModel, list_light_models, resolve_light
 from muse.modalities.audio_speech.voice_catalog import (
     VoiceCatalog,
     VoiceEntry,
     category_counts,
     filter_entries,
 )
-from muse.modalities.audio_speech.voice_errors import VoiceError, VoiceUnreadableError
+from muse.modalities.audio_speech.voice_errors import (
+    UnknownVoiceError,
+    VoiceError,
+    VoiceUnreadableError,
+)
 
 logger = logging.getLogger(__name__)
 
 MODALITY = "audio/speech"
 _MODEL_HELP = (
-    "The speech model whose voices to use, e.g. qwen3-tts-0.6b-base (saved, "
-    "cloneable voices) or kokoro-82m (preset voices).")
+    "Optional speech model whose voices to use, e.g. qwen3-tts-0.6b-base "
+    "(saved, cloneable voices) or kokoro-82m (preset voices). When omitted, "
+    "saved-voice models are queried automatically.")
 
 
 class VoicePatch(BaseModel):
@@ -111,6 +116,53 @@ def build_light_router(catalog: LightCatalog) -> APIRouter:
     async def _resolve(model: str | None) -> LightModel | Response:
         return await resolve_light(catalog, MODALITY, model)
 
+    async def _resolve_saved_voice_model(
+        name: str, model: str | None,
+    ) -> LightModel | Response:
+        if model is not None:
+            m = await _resolve(model)
+            if not isinstance(m, LightModel):
+                return m
+            if not _saved(m):
+                return _not_supported()
+            return m
+        models = await list_light_models(catalog, MODALITY)
+        if not isinstance(models, list):
+            return models
+        saved = [m for m in models if _saved(m)]
+        if not saved:
+            return _not_supported()
+        if len(saved) == 1:
+            return saved[0]
+
+        def _find_owner() -> tuple[list[LightModel], Exception | None]:
+            hits: list[LightModel] = []
+            first_err: Exception | None = None
+            for cand in saved:
+                try:
+                    VoiceCatalog.for_model(cand.model_id).entry(name)
+                    hits.append(cand)
+                except UnknownVoiceError as exc:
+                    if first_err is None:
+                        first_err = exc
+                except (VoiceError, VoiceUnreadableError) as exc:
+                    return [], exc
+            return hits, first_err
+
+        hits, err = await asyncio.to_thread(_find_owner)
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            names = ", ".join(m.model_id for m in hits)
+            return error_response(
+                400,
+                "model_required",
+                f"Voice {name!r} exists on multiple models ({names}); specify ?model=<id>.",
+            )
+        if err is not None:
+            return _voice_error(err)
+        return error_response(404, "voice_not_found", f"unknown voice {name!r}")
+
     @router.get("/speech/voices")
     async def list_voices(
         request: Request,
@@ -124,7 +176,58 @@ def build_light_router(catalog: LightCatalog) -> APIRouter:
             "Only voices whose name, category, description, notes or tags "
             "contain this text (case-insensitive).")),
     ):
-        m = await _resolve(model)
+        if model is None:
+            models = await list_light_models(catalog, MODALITY)
+            if not isinstance(models, list):
+                return models
+            saved = [m for m in models if _saved(m)]
+            if len(saved) > 1:
+                try:
+                    pairs: list[tuple[str, VoiceEntry]] = await asyncio.to_thread(
+                        lambda: [
+                            (cand.model_id, entry)
+                            for cand in saved
+                            for entry in VoiceCatalog.for_model(cand.model_id).entries()
+                        ]
+                    )
+                except (VoiceError, VoiceUnreadableError) as exc:
+                    return _voice_error(exc)
+                all_entries = [e for _, e in pairs]
+                categories = category_counts(all_entries)
+                shown_pairs = [
+                    (mid, e)
+                    for mid, e in pairs
+                    if filter_entries([e], category=category, tags=tag, q=q)
+                ]
+                return {
+                    "object": "list",
+                    "model": None,
+                    "models": [m.model_id for m in saved],
+                    "voices": [e.name for _, e in shown_pairs],
+                    "data": [e.to_dict(mid) for mid, e in shown_pairs],
+                    "categories": categories,
+                }
+            if len(saved) == 1:
+                m: LightModel | Response = saved[0]
+            elif len(models) == 1:
+                m = models[0]
+            elif models and models[0].backend is not None:
+                m = await _resolve(None)
+            elif models:
+                names = ", ".join(cand.model_id for cand in models)
+                return error_response(
+                    400,
+                    "model_required",
+                    f"Specify ?model=<id> to list preset voices. Available audio/speech models: {names}.",
+                )
+            else:
+                return error_response(
+                    503,
+                    "no_default_model",
+                    "No enabled audio/speech models are available.",
+                )
+        else:
+            m = await _resolve(model)
         if not isinstance(m, LightModel):
             return m
         if _saved(m):
@@ -161,11 +264,9 @@ def build_light_router(catalog: LightCatalog) -> APIRouter:
 
     @router.get("/speech/voices/{name}")
     async def get_voice(name: str, model: str | None = Query(None, description=_MODEL_HELP)):
-        m = await _resolve(model)
+        m = await _resolve_saved_voice_model(name, model)
         if not isinstance(m, LightModel):
             return m
-        if not _saved(m):
-            return _not_supported()
         try:
             entry = await _catalog_call(m, lambda c: c.entry(name))
         except (VoiceError, VoiceUnreadableError) as exc:
@@ -181,11 +282,9 @@ def build_light_router(catalog: LightCatalog) -> APIRouter:
     async def get_voice_audio(
         name: str, model: str | None = Query(None, description=_MODEL_HELP),
     ):
-        m = await _resolve(model)
+        m = await _resolve_saved_voice_model(name, model)
         if not isinstance(m, LightModel):
             return m
-        if not _saved(m):
-            return _not_supported()
         try:
             data = await _catalog_call(m, lambda c: c.audio_bytes(name))
         except (VoiceError, VoiceUnreadableError) as exc:
@@ -198,19 +297,19 @@ def build_light_router(catalog: LightCatalog) -> APIRouter:
     async def update_voice(
         name: str, body: VoicePatch,
         model: str | None = Query(None, description=(
-            "The model, as on GET and DELETE; or send it in the body. If both "
-            "are given they must match.")),
+            "Optional model, as on GET and DELETE; or send it in the body. "
+            "If both are given they must match.")),
     ):
         if model is not None and body.model is not None and model != body.model:
             return error_response(
                 400, "invalid_parameter",
                 f"`model` differs between the query ({model!r}) and the body "
                 f"({body.model!r}); send it once")
-        m = await _resolve(body.model if body.model is not None else model)
+        m = await _resolve_saved_voice_model(
+            name, body.model if body.model is not None else model,
+        )
         if not isinstance(m, LightModel):
             return m
-        if not _saved(m):
-            return _not_supported()
         fields = {k: getattr(body, k) for k in body.model_fields_set if k != "model"}
         try:
             entry = await _catalog_call(m, lambda c: c.update(name, fields))
@@ -220,11 +319,9 @@ def build_light_router(catalog: LightCatalog) -> APIRouter:
 
     @router.delete("/speech/voices/{name}")
     async def delete_voice(name: str, model: str | None = Query(None, description=_MODEL_HELP)):
-        m = await _resolve(model)
+        m = await _resolve_saved_voice_model(name, model)
         if not isinstance(m, LightModel):
             return m
-        if not _saved(m):
-            return _not_supported()
         try:
             await _catalog_call(m, lambda c: c.delete(name))
         except (VoiceError, VoiceUnreadableError) as exc:

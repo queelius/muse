@@ -50,6 +50,10 @@ class LightCatalog(Protocol):
         """The model ``model_id`` names (blocking); raises LightRequestError."""
         ...
 
+    def list_models(self, modality: str) -> list[LightModel]:
+        """Enabled models for ``modality`` (blocking); raises LightRequestError."""
+        ...
+
     async def forward(self, request: Request, model_id: str) -> Response:
         """Serve ``request`` the normal way (through the model's worker)."""
         ...
@@ -77,6 +81,17 @@ class RegistryLightCatalog:
             backend=backend,
         )
 
+    def list_models(self, modality: str) -> list[LightModel]:
+        out: list[LightModel] = []
+        for info in self._registry.list_models(modality):
+            mid = info.model_id
+            out.append(LightModel(
+                model_id=mid,
+                capabilities=self._registry.capabilities(modality, mid),
+                backend=self._registry.get(modality, mid),
+            ))
+        return out
+
     async def forward(self, request: Request, model_id: str) -> Response:
         raise RuntimeError("a worker serves light routes in process; nothing to forward to")
 
@@ -87,5 +102,15 @@ async def resolve_light(
     """``catalog.resolve`` off the event loop; an error becomes its envelope."""
     try:
         return await asyncio.to_thread(catalog.resolve, modality, model_id)
+    except LightRequestError as exc:
+        return error_response(exc.status, exc.code, exc.message)
+
+
+async def list_light_models(
+    catalog: LightCatalog, modality: str,
+) -> list[LightModel] | JSONResponse:
+    """``catalog.list_models`` off the event loop; an error becomes its envelope."""
+    try:
+        return await asyncio.to_thread(catalog.list_models, modality)
     except LightRequestError as exc:
         return error_response(exc.status, exc.code, exc.message)

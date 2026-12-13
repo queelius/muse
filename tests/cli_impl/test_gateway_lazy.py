@@ -72,10 +72,14 @@ def _catalog_snapshot(data):
     yield
 
 
-def _manifest(memory_gb: float = 0.5, device: str = "cpu") -> dict:
+def _manifest(
+    memory_gb: float = 0.5,
+    device: str = "cpu",
+    modality: str = "audio/speech",
+) -> dict:
     return {
         "model_id": "fake-model",
-        "modality": "audio/speech",
+        "modality": modality,
         "capabilities": {"memory_gb": memory_gb, "device": device},
     }
 
@@ -501,9 +505,9 @@ class TestAcquireRelease:
 
         with _patch_get_manifest(), \
              patch("muse.cli_impl.gateway.Request.body", _boom):
-            r = client.get(
+            r = client.post(
                 "/v1/audio/speech",
-                params={"model": "fake-model"},
+                json={"model": "fake-model", "input": "hi"},
             )
 
         assert r.status_code == 500
@@ -807,7 +811,7 @@ class TestStreamingRelease:
 
         state.director.release = MagicMock(side_effect=release_recorder)
 
-        with _patch_get_manifest(), \
+        with _patch_get_manifest(manifest=_manifest(modality="chat/completion")), \
              patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_cls:
             mock_client = MagicMock()
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -864,7 +868,7 @@ class TestStreamingRelease:
         app = build_gateway(state=state)
         client = TestClient(app, raise_server_exceptions=False)
 
-        with _patch_get_manifest(), \
+        with _patch_get_manifest(manifest=_manifest(modality="chat/completion")), \
              patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_cls:
             mock_client = MagicMock()
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)

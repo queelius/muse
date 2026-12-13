@@ -27,9 +27,12 @@ from muse.cli_impl.gateway import build_gateway
 from muse.core import config
 from tests.cli_impl.test_gateway_lazy import (
     _make_state_with_director,
+    _manifest,
     _patch_get_manifest,
     _wire_async_client_json,
 )
+
+_CHAT_MANIFEST = _manifest(modality="chat/completion")
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +57,7 @@ class TestRequestTelemetry:
         state = _make_state_with_director(acquire_port=9001)
         client = TestClient(build_gateway(state=state))
 
-        with _patch_get_manifest(), \
+        with _patch_get_manifest(manifest=_CHAT_MANIFEST), \
              patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_cls:
             _wire_async_client_json(mock_cls, response_status=200)
             r = client.post(
@@ -88,7 +91,7 @@ class TestRequestTelemetry:
         state = _make_state_with_director(acquire_port=9001)
         client = TestClient(build_gateway(state=state))
 
-        with _patch_get_manifest(), \
+        with _patch_get_manifest(manifest=_CHAT_MANIFEST), \
              patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_cls:
             mock_client = _wire_async_client_json(
                 mock_cls, response_content_type="text/event-stream",
@@ -186,7 +189,7 @@ class TestRequestTelemetry:
         state.telemetry_vram_tracker = Tracker()
         client = TestClient(build_gateway(state=state))
         chunks = [b"data: one\n\n", b"event: done\ndata: \n\n"]
-        with _patch_get_manifest(), patch(
+        with _patch_get_manifest(manifest=_CHAT_MANIFEST), patch(
             "muse.cli_impl.gateway.httpx.AsyncClient"
         ) as mock_cls:
             mock_client = MagicMock()
@@ -226,7 +229,7 @@ class TestRequestTelemetry:
                             lambda *_: pytest.fail("unexpected sampling"))
         state = _make_state_with_director(acquire_port=9001)
         client = TestClient(build_gateway(state=state))
-        with _patch_get_manifest(), patch(
+        with _patch_get_manifest(manifest=_CHAT_MANIFEST), patch(
             "muse.cli_impl.gateway.httpx.AsyncClient"
         ) as mock_cls:
             _wire_async_client_json(mock_cls, response_status=200)
@@ -247,7 +250,7 @@ class TestRequestTelemetry:
         state = _make_state_with_director(acquire_port=9001)
         client = TestClient(build_gateway(state=state))
 
-        with _patch_get_manifest(), patch(
+        with _patch_get_manifest(manifest=_CHAT_MANIFEST), patch(
             "muse.cli_impl.gateway.httpx.AsyncClient"
         ) as mock_cls:
             mock_client = MagicMock()
@@ -286,7 +289,7 @@ class TestRequestTelemetry:
         state.concurrency_gate.acquire_slot = _slow_queue_timeout
         client = TestClient(build_gateway(state=state))
 
-        with _patch_get_manifest():
+        with _patch_get_manifest(manifest=_CHAT_MANIFEST):
             response = client.post(
                 "/v1/chat/completions",
                 json={"model": "fake-model", "messages": []},

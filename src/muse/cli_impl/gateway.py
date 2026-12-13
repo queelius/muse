@@ -27,11 +27,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 import contextlib
+import difflib
 import functools
 import importlib
 import io
 import json
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -945,6 +947,10 @@ def build_gateway(
             app.include_router(
                 hooks.build_light_router(light_catalog), include_in_schema=False)
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(status_code=204)
+
     @app.api_route(
         "/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
         include_in_schema=False,
@@ -959,6 +965,25 @@ def build_gateway(
         route_path = "/" + full_path
         if route_path.rstrip("/") in GATEWAY_PATHS or route_path.startswith(("/v1/admin/", "/v1/telemetry/")):
             return error_response(404, "not_found", "Unknown gateway operation")
+        # Validate against discovered modality routes BEFORE model extraction
+        # and BEFORE director.acquire(): unknown paths must 404 (not 400
+        # model_required, which tricks agents into retrying a bogus URL with a
+        # model and triggering a cold load just for the worker to 404).
+        route_modality, allowed_methods = _match_modality_route(request.method, route_path)
+        if route_modality is None:
+            if allowed_methods:
+                allow = ", ".join(sorted(allowed_methods))
+                return error_response(
+                    405,
+                    "method_not_allowed",
+                    f"Method {request.method} is not allowed on {route_path}; use {allow}.",
+                    headers={"Allow": allow},
+                )
+            return error_response(
+                404,
+                "not_found",
+                _unknown_route_message(request.method, route_path),
+            )
         # RequestBodyLimitMiddleware already bounded (and replays) the body.
         body = await request.body()
 
@@ -1843,6 +1868,25 @@ async def _route_via_director_inner(
         if hot and hot_key[0] is not None:
             _hot_preparations[model_id] = (hot_key, (manifest, rev_headers))
 
+    # Reject route/model modality mismatches BEFORE taking a gate slot or
+    # acquiring/cold-loading a worker (which would otherwise evict warm GPU
+    # models just for the worker to return 404).
+    route_modality, _ = _match_modality_route(request.method, "/" + full_path)
+    model_modality = manifest.get("modality") if isinstance(manifest, dict) else None
+    if (
+        route_modality
+        and isinstance(model_modality, str)
+        and model_modality
+        and model_modality != route_modality
+    ):
+        return error_response(
+            400,
+            "modality_mismatch",
+            _modality_mismatch_message(
+                model_id, model_modality, route_modality, request.method, "/" + full_path,
+            ),
+        )
+
     # 3. Queueing (spec 2026-07-08). ONE deadline covers the concurrency-gate
     # wait + the capacity wait + all retries. queue_timeout_seconds == 0
     # degrades to today's no-wait behavior: an occupied slot / capacity 503
@@ -2141,6 +2185,94 @@ def _is_cuda_oom_response(response: Response) -> bool:
         return False
     err = payload.get("error") if isinstance(payload, dict) else None
     return isinstance(err, dict) and err.get("code") == "cuda_oom"
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_route_pattern(template: str) -> re.Pattern[str]:
+    regex = "^" + re.sub(r"\\\{[^/]+\\\}", r"[^/]+", re.escape(template)) + "$"
+    return re.compile(regex)
+
+
+def _match_modality_route(method: str, route_path: str) -> tuple[str | None, set[str]]:
+    """Match ``(method, route_path)`` against discovered modality routes.
+
+    Returns ``(modality_tag, allowed_methods)``:
+      - ``(tag, {methods})`` when both path and method match a declared route.
+      - ``(None, {methods})`` when the path matches but the method does not (405).
+      - ``(None, set())`` when no discovered modality declares the path (404).
+    """
+    m_upper = method.upper()
+    disc = modality_discovery()
+    matched_tag: str | None = None
+    allowed: set[str] = set()
+    for tag, meta in disc.items():
+        if not isinstance(meta, dict):
+            continue
+        for route in meta.get("routes") or ():
+            if not isinstance(route, dict):
+                continue
+            r_path = route.get("path")
+            r_method = str(route.get("method") or "").upper()
+            if not isinstance(r_path, str) or not r_method:
+                continue
+            hit = (
+                route_path == r_path
+                if "{" not in r_path
+                else _compile_route_pattern(r_path).match(route_path) is not None
+            )
+            if hit:
+                allowed.add(r_method)
+                if r_method == m_upper and matched_tag is None:
+                    matched_tag = tag
+    return matched_tag, allowed
+
+
+def _unknown_route_message(method: str, route_path: str) -> str:
+    """Build an agent-friendly 404 message with closest-route suggestions."""
+    disc = modality_discovery()
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for meta in disc.values():
+        if not isinstance(meta, dict):
+            continue
+        for route in meta.get("routes") or ():
+            r_path = route.get("path") if isinstance(route, dict) else None
+            if isinstance(r_path, str) and r_path not in seen:
+                seen.add(r_path)
+                candidates.append(r_path)
+    close = difflib.get_close_matches(route_path, candidates, n=3, cutoff=0.55)
+    if close:
+        suggestion = ", ".join(close)
+        return (
+            f"Unknown route '{method.upper()} {route_path}'. "
+            f"Did you mean {suggestion}? "
+            f"See /llms.txt or /v1/capabilities for available routes."
+        )
+    return (
+        f"Unknown route '{method.upper()} {route_path}'. "
+        f"See /llms.txt or /v1/capabilities for available routes."
+    )
+
+
+def _modality_mismatch_message(
+    model_id: str,
+    model_modality: str,
+    route_modality: str,
+    method: str,
+    route_path: str,
+) -> str:
+    """Build an agent-friendly 400 error naming the model's real routes."""
+    meta = modality_discovery().get(model_modality) or {}
+    routes = [
+        f"{str(r.get('method', '')).upper()} {r.get('path', '')}"
+        for r in (meta.get("routes") or ())
+        if isinstance(r, dict) and r.get("path")
+    ]
+    route_hint = f" (use: {', '.join(routes[:4])})" if routes else ""
+    return (
+        f"Model {model_id!r} has modality {model_modality!r}{route_hint}, "
+        f"not {route_modality!r} (required by {method.upper()} {route_path})."
+    )
 
 
 def _modality_from_path(full_path: str) -> str:

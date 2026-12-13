@@ -39,12 +39,13 @@ DISCOVERY = {
         "the same voice on every line. Saved voices form a catalog: each has a "
         "category path (narrator/epic, npc/human/guard), tags, a description, "
         "notes and the design instructions it came from. Browse with GET "
-        "/v1/audio/speech/voices?model=&category=&tag=&q=, inspect one with GET "
-        "/v1/audio/speech/voices/{name}, audition its reference clip with GET "
-        "/v1/audio/speech/voices/{name}/audio, edit metadata with PATCH "
-        "/v1/audio/speech/voices/{name}, and delete with DELETE "
-        "/v1/audio/speech/voices/{name}?model=. Saved-voice operations use the "
-        "catalog. Listing a model's preset voices can require a worker."
+        "/v1/audio/speech/voices (optional ?model=&category=&tag=&q=), inspect "
+        "one with GET /v1/audio/speech/voices/{name}, audition its reference "
+        "clip with GET /v1/audio/speech/voices/{name}/audio, edit metadata "
+        "with PATCH /v1/audio/speech/voices/{name}, and delete with DELETE "
+        "/v1/audio/speech/voices/{name}. Saved-voice operations read the "
+        "catalog directly (`model` is optional unless disambiguating). "
+        "Pass ?model=<id> to list a model's preset voices (can require a worker)."
     ),
     "use_for": [
         "narration and voiceover for a video from a written script",

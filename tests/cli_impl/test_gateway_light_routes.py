@@ -151,9 +151,69 @@ def test_malformed_voice_paths_are_404_and_never_acquire(client, director, metho
     assert director.acquire_calls == 0
 
 
-def test_missing_model_is_400_model_required(client):
+def test_missing_model_defaults_to_saved_voice_model_and_never_acquires(client, director, _env):
+    _voice(_env, "sage", category="narrator/epic")
     r = client.get("/v1/audio/speech/voices")
-    assert r.status_code == 400 and r.json()["error"]["code"] == "model_required"
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["model"] == "fake-clone"
+    assert body["voices"] == ["narrator", "sage"]
+    assert client.get("/v1/audio/speech/voices/sage").status_code == 200
+    audio = client.get("/v1/audio/speech/voices/sage/audio")
+    assert audio.status_code == 200 and audio.content[:4] == b"RIFF"
+    r = client.patch("/v1/audio/speech/voices/sage", json={"notes": "warm"})
+    assert r.status_code == 200 and r.json()["notes"] == "warm"
+    r = client.delete("/v1/audio/speech/voices/sage")
+    assert r.status_code == 200 and r.json()["deleted"] is True
+    assert director.acquire_calls == 0
+
+
+def test_missing_model_aggregates_and_disambiguates_multiple_saved_voice_models(client, director, _env):
+    from muse.core.catalog import _read_catalog, _reset_read_catalog_cache, _write_catalog
+
+    cat = copy.deepcopy(_read_catalog())
+    cat["fake-clone-2"] = _entry("fake-clone-2", {"supports_saved_voices": True})
+    _write_catalog(cat)
+    _reset_read_catalog_cache()
+    _voice(_env, "sage", model="fake-clone", category="narrator/epic")
+    _voice(_env, "herald", model="fake-clone-2", category="npc/guard")
+
+    # Listing without ?model= aggregates across both saved-voice models.
+    r = client.get("/v1/audio/speech/voices")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["model"] is None
+    assert body["models"] == ["fake-clone", "fake-clone-2"]
+    assert {"sage", "herald"} <= set(body["voices"])
+
+    # Unique voice name resolves automatically without ?model=.
+    assert client.get("/v1/audio/speech/voices/herald").json()["model"] == "fake-clone-2"
+
+    # Ambiguous voice name (bundled `narrator` exists on both) asks for ?model=.
+    ambig = client.get("/v1/audio/speech/voices/narrator")
+    assert ambig.status_code == 400
+    assert ambig.json()["error"]["code"] == "model_required"
+    assert "fake-clone" in ambig.json()["error"]["message"]
+    assert "fake-clone-2" in ambig.json()["error"]["message"]
+    assert director.acquire_calls == 0
+
+
+def test_missing_model_lists_preset_models_when_no_saved_voice_model_enabled(client, director, _env):
+    from muse.core.catalog import _read_catalog, _reset_read_catalog_cache, _write_catalog
+
+    cat = copy.deepcopy(_read_catalog())
+    cat.pop("fake-clone", None)
+    cat["fake-preset-2"] = _entry("fake-preset-2", {})
+    _write_catalog(cat)
+    _reset_read_catalog_cache()
+
+    r = client.get("/v1/audio/speech/voices")
+    assert r.status_code == 400
+    body = r.json()["error"]
+    assert body["code"] == "model_required"
+    assert "fake-preset" in body["message"]
+    assert "fake-preset-2" in body["message"]
+    assert director.acquire_calls == 0
 
 
 def test_invalid_model_id_is_400_invalid_model(client):
