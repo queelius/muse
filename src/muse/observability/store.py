@@ -213,6 +213,11 @@ class TelemetryStore:
                 self._conn.execute(_CREATE_IDX_TS_SQL)
                 self._conn.execute(_CREATE_IDX_TYPE_SQL)
                 self._conn.execute(_CREATE_IDX_REQUEST_SQL)
+                # Idle hosts can accumulate days of samples between requests.
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_events_activity ON events(ts) "
+                    "WHERE type <> 'sample'"
+                )
                 # Migrate older DBs in place: add any EVENT_COLUMNS the existing
                 # table lacks (new columns are always nullable in the sparse model,
                 # so ALTER TABLE ADD COLUMN is safe and idempotent).
@@ -226,11 +231,23 @@ class TelemetryStore:
                         self._conn.execute(
                             f"ALTER TABLE events ADD COLUMN {col} {sql_type}"
                         )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_event_cost ON events(model_id, pool, type, ts) "
+                    "WHERE pool IS NOT NULL"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_model_activity ON events(model_id, ts) "
+                    "WHERE type <> 'sample'"
+                )
                 self._conn.commit()
         except BaseException:
             self._closed = True
             self._conn.close()
             raise
+
+    @property
+    def path(self) -> pathlib.Path:
+        return pathlib.Path(self._path)
 
     def __enter__(self) -> TelemetryStore:
         return self
@@ -330,6 +347,37 @@ class TelemetryStore:
             ).fetchone()
         return int(count)
 
+    def last_costs(self, model: str, pool: str) -> dict[str, float | None]:
+        """One indexed lookup per measurement. Never infer a pool for old requests."""
+        with self._lock:
+            return self._fetch_dicts_locked(
+                """
+                SELECT
+                  (SELECT cold_load_seconds FROM events
+                   WHERE model_id=:id AND pool=:pool AND type='model_load'
+                     AND cold_load_seconds IS NOT NULL
+                   ORDER BY ts DESC, rowid DESC LIMIT 1) AS last_cold_load_seconds,
+                  (SELECT forward_ms FROM events
+                   WHERE model_id=:id AND pool=:pool AND type='request'
+                     AND status BETWEEN 200 AND 299 AND forward_ms IS NOT NULL
+                   ORDER BY ts DESC, rowid DESC LIMIT 1) AS last_forward_ms
+                """, {"id": model, "pool": pool},
+            )[0]
+
+    def recent_events(self, *, limit: int, model: str | None = None) -> list[dict[str, Any]]:
+        """Keep both tails indexed, including a model with no recent activity."""
+        scope = "AND model_id=:model" if model is not None else ""
+        with self._lock:
+            return self._fetch_dicts_locked(
+                f"""
+                SELECT ts, type, model_id, pool, modality, status, latency_ms, forward_ms,
+                       cold_load_seconds, reason, request_id
+                FROM events WHERE type <> 'sample' {scope}
+                ORDER BY ts DESC, rowid DESC LIMIT :limit
+                """,
+                {"model": model, "limit": _positive_int(limit, "limit")},
+            )
+
     def recent_requests(
         self,
         *,
@@ -337,6 +385,8 @@ class TelemetryStore:
         limit: int = 100,
         model_id: str | None = None,
         modality: str | None = None,
+        request_id: str | None = None,
+        errors_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Return newest request traces with optional exact filters."""
         since = _finite_float(since_ts, "since_ts")
@@ -349,9 +399,14 @@ class TelemetryStore:
         if modality is not None:
             clauses.append("modality = ?")
             params.append(modality)
+        if request_id is not None:
+            clauses.append("request_id = ?")
+            params.append(request_id)
+        if errors_only:
+            clauses.append("status >= 400")
         params.append(limit_value)
         sql = f"""
-            SELECT ts, request_id, modality, model_id, cold, latency_ms,
+            SELECT ts, request_id, modality, model_id, pool, cold, latency_ms,
                    load_ms, forward_ms, queued_ms, peak_vram_gb,
                    evicted_models, status, stream
             FROM events

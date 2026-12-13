@@ -34,6 +34,23 @@ def test_get_route_may_have_no_request_content_type(tmp_path):
     assert "audio/x" in modality_discovery([tmp_path])
 
 
+def test_route_can_declare_alternative_capabilities(tmp_path):
+    route = ROUTE[:-1] + ', "requires_any": ["supports_x", "supports_y"]}'
+    _pkg(tmp_path, f'DISCOVERY = {{"summary": "s", "use_for": [], "not_for": [], "routes": [{route}]}}\n')
+    got = modality_discovery([tmp_path])["audio/x"]["routes"][0]
+    assert got["requires_any"] == ["supports_x", "supports_y"]
+
+
+@pytest.mark.parametrize("fields", [
+    '"requires_any": []', '"requires_any": ["dtype"]', '"requires_any": "supports_x"',
+    '"requires_any": ["supports_x"], "supported_by_default": 1', '"supported_by_default": True',
+])
+def test_malformed_route_capabilities_skipped(tmp_path, fields):
+    route = ROUTE[:-1] + f', {fields}}}'
+    _pkg(tmp_path, f'DISCOVERY = {{"summary": "s", "use_for": [], "not_for": [], "routes": [{route}]}}\n')
+    assert "audio/x" not in modality_discovery([tmp_path])
+
+
 def test_route_may_declare_text_media_fields(tmp_path):
     route = ROUTE[:-1] + ', "text_media_fields": {"svg": "image/svg+xml"}}'
     _pkg(tmp_path, f'DISCOVERY = {{"summary": "s", "use_for": [], "not_for": [], "routes": [{route}]}}\n')

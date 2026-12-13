@@ -176,10 +176,36 @@ def test_gateway_capabilities_lists_unloaded_enabled_models(gateway_client):
 
 
 def test_gateway_capabilities_excludes_disabled_and_admin_data(gateway_client):
-    body = gateway_client.get("/v1/capabilities").text
+    import json
+
+    doc = gateway_client.get("/v1/capabilities").json()
+    # Public access modes come from the same snapshot as GET /. Keep the
+    # remaining document free of administration and worker internals.
+    auth = doc["server"].pop("auth")
+    assert set(auth) == {"admin", "admin_enabled", "inference", "telemetry"}
+    for key in ("admin", "inference", "telemetry"):
+        assert auth[key] in ("disabled", "bearer", "none")
+    assert isinstance(auth["admin_enabled"], bool)
+    body = json.dumps(doc)
     assert "fake-disabled" not in body
     assert "pid" not in body and "admin" not in body.lower().replace("/v1/admin", "")
     assert "python_path" not in body and "n_threads" not in body
+
+
+def test_invalid_manifest_keeps_stored_revision_but_hides_capabilities(gateway_client):
+    from muse.core.catalog import _write_catalog
+
+    entries = copy.deepcopy(CATALOG)
+    entries["fake-asr"]["manifest"]["revision"] = REV
+    _write_catalog(entries)
+    with patch.object(gw, "get_manifest", side_effect=KeyError("legacy manifest")):
+        facts = _models(gateway_client)["fake-asr"]
+        assert facts["capabilities"] == {}
+        assert facts["revision"] == REV
+        result = gateway_client.get("/v1/models")
+        assert result.status_code == 200
+        asr = next(row for row in result.json()["data"] if row["id"] == "fake-asr")
+        assert asr["revision"] == REV
 
 
 def test_queue_depth_null_without_gate(state, manifest_calls, revalidate_calls):
@@ -213,6 +239,62 @@ def test_resident_model_is_listed_even_when_disabled(gateway_client, director_sp
 def test_capabilities_does_not_trigger_load(gateway_client, director_spy):
     gateway_client.get("/v1/capabilities")
     assert director_spy.acquire_calls == 0
+
+
+def test_capabilities_reports_active_eviction_policy(gateway_client, director_spy):
+    director_spy.eviction_policy = "fewest"
+    server = gateway_client.get("/v1/capabilities").json()["server"]
+    assert server["logistics"]["eviction_policy"] == "fewest"
+
+
+def test_capabilities_respects_zero_headroom(gateway_client, monkeypatch):
+    from muse.core import memory_probe
+
+    monkeypatch.setenv("MUSE_CPU_HEADROOM_GB", "0")
+    monkeypatch.setenv("MUSE_GPU_HEADROOM_GB", "0")
+    monkeypatch.setattr(memory_probe, "cpu_free_gb", lambda: 15.0)
+    monkeypatch.setattr(memory_probe, "gpu_free_gb", lambda device_id=0: 8.0)
+    logistics = gateway_client.get("/v1/capabilities").json()["server"]["logistics"]
+    assert logistics["ram_headroom_gb"] == logistics["vram_headroom_gb"] == 0
+    assert logistics["vram_usable_gb"] == 8.0
+
+
+def test_guides_account_for_budgets_reservations_and_shutdown(
+    gateway_client, state, monkeypatch,
+):
+    from muse.cli_impl.load_director import EvictingReservation, InFlightLoad, LoadDirector, LoadEntry
+    from muse.core import memory_probe
+
+    monkeypatch.setattr(memory_probe, "cpu_free_gb", lambda: 20.0)
+    monkeypatch.setattr(memory_probe, "gpu_free_gb", lambda: 4.0)
+    monkeypatch.setattr(memory_probe, "gpu_total_gb", lambda: 12.0)
+    d = state.director = LoadDirector(
+        enable_fn=lambda _: pytest.fail("should not load"), disable_fn=lambda _: None,
+        memory_probe=memory_probe, cpu_budget_gb=8, cpu_headroom_gb=2,
+        gpu_budget_gb=10, gpu_headroom_gb=0,
+    )
+    d.loaded["fake-tts"] = LoadEntry("fake-tts", 9999, 1, 0, 0, 0, pool="cpu")
+    d.in_flight_loads["fake-asr"] = InFlightLoad(threading.Event(), 2, "cpu")
+    d._evicting["retiring"] = EvictingReservation("cpu", 1)
+    cap = gateway_client.get("/v1/capabilities?model=fake-tts").json()
+    log = cap["server"]["logistics"]
+    assert log["ram_free_gb"] == 20 and log["ram_usable_gb"] == 18
+    assert log["ram_budget_gb"] == 8 and log["ram_loadable_gb"] == 2
+    assert log["vram_budget_gb"] == 10 and log["vram_loadable_gb"] == 4
+    assert cap["models"][0]["memory_gb"] == 1  # actual resident accounting
+    assert gateway_client.get("/").json()["hardware"]["ram_loadable_gb"] == 2
+    guide = gateway_client.get("/llms.txt?model=fake-tts").text
+    assert "2 GiB" in guide and "8 GiB budget" in guide and "18 GiB usable" not in guide
+    assert "fake-asr" not in guide
+    d.in_flight_loads.clear()
+    d._evicting.clear()
+    log = gateway_client.get("/v1/capabilities").json()["server"]["logistics"]
+    assert log["ram_loadable_gb"] == 5
+    monkeypatch.setattr(memory_probe, "gpu_free_gb", lambda: None)
+    monkeypatch.setattr(memory_probe, "gpu_total_gb", lambda: None)
+    log = gateway_client.get("/v1/capabilities").json()["server"]["logistics"]
+    assert "vram_free_gb" not in log and "vram_total_gb" not in log
+    assert log["vram_loadable_gb"] == 10
 
 
 def test_unknown_filter_404(gateway_client):
@@ -338,3 +420,34 @@ def test_discovery_never_deep_copies_all_catalog_rows(state, monkeypatch):
     for endpoint in ("/v1/models", "/v1/capabilities"):
         assert client.get(endpoint).status_code == 200
     assert whole_copies == []
+
+
+def test_notes_are_local_and_advisory(gateway_client, monkeypatch, tmp_path):
+    from pathlib import Path
+    from muse.core import config
+
+    path = Path(config.get("paths.catalog_dir")) / "public-model-notes.json"
+    path.write_text('{"fake-tts": "My favorite for dialogue.", "unlisted": "private"}')
+    url = "/v1/capabilities?model=fake-tts"
+    row, = gateway_client.get(url).json()["models"]
+    assert row["operator_note"] == "My favorite for dialogue."
+    assert "private" not in gateway_client.get(url).text
+    guide = gateway_client.get("/llms.txt?model=fake-tts").text
+    assert "Operator opinion" in guide and "My favorite for dialogue." in guide
+    path.write_text('{"fake-tts": 42}')
+    assert "operator_note" not in gateway_client.get(url).json()["models"][0]
+    path.write_text("broken")
+    assert "operator_note" not in gateway_client.get(url).json()["models"][0]
+
+
+def test_legacy_residency_flags_are_inert(gateway_client):
+    from muse.core.catalog import _write_catalog
+
+    catalog = copy.deepcopy(CATALOG)
+    catalog["fake-tts"]["pinned"] = True
+    _write_catalog(catalog)
+    row, = gateway_client.get("/v1/capabilities?model=fake-tts").json()["models"]
+    assert "pinned" not in row
+    text = gateway_client.get("/llms.txt?model=fake-tts").text
+    assert "pinned" not in text.lower() and "Pins protect" not in text
+    assert "idle_remaining_seconds" in text

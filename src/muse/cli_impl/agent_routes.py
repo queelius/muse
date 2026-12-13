@@ -1,27 +1,31 @@
 """Discovery entry points on the gateway: `/`, `/.well-known/muse.json`,
-`/llms.txt`, and a complete `/openapi.json`.
+`/llms.txt`, `/llms-full.txt`, and a merged `/openapi.json`.
 
-Every inference route lives behind the gateway's catch-all proxy, so the
-gateway's own OpenAPI document lists only admin and telemetry paths. The
-merged document built here adds every modality router's operations (each
-router mounted on a throwaway app against an empty registry), so an agent
-can read real request schemas.
+Most inference routes live behind the gateway's catch-all proxy. Merge
+their schemas with the gateway's discovery, light, admin and telemetry
+operations so clients can see the actual methods, fields and examples.
 """
 from __future__ import annotations
 
 import copy
 import logging
-from typing import Awaitable, Callable
+from typing import Annotated, Awaitable, Callable
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
+from muse.admin.auth import is_trusted_lan_request
+from muse.core import config
+from muse.core.capabilities import (
+    LINKS, UnknownFilter, _format_route_line, render_llms_txt, route_requirement,
+)
 from muse.core.discovery import (
     discover_modalities,
     light_hooks,
     modality_dirs,
     modality_discovery,
 )
+from muse.core.errors import error_response
 from muse.core.light import RegistryLightCatalog
 from muse.core.registry import ModalityRegistry
 
@@ -29,13 +33,69 @@ logger = logging.getLogger(__name__)
 
 POINTER = {
     "object": "muse.server",
-    "capabilities": "/v1/capabilities",
-    "openapi": "/openapi.json",
-    "llms_txt": "/llms.txt",
-    "models": "/v1/models",
+    **LINKS,
+    "llms_full_txt": "/llms-full.txt",
+    "health": "/health",
+}
+
+_DIAGNOSTICS = {
+    "dashboard": "/dashboard",
+    "status": "/status",
+    "snapshot": "/snapshot.sqlite",
+    "telemetry_traces": "/v1/telemetry/traces",
+    "telemetry_logs": "/v1/telemetry/logs",
+}
+
+GATEWAY_PATHS = {
+    "/.well-known/muse.json", "/v1/admin", "/v1/telemetry",
+    *(path for path in POINTER.values() if path.startswith("/")),
+    *_DIAGNOSTICS.values(),
 }
 
 _METHODS = ("get", "post", "put", "delete", "patch")
+
+_Modality = Annotated[str | None, Query(description="Modality tag, e.g. audio/speech")]
+_Model = Annotated[str | None, Query(description="Enabled catalog model ID")]
+_FILTER_ERRORS = {
+    404: {
+        "description": "Unknown modality, unknown model or incompatible filters.",
+        "content": {"application/json": {"example": {"error": {
+            "type": "invalid_request_error", "code": "not_found",
+            "message": "unknown model 'missing'",
+        }}}},
+    },
+}
+
+
+class _MarkdownResponse(PlainTextResponse):
+    media_type = "text/markdown"
+
+
+def gateway_links(request: Request) -> dict[str, str]:
+    """Relative links to the endpoints mounted on this gateway."""
+    prefix = request.scope.get("root_path", "").rstrip("/")
+    links = {k: prefix + v for k, v in POINTER.items() if k != "object"}
+    if request.app.state.dashboard_enabled:
+        links.update({k: prefix + v for k, v in _DIAGNOSTICS.items()})
+    return links
+
+
+def gateway_auth(request: Request) -> dict:
+    """Effective access modes for this caller. Never publish credentials or CIDRs."""
+    trusted = is_trusted_lan_request(request)
+    inference = bool((config.get("server.inference_token") or "").strip())
+    admin = "bearer" if (config.get("admin.token") or "").strip() else "disabled"
+    if trusted:
+        admin = "none"
+    telemetry = "disabled"
+    if request.app.state.dashboard_enabled:
+        telemetry = admin if config.get("telemetry.require_auth") else "none"
+    return {
+        "inference": "bearer" if inference and not trusted else "none",
+        "admin": admin,
+        "admin_enabled": admin != "disabled",
+        "telemetry": telemetry,
+    }
 
 
 def _rewrite_refs(node, renames: dict[str, str]):
@@ -57,6 +117,61 @@ def _slug(tag: str) -> str:
     return "".join(p.capitalize() for p in tag.replace("/", "_").split("_"))
 
 
+def _gateway_model(schema: dict) -> None:
+    """Tighten a worker's optional model field for a gateway-routed request."""
+    for key in ("anyOf", "default"):
+        schema.pop(key, None)
+    schema.update(type="string", minLength=1)
+
+
+def _describe_requests(sub: dict, declaration: dict) -> None:
+    """Apply gateway requirements and split examples across HTTP parameters and bodies."""
+    schemas = sub.get("components", {}).get("schemas", {})
+    optional_refs: set[str] = set()
+    required_bodies: list[dict] = []
+    for route in declaration.get("routes", []):
+        op = sub["paths"].get(route["path"], {}).get(route["method"].lower())
+        if not op:
+            continue
+        if not route.get("light"):
+            op.setdefault("security", [{"MuseInference": []}, {}])
+        op["description"] = "\n\n".join(filter(None, (
+            declaration["summary"], route_requirement(route),
+        )))
+        example = dict(route["example"])
+        for param in op.get("parameters", ()):
+            name = param["name"]
+            if name in example:
+                param.setdefault("example", example.pop(name))
+            if name == "model" and not route["model_optional"]:
+                param["required"] = True
+                _gateway_model(param["schema"])
+        for media in op.get("requestBody", {}).get("content", {}).values():
+            media.setdefault("example", example)
+            if route["model_optional"]:
+                ref = media.get("schema", {}).get("$ref")
+                if ref:
+                    optional_refs.add(ref)
+            else:
+                required_bodies.append(media)
+
+    for media in required_bodies:
+        schema = media.get("schema", {})
+        ref = schema.get("$ref")
+        if ref:
+            schema = schemas.get(ref.rsplit("/", 1)[-1], {})
+        if "model" not in schema.get("properties", {}):
+            continue
+        if ref in optional_refs:
+            # /completion and /v1/completions share a worker body, but only
+            # the former can rely on gateway default-model selection.
+            schema = media["schema"] = copy.deepcopy(schema)
+        required = schema.setdefault("required", [])
+        if "model" not in required:
+            required.append("model")
+        _gateway_model(schema["properties"]["model"])
+
+
 def _modality_schema(tag: str, build_router, build_light_router=None) -> dict | None:
     """One modality's OpenAPI: its router plus its light router (if any),
     each built over an empty registry."""
@@ -72,6 +187,34 @@ def _modality_schema(tag: str, build_router, build_light_router=None) -> dict | 
         return None
 
 
+def _describe_access(schema: dict) -> None:
+    """Keep the cached schema independent of the caller's access and credentials."""
+    schemes = schema.setdefault("components", {}).setdefault("securitySchemes", {})
+    schemes["MuseInference"] = {
+        "type": "http", "scheme": "bearer",
+        "description": "Inference token for proxied requests when GET / reports auth.inference=bearer.",
+    }
+    schemes["MuseAdmin"] = {
+        "type": "http", "scheme": "bearer",
+        "description": "Admin token when GET / reports auth.admin=bearer or auth.telemetry=bearer.",
+    }
+    for path, item in schema.get("paths", {}).items():
+        if path not in {"/status", "/snapshot.sqlite"} and not path.startswith(("/v1/admin/", "/v1/telemetry/")):
+            continue
+        for method in _METHODS:
+            op = item.get(method)
+            if not op:
+                continue
+            # Trusted peers may need no token. OpenAPI clients send Authorization
+            # via a security scheme and ignore ordinary parameters with that name.
+            op["security"] = [{"MuseAdmin": []}, {}]
+            if "parameters" in op:
+                op["parameters"] = [
+                    p for p in op["parameters"]
+                    if not (p.get("in") == "header" and p.get("name", "").lower() == "authorization")
+                ]
+
+
 def merge_openapi(base: dict) -> dict:
     """`base` (the gateway's own schema) plus every modality's operations.
 
@@ -80,6 +223,7 @@ def merge_openapi(base: dict) -> dict:
     prefix (and that modality's refs rewritten); identical shapes are shared.
     """
     merged = copy.deepcopy(base)
+    _describe_access(merged)
     paths = merged.setdefault("paths", {})
     schemas = merged.setdefault("components", {}).setdefault("schemas", {})
     discovery = modality_discovery()
@@ -95,6 +239,7 @@ def merge_openapi(base: dict) -> dict:
         sub = _modality_schema(tag, build_router, light.get(tag))
         if sub is None:
             continue
+        _describe_requests(sub, discovery.get(tag, {}))
         sub_schemas = sub.get("components", {}).get("schemas", {})
         renames: dict[str, str] = {}
         for name, schema in sub_schemas.items():
@@ -105,11 +250,6 @@ def merge_openapi(base: dict) -> dict:
         for name, schema in sub_schemas.items():
             schemas.setdefault(renames.get(name, name), schema)
 
-        summaries = {
-            (r["method"].lower(), r["path"]): d["summary"]
-            for d in [discovery.get(tag)] if d
-            for r in d["routes"]
-        }
         for path, item in sub.get("paths", {}).items():
             for method in _METHODS:
                 op = item.get(method)
@@ -119,15 +259,13 @@ def merge_openapi(base: dict) -> dict:
                 if method in target:
                     continue
                 op = copy.deepcopy(op)
-                if (method, path) in summaries:
-                    op["description"] = summaries[(method, path)]
                 op["tags"] = [tag]
                 target[method] = op
     return merged
 
 
 def _preferred_root_format(accept_header: str | None) -> str:
-    """Pick 'html', 'markdown', or 'json' from an HTTP Accept header.
+    """Select the root representation from an HTTP Accept header.
 
     Browsers send ``Accept: text/html,application/xhtml+xml,...`` -> redirect to
     ``/dashboard``. Agents explicitly asking for ``text/markdown`` or
@@ -139,8 +277,8 @@ def _preferred_root_format(accept_header: str | None) -> str:
     lowered = accept_header.lower()
     parts = [p.strip() for p in lowered.split(",") if p.strip()]
     best_fmt = "json"
-    best_q = -1.0
-    for idx, part in enumerate(parts):
+    best = (-1.0, False)
+    for part in parts:
         media, *params = [s.strip() for s in part.split(";")]
         q = 1.0
         for param in params:
@@ -149,21 +287,23 @@ def _preferred_root_format(accept_header: str | None) -> str:
                     q = float(param[2:])
                 except ValueError:
                     q = 0.0
-        if q <= 0.0:
+        if not 0.0 < q <= 1.0:
             continue
         if media == "application/json":
             fmt = "json"
         elif media == "text/html":
             fmt = "html"
-        elif media in ("text/markdown", "text/plain"):
+        elif media == "text/markdown":
             fmt = "markdown"
-        elif media in ("*/*", "application/*", "text/*"):
+        elif media in ("text/plain", "text/*"):
+            fmt = "plain"
+        elif media in ("*/*", "application/*"):
             fmt = "json"
-            q -= 0.01  # explicit media types beat wildcards at equal q
         else:
             continue
-        if q > best_q or (q == best_q and idx == 0):
-            best_q = q
+        score = (q, "*" not in media)
+        if score > best:
+            best = score
             best_fmt = fmt
     return best_fmt
 
@@ -175,15 +315,11 @@ def _build_agent_root(doc: dict) -> dict:
     it needs in one round-trip: live loaded models, modality route map with
     wire encoding, auth mode, hardware VRAM summary, and discovery links.
     """
-    from muse.core import config, memory_probe  # noqa: PLC0415
-    from muse.core.capabilities import _format_route_line  # noqa: PLC0415
-
     server = doc.get("server") or {}
     models = [m for m in (doc.get("models") or []) if isinstance(m, dict)]
     mods = [m for m in (doc.get("modalities") or []) if isinstance(m, dict)]
 
     loaded_models = [m["id"] for m in models if m.get("loaded") and m.get("id")]
-    pinned_models = [m["id"] for m in models if m.get("pinned") and m.get("id")]
     unservable_count = sum(1 for m in models if m.get("unservable_reason"))
     modality_routes: dict[str, list[str]] = {}
     for m in mods:
@@ -197,46 +333,32 @@ def _build_agent_root(doc: dict) -> dict:
             for r in (m.get("routes") or [])
         ]
 
-    admin_enabled = bool(config.get("admin.token"))
-    gpu_total = memory_probe.gpu_total_gb()
-    gpu_free = memory_probe.gpu_free_gb()
-    ram_free = memory_probe.cpu_free_gb()
-    gpu_headroom = float(config.get("server.gpu_headroom_gb") or 1.0)
-    hardware: dict = {"device": "cuda" if gpu_total is not None else "cpu"}
-    if gpu_total is not None:
-        hardware["vram_total_gb"] = round(gpu_total, 2)
-    if gpu_free is not None:
-        hardware["vram_free_gb"] = round(gpu_free, 2)
-        hardware["vram_usable_gb"] = round(max(0.0, gpu_free - gpu_headroom), 2)
-    if ram_free is not None:
-        hardware["ram_free_gb"] = round(ram_free, 2)
-
-    logistics = server.get("logistics") if isinstance(server.get("logistics"), dict) else {}
+    logistics = server["logistics"]
+    links = server["links"]
+    hardware = {
+        k: v for k, v in logistics.items()
+        if k == "device" or k.startswith(("ram_", "vram_"))
+    }
     return {
-        **POINTER,
-        "llms_full_txt": "/llms-full.txt",
-        "health": "/health",
-        "dashboard": "/dashboard",
+        "object": POINTER["object"],
+        **links,
         "version": server.get("version"),
         "node": server.get("node"),
-        "auth": {
-            "inference": "bearer" if config.get("server.inference_token") else "none",
-            "admin": "bearer" if admin_enabled else "disabled",
-            "admin_enabled": admin_enabled,
-        },
+        "auth": server["auth"],
         "hardware": hardware,
         "summary": {
             "modalities_active": len(modality_routes),
             "models_enabled": len(models),
             "models_loaded": loaded_models,
-            "models_pinned": pinned_models,
             "in_flight_loads": list(logistics.get("in_flight_loads") or []),
+            "eviction_policy": logistics["eviction_policy"],
             "unservable_count": unservable_count,
         },
         "modalities": modality_routes,
         "quickstart": (
-            "Fetch /llms.txt for live warm-model status & scheduling guide, /llms-full.txt "
-            "for full modality guides, or /v1/capabilities?modality=<tag> for examples & limits."
+            f"Read {links['llms_txt']} to choose a model. "
+            f"Use {links['llms_full_txt']}?modality=<tag> for examples or "
+            f"{links['capabilities']}?model=<id> for model options and limits."
         ),
     }
 
@@ -244,47 +366,71 @@ def _build_agent_root(doc: dict) -> dict:
 def install_agent_routes(
     app: FastAPI,
     *,
-    capabilities: Callable[[Request], Awaitable[dict]],
+    capabilities: Callable[..., Awaitable[dict]],
 ) -> None:
     """Mount the discovery entry points; call BEFORE the catch-all proxy."""
 
-    @app.get("/.well-known/muse.json", include_in_schema=False)
-    async def well_known():
-        return dict(POINTER)
+    @app.get("/.well-known/muse.json", tags=["Discovery"], summary="Find Muse endpoints")
+    async def well_known(request: Request) -> dict[str, str]:
+        """Return stable discovery links without reading the model catalog."""
+        return {"object": POINTER["object"], **gateway_links(request)}
 
-    @app.get("/", include_in_schema=False)
+    @app.get("/", tags=["Discovery"], summary="Inspect this gateway", responses={
+        200: {"content": {
+            "text/markdown": {"schema": {"type": "string"}},
+            "text/plain": {"schema": {"type": "string"}},
+        }},
+        307: {"description": "Redirect an HTML client to the enabled dashboard."},
+    })
     async def root(request: Request):
+        """Get a live JSON summary. Request text/markdown or text/plain for the short guide."""
         fmt = _preferred_root_format(request.headers.get("accept"))
-        if fmt == "html":
-            return RedirectResponse(url="/dashboard", status_code=307)
-        doc = await capabilities(request)
-        if fmt == "markdown":
-            from muse.core.capabilities import render_llms_txt
-
+        headers = {"Vary": "Accept", "Cache-Control": "no-store"}
+        if fmt == "html" and app.state.dashboard_enabled:
+            return RedirectResponse(gateway_links(request)["dashboard"], headers=headers)
+        doc = await capabilities(request, include_options=False)
+        if fmt in ("markdown", "plain"):
             return PlainTextResponse(
-                render_llms_txt(doc), media_type="text/markdown; charset=utf-8",
+                render_llms_txt(doc), media_type=f"text/{fmt}", headers=headers,
             )
-        return JSONResponse(content=_build_agent_root(doc))
+        return JSONResponse(content=_build_agent_root(doc), headers=headers)
 
-    @app.get("/llms.txt", include_in_schema=False)
-    async def llms_txt(request: Request):
-        from muse.core.capabilities import render_llms_txt
+    @app.get("/v1/capabilities", name="capabilities", tags=["Discovery"], responses=_FILTER_ERRORS,
+             summary="Inspect routes, enabled models and live capacity")
+    async def capabilities_json(request: Request, modality: _Modality = None, model: _Model = None):
+        """Filter by modality or model for complete option lists, including voices.
 
-        doc = await capabilities(request)
-        return PlainTextResponse(
-            render_llms_txt(doc, full=False),
-            media_type="text/markdown; charset=utf-8",
+        The unfiltered index samples large option lists. Discovery never loads a model.
+        """
+        try:
+            doc = await capabilities(request, modality=modality, model=model)
+        except UnknownFilter as exc:
+            return error_response(404, "not_found", str(exc))
+        return JSONResponse(content=doc, headers={"Cache-Control": "no-store"})
+
+    async def guide(request: Request, modality: str | None, model: str | None, *, full: bool):
+        try:
+            doc = await capabilities(
+                request, modality=modality, model=model, include_options=False,
+            )
+        except UnknownFilter as exc:
+            return error_response(404, "not_found", str(exc))
+        return _MarkdownResponse(
+            render_llms_txt(doc, full=full, modality=modality, model=model),
+            headers={"Cache-Control": "no-store"},
         )
 
-    @app.get("/llms-full.txt", include_in_schema=False)
-    async def llms_full_txt(request: Request):
-        from muse.core.capabilities import render_llms_txt
+    @app.get("/llms.txt", tags=["Discovery"], responses=_FILTER_ERRORS,
+             response_class=_MarkdownResponse, summary="Read the short Markdown guide")
+    async def llms_txt(request: Request, modality: _Modality = None, model: _Model = None):
+        """List live capacity, access rules and links to examples. Filter for routes and model details."""
+        return await guide(request, modality, model, full=False)
 
-        doc = await capabilities(request)
-        return PlainTextResponse(
-            render_llms_txt(doc, full=True),
-            media_type="text/markdown; charset=utf-8",
-        )
+    @app.get("/llms-full.txt", tags=["Discovery"], responses=_FILTER_ERRORS,
+             response_class=_MarkdownResponse, summary="Read the full Markdown guide")
+    async def llms_full_txt(request: Request, modality: _Modality = None, model: _Model = None):
+        """Include all matching models, usage guidance, request examples and MCP tool names."""
+        return await guide(request, modality, model, full=True)
 
     gateway_openapi = app.openapi
 

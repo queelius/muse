@@ -59,6 +59,8 @@ DISCOVERY = {
             "response_content_type": "application/json",
             "compat": "openai:audio.translations",
             "mcp_tool": "muse_translate_audio",
+            "requires_any": ["supports_translation"],
+            "supported_by_default": True,
             "file_fields": ["file"],
             "media_fields": [],
             "example": {"model": "<model>", "response_format": "json"},

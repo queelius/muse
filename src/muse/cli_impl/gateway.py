@@ -4,7 +4,7 @@ The gateway is the user-facing process (port 8000 by default). Workers
 live on internal ports (9001+). The gateway:
   1. Routes requests via state.director.acquire(model_id, manifest=...).
      The director may load the model on demand if it isn't currently
-     loaded (lazy load), evict an LRU model under memory pressure, or
+     loaded (lazy load), evict an idle model under memory pressure, or
      short-circuit 503 if the requested model exceeds device capacity.
   2. Extracts `model` from each request (body for POST, query for GET)
   3. Forwards the request to the hosting worker, streaming the response
@@ -34,13 +34,18 @@ import json
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from collections import deque
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from starlette.routing import Match
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.formparsers import MultiPartParser
+from starlette.routing import Match
+
+if TYPE_CHECKING:
+    from muse.cli_impl.load_director import PoolSnapshot
 
 # Imported at module-top so tests can patch
 # `muse.cli_impl.gateway.get_manifest` / `._read_catalog` to inject
@@ -70,8 +75,9 @@ from muse.core.discovery import (
 )
 from muse.core.disconnect import ClientDisconnected, unless_disconnected
 from muse.core.errors import error_response
-from muse.core.provenance import lookup_revision, revision_headers
-from muse.core.server import _format_loaded_at, build_model_entry
+from muse.core.model_notes import operator_notes
+from muse.core.provenance import ModelRevision, lookup_revision, model_revision, revision_headers
+from muse.core.server import _format_loaded_at, app_base_url, app_route_path, build_model_entry
 
 # Bare name (not `from muse.observability import recorder`) so tests can
 # monkeypatch `muse.cli_impl.gateway.record` directly. `record` is itself
@@ -83,6 +89,7 @@ from muse.observability.dashboard import build_dashboard_router
 from muse.observability.dashboard_auth import check_dashboard_token
 from muse.observability.log_tickets import LogTicketStore
 from muse.observability.recorder import record
+from muse.observability.status import Candidate
 from muse.observability.traces import (
     begin_request_trace,
     note_queued_ms,
@@ -94,6 +101,7 @@ from muse.observability.traces import (
 # the live catalog; `backfill_manifest_memory` sizes the load from the
 # catalog when the manifest declares no memory_gb. Both are on the request
 # hot path, so importing per-request would pay a needless cost.
+from muse.cli_impl.serve_util import worker_ssl_context
 from muse.cli_impl.supervisor import (
     _director_capacity_knobs,
     backfill_manifest_memory,
@@ -138,18 +146,25 @@ _HOP_BY_HOP_HEADERS = frozenset({
 })
 
 
+def _worker_client(timeout: float) -> httpx.AsyncClient:
+    """Connect directly to loopback with request-local HTTP state."""
+    return httpx.AsyncClient(timeout=timeout, trust_env=False, verify=worker_ssl_context())
+
+
 class RequestBodyLimitMiddleware:
     """Bound and replay every inbound HTTP body before route dispatch.
 
     Enforcement at the ASGI boundary covers explicit admin, aggregation,
     dashboard, and future routes as well as the catch-all inference proxy.
-    The downstream app receives one replayable request message, so FastAPI
-    body parsing and the proxy can consume it normally.
+    Release each chunk as the downstream app consumes it. Only the body
+    reader needs to join the chunks into a contiguous buffer.
     """
+
+    _MIN_BLOCK = 16 * 1024
 
     def __init__(self, app: Any, *, limit: int, budget: int | None = None,
                  timeout: float = 60.0, admission: Callable | None = None) -> None:
-        if type(limit) is not int or limit <= 0:
+        if isinstance(limit, bool) or type(limit) is not int or limit <= 0:
             raise ValueError("request body limit must be a positive integer")
         self.app = app
         self.limit = limit
@@ -184,51 +199,67 @@ class RequestBodyLimitMiddleware:
                     await reject(413, "request_too_large", too_large)
                     return
 
-        # Grow one contiguous buffer, reserving each chunk before retaining it.
-        # Hold the reservation while handlers consume the replayed body.
-        buffer = io.BytesIO()
+        # Reserve each chunk before retaining it and release chunks as the
+        # downstream app consumes them. Keep the reservation until dispatch ends.
+        chunks: deque[bytes | bytearray] = deque()
         retained = 0
 
-        async def read_body() -> dict | Response:
+        async def read_body() -> dict | Response | None:
             nonlocal retained
             while True:
                 message = await receive()
-                if message["type"] != "http.request":
+                if message.get("type") != "http.request":
                     return message
                 chunk = message.get("body", b"")
+                if not isinstance(chunk, bytes):
+                    chunk = bytes(chunk)
                 size = len(chunk)
                 if retained + size > self.limit:
                     return error_response(413, "request_too_large", too_large)
-                with self.lock:
-                    if self.used + size > self.budget:
-                        return error_response(503, "upload_capacity", "gateway upload buffer is full")
-                    self.used += size
-                    retained += size
-                buffer.write(chunk)
+                if size:
+                    with self.lock:
+                        if self.used + size > self.budget:
+                            return error_response(503, "upload_capacity", "gateway upload buffer is full")
+                        self.used += size
+                        retained += size
+                    if chunks and size < self._MIN_BLOCK and len(chunks[-1]) < self._MIN_BLOCK:
+                        tail = chunks[-1]
+                        if isinstance(tail, bytes):
+                            tail = chunks[-1] = bytearray(tail)
+                        tail.extend(chunk)
+                    else:
+                        chunks.append(chunk)
                 if not message.get("more_body", False):
-                    return {"type": "http.request", "body": buffer.getvalue(), "more_body": False}
+                    return None
 
         try:
             try:
-                message = await asyncio.wait_for(read_body(), self.timeout)
+                terminal = await asyncio.wait_for(read_body(), self.timeout)
             except asyncio.TimeoutError:
                 await reject(408, "upload_timeout", "request body upload timed out")
                 return
-            finally:
-                buffer.close()
-            if isinstance(message, Response):
-                await message(scope, receive, send)
+            if isinstance(terminal, Response):
+                await terminal(scope, receive, send)
                 return
 
+            replayed = False
+
             async def replay_receive() -> dict:
-                nonlocal message
-                if message is not None:
-                    first, message = message, None
-                    return first
-                return await receive()
+                nonlocal replayed
+                if replayed:
+                    return await receive()
+                if terminal is not None:
+                    replayed = True
+                    return terminal
+                chunk = chunks.popleft() if chunks else b""
+                if isinstance(chunk, bytearray):
+                    chunk = bytes(chunk)
+                replayed = not chunks
+                return {"type": "http.request", "body": chunk, "more_body": not replayed}
 
             await self.app(scope, replay_receive, send)
         finally:
+            chunks.clear()
             with self.lock:
                 self.used -= retained
 
@@ -467,6 +498,21 @@ def _access_for_port(state, port: int) -> str | None:
     return None
 
 
+class _RoutingFormParser(MultiPartParser):
+    """Read routing fields without spooling a second copy of each upload.
+
+    Starlette still handles boundaries, field limits and ordering, including
+    a file named "model" shadowing a previous text field. The proxy forwards
+    the original body. If Starlette changes its part representation, fall
+    back to parsing the file normally.
+    """
+
+    def on_part_data(self, data: bytes, start: int, end: int) -> None:
+        part = getattr(self, "_current_part", None)
+        if getattr(part, "file", None) is None:
+            super().on_part_data(data, start, end)
+
+
 async def extract_model_from_request(request: Any) -> Any:
     """Extract the `model` field from a request.
 
@@ -494,16 +540,12 @@ async def extract_model_from_request(request: Any) -> Any:
                 return body.get("model")
             except (json.JSONDecodeError, ValueError):
                 return None
-        if "multipart/form-data" in content_type:
+        if content_type.partition(";")[0].strip() == "multipart/form-data":
             form = None
             try:
-                # Read body FIRST so Starlette caches it on _body.
-                # request.form() consumes the receive stream; without
-                # caching, _forward's later request.body() raises
-                # "Stream consumed". With _body set, stream() yields
-                # the cached bytes and form() parses from those.
+                # Cache the original bytes for _forward before parsing.
                 await request.body()
-                form = await request.form()
+                form = await _RoutingFormParser(request.headers, request.stream()).parse()
                 model = form.get("model")
                 # form values are strings or UploadFile; only the
                 # string value is a valid model id.
@@ -549,8 +591,8 @@ def build_gateway(
 ) -> FastAPI:
     """Build the gateway FastAPI app over a SupervisorState.
 
-    Inference requests route through `state.director` (lazy load, LRU
-    eviction, admission). The aggregated endpoints re-derive the worker
+    Inference requests route through `state.director` (lazy load, memory
+    pressure eviction, admission). The aggregated endpoints re-derive the worker
     set per request from `state.workers`, filtered to status=='running',
     under the state's lock.
 
@@ -592,7 +634,7 @@ def build_gateway(
             except Exception as e:  # noqa: BLE001
                 logger.warning("admin job-store shutdown failed: %s", e)
 
-    app = FastAPI(title="Muse Gateway", lifespan=_lifespan)
+    app = FastAPI(title="Muse Gateway", version=__version__, lifespan=_lifespan)
     app.state.routes_state = state
     app.state.timeout = timeout
     app.state.max_request_body_bytes = (
@@ -637,7 +679,7 @@ def build_gateway(
         cur = app.state.routes_now()
         workers = {r.worker_url: r.worker_access for r in cur.values()}
         aggregated: list[dict] = []
-        async with httpx.AsyncClient(trust_env=False, timeout=app.state.aggregation_timeout) as client:
+        async with _worker_client(app.state.aggregation_timeout) as client:
             async def _one(url: str, token: str | None) -> list[dict]:
                 try:
                     headers = {ACCESS_HEADER: token} if token else {}
@@ -706,7 +748,7 @@ def build_gateway(
         modalities: set[str] = set()
         models: set[str] = set()
         any_down = False
-        async with httpx.AsyncClient(trust_env=False, timeout=app.state.aggregation_timeout) as client:
+        async with _worker_client(app.state.aggregation_timeout) as client:
             async def _one(url: str) -> dict | None:
                 try:
                     r = await client.get(f"{url}/health")
@@ -778,8 +820,11 @@ def build_gateway(
             "models": sorted(models),
         }
 
+    from muse.cli_impl.agent_routes import GATEWAY_PATHS, gateway_auth, gateway_links, install_agent_routes
+
     async def capabilities_document(
         request: Request, *, modality: str | None = None, model: str | None = None,
+        include_options: bool = True,
     ) -> dict:
         """The capabilities document for this request's base URL.
 
@@ -787,24 +832,17 @@ def build_gateway(
         and telemetry query are blocking. Never loads or acquires a model.
         Raises UnknownFilter for an unknown `modality` / `model`.
         """
-        return await asyncio.to_thread(
+        doc = await asyncio.to_thread(
             _capabilities_document,
             app.state.routes_state, app.state.routes_now,
-            str(request.base_url).rstrip("/"), modality, model,
-            include_options=_inference_denial(request) is None,
+            app_base_url(request), modality, model,
+            include_options=include_options and _inference_denial(request) is None,
         )
+        doc["server"]["links"] = gateway_links(request)
+        doc["server"]["auth"] = gateway_auth(request)
+        return doc
 
-    # Task 9's /llms.txt renders from the same awaitable.
     app.state.capabilities_document = capabilities_document
-
-    @app.get("/v1/capabilities")
-    async def capabilities(
-        request: Request, modality: str | None = None, model: str | None = None,
-    ):
-        try:
-            return await capabilities_document(request, modality=modality, model=model)
-        except UnknownFilter as exc:
-            return error_response(404, "not_found", str(exc))
 
     # Admin routes mounted BEFORE the catch-all so /v1/admin/* paths
     # win the dispatch even though the proxy below would also match
@@ -829,11 +867,17 @@ def build_gateway(
     # /dashboard HTML shell itself never touches state; only the gated data
     # endpoints do.
     tickets = None
-    if config.get("telemetry.enabled"):
+    app.state.dashboard_enabled = bool(config.get("telemetry.enabled"))
+    if app.state.dashboard_enabled:
         tickets = LogTicketStore(config.get("telemetry.log_ticket_ttl_seconds"))
-        app.include_router(build_dashboard_router(state, tickets=tickets))
+        app.include_router(
+            build_dashboard_router(
+                state,
+                inventory=lambda: _status_catalog(state),
+                tickets=tickets,
+            )
+        )
 
-    from muse.cli_impl.agent_routes import install_agent_routes
     install_agent_routes(app, capabilities=capabilities_document)
 
     # The router order also defines admission. Discovery and administrative
@@ -847,7 +891,10 @@ def build_gateway(
             try:
                 if request.url.path.startswith("/v1/admin/"):
                     verify_admin_token(request, request.headers.get("authorization"))
-                elif request.url.path.startswith("/v1/telemetry/"):
+                elif (
+                    request.url.path in {"/status", "/snapshot.sqlite"}
+                    or request.url.path.startswith("/v1/telemetry/")
+                ):
                     log_stream = request.method == "GET" and request.url.path.startswith("/v1/telemetry/logs/")
                     if not (log_stream and tickets and tickets.validate(request.query_params.get("ticket"))):
                         check_dashboard_token(request.headers.get("authorization"), request)
@@ -894,6 +941,11 @@ def build_gateway(
         # registered BEFORE this catch-all, so they win via FastAPI's
         # registration order.
 
+        # A model ID on a stale diagnostic or admin URL is a filter, not
+        # permission to start a worker. Explicit gateway routes matched above.
+        route_path = "/" + full_path
+        if route_path.rstrip("/") in GATEWAY_PATHS or route_path.startswith(("/v1/admin/", "/v1/telemetry/")):
+            return error_response(404, "not_found", "Unknown gateway operation")
         # RequestBodyLimitMiddleware already bounded (and replays) the body.
         body = await request.body()
 
@@ -902,8 +954,10 @@ def build_gateway(
         # a malformed, oversized or duplicate-`model` body is rejected before
         # any catalog lookup or cold load, and routing uses the parser's
         # `.model` rather than the lenient read below.
+        # Match modality declarations against the route inside the gateway.
+        # request.url.path can also contain a parent application's mount path.
         strict = (
-            strict_request_parsers().get(request.url.path)
+            strict_request_parsers().get(route_path)
             if request.method == "POST" else None
         )
         if strict is not None:
@@ -925,7 +979,7 @@ def build_gateway(
             # text_translation's /v1/translate, /translate, /languages --
             # LibreTranslate clients never send a model field). Any OTHER
             # path with no model keeps today's 400 model_required exactly.
-            tag = model_optional_paths().get(request.url.path)
+            tag = model_optional_paths().get(route_path)
             if tag is None:
                 return error_response(
                     400, "model_required",
@@ -946,7 +1000,7 @@ def build_gateway(
             model_id = default_id
 
         # Lazy load: director.acquire returns the worker port (cold load,
-        # LRU eviction and singleton-load coordination included) and the
+        # pressure eviction and singleton-load coordination included) and the
         # forward releases it on completion.
         return await _route_via_director(
             request, full_path, model_id, app.state.routes_state,
@@ -1044,17 +1098,32 @@ def _catalog_file_key() -> tuple | None:
         return None
 
 
-def _capability_facts(model_id: str, entry: Any, device: str) -> ModelFacts:
-    """Static facts for one model. Best-effort: bad metadata degrades."""
-    entry = entry if isinstance(entry, dict) else {}
+def _listing_metadata(model_id: str, catalog: dict) -> tuple[dict, ModelRevision]:
+    """Resolve the public manifest and revision from one listing snapshot."""
+    entry = catalog.get(model_id)
     try:
         manifest = get_manifest(model_id)
+        source = manifest
     except Exception as e:  # noqa: BLE001
         if not isinstance(e, (CatalogError, KeyError)):
-            logger.warning("/v1/capabilities: manifest for %s failed: %s", model_id, e)
+            logger.warning("listing manifest for %s failed: %s", model_id, e)
+        # Preserve lookup_revision's fallback for adapter bases and
+        # stored commits without publishing unvalidated capabilities.
+        source = entry.get("manifest") if isinstance(entry, dict) else None
         manifest = _safe_stored_manifest(entry)
     if not isinstance(manifest, dict):
         manifest = {}
+    if isinstance(entry, dict):
+        try:
+            return manifest, model_revision(model_id, entry, source or {}, catalog)
+        except (TypeError, ValueError):
+            pass
+    return manifest, ModelRevision(model_id, None, (), None)
+
+
+def _sized_listing(model_id: str, catalog: dict, device: str) -> tuple[dict, ModelRevision, float | None]:
+    """Share the cold sizing ladder across discovery and the live status probe."""
+    manifest, revision = _listing_metadata(model_id, catalog)
     caps = manifest.get("capabilities")
     memory_gb = caps.get("memory_gb") if isinstance(caps, dict) else None
     try:
@@ -1063,34 +1132,65 @@ def _capability_facts(model_id: str, entry: Any, device: str) -> ModelFacts:
         # not change the size.
         sized = backfill_manifest_memory(
             manifest, model_id, supervisor_device=device, resolve_placement=False,
+            catalog=catalog,
         )
         memory_gb = (sized.get("capabilities") or {}).get("memory_gb", memory_gb)
     except Exception as e:  # noqa: BLE001
         logger.warning("/v1/capabilities: sizing %s failed: %s", model_id, e)
+    return manifest, revision, memory_gb
+
+
+def _status_catalog(state: Any) -> dict[str, Candidate]:
+    key = _catalog_file_key()
+    # No stable file version means there is nothing safe to cache.
+    default_idle = getattr(getattr(state, "idle_sweeper", None), "default_idle_timeout_seconds",
+                           config.get("server.idle_timeout_seconds"))
+    return _status_candidates(key if key is not None else object(), state.device, default_idle)
+
+
+@functools.lru_cache(maxsize=1)
+def _status_candidates(version: object, device: str, default_idle: float | None) -> dict[str, Candidate]:
+    """Only cache immutable catalog fields. Do not start a native interpreter for a hint."""
+    from muse.cli_impl.idle_sweeper import idle_timeout
+    from muse.core.placement import effective_device, is_native_gguf
+
+    result = {}
+    catalog = _read_catalog()
+    for mid, entry in catalog.items():
+        if not isinstance(entry, dict) or not entry.get("enabled", True):
+            continue
+        manifest, _, memory = _sized_listing(mid, catalog, device)
+        caps = manifest.get("capabilities") or {}
+        target = effective_device(entry.get("device_override"), caps.get("device"), device)
+        if is_native_gguf(manifest):
+            layers = entry.get("gpu_layers_override", caps.get("n_gpu_layers"))
+            if layers == 0:
+                target = "cpu"
+            elif target == "auto":
+                target = None  # Native offload depends on the installed build.
+        result[mid] = Candidate(
+            manifest.get("modality") or entry.get("modality", ""), target, memory,
+            idle_timeout(manifest, default_idle),
+            _effective_max_concurrency(manifest),
+        )
+    return result
+
+
+def _capability_facts(model_id: str, catalog: dict, device: str) -> ModelFacts:
+    """Static facts for one model. Best-effort: bad metadata degrades."""
+    entry = catalog.get(model_id)
+    entry = entry if isinstance(entry, dict) else {}
+    manifest, revision, memory_gb = _sized_listing(model_id, catalog, device)
     stored = entry.get("manifest")
     fallback_modality = (
         stored.get("modality") if isinstance(stored, dict) else None
     ) or entry.get("modality")
     return model_facts(
         model_id, manifest,
-        revision=lookup_revision(model_id),
+        revision=revision,
         memory_gb=memory_gb,
         modality=fallback_modality if isinstance(fallback_modality, str) else None,
     )
-
-
-def _resident_ids(state: Any, routes_now: Callable[[], dict]) -> set[str]:
-    """Model ids resident now: director-loaded plus running workers."""
-    out: set[str] = set()
-    try:
-        out.update(routes_now())
-    except Exception as e:  # noqa: BLE001
-        logger.warning("/v1/capabilities: route snapshot failed: %s", e)
-    try:
-        out.update(_director_loaded(getattr(state, "director", None)) or {})
-    except Exception as e:  # noqa: BLE001
-        logger.warning("/v1/capabilities: director snapshot failed: %s", e)
-    return out
 
 
 def _capabilities_document(
@@ -1099,7 +1199,8 @@ def _capabilities_document(
     base_url: str,
     modality: str | None,
     model: str | None,
-    *, include_options: bool = True,
+    *,
+    include_options: bool = True,
 ) -> dict:
     """Gather facts and live state, then build the document (blocking).
 
@@ -1116,12 +1217,41 @@ def _capabilities_document(
         catalog = {}
     if not isinstance(catalog, Mapping):
         catalog = {}
-    resident = _resident_ids(state, routes_now)
+    director = getattr(state, "director", None) if state is not None else None
+    loaded_meta: dict[str, tuple[str | None, float | None]] = {}
+    in_flight_loads: list[str] = []
+    pools = {}
+    if director is not None:
+        dlock = getattr(director, "lock", None)
+        ctx = dlock if hasattr(dlock, "__enter__") else contextlib.nullcontext()
+        with ctx:
+            from muse.cli_impl.load_director import LoadDirector
+
+            if isinstance(director, LoadDirector):
+                pools = {p: director.pool_snapshot(p) for p in ("cpu", "cuda")}
+            for mid, ent in (getattr(director, "loaded", None) or {}).items():
+                loaded_meta[mid] = (
+                    getattr(ent, "pool", None),
+                    getattr(ent, "memory_gb", None),
+                )
+            in_flight_loads = sorted(
+                str(k) for k in (getattr(director, "in_flight_loads", None) or {})
+            )
+
+    resident = set(loaded_meta)
+    try:
+        resident.update(routes_now())
+    except Exception as e:  # noqa: BLE001
+        logger.warning("/v1/capabilities: route snapshot failed: %s", e)
     ids = [
         mid for mid, entry in catalog.items()
         if mid in resident or (isinstance(entry, dict) and entry.get("enabled", True))
     ]
     ids += sorted(resident - set(ids))
+    if model is not None:
+        if model not in ids:
+            raise UnknownFilter(f"unknown model {model!r}")
+        ids = [model]
 
     with _capabilities_cache_lock:
         if key is None or key != _capabilities_cache_key:
@@ -1130,7 +1260,7 @@ def _capabilities_document(
         cached = dict(_capabilities_cache)
     device = getattr(state, "device", "auto") if state is not None else "auto"
     fresh = {
-        mid: _capability_facts(mid, catalog.get(mid), device)
+        mid: _capability_facts(mid, catalog, device)
         for mid in ids if mid not in cached
     }
     if fresh and key is not None:
@@ -1155,26 +1285,12 @@ def _capabilities_document(
         if not isinstance(depths, dict):
             depths = None  # unknown is never rendered as 0
 
-    director = getattr(state, "director", None) if state is not None else None
-    loaded_meta: dict[str, tuple[str | None, bool, float | None]] = {}
-    in_flight_loads: list[str] = []
-    if director is not None:
-        dlock = getattr(director, "lock", None)
-        ctx = dlock if hasattr(dlock, "__enter__") else contextlib.nullcontext()
-        with ctx:
-            for mid, ent in (getattr(director, "loaded", None) or {}).items():
-                loaded_meta[mid] = (
-                    getattr(ent, "pool", None),
-                    bool(getattr(ent, "pinned", False)),
-                    getattr(ent, "memory_gb", None),
-                )
-            in_flight_loads = sorted(
-                str(k) for k in (getattr(director, "in_flight_loads", None) or {})
-            )
-
     pairs: list[tuple[ModelFacts, ModelState]] = []
     capacity = None
     for mid in ids:
+        facts_obj = cached.get(mid) or fresh[mid]
+        if model is None and modality is not None and facts_obj.modality != modality:
+            continue
         is_loaded = mid in resident
         reason = None
         if not is_loaded and state is not None:
@@ -1187,9 +1303,11 @@ def _capabilities_document(
                 reason = getattr(state, "unservable_reasons", {}).get(mid)
         seconds = cold.get(mid) if isinstance(cold, dict) else None
         cat_entry = catalog.get(mid) if isinstance(catalog.get(mid), dict) else {}
-        l_pool, l_pinned, _ = loaded_meta.get(mid, (None, False, None))
-        is_pinned_now = l_pinned or bool(cat_entry.get("pinned", False))
-        facts_obj = cached.get(mid) or fresh[mid]
+        l_pool, charged = loaded_meta.get(mid, (None, None))
+        if isinstance(charged, (float, int)) and charged != facts_obj.memory_gb:
+            # The cached manifest describes the next cold load. A resident
+            # model can already be charged a different amount by the director.
+            facts_obj = replace(facts_obj, memory_gb=charged)
         pool_hint = l_pool
         if not pool_hint:
             dev_ov = cat_entry.get("device_override") or facts_obj.capabilities.get("device")
@@ -1200,16 +1318,20 @@ def _capabilities_document(
             last_cold_load_seconds=float(seconds) if isinstance(seconds, (int, float)) else None,
             queue_depth=None if depths is None else int(depths.get(mid, 0)),
             unservable_reason=reason,
-            pinned=is_pinned_now,
             pool=pool_hint,
         )))
 
+    if not include_options and (modality is not None or model is not None):
+        selected = {f.id for f, _ in pairs}
+        in_flight_loads = [mid for mid in in_flight_loads if mid in selected]
     logistics = _build_server_logistics(
+        pools=pools,
         loaded_meta=loaded_meta,
         depths=depths,
         in_flight_loads=in_flight_loads,
+        eviction_policy=getattr(director, "eviction_policy", None),
     )
-    return build_document(
+    doc = build_document(
         server=server_block(
             version=__version__,
             node=node_name(state),
@@ -1223,12 +1345,20 @@ def _capabilities_document(
         options=_model_options([facts for facts, _ in pairs]) if include_options else {},
     )
 
+    notes = operator_notes()
+    for entry in doc["models"]:
+        if note := notes.get(entry["id"]):
+            entry["operator_note"] = note
+    return doc
+
 
 def _build_server_logistics(
     *,
-    loaded_meta: dict[str, tuple[str | None, bool, float | None]],
+    pools: dict[str, PoolSnapshot],
+    loaded_meta: dict[str, tuple[str | None, float | None]],
     depths: dict | None,
     in_flight_loads: list[str],
+    eviction_policy: str | None = None,
 ) -> dict[str, Any]:
     """Snapshot live VRAM/RAM headroom, warm models, and scheduling knobs."""
     from muse.core import memory_probe
@@ -1236,9 +1366,6 @@ def _build_server_logistics(
     gpu_total = memory_probe.gpu_total_gb()
     gpu_free = memory_probe.gpu_free_gb()
     ram_free = memory_probe.cpu_free_gb()
-    gpu_headroom = float(config.get("server.gpu_headroom_gb") or 1.0)
-    cpu_headroom = float(config.get("server.cpu_headroom_gb") or 2.0)
-
     out: dict[str, Any] = {
         "device": "cuda" if gpu_total is not None else "cpu",
         "warm_models": [
@@ -1246,24 +1373,46 @@ def _build_server_logistics(
                 "id": mid,
                 "pool": pool or "unknown",
                 "memory_gb": round(float(mem_gb), 2) if isinstance(mem_gb, (int, float)) else None,
-                "pinned": pinned,
-                "queue_depth": 0 if depths is None else int(depths.get(mid, 0)),
+                "queue_depth": None if depths is None else int(depths.get(mid, 0)),
             }
-            for mid, (pool, pinned, mem_gb) in sorted(loaded_meta.items())
+            for mid, (pool, mem_gb) in sorted(loaded_meta.items())
         ],
         "in_flight_loads": list(in_flight_loads),
         "idle_timeout_seconds": float(config.get("server.idle_timeout_seconds") or 0.0),
         "colocate_workers": bool(config.get("server.colocate_workers")),
+        "eviction_policy": (
+            eviction_policy if isinstance(eviction_policy, str)
+            else config.get("server.eviction_policy")
+        ),
     }
     if gpu_total is not None:
         out["vram_total_gb"] = round(float(gpu_total), 2)
-    if gpu_free is not None:
-        out["vram_free_gb"] = round(float(gpu_free), 2)
-        out["vram_headroom_gb"] = round(gpu_headroom, 2)
-        out["vram_usable_gb"] = round(max(0.0, float(gpu_free) - gpu_headroom), 2)
-    if ram_free is not None:
-        out["ram_free_gb"] = round(float(ram_free), 2)
-        out["ram_headroom_gb"] = round(cpu_headroom, 2)
+    for label, pool, device, free in (
+        ("ram", "cpu", "cpu", ram_free), ("vram", "cuda", "gpu", gpu_free),
+    ):
+        usage = pools.get(pool)
+        if usage is None:
+            # A standalone gateway may have no director.
+            budget = config.get(f"server.{device}_budget_gb")
+            headroom = float(config.get(f"server.{device}_headroom_gb"))
+            remaining = budget
+            reserved = 0.0
+        else:
+            budget = usage.budget_gb
+            headroom = usage.headroom_gb
+            remaining = usage.remaining_gb
+            reserved = usage.reserved_gb
+        if budget is not None:
+            out[f"{label}_budget_gb"] = budget
+        if free is not None:
+            out[f"{label}_free_gb"] = round(free, 2)
+            out[f"{label}_usable_gb"] = round(max(0.0, free - headroom), 2)
+        available = memory_probe.available_capacity_gb(
+            live_free_gb=free, budget_gb=remaining, headroom_gb=headroom,
+        )
+        if available is not None:
+            out[f"{label}_headroom_gb"] = headroom
+            out[f"{label}_loadable_gb"] = round(max(0.0, available - reserved), 2)
     return out
 
 
@@ -1319,12 +1468,7 @@ def _unloaded_catalog_entries(state: Any, loaded: list[dict]) -> list[dict]:
             # One live reading for the whole listing (psutil + NVML).
             capacity = servability_capacity(state)
         reason = revalidate_servability(state, model_id, capacity=capacity, catalog=catalog)
-        try:
-            manifest = get_manifest(model_id)
-        except (CatalogError, KeyError):
-            # Invalid legacy/operator metadata must not break the whole
-            # listing; never splat unvalidated capabilities.
-            manifest = _safe_stored_manifest(entry)
+        manifest, revision = _listing_metadata(model_id, catalog)
         modality = manifest.get("modality") or entry.get("modality", "")
         if not isinstance(modality, str):
             modality = ""
@@ -1332,7 +1476,7 @@ def _unloaded_catalog_entries(state: Any, loaded: list[dict]) -> list[dict]:
             model_id, modality, manifest,
             loaded=False, last_loaded_at=None,
             unservable_reason=reason,
-            revision=lookup_revision(model_id).revision,
+            revision=revision.revision,
         ))
     return out
 
@@ -1459,6 +1603,11 @@ async def _route_via_director(
             ),
             stream=is_stream,
             peak_vram_gb=peak_vram_gb,
+        )
+        logger.debug(
+            "request=%(request_id)s model=%(model_id)s status=%(status)s cold=%(cold)s "
+            "queue=%(queued_ms).1fms load=%(load_ms).1fms total=%(latency_ms).1fms",
+            fields,
         )
         try:
             record("request", **fields)
@@ -1775,7 +1924,14 @@ async def _route_via_director_inner(
             logger.warning("gate release failed", exc_info=True)
 
     target_url = f"http://127.0.0.1:{worker_port}/{full_path}"
+    cancel_on_disconnect = bool(cancellable_paths) and (
+        app_route_path(request).rstrip("/") in cancellable_paths
+    )
     if trace is not None:
+        # Capture the actual pool while this request still holds its model.
+        with getattr(state.director, "lock", contextlib.nullcontext()):
+            entry = getattr(state.director, "loaded", {}).get(model_id)
+            trace.pool = getattr(entry, "pool", None)
         trace.mark_forward_start()
     try:
         response = await _forward(
@@ -1783,7 +1939,7 @@ async def _route_via_director_inner(
             release=_release,
             worker_access=_access_for_port(state, worker_port),
             extra_headers=rev_headers,
-            cancel_on_disconnect=request.url.path.rstrip("/") in cancellable_paths,
+            cancel_on_disconnect=cancel_on_disconnect,
         )
     except ClientDisconnected:
         # Nobody receives this response; it is recorded as a 499 below.
@@ -1859,7 +2015,7 @@ async def _route_via_director_inner(
                     release=_release_retry,
                     worker_access=_access_for_port(state, retry_port),
                     extra_headers=rev_headers,
-                    cancel_on_disconnect=request.url.path.rstrip("/") in cancellable_paths,
+                    cancel_on_disconnect=cancel_on_disconnect,
                 )
             except ClientDisconnected:
                 response = error_response(499, "client_disconnected", "the client disconnected")
@@ -2252,7 +2408,7 @@ async def _forward(
         # gateway proxy has normally cached it already; if not, the read can
         # fail on a client disconnect, so it sits inside the cleanup guard.
         body = await request.body()
-        client = httpx.AsyncClient(trust_env=False, timeout=timeout)
+        client = _worker_client(timeout)
         headers = _proxy_headers(
             request.headers,
             exclude=frozenset({"host", "content-length", "authorization", "cookie"}),

@@ -10,8 +10,7 @@ from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
 from muse.modalities._common.uploads import (
-    read_upload,
-    run_on_spooled_upload,
+    run_on_file_upload,
     upload_suffix,
 )
 from muse.modalities.audio_alignment.codec import encode_audio_alignment
@@ -68,11 +67,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         backend = registry.get_or_404(MODALITY, model)
 
         cap = _max_bytes()
-        raw = await read_upload(
-            file, max_bytes=cap, limit=f"MUSE_AUDIO_ALIGNMENT_MAX_BYTES={cap}",
-        )
-        if isinstance(raw, JSONResponse):
-            return raw
 
         def _call(path: str):
             with backend._inference_lock:
@@ -84,9 +78,12 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 )
 
         try:
-            result = await run_on_spooled_upload(
-                raw, _call, suffix=upload_suffix(file.filename),
+            result = await run_on_file_upload(
+                file, _call, suffix=upload_suffix(file.filename),
+                max_bytes=cap, limit=f"MUSE_AUDIO_ALIGNMENT_MAX_BYTES={cap}",
             )
+            if isinstance(result, JSONResponse):
+                return result
         except AudioAlignmentDurationExceededError as exc:
             return error_response(413, "payload_too_large", str(exc))
         except AudioAlignmentDecodeError:

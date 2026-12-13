@@ -27,6 +27,7 @@ class FfmpegUnavailableError(AudioFormatError):
 
 _FFMPEG_TIMEOUT_SECONDS = 60.0
 _OPUS_OUTPUT_SLACK_BYTES = 1024 * 1024
+_WAV_BLOCK_FRAMES = 64 * 1024
 
 
 def float_to_pcm16(audio: np.ndarray) -> np.ndarray:
@@ -37,8 +38,12 @@ def float_to_pcm16(audio: np.ndarray) -> np.ndarray:
     to [-32768, 32767] before casting; a 32767 multiplier would leave
     -32768 unreachable.
     """
-    scaled = np.clip(audio, -1.0, 1.0) * 32768.0
-    return np.clip(scaled, -32768, 32767).astype(np.int16)
+    # Work in a private buffer. Backends can return shared or read-only
+    # views, including transposed stereo samples.
+    scaled = np.clip(audio, -1.0, 1.0, dtype=np.result_type(audio.dtype, np.float32))
+    scaled *= 32768.0
+    np.clip(scaled, -32768, 32767, out=scaled)
+    return scaled.astype(np.int16, order="C")
 
 
 def pcm16_wav_bytes(audio: np.ndarray, sample_rate: int, channels: int = 1) -> bytes:
@@ -48,7 +53,11 @@ def pcm16_wav_bytes(audio: np.ndarray, sample_rate: int, channels: int = 1) -> b
         w.setnchannels(channels)
         w.setsampwidth(2)
         w.setframerate(sample_rate)
-        w.writeframes(float_to_pcm16(audio).tobytes())
+        w.setnframes(len(audio))
+        for start in range(0, len(audio), _WAV_BLOCK_FRAMES):
+            # wave accepts a contiguous buffer. Avoid a full-length PCM
+            # array and a second byte string alongside the final WAV.
+            w.writeframesraw(float_to_pcm16(audio[start:start + _WAV_BLOCK_FRAMES]))
     return buf.getvalue()
 
 

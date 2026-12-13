@@ -780,3 +780,27 @@ class TestIdleEvictionTelemetry:
         assert self._sweeper(director).tick() == ["fake-model"]
         assert "fake-model" not in director.loaded
         assert "fake-model" not in director._evicting
+
+
+def test_sweeper_skips_catalog_reads_for_active_models():
+    director = _director()
+    _preload(director, "busy", refcount=1)
+    lookup = MagicMock()
+    assert IdleSweeper(director=director, catalog_lookup=lookup).tick() == []
+    lookup.assert_not_called()
+
+
+def test_idle_and_oom_eviction_skip_busy_sibling_on_another_pool():
+    director = _director()
+    active = _preload(director, "cpu", worker_port=9001, refcount=1)
+    active.pool = "cpu"
+    oldest = _preload(director, "old", worker_port=9001, last_touched_at=1.0)
+    oldest.pool = "cuda"
+    newer = _preload(director, "new", worker_port=9002, last_touched_at=2.0)
+    newer.pool = "cuda"
+    assert director.begin_idle_eviction(
+        "old", expected_entry=oldest, idle_before=3.0, reason="idle",
+    ) is None
+    assert director.evict_one_idle_sibling("cpu") == "new"
+    director.release("cpu")
+    assert director.evict_one_idle_sibling("cpu") == "old"

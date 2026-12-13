@@ -1,36 +1,51 @@
 # muse configuration
 
-All muse server settings live in ONE declarative registry,
-`muse.core.config.SETTINGS`. Every knob is a single `Setting` row
-(`key`, `env`, `type`, `default`, `group`, `help`), and env reads, config-file
-reads, the `muse config` CLI, and the generated template all derive from that
-one list. There is no parallel lookup table to keep in sync.
+Use `muse config show` to see effective values and where they came from.
+The registry in `src/muse/core/config.py` defines the settings, environment
+names, defaults and validation rules.
 
 ## Precedence
 
-`config.get(key)` resolves each setting, first match wins:
+A command-line override wins when available, followed by the environment,
+the YAML file and finally the built-in default. For example,
+`muse serve --device cpu` overrides `MUSE_DEVICE` and `server.device`.
 
-1. **CLI override** -- a value passed by a command flag (e.g. `muse serve
-   --device cuda` overrides `server.device`).
-2. **Environment variable** -- the setting's `MUSE_*` env var, read LIVE on
-   every call.
-3. **Config file** -- `~/.muse/config.yaml`, parsed once and cached.
-4. **Built-in default** -- the registry `default`.
+`muse serve` validates configuration before starting the supervisor.
+`muse config set` checks a value before writing it. Ordinary `config.get`
+reads can warn and fall back to a default, so a successful `show` alone
+does not guarantee startup. Restart the server after changing its YAML
+file or launch environment. The file is cached per process.
 
-`config.get` is LENIENT: an un-coercible env/file value logs one warning and
-falls back to the default -- it never raises, so a typo in one setting cannot
-turn every request into a 500. `muse config set` is the STRICT path: it
-validates the value against the registry and refuses to write a bad one.
+## Running Muse with systemd
+
+`make config` shows the active file and the host and port resolved in
+your shell. `make config HOST=127.0.0.1 PORT=9000` saves both values in
+the same YAML file used by `muse config set`. Supply either value alone
+to leave the other unchanged. The default `0.0.0.0` listens on all IPv4
+interfaces. Choose `127.0.0.1` for local access only.
+
+- `make service-install` writes and enables the systemd user unit for
+  login. `make start` starts it now. If the unit is missing, the command
+  prints the install step and exits.
+- The unit runs `muse serve` and reads configuration at each start.
+  After editing YAML, run `make restart`. Older units hardcoded the
+  binding. Check `make config`, save the desired values, then run
+  `make service-install` once and `make restart` to migrate.
+- Installation records custom `MUSE_CONFIG` and `MUSE_CATALOG_DIR` paths.
+  Other shell variables are local to your terminal. A systemd environment
+  override takes precedence over YAML.
+- `make start-dev` runs in the foreground without systemd. It defaults to
+  loopback and the configured port. `HOST` and `PORT` overrides apply only
+  to that run. With telemetry enabled, debug logs include request IDs,
+  model IDs, queue time, load time and total latency.
 
 ## The config file
 
 - Location: `<catalog_dir>/config.yaml`, where `catalog_dir` is
   `MUSE_CATALOG_DIR` (env) or `~/.muse`. Override the whole path with the
   `MUSE_CONFIG` env var.
-- Format: yaml, nested by group (`server:`, `limits:`, `paths:`, `fetch:`,
-  `admin:`, `client:`).
-- A missing file means "all defaults" (no error). Unknown sections/keys are
-  warned about and ignored.
+- Use YAML grouped by section. For example, put `idle_timeout_seconds`
+  under `server`. A missing file uses defaults.
 - Bootstrap ordering: the two keys that LOCATE the file itself
   (`paths.catalog_dir`, `paths.config_file`) resolve from env+default ONLY --
   the file cannot redirect the path that finds the file. They appear in the
@@ -41,9 +56,9 @@ validates the value against the registry and refuses to write a bad one.
 | Command | Effect |
 |---|---|
 | `muse config generate [--force]` | Write a fully-commented `config.yaml` from the registry (every setting, default, env name). Every leaf is commented out at its default, so the file overrides nothing until you uncomment a group header and a leaf. Refuses to overwrite without `--force`. |
-| `muse config show [--json]` | Every setting's effective value AND source (default / file / env). `admin.token` is redacted to `set` / `unset`. |
+| `muse config show [--json]` | Every setting's effective value AND source (default / file / env). Both bearer tokens are shown as `set` or `unset`. |
 | `muse config path` | Print the resolved config-file path. |
-| `muse config get <key>` | Print one effective value. |
+| `muse config get <key>` | Print one effective value with the same token redaction. |
 | `muse config set <key> <value>` | Validate and atomically write one value into the file (preserves other keys). |
 | `muse config unset <key>` | Remove one setting from the file so it falls back to env/default (prunes an empty group). The counterpart to `set`: there is no override value meaning "use the default", so reverting a key means removing it. |
 
@@ -61,8 +76,14 @@ muse config show --json | jq '.[] | select(.source != "default")'
 - `~/.muse/config.yaml` (`muse config ...`) -- SERVER / global settings. This
   file.
 - `~/.muse/catalog.json` (`muse models ...`) -- per-model, per-install state:
-  the `enabled` bit, `device_override` (from `muse models set-device`), probe
+  the `enabled` flag, `gpu_layers_override`, `device_override` (from `muse models set-device`), probe
   `measurements`, and the persisted manifest for pulled models.
+- `~/.muse/public-model-notes.json` is an optional JSON object in the catalog
+  directory. Keys are model IDs and values are strings. For example,
+  `{"voice-a":"The operator prefers this voice for long narration."}`
+  adds an `operator_note` to discovery and diagnostics on the next read.
+  These notes are public to discovery clients and have no effect on
+  routing, quality tiers or eviction. The file size limit is 64 KiB.
 - `src/muse/curated.yaml` (shipped package data) -- muse-blessed model
   recommendations. NOT per-deployment editable; overwritten on upgrade.
 
@@ -77,12 +98,22 @@ The canonical, always-current list is `muse config generate` (or
 `python -c "from muse.core import config; print(config.render_template())"`).
 A snapshot of the defaults:
 
-### server (read at supervisor / worker start)
+### Server
 
 | key | env | default |
 |---|---|---|
+| `server.host` | `MUSE_HOST` | `0.0.0.0` (`muse serve --host` overrides) |
+| `server.port` | `MUSE_PORT` | 8000 (1–65535, `muse serve --port` overrides) |
 | `server.idle_sweep_interval_seconds` | `MUSE_IDLE_SWEEP_INTERVAL_SECONDS` | 30.0 |
+| `server.upload_budget_mb` | `MUSE_UPLOAD_BUDGET_MB` | 256 (MiB combined inbound body buffer) |
+| `server.upload_timeout_seconds` | `MUSE_UPLOAD_TIMEOUT_SECONDS` | 60.0 (seconds to receive one body) |
 | `server.idle_timeout_seconds` | `MUSE_DEFAULT_IDLE_TIMEOUT_SECONDS` | 600.0 (10 min; `<= 0` disables) |
+| `server.eviction_policy` | `MUSE_EVICTION_POLICY` | `lru` (also accepts `fewest`) |
+| `server.colocate_workers` | `MUSE_COLOCATE_WORKERS` | true (share compatible model families across environments) |
+| `server.auto_reload_on_idle` | `MUSE_AUTO_RELOAD_ON_IDLE` | false (watch for new Git commits in editable deployments) |
+| `server.auto_reload_interval_seconds` | `MUSE_AUTO_RELOAD_INTERVAL_SECONDS` | 30.0 (seconds between Git checks) |
+| `server.max_request_body_mb` | `MUSE_MAX_REQUEST_BODY_MB` | 64 (MiB for the entire HTTP body) |
+| `server.inference_token` | `MUSE_INFERENCE_TOKEN` | null (optional bearer for proxied inference) |
 | `server.shutdown_grace_seconds` | `MUSE_SHUTDOWN_GRACE_SECONDS` | null |
 | `server.default_max_concurrency` | `MUSE_DEFAULT_MAX_CONCURRENCY` | 0 (unlimited) |
 | `server.queue_timeout_seconds` | `MUSE_QUEUE_TIMEOUT_SECONDS` | 300.0 (5 min) |
@@ -96,14 +127,54 @@ A snapshot of the defaults:
 | `server.device` | `MUSE_DEVICE` | auto (`muse serve --device` overrides) |
 | `server.video_cpu_offload` | `MUSE_VIDEO_CPU_OFFLOAD` | null (global override: `model`\|`sequential`\|`off`; unset uses the per-model capability) |
 
+For an editable checkout under a process manager, `server.auto_reload_on_idle`
+watches Git `HEAD`. After the commit changes and Muse becomes idle, the
+supervisor exits with code 75. Configure the manager to restart it on
+failure. Editing an uncommitted file does not trigger the watcher.
+
+#### Choosing which models to unload
+
+Keep `lru` for workloads that tend to revisit the most recently used model.
+Try `fewest` when a large intermittent request would otherwise unload several
+small models you use frequently.
+
+```bash
+MUSE_EVICTION_POLICY=fewest muse serve --host 127.0.0.1 --port 8000
+```
+
+The supervisor reads this setting at startup and reports it at
+`server.logistics.eviction_policy` in `GET /v1/capabilities`. Both policies
+respect active requests, headroom and separate RAM and VRAM budgets.
+The idle timeout and emergency recovery after an out-of-memory error
+operate independently. See the [workload comparison](benchmarks/2026-12-12-residency.md).
+
 ### admin / client
 
 | key | env | default |
 |---|---|---|
 | `admin.token` | `MUSE_ADMIN_TOKEN` | null (unset keeps admin closed) |
+| `admin.trusted_cidrs` | `MUSE_ADMIN_TRUSTED_CIDRS` | "" (comma-separated direct client networks) |
 | `client.server_url` | `MUSE_SERVER` | http://localhost:8000 |
 
-### paths (bootstrap: catalog_dir / config_file resolve env+default only)
+#### Access to the gateway
+
+Read `auth` at `GET /` or `server.auth` at `GET /v1/capabilities` from
+the connection you plan to use. `none` means no token is required, `bearer`
+requires an `Authorization: Bearer <token>` header, and `disabled` means that
+interface is unavailable to this caller.
+
+- `server.inference_token` applies to proxied inference. Discovery and
+  gateway-mounted light routes, including saved-voice metadata operations,
+  are separate. Restrict access to the whole gateway if these are private.
+- `admin.token` controls `/v1/admin/*`. Dashboard data uses the same token
+  when `telemetry.require_auth` is true. Without a token those protected
+  APIs are closed by default.
+- `admin.trusted_cidrs` grants matching direct clients passwordless access
+  to administration, telemetry and proxied inference. Muse ignores this
+  exemption when it sees forwarding headers. Leave the list empty unless
+  every client on those networks should have operator access.
+
+### Paths
 
 | key | env | default |
 |---|---|---|
@@ -111,9 +182,19 @@ A snapshot of the defaults:
 | `paths.home` | `MUSE_HOME` | ~/.muse |
 | `paths.models_dir` | `MUSE_MODELS_DIR` | null |
 | `paths.modalities_dir` | `MUSE_MODALITIES_DIR` | null |
+| `paths.gguf_dir` | `MUSE_GGUF_DIR` | ~/.muse/gguf (local `file://` resolver) |
 | `paths.config_file` | `MUSE_CONFIG` | null (-> catalog_dir/config.yaml) |
 
-### storage (see docs/STORAGE.md)
+### Managed llama-server
+
+| key | env | default |
+|---|---|---|
+| `llama_server.binary_path` | `MUSE_LLAMA_SERVER_BINARY` | null (explicit executable overrides automatic selection) |
+| `llama_server.release_tag` | `MUSE_LLAMA_SERVER_RELEASE` | `b12728` |
+| `llama_server.variant` | `MUSE_LLAMA_SERVER_VARIANT` | auto (also accepts `cpu`, `cuda` and `vulkan`) |
+| `llama_server.startup_timeout_seconds` | `MUSE_LLAMA_SERVER_STARTUP_TIMEOUT` | 120.0 |
+
+### Storage
 
 | key | env | default |
 |---|---|---|
@@ -121,12 +202,14 @@ A snapshot of the defaults:
 | `storage.auto_prune_grace_hours` | `MUSE_STORAGE_AUTO_PRUNE_GRACE_HOURS` | 24 |
 | `storage.auto_prune_min_free_gb` | `MUSE_STORAGE_AUTO_PRUNE_MIN_FREE_GB` | 50 |
 | `storage.auto_prune_min_free_percent` | `MUSE_STORAGE_AUTO_PRUNE_MIN_FREE_PERCENT` | 5 |
+| `storage.dedupe_weights` | `MUSE_STORAGE_DEDUPE_WEIGHTS` | true (hardlink identical weight blobs across Muse repositories after a pull) |
 | `storage.dedupe_venvs` | `MUSE_STORAGE_DEDUPE_VENVS` | true (hardlink a pulled/refreshed venv's large package files to identical copies in other venvs) |
 
 ### install (applied by `muse pull` / `muse models refresh`)
 
 | key | env | default |
 |---|---|---|
+| `install.align_torch_version` | `MUSE_INSTALL_ALIGN_TORCH_VERSION` | true (prefer a compatible Torch version already installed in a sibling environment for unpinned requirements) |
 | `install.llama_cpp_wheel` | `MUSE_LLAMA_CPP_WHEEL` | null (build llama-cpp-python from source). `cu130`: prebuilt CUDA 13 wheel plus NVIDIA's pip runtime; see docs/CHAT_COMPLETION.md "GPU builds of llama-cpp-python" |
 
 ### fetch
@@ -146,7 +229,14 @@ A snapshot of the defaults:
 
 | key | env | default |
 |---|---|---|
+| `limits.document_input_max_bytes` | `MUSE_DOCUMENT_INPUT_MAX_BYTES` | 52428800 (50 MiB per PDF) |
+| `limits.document_max_pages` | `MUSE_DOCUMENT_MAX_PAGES` | 1000 |
+| `limits.audio_process_max_samples` | `MUSE_AUDIO_PROCESS_MAX_SAMPLES` | 16777216 |
+| `limits.audio_process_max_channels` | `MUSE_AUDIO_PROCESS_MAX_CHANNELS` | 32 |
+| `limits.spritesheet_max_frames` | `MUSE_SPRITESHEET_MAX_FRAMES` | 1024 |
 | `limits.image_input_max_bytes` | `MUSE_IMAGE_INPUT_MAX_BYTES` | 10485760 (10 MB) |
+| `limits.image_input_max_pixels` | `MUSE_IMAGE_INPUT_MAX_PIXELS` | 16777216 (per decoded image) |
+| `limits.image_input_max_total_pixels` | `MUSE_IMAGE_INPUT_MAX_TOTAL_PIXELS` | 33554432 (total decoded pixels held per request) |
 | `limits.audio_cls_max_bytes` | `MUSE_AUDIO_CLS_MAX_BYTES` | 52428800 (50 MB) |
 | `limits.audio_quality_max_bytes` | `MUSE_AUDIO_QUALITY_MAX_BYTES` | 52428800 (50 MB) |
 | `limits.audio_quality_max_duration_seconds` | `MUSE_AUDIO_QUALITY_MAX_DURATION_SECONDS` | 600.0 |
@@ -178,11 +268,10 @@ A snapshot of the defaults:
 | `limits.translate_max_chars` | `MUSE_TRANSLATE_MAX_CHARS` | 20000 |
 | `limits.video_max_frames_b64` | `MUSE_VIDEO_MAX_FRAMES_B64` | 240 |
 
-The six `limits.*` byte/side caps that have a positivity guard
-(`image_input`, `audio_cls`, `model_3d_input`, `segmentation`, `upscale`,
-`vectorization`) treat
-a non-positive value (`<= 0`, or empty for the opt-int byte caps) as "use the
-default", so setting one to 0 falls back rather than rejecting every request.
+The gateway checks the whole body before routing. Allow room for multipart
+headers, other form fields and any base64 expansion. For example, the
+default 64 MiB body limit applies even on an ASR route with a 100 MiB file
+limit. The worker also checks the route's own byte, pixel or duration caps.
 
 ### telemetry (observability recorder + dashboard)
 
@@ -196,35 +285,32 @@ default", so setting one to 0 falls back rather than rejecting every request.
 | `telemetry.trace_sample_interval_seconds` | `MUSE_TELEMETRY_TRACE_SAMPLE_INTERVAL_SECONDS` | 0.25 |
 | `telemetry.log_ticket_ttl_seconds` | `MUSE_TELEMETRY_LOG_TICKET_TTL_SECONDS` | 60.0 |
 
-`telemetry.enabled` gates the whole subsystem: the event recorder, the
-per-model log ring buffer, the periodic resource sampler, and the
-`/dashboard` data endpoints. Setting it to `false` swaps in a no-op
-recorder (zero queue/thread overhead) and skips wiring the log hub, so
-worker spawning is unchanged from a pre-telemetry `muse serve`.
-`telemetry.require_auth` independently controls the admin-token gate on
-dashboard data and log endpoints. It defaults to true; disable it only for an
-explicitly trusted development or loopback-only deployment.
-`telemetry.retention_days` bounds how far back `/v1/telemetry/series`
-history is pruned. `telemetry.log_buffer_kb` sizes each model's
-per-worker stdout ring buffer (KB, not lines).
+Disabling `telemetry.enabled` stops recording and sampling, skips the
+worker log buffer and removes `/dashboard`, `/status`, `/snapshot.sqlite`
+and `/v1/telemetry/*`. With telemetry enabled, `telemetry.require_auth`
+protects the data and logs by default. The HTML shell is public.
+
+`telemetry.retention_days` controls pruning of the local store. The
+[SQLite download](TELEMETRY.md#offline-analysis) has shorter, fixed windows.
+`telemetry.log_buffer_kb` limits buffered output per worker. Colocated
+models share the buffer.
+
 `telemetry.sample_interval_seconds` is how often the background sampler
 records a `sample` event (free VRAM/RAM, loaded models, in-flight cold
 loads).
 `telemetry.trace_sample_interval_seconds` is the higher-cadence sampling
-interval used only while one or more requests are active; it supplies observed
-per-request peak VRAM and the detailed working-set graph.
-`telemetry.log_ticket_ttl_seconds` is how long a short-lived SSE
-log-stream ticket (minted via `POST /v1/telemetry/logs-ticket`) stays
-valid; the dashboard's `EventSource` client uses one of these instead of
-putting the admin token in the URL, and mints a fresh one when a
-reconnect after expiry closes the stream. See `docs/TELEMETRY.md` for
-measurement semantics, CLI commands, and the endpoint surface (and
-`docs/INTERNALS.md` for the full event model).
+interval used while requests are active. It helps measure peak VRAM per request.
+`telemetry.log_ticket_ttl_seconds` sets the lifetime of a ticket minted
+by `POST /v1/telemetry/logs-ticket`. Browser SSE clients can use that
+ticket to stream logs. The dashboard fetches buffered lines with a
+normal HTTP request. See the [HTTP API](TELEMETRY.md#http-endpoints)
+and the [event model](INTERNALS.md).
 
 ## Adding a new setting
 
-Add one `Setting(...)` row to `SETTINGS` in `src/muse/core/config.py`, then read
-it at the call site with `config.get("group.key")`. A meta-test
+Update this inventory alongside `SETTINGS` in `src/muse/core/config.py`.
+`tests/test_documentation.py` compares keys, environment variables and defaults.
+Read each setting at its call site with `config.get("group.key")`. A meta-test
 (`tests/core/test_no_stray_env_reads.py`) fails if any code reads a `MUSE_*` env
 var directly outside `muse.core.config`, so new settings must go through the
 registry.

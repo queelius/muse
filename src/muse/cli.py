@@ -112,8 +112,17 @@ def _version_callback(value: bool) -> bool:
     return value
 
 
+def _dev_console(record: logging.LogRecord) -> bool:
+    """Keep gateway diagnostics, omitting wire chatter and query-string tickets."""
+    if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
+        client, method, path, version, status = record.args
+        record.args = (client, method, str(path).partition("?")[0], version, status)
+    return record.levelno >= logging.WARNING or record.name.startswith(("muse", "uvicorn"))
+
+
 @app.callback()
 def _root(
+    ctx: typer.Context,
     version: Annotated[
         bool,
         typer.Option(
@@ -130,9 +139,15 @@ def _root(
     ] = LogLevel.INFO,
 ) -> None:
     """Root callback: configure logging before any subcommand runs."""
-    logging.basicConfig(
-        level=getattr(logging, log_level.value), format="%(message)s",
-    )
+    if ctx.invoked_subcommand == "serve" and log_level == LogLevel.DEBUG:
+        console = logging.StreamHandler()
+        console.addFilter(_dev_console)
+        logging.basicConfig(
+            level=logging.DEBUG, handlers=[console], datefmt="%H:%M:%S",
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        )
+    else:
+        logging.basicConfig(level=getattr(logging, log_level.value), format="%(message)s")
 
 
 # Top-level subcommands ------------------------------------------------------
@@ -230,7 +245,7 @@ def storage_dedupe(
         typer.Option("--json", help="emit machine-readable results"),
     ] = False,
 ) -> None:
-    """Hardlink identical package files (>= 1 MiB) across model venvs."""
+    """Hardlink duplicate package files and weight blobs of at least 64 KiB."""
     from muse.cli_impl.storage import run_storage_dedupe
 
     raise typer.Exit(run_storage_dedupe(dry_run=dry_run, json_output=json_output))
@@ -339,8 +354,12 @@ def _resolve_serve_device(cli_device: "Device | None") -> str:
 
 @app.command("serve")
 def serve(
-    host: Annotated[str, typer.Option(help="bind address")] = "0.0.0.0",
-    port: Annotated[int, typer.Option(help="bind port")] = 8000,
+    host: Annotated[Optional[str], typer.Option(
+        help="Bind address ($MUSE_HOST or server.host, default 0.0.0.0)",
+    )] = None,
+    port: Annotated[Optional[int], typer.Option(
+        min=1, max=65535, help="Bind port ($MUSE_PORT or server.port, default 8000)",
+    )] = None,
     device: Annotated[
         Optional[Device],
         typer.Option(
@@ -349,11 +368,20 @@ def serve(
         ),
     ] = None,
 ) -> None:
-    """Start the HTTP gateway (spawns one worker per venv)."""
+    """Start the HTTP gateway and load models into workers on demand."""
     from muse.cli_impl.serve import run_serve
-    raise typer.Exit(
-        run_serve(host=host, port=port, device=_resolve_serve_device(device)) or 0
-    )
+    from muse.core import config
+    cfg = config.Config(strict=True)
+    try:
+        bind_host = cfg.get("server.host", override=host)
+        bind_port = cfg.get("server.port", override=port)
+    except config.ConfigError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    raise typer.Exit(run_serve(
+        host=bind_host,
+        port=bind_port,
+        device=_resolve_serve_device(device),
+    ) or 0)
 
 
 @app.command("pull")
@@ -677,32 +705,6 @@ def _set_model_enabled(model_id: str, enabled: bool) -> None:
         raise typer.Exit(rc)
 
 
-@models_app.command("pin")
-def models_pin(
-    model_id: Annotated[str, typer.Argument()],
-    warmup: Annotated[
-        bool,
-        typer.Option("--warmup", help="also pre-load the model into memory now"),
-    ] = False,
-) -> None:
-    """Pin a pulled model so LRU and idle-timeout eviction skip it."""
-    from muse.cli_impl.admin_actions import set_model_pinned
-    rc = set_model_pinned(model_id, True, warmup=warmup)
-    if rc:
-        raise typer.Exit(rc)
-
-
-@models_app.command("unpin")
-def models_unpin(
-    model_id: Annotated[str, typer.Argument()],
-) -> None:
-    """Unpin a pulled model so normal LRU and idle eviction apply."""
-    from muse.cli_impl.admin_actions import set_model_pinned
-    rc = set_model_pinned(model_id, False)
-    if rc:
-        raise typer.Exit(rc)
-
-
 @models_app.command("set-device")
 def models_set_device(
     model_id: Annotated[str, typer.Argument()],
@@ -939,7 +941,7 @@ def config_show(
 ) -> None:
     """Show every setting's resolved value + source (env/file/default).
 
-    `admin.token` is always redacted to `set`/`unset`.
+    `admin.token` and `server.inference_token` are shown as `set`/`unset`.
     """
     from muse.cli_impl.config_cmd import run_show
     raise typer.Exit(run_show(as_json) or 0)

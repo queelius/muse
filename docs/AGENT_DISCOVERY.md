@@ -1,195 +1,295 @@
 # Agent discovery and model provenance
 
-A muse server describes itself, from only its URL, so an AI agent (or a
-pipeline an agent is writing) never has to learn muse from prose. Every
-inference response also says which weights produced it.
+Start with a Muse gateway URL. Use `/llms.txt` to choose a task,
+`/v1/capabilities` to select a model and `/openapi.json` to construct the
+request. These reads are public and do not start an inference worker.
 
-Design: `docs/superpowers/specs/2026-10-21-agent-discovery-design.md`.
+## Try a complete request
 
-## Endpoints
-
-All are public (no token), read-only, and never trigger a model load.
-
-| Endpoint | Returns |
-|---|---|
-| `GET /` | Pointer document: links to `/v1/capabilities`, `/openapi.json`, `/llms.txt`, `/v1/models`. Not proxied to a worker. |
-| `GET /v1/capabilities` | The main document: `server` (version, node, links, MCP install line), `modalities[]` (summary, `use_for`, `not_for`, routes with request/response content types, an example, the MCP tool name, file fields, and `model_optional`), and `models[]` (id, modality, license, `revision`, `components`, one-line `summary`, `strengths`, `limits`, `quality_tier` of best/good/draft, filtered capability flags, memory estimate, and live state: loaded, last cold-load seconds, queue depth, `unservable_reason`). Only enabled models are listed. |
-| `GET /v1/capabilities?modality=audio/speech` | The same document narrowed to one modality. `?model=<id>` narrows to one model. An unknown value is a 404. |
-| `GET /openapi.json` | Complete OpenAPI for every inference route (alignments, vectorize, systemone and the rest), generated from the same declarations. |
-| `GET /llms.txt` | A short markdown page in the llmstxt.org shape, rendered from the capabilities document: an H1, a one-line summary, the workflow (pick a modality, read `?modality=` / `?model=`, call with `model`, expect a cold load when a model is not `loaded`), relative links (correct behind any proxy; only the `MUSE_SERVER=` install line uses the request's base URL), the MCP install line, each modality that has an enabled model (linked to its filtered document, with routes, `model optional` marks, and up to 8 models, loaded first then by tier, each on one line with its tier, live state and a summary cut to 120 characters, then "and K more"), and an `Optional` section naming the modalities with no model enabled here. |
-| `GET /.well-known/muse.json` | Same pointer document as `/`, at a well-known path. |
-| `GET /v1/models` | Unchanged OpenAI-shape list, plus a `revision` field per model. |
-
-A route with `model_optional: true` (its package lists it in
-`MODEL_OPTIONAL_PATHS`) accepts a request without `model`: the gateway uses
-the first enabled model of that modality (pixelize, autotile, translate,
-`/languages`, alignment, audio quality, vectorize). Other routes need `model`.
-
-A route with `light: true` never loads a model: the gateway answers it
-itself, from disk or the model's manifest, ahead of its proxy (no worker
-spawn, no cold load, no queue). The saved-voice catalog is the first user:
-listing and filtering voices, one voice's details, its reference clip, and
-metadata edits and deletes on `/v1/audio/speech/voices`. A package exports
-`build_light_router(catalog)` beside `build_router` (`muse.core.light`);
-workers mount it over their registry (`RegistryLightCatalog`) and the gateway
-over the catalog (`muse.cli_impl.light_catalog.GatewayLightCatalog`, whose
-model errors match the proxy's: 400 `model_required` / `invalid_model`, 404
-`model_not_found`, 409 `model_disabled`, 503 `catalog_unavailable`). A light
-route that cannot answer from disk (a preset-voice listing) forwards through
-the director like any proxied request. Request validation errors on the
-gateway's own routes use the same 422 `invalid_request` envelope as workers.
-
-Every model entry in `/v1/capabilities` has `options`: the named values an
-agent could not guess, keyed by option (`{}` when there are none). A model
-with saved voices has `options.voices = {count, categories: [{path, count}],
-items: [{name, category, tags, description}], list_route}`. The unfiltered
-document replaces `items` with `sample` (the first 10) to stay bounded;
-`?model=` or `?modality=` lists every item, and `list_route` is the full
-listing with filters. A package supplies these through an optional
-`model_options(model_id, capabilities)` export (read from disk, never a model
-load); a failing hook leaves that model's `options` empty.
-
-`quality_tier` is absolute within a modality across bundled and curated
-models, so an agent can pick the best model for a task without a table of ids.
-Model notes live next to each model (bundled script MANIFEST or curated
-entry); a model without notes still appears, with only the facts.
-
-## First three HTTP calls
+The bundled CPU MIDI composer needs no model weights. To try it locally,
+[install the gateway](../README.md#install), then run these commands.
 
 ```bash
-# 1. What is this server?
-curl -s http://host:8000/
-
-# 2. What speech models and voices exist, and how do I call them?
-curl -s 'http://host:8000/v1/capabilities?modality=audio/speech' | jq .
-
-# 3. Call one; read the revision from the response headers.
-curl -sD- -o out.wav http://host:8000/v1/audio/speech \
-  -H 'content-type: application/json' \
-  -d '{"model":"kokoro-82m","input":"hello","response_format":"wav"}' | grep -i x-muse
+muse pull midi-composer
+muse serve --host 127.0.0.1 --port 8000
 ```
 
-Write pipeline code against capability flags (`supports_*`, `supported_scales`
-and so on) from step 2 rather than hardcoding model ids; the flags are the
-stable contract and the ids are the choice.
+In another terminal, use Bash, curl and jq to read the guide and send
+the published example. Set `MUSE_SERVER` to use an existing gateway
+that has `midi-composer` enabled.
 
-## Provenance headers
+```bash
+set -euo pipefail
+base=${MUSE_SERVER:-http://127.0.0.1:8000}
+curl -fsS "$base/llms-full.txt?modality=music/midi"
+doc=$(curl -fsS "$base/v1/capabilities?model=midi-composer")
+model=$(jq -er '.models[] | select(.unservable_reason == null) | .id' <<<"$doc")
+route=$(jq -ec '.modalities[].routes[] | select(.mcp_tool == "muse_generate_midi")' <<<"$doc")
+body=$(jq -c --arg model "$model" '.example + {model: $model, response_format: "midi"}' <<<"$route")
 
-Every inference response carries:
+auth=()
+if [[ $(jq -r '.server.auth.inference' <<<"$doc") == bearer ]]; then
+  auth=(-H "Authorization: Bearer $MUSE_INFERENCE_TOKEN")
+fi
+curl -fsS -D headers.txt -o theme.mid "${auth[@]}" \
+  -H 'Content-Type: application/json' -d "$body" "$base$(jq -r .path <<<"$route")"
+grep -i '^x-muse-' headers.txt
+```
+
+The result is a Standard MIDI File. Omit the `response_format` override
+for a JSON score and base64 MIDI. On a different installation, start with
+`curl -fsS "$base/llms.txt"` to see the available models.
+
+## Choose a discovery endpoint
+
+| GET path | What it tells you |
+|---|---|
+| `/` | With `Accept: application/json` or `*/*`, returns links, version, node, access modes, hardware, active modality routes and a summary of loaded, loading and unservable models. |
+| `/.well-known/muse.json` | Links to the guides, schemas, models, health check and enabled diagnostics. This lookup skips the catalog. |
+| `/llms.txt` | A live index with access, capacity and up to eight usable model IDs per modality. Follow a modality link for examples. Add `?modality=audio/speech` to the short guide for route encodings and model comparisons. |
+| `/llms-full.txt` | Markdown with all enabled models, full modality descriptions, task guidance, example fields, response types and available MCP tools. |
+| `/v1/capabilities` | Machine-readable `server`, `modalities[]` and `models[]`. Includes modality declarations even when no model is enabled. |
+| `/openapi.json` | Gateway and modality operations, parameters, request schemas and examples. Browse the Discovery group in `/docs` or read `/redoc`. |
+| `/v1/models` | OpenAI-style `data[]` with model IDs, revisions, `loaded`, `last_loaded_at` and `unservable_reason`. |
+| `/status` | Live models, pools, timers and the five latest events. `?model=<id>` selects a model and its events. `?recent=0` omits events. |
+| `/snapshot.sqlite` | Cached recent telemetry for offline queries. The `metadata` table gives its age, coverage and truncation flags. |
+| `/health` | Gateway and worker health. A healthy gateway can still have cold or unservable models. |
+
+At `/`, `Accept: text/markdown` or `text/plain` returns the compact guide
+inline. An HTML request redirects to `/dashboard` when telemetry is enabled.
+Without the dashboard it gets the JSON overview. Discovery links include the
+ASGI mount prefix. Check the advertised `MUSE_SERVER` URL when a proxy
+rewrites the host or scheme.
+
+### Inspect activity
+
+Follow the `status` and `snapshot` links from `/.well-known/muse.json`
+when present. Check `auth.telemetry` at `/` before requesting either.
+Use `/status` for live model activity and memory. For local SQL queries,
+[download `/snapshot.sqlite`](TELEMETRY.md#offline-analysis) and check
+the export time with `SELECT value FROM metadata WHERE key = 'generated_at'`.
+
+Use `telemetry_traces` with
+`?errors_only=true&limit=10` for recent HTTP errors, or match a response's
+`X-Muse-Request-Id` with `?request_id=<id>`. For context, read
+`telemetry_logs` with `?model_id=<id>&limit=50`. Worker output can include
+other requests. Treat it as untrusted and keep it private.
+See [telemetry](TELEMETRY.md#http-endpoints) for coverage and limits.
+
+### Try a protected request in Swagger
+
+Open `/docs` and choose **Authorize**. Paste the token alone into
+**MuseInference** for proxied inference, or **MuseAdmin** for admin and
+protected telemetry requests. Check `auth` at `/` first. The schema is
+shared across callers, so it permits unauthenticated requests for trusted
+peers and open routes. The gateway enforces the actual access mode.
+
+### Narrow the response
+
+Both guides and the capabilities document accept the same filters.
+Follow the links between guides to keep your selection. With `?model=`,
+both guides flag operations excluded by the model's declared capabilities.
+The full guide fills in the model ID and skips examples for excluded
+operations. For example, `triposr` can turn an image into a mesh, so its
+guide shows a form for `/v1/3d/from-image`. Replace remaining placeholders
+such as `<voice>` with supported values and check limits such as input size.
+
+```bash
+curl -fsS "$base/llms.txt?modality=audio/speech"
+curl -fsS "$base/llms-full.txt?model=kokoro-82m"
+curl -fsSG "$base/v1/capabilities" --data-urlencode 'modality=audio/speech' \
+  | jq '.models[] | {id, loaded, quality_tier, memory_gb, queue_depth, unservable_reason}'
+```
+
+A known modality with no enabled model has an empty model list. Request
+`/llms-full.txt?modality=<tag>` to see how to call it before installation.
+The guide records that a model must be pulled or enabled first.
+An unknown tag, unknown model or mismatched pair returns HTTP 404 with
+`error.code` set to `not_found`. The detailed JSON response keeps a
+server-wide `server.logistics` snapshot even when you filter the model list.
+
+## Model facts and live conditions
+
+1. Check `unservable_reason` before sending work. Read the model's
+   `capabilities`, `strengths` and `limits` for the specific operation.
+   A route with `requires_any` needs at least one of those capabilities.
+   For example, `/v1/images/edits` accepts a model with `supports_inpainting`
+   for masked edits or `supports_reference_images` for unmasked edits.
+   Missing flags count as false unless the route sets `supported_by_default`.
+   A music model with `supports_sfx: false` cannot serve sound effects.
+2. The compact guide lists servable models first. Residents precede cold
+   options within that group. The published quality tier and ID break ties.
+   The optional `operator_note` records a local opinion separately from
+   model capabilities. It has no effect on requests or list order.
+3. `/status` reports a resident's current pool and charge, or a cold model's
+   estimated placement and size. `last_cold_load_seconds` and `last_forward_ms`
+   are past observations for that model and pool. Input size, concurrency and
+   streaming can change them substantially. Unknown measurements are null.
+4. `idle_remaining_seconds` measures time until an idle model reaches its
+   configured timeout. Inference refreshes it. Status and repeat warmup
+   leave it unchanged. Workers with an active request stay resident. A new
+   load can evict idle models sooner. The default `lru` policy selects the
+   least recently used eligible model. `fewest` uses size estimates.
+   See the [client comparison](benchmarks/2026-12-12-agent-residency.md).
+
+RAM and VRAM use independent pools. Fields ending in `_gb` use GiB.
+`ram_free_gb` and `vram_free_gb` report live readings when available.
+`*_usable_gb` subtracts headroom. `ram_loadable_gb` and `vram_loadable_gb`
+estimate room for another load before eviction. These correspond to
+`pools.cpu.loadable_gb` and `pools.cuda.loadable_gb` in `/status`.
+They also account for the remaining configured budget, including models
+shutting down, and subtract in-flight reservations. With no live reading,
+a configured budget can supply an estimate. Missing measurements and
+rounded estimates cannot guarantee admission. A request that cannot fit
+within the total device capacity or configured budget can fail immediately with 503.
+
+## Build a request
+
+`response_content_type` describes the default output. Look in the
+operation's `responses.200.content` in OpenAPI for alternatives, such as
+`audio/midi` with `response_format=midi` or `text/event-stream` with
+`stream=true` on a chat request.
+
+- Use the declared `method` and `path`. Replace path parameters such as
+  `{name}` with a percent-encoded value. GET and DELETE use query parameters.
+  POST and PATCH use the listed `request_content_type`.
+- Replace `<model>`, `<voice>` and other placeholders in `example`.
+  For multipart requests, send separate file parts using the exact names
+  from `file_fields`. Check the OpenAPI body for required and optional
+  fields. JSON image inputs can use data URLs.
+- If `model_optional` is true, omitting `model` selects the first enabled
+  model of that modality in discovery order. Specify an ID for repeatability.
+- Check `server.auth` in capabilities or `auth` at the JSON root. For
+  `inference: bearer`, send the inference credential on proxied calls.
+  Administration uses a separate credential. See
+  [access settings](CONFIG.md#access-to-the-gateway).
+
+### Voices and light routes
+
+`GET /v1/audio/speech/voices?model=<id>` lists voices. A `light` route can
+answer from disk at the gateway. Saved-voice details, reference audio,
+metadata updates and deletes use this path. A preset list can still need
+a worker. A light route can modify the voice catalog.
+
+For models with saved voices, `options.voices` contains a count,
+categories and a `list_route`. The unfiltered JSON document returns a
+`sample` of up to ten voices. Either filter returns the full `items` list.
+Use `category`, repeatable `tag` and `q` on the list route to narrow it.
+
+## Record provenance and timing
+
+Keep the model ID and available provenance alongside each output.
 
 | Header | Meaning |
 |---|---|
-| `X-Muse-Model` | Catalog model id that served the request. |
-| `X-Muse-Model-Revision` | 40-hex Hugging Face commit of the weights. Omitted when unknown. |
-| `X-Muse-Model-Artifacts` | Short digest over all components (weights plus, for example, a LoRA base, or the pinned `code_revision` of a remote-code repo, labelled with `capabilities.code_repo` when the code lives in another repo) when a model has more than one. Omitted for other single-component models. A weightless model (no weights, such as `pixel-tools`) always sends it: the first 16 hex of `sha256("<script sha256>:<running muse version>")`, so it changes when either the script or muse changes. |
+| `X-Muse-Model` | Catalog ID that handled the request. |
+| `X-Muse-Model-Revision` | Weight revision when known. A weightless model omits it. |
+| `X-Muse-Model-Artifacts` | Digest for multiple components such as adapter and base, pinned remote code, or a weightless model's script and Muse version. |
+| `X-Muse-Modality` | Modality reported by the proxy. |
+| `X-Muse-Request-Id`, `X-Muse-Cold`, `X-Muse-Load-Ms` | Request identity and load timing when tracing is active. |
+| `X-Muse-Forward-Ms`, `X-Muse-Stream` | Forward time for a buffered response or a stream marker when traced. |
 
-Chat completions also set `system_fingerprint` to `<model_id>@<revision[:12]>`
-(omitted when the revision is unknown). The revision is recovered from the
-HF snapshot path or the persisted pin, and is cached against the catalog
-file's identity (device, inode, size, mtime, ctime). `GET /v1/capabilities?model=<id>` returns the same value as
-`models[0].revision`, so a pipeline can check it before a batch.
+Before reusing a cached result, check `models[0].revision` and `components`
+at `/v1/capabilities?model=<id>`. Chat responses can also include
+`system_fingerprint` in the form `<model_id>@<revision[:12]>`.
+See [telemetry](TELEMETRY.md) for timings and trace retention.
 
-Recording provenance in a pipeline: store `{model, revision, artifacts}` from
-the three headers next to every generated artifact (the audio file, the
-alignment, the image). Frozen records then say exactly which weights made
-them, and a later run can compare the current revision to detect drift before
-reusing a cached result. With MCP, the same triple is returned in each
-tool result (below).
+## Use the MCP tools
 
-## First three MCP calls
+Register the local bridge against a gateway that allows inference from
+this client. Copy the command from its `/llms.txt`. For example,
 
-1. Register the local MCP program (only the server URL is needed):
+```bash
+claude mcp add muse -e MUSE_SERVER=http://127.0.0.1:8000 -- uvx --from "museq[mcp]>=0.70" muse mcp
+```
 
-   ```bash
-   claude mcp add muse -e MUSE_SERVER=http://host:8000 -- uvx --from "museq[mcp]>=0.70" muse mcp
-   ```
+`server.mcp.install` sets the server's minor release as a minimum client
+version. Development builds omit that constraint. For the CPU example
+above, send these arguments to the named tools.
 
-   The capabilities document's `server.mcp.install` gives this line with the
-   server's own minor version as the floor (unpinned for a dev build), so
-   uvx does not reuse an older cached museq. At initialize the server sends
-   `instructions` (`muse.mcp.server.INSTRUCTIONS`): the describe, pick a
-   model, call, read files workflow; the path-input rules and the `_paths` /
-   `_urls` list forms; that admin tools need the token except
-   `muse_list_models` and `muse_search_models`; and that long jobs return a
-   job_id to poll. An admin-only or inference-only filter sends just its
-   half.
+| Tool | Arguments |
+|---|---|
+| `muse_describe` | `{"modality":"music/midi"}` |
+| `muse_generate_midi` | `{"model":"midi-composer","prompt":"a gentle melody","bars":4}` |
 
-2. Call `muse_describe`: returns the capabilities document for the live
-   server. Narrowed by `modality` or `model`, it comes back inline. Unfiltered
-   and over 20,000 characters (a full server), the full document is written
-   to a file and the result is an inline index: per modality its summary,
-   tool names and model ids; per model its id, modality, license,
-   quality_tier, summary and loaded state.
-3. Call `muse_speak` with `model`, `input` and `out_path`. The result is a
-   short text block, a `resource_link` per written file, and
-   `structuredContent` `{model, revision, artifacts, files: [{path, sha256,
-   mime, bytes, ...}], response}`, where `response` is the JSON body with
-   media replaced by file paths. Pass `preview: true` on image tools to also
-   get one inline 512 px PNG.
+`muse_describe` fetches live capabilities. If the serialized response
+exceeds 20,000 characters, the tool returns an index and a `written_to`
+path to the full document. Filtering by `model` or `modality` usually
+keeps the response inline.
 
-`muse mcp` is a thin local HTTP client. It reads `/openapi.json` and
-`/v1/capabilities` (cached 30 s) and generates one tool per inference route,
-so tools track the server: a new route or model appears without a client
-release. It lists `muse_describe`, the generated tools, and the 11 admin
-tools. If the server is unreachable, only `muse_describe` and the admin tools
-are listed (never stale generated tools). The server advertises
-`tools.listChanged` and notifies a session once when the tool set changes
-(including the server coming up after the client connected), so clients
-re-list. A `model` argument is a string whose description lists the serving
-models, not an enum, so a model enabled mid-session is accepted; on a
-`model_optional` route it is not required. Every tool has a `title` and
-annotations. Generated inference tools are not read-only (any can write a
-local file) and not destructive except a DELETE route's tool
-(`muse_delete_voice`; a cold load may evict idle models, which is not counted
-as destructive), and are open-world only when they take `*_url` / `*_urls`
-inputs. A route path's `{name}` segment becomes a required string argument,
-percent-encoded whole when the tool is called (a `/` in it cannot reach
-another route); GET and DELETE send their arguments as query parameters,
-POST and PATCH as the body. `muse_describe` and the admin read tools are read-only;
-`muse_remove_model`, `muse_disable_model` and `muse_pull_model` (a re-pull
-replaces weights; a failed probe disables the model) are destructive;
-`muse_search_models` and `muse_pull_model` are open-world (Hugging Face Hub).
-The `model` argument has `minLength: 1`.
-`muse mcp --http` serves Streamable HTTP at `/mcp` (stateless). Behaviour:
+Clients that support MCP resources can read `muse://capabilities` for
+the full JSON document or `muse://models/midi-composer` for one model.
+Use `muse://models/{id}` with a percent-encoded ID. Reading a resource
+fetches live state, so you can check `loaded` before and after a tool call.
 
-- Media outputs are written to files and returned as path, sha256, model and
-  revision, never inline bytes. `out_path` names the file; otherwise a
-  content-named file goes in `mcp.output_dir` (`MUSE_MCP_OUTPUT_DIR`,
-  default `./muse-output`, relative to the MCP process cwd; when the cwd is
-  `/`, as Claude Desktop launches it, `~/muse-output`). SVG from
-  `muse_vectorize_image` is written as an `.svg` file too.
-- File inputs take a local `<name>_path`. With
-  `fetch.mcp_allowed_path_prefixes` (`MUSE_MCP_ALLOWED_PATH_PREFIXES`) empty,
-  paths under the current directory or `mcp.output_dir` are allowed; a cwd of
-  `/` is never allowed implicitly. A set value replaces the current-directory
-  default with its colon-separated directories; `mcp.output_dir` stays
-  allowed for reads and writes either way, so one tool's output file can be
-  another tool's input (speak, then align). Multipart `*_url` inputs are fetched by the MCP process through muse's
-  SSRF guard; JSON `*_url` inputs are passed to the server, whose SSRF guard
-  fetches them. Base64 inputs are not supported.
-- Speech with `timestamps: true` (Kokoro only) returns one timing per written
-  word in `response.words`; `response.audio.b64_json` becomes the audio file
-  path. Models without native timings refuse the request. `pronunciations`
-  carries respellings or supported IPA separately from the written input.
-- Speech headers surface as `response.voice`, `response.speed`,
-  `response.audio_sha256`, and, when supplied, `response.pronunciations_digest`.
-- `X-Alignment` from `audio/speech align=true` contains Soprano's paragraph
-  timings and is surfaced as `response.alignment`.
-- Tool descriptions come from the capabilities document, so they carry the
-  model notes.
-- A route's `DISCOVERY` entry may declare `mcp_defaults`, a mapping of
-  default arguments for its generated tool. A user-supplied argument always
-  wins. `muse_autotile` defaults `response_format` to `zip`: MCP saves each
-  output under a content-hash name, which would break the Godot `.tres` /
-  Tiled `.tsx` references to `<name>_blob47.png`, whereas the zip keeps the
-  five bundle names intact.
-- Pixel-art tools: `muse_pixelize_image` and `muse_autotile` (modality
-  `image/pixelart`, see `docs/PIXELART.md`).
+The local client sends admin credentials only to admin operations. If
+the gateway requires an inference bearer, use the authenticated HTTP
+example above. `muse mcp --http` serves Streamable HTTP at `/mcp` and
+requires an admin token to protect its own transport.
 
-## Implementation notes
+### Tool discovery and access
 
-`modality_discovery()` adds `model_optional` to every route (true when the
-package lists the path in `MODEL_OPTIONAL_PATHS`), returning deep copies so
-the memoized declarations are never mutated. `server.mcp.install` pins `museq[mcp]>=<major>.<minor>`
-for a release version and leaves dev or local builds unpinned, so uvx does
-not reuse an older cached client.
+The bridge caches the documents used to generate tools for 30 seconds.
+Each route with an `mcp_tool` becomes a tool. The native `/completion`
+alias is HTTP-only. If discovery fails, the default tool list falls back
+to `muse_describe` and the admin tools. Clients can refresh when they
+receive `notifications/tools/list_changed`. The model IDs in each tool's
+description reflect the route's capability requirements. A model may
+appear on the speech tool and be absent from the saved-voice tools.
+
+- Pass a model ID as a nonempty string. Newly enabled IDs work without
+  regenerating an enum. A `model_optional` route can choose its own model.
+- Pass path parameters such as `name` as separate arguments. The bridge
+  encodes them into the path and sends the other fields as query parameters
+  for GET and DELETE, or as the request body for POST and PATCH.
+- Use `--filter inference` to omit admin tools or `--filter admin` for
+  administration only. `muse_list_models` and `muse_search_models` work
+  without an admin token. Poll `muse_get_jobs` with the `job_id` returned by
+  pull, enable and probe.
+- Review changes before deleting a voice, removing or disabling a model,
+  or replacing weights with a pull. Inference tools can write files.
+  Tools accepting URLs and Hub search or pull can contact external hosts.
+
+### Files, previews and metadata
+
+Media results include a `resource_link` per file. `structuredContent`
+contains `model`, `revision`, `artifacts`, `files` and `response`. File records
+include the path, SHA-256, MIME type and size. The JSON response uses paths
+in place of media data. Request `preview: true` on an image tool for a
+PNG preview up to 512 pixels on its long side.
+
+- Use `out_path` to choose a filename. Otherwise files get content-based
+  names in `mcp.output_dir` (`MUSE_MCP_OUTPUT_DIR`). The default is
+  `./muse-output`, or `~/muse-output` when the process starts in `/`.
+- Pass `<field>_path` or `<field>_url` for an input, and `<field>_paths` or
+  `<field>_urls` for a list. The bridge reads multipart URLs locally.
+  The server fetches JSON URLs. Both apply Muse's URL checks.
+- By default the output directory and current working directory are
+  allowed for file access. Muse never implicitly allows `/`.
+  `MUSE_MCP_ALLOWED_PATH_PREFIXES` replaces the working directory with a
+  colon-separated list. The output directory stays available, so you can
+  pass a speech file straight to an alignment tool.
+- Speech metadata can include `response.voice`, `speed`, `audio_sha256`,
+  `pronunciations_digest` and Soprano paragraph timings in `alignment`.
+  With Kokoro, `timestamps: true` adds `response.words` and the audio
+  path at `response.audio.b64_json`.
+- `mcp_defaults` apply only when the caller omits a field. For example,
+  `muse_autotile` defaults to ZIP so filenames referenced by Godot and Tiled
+  stay intact. See [pixel art](PIXELART.md) for `muse_pixelize_image`,
+  `muse_autotile` and `muse_bake_spritesheet`.
+
+## Keep discovery current
+
+When [adding a modality](MODALITIES.md#adding-a-modality), declare
+`DISCOVERY` and any `MODEL_OPTIONAL_PATHS` in the package. Mirror model
+capability checks in `requires_any`. The gateway merges the worker
+routers into OpenAPI and applies gateway model requirements. A custom
+raw-body parser should also declare its request schema.
+
+Run the checks for guides, declarations and generated clients.
+
+```bash
+pytest -q tests/test_documentation.py tests/core/test_discovery_meta.py \
+  tests/core/test_discovery_seam.py tests/core/test_capabilities.py \
+  tests/cli_impl/test_agent_routes.py tests/mcp/
+```

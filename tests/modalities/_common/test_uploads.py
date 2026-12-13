@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import threading
@@ -12,6 +13,7 @@ from muse.modalities._common.uploads import (
     looks_like_audio_decode_error,
     read_bounded,
     read_upload,
+    run_on_file_upload,
     run_on_spooled_upload,
     upload_suffix,
 )
@@ -65,6 +67,31 @@ async def test_read_bounded_reads_cap_plus_one_and_closes():
     up = _Upload(b"x" * 20)
     assert await read_bounded(up, 10) == b"x" * 11
     assert up.read_sizes == [11] and up.closed
+
+
+@pytest.mark.parametrize("reported,content,limit,expected", [
+    (3, b"abc", 1_000_000, b"abc"),
+    (2, b"abcde", 8, b"abcde"),
+    (0, b"abcdefgh", 4, b"abcde"),
+    (50, b"abcdefgh", 4, b"abcde"),
+])
+async def test_measured_length_bounds_read_allocation_without_truncation(
+    reported, content, limit, expected,
+):
+    from starlette.datastructures import UploadFile
+
+    sizes = []
+
+    class RecordingFile(io.BytesIO):
+        def read(self, size=-1):
+            sizes.append(size)
+            return super().read(size)
+
+    file = RecordingFile(content)
+    assert await read_bounded(UploadFile(file, size=reported), limit) == expected
+    assert sizes[0] <= min(limit, reported) + 1
+    assert sum(sizes) <= limit + 1
+    assert file.closed
 
 
 async def test_read_bounded_accepts_a_sync_close_or_none():
@@ -171,6 +198,89 @@ async def test_spooled_upload_passes_path_and_removes_file():
     assert not os.path.exists(seen["path"])
 
 
+@pytest.mark.parametrize("length,code", [
+    (0, 400), (17, 200), (3 * 1024**2, 200), (3 * 1024**2 + 10, 413),
+])
+async def test_path_upload_uses_bounded_blocks_and_always_cleans_up(
+    length, code, tmp_path, monkeypatch,
+):
+    import tempfile
+    from pathlib import Path
+    from starlette.datastructures import UploadFile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    seen = []
+    sizes = []
+
+    class RecordingUpload(UploadFile):
+        async def read(self, size=-1):
+            sizes.append(size)
+            return await super().read(size)
+
+    data = b"x" * length
+    upload = RecordingUpload(io.BytesIO(data), size=1, filename="test.wav")
+
+    def call(path):
+        assert upload.file.closed
+        assert path.endswith(".wav")
+        assert Path(path).read_bytes() == data
+        seen.append(path)
+        return "ok"
+
+    result = await run_on_file_upload(
+        upload, call, max_bytes=3 * 1024**2, limit="CAP", suffix=".wav",
+    )
+    assert upload.file.closed
+    assert all(0 < size <= 1024**2 for size in sizes)
+    assert not list(tmp_path.iterdir())
+    if code == 200:
+        assert result == "ok" and len(seen) == 1
+    else:
+        assert result.status_code == code and not seen
+
+
+async def test_path_upload_cleans_up_when_executor_refuses_decoder(tmp_path, monkeypatch):
+    import tempfile
+    from starlette.datastructures import UploadFile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    upload = UploadFile(io.BytesIO(b"x" * 2 * 1024**2), size=2 * 1024**2)
+    to_thread = asyncio.to_thread
+
+    async def submit(fn, *args, **kwargs):
+        if upload.file.closed:
+            raise RuntimeError("executor shutting down")
+        return await to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", submit)
+    with pytest.raises(RuntimeError, match="executor shutting down"):
+        await run_on_file_upload(
+            upload, lambda path: pytest.fail("decoder started"),
+            max_bytes=4 * 1024**2, limit="CAP", suffix=".wav",
+        )
+    assert not list(tmp_path.iterdir())
+
+
+async def test_cancelled_path_upload_cleans_partial_copy(tmp_path, monkeypatch):
+    import tempfile
+
+    class Interrupted(_Upload):
+        async def read(self, size):
+            if self.read_sizes:
+                raise asyncio.CancelledError()
+            self.read_sizes.append(size)
+            return b"x" * size
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    upload = Interrupted(b"")
+    with pytest.raises(asyncio.CancelledError):
+        await run_on_file_upload(
+            upload, lambda _: pytest.fail("incomplete data reached decoder"),
+            max_bytes=4 * 1024**2, limit="CAP", suffix=".mp3",
+        )
+    assert upload.closed and not list(tmp_path.iterdir())
+
+
 async def test_spooled_upload_removes_file_on_backend_error():
     seen = {}
 
@@ -183,7 +293,8 @@ async def test_spooled_upload_removes_file_on_backend_error():
     assert not os.path.exists(seen["path"])
 
 
-async def test_cancelled_request_keeps_file_until_backend_finishes():
+@pytest.mark.parametrize("source", ["bytes", "small-upload", "large-upload"])
+async def test_cancelled_request_keeps_file_until_backend_finishes(source):
     """A client disconnect must not delete the file under a running backend."""
     started = threading.Event()
     release = threading.Event()
@@ -197,7 +308,16 @@ async def test_cancelled_request_keeps_file_until_backend_finishes():
         seen["readable"] = open(path, "rb").read()
         finished.set()
 
-    task = asyncio.create_task(run_on_spooled_upload(b"audio", _call, suffix=".wav"))
+    data = b"audio" if source != "large-upload" else b"audio" * (256 * 1024)
+    if source == "bytes":
+        work = run_on_spooled_upload(data, _call, suffix=".wav")
+    else:
+        from starlette.datastructures import UploadFile
+        upload = UploadFile(io.BytesIO(data), size=len(data))
+        work = run_on_file_upload(
+            upload, _call, suffix=".wav", max_bytes=len(data), limit="cap",
+        )
+    task = asyncio.create_task(work)
     assert await asyncio.to_thread(started.wait, 5)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -210,7 +330,7 @@ async def test_cancelled_request_keeps_file_until_backend_finishes():
         if not os.path.exists(seen["path"]):
             break
         await asyncio.sleep(0.01)
-    assert seen["readable"] == b"audio"
+    assert seen["readable"] == data
     assert not os.path.exists(seen["path"])
 
 

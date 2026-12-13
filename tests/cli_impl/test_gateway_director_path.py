@@ -412,6 +412,25 @@ def test_listing_enrichment_runs_off_the_event_loop(path):
         assert {m["id"] for m in body["data"]} >= {"cold-0", "cold-1", "cold-2"}
 
 
+@pytest.mark.parametrize("path", ["/v1/models", "/health", "/v1/capabilities"])
+def test_listing_copies_the_full_catalog_once(path):
+    from muse.core import catalog_store
+    from muse.core.catalog import known_models
+
+    _seed_unloaded(3)
+    state = SupervisorState(workers=[], device="cpu")
+    _wire(state)
+    app = build_gateway(state=state)
+    known_models()  # Exclude the initial discovery pass.
+    with patch.object(
+        catalog_store, "_deep_copy_catalog", wraps=catalog_store._deep_copy_catalog,
+    ) as copy:
+        response = TestClient(app).get(path)
+    assert response.status_code == 200
+    full_reads = [c for c in copy.call_args_list if len(c.args[0]) > 1]
+    assert len(full_reads) == 1
+
+
 def test_listing_probes_capacity_once_per_request():
     _seed_unloaded(3)
     state = SupervisorState(workers=[], device="cpu")

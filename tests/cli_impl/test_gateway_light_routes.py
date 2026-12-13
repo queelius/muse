@@ -12,6 +12,7 @@ from io import BytesIO
 from unittest.mock import patch
 
 import pytest
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
@@ -182,15 +183,20 @@ def test_model_of_another_modality_is_404(client, _env):
     assert r.status_code == 404 and r.json()["error"]["code"] == "model_not_found"
 
 
-def test_preset_model_list_forwards_through_director(client):
+@pytest.mark.parametrize("prefix", ["", "/tools/muse"])
+def test_preset_model_list_forwards_through_director(client, prefix):
     seen = {}
+    if prefix:
+        parent = FastAPI()
+        parent.mount(prefix, client.app)
+        client = TestClient(parent)
 
     async def fake_route(request, full_path, model_id, state, timeout, **kw):
         seen.update(full_path=full_path, model_id=model_id)
         return JSONResponse({"model": model_id, "voices": ["af_heart"]})
 
     with patch.object(gw, "_route_via_director", side_effect=fake_route):
-        r = client.get("/v1/audio/speech/voices?model=fake-preset")
+        r = client.get(f"{prefix}/v1/audio/speech/voices?model=fake-preset")
     assert r.status_code == 200 and r.json()["voices"] == ["af_heart"]
     assert seen == {"full_path": "v1/audio/speech/voices", "model_id": "fake-preset"}
 

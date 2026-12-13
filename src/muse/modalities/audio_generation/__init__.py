@@ -46,6 +46,8 @@ DISCOVERY = {
             "response_content_type": "audio/wav",
             "compat": None,
             "mcp_tool": "muse_generate_music",
+            "requires_any": ["supports_music"],
+            "supported_by_default": True,
             "file_fields": [],
             "media_fields": [],
             "example": {
@@ -61,6 +63,8 @@ DISCOVERY = {
             "response_content_type": "audio/wav",
             "compat": None,
             "mcp_tool": "muse_generate_sfx",
+            "requires_any": ["supports_sfx"],
+            "supported_by_default": True,
             "file_fields": [],
             "media_fields": [],
             "example": {"model": "<model>", "prompt": "footsteps on gravel", "duration": 5},

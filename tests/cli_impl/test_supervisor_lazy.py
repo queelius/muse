@@ -242,6 +242,52 @@ class TestSupervisorStateLazyFields:
 
 
 class TestValidateCatalogAtBoot:
+    @pytest.mark.parametrize("entries", [{}, {"off": {"enabled": False}}])
+    def test_no_device_probe_without_enabled_models(self, entries, tmp_catalog):
+        _seed_catalog(entries)
+        probe = MagicMock()
+        validate_catalog_at_boot(SupervisorState(), memory_probe=probe)
+        probe.cpu_free_gb.assert_not_called()
+        probe.gpu_free_gb.assert_not_called()
+
+    @pytest.mark.parametrize("device", ["cpu", "cuda", "auto"])
+    def test_runtime_probe_only_for_auto_and_shared_across_rows(self, device, tmp_catalog):
+        from muse.cli_impl.supervisor import revalidate_servability, servability_capacity
+
+        class Probe:
+            checks = 0
+
+            def cpu_free_gb(self):
+                return 32.0
+
+            def gpu_free_gb(self):
+                return None
+
+            def cuda_available(self):
+                self.checks += 1
+                return True
+
+        entries = {
+            mid: {
+                "python_path": sys.executable,
+                "manifest": {"capabilities": {"device": device, "memory_gb": 1.0}},
+                "measurements": {"cuda": {"peak_bytes": 6 * 1024 ** 3}},
+            }
+            for mid in ("speech", "text")
+        }
+        _seed_catalog(entries)
+        state = SupervisorState()
+        state.director = SimpleNamespace(gpu_budget_gb=5.0)
+        probe = Probe()
+        validate_catalog_at_boot(state, memory_probe=probe)
+        assert probe.checks == (1 if device == "auto" else 0)
+        assert set(state.unservable_reasons) == (set() if device == "cpu" else set(entries))
+
+        capacity = servability_capacity(state, memory_probe=probe)
+        for mid in entries:
+            revalidate_servability(state, mid, capacity=capacity)
+        assert probe.checks == (2 if device == "auto" else 0)
+
     def test_capacity_pools_apply_budgets_and_headroom(self):
         from muse.cli_impl.supervisor import _capacity_pools
 
@@ -747,7 +793,7 @@ class TestRunSupervisorLazyBoot:
         sweeper_cls.assert_not_called()
         register.assert_not_called()
 
-    def test_incomplete_worker_cleanup_returns_one_and_retains_ownership(self):
+    def test_incomplete_worker_cleanup_returns_one_and_retains_ownership(self, monkeypatch):
         import muse.cli_impl.supervisor as supervisor
         from muse.cli_impl.supervisor import WorkerShutdownResult
 
@@ -776,12 +822,9 @@ class TestRunSupervisorLazyBoot:
             captured_state.workers.append(retained_worker)
             raise KeyboardInterrupt()
 
+        monkeypatch.setenv("MUSE_TELEMETRY_ENABLED", "0")
         with patch.object(
             supervisor.config, "validated_config",
-        ), patch.object(
-            supervisor.config,
-            "get",
-            side_effect=lambda key: False if key == "telemetry.enabled" else None,
         ), patch.object(
             supervisor, "prune_dead_resources",
         ), patch(
@@ -2844,7 +2887,10 @@ class TestWeightsSizeFallback:
         d = tmp_path / "weights"
         d.mkdir()
         for i, n in enumerate(sizes_bytes):
-            (d / f"model-{i}.safetensors").write_bytes(b"\0" * n)
+            # Admission reads file lengths. Sparse weights avoid allocating
+            # and writing an 800 MB buffer for each sizing case.
+            with (d / f"model-{i}.safetensors").open("wb") as weight:
+                weight.truncate(n)
         # Non-weight files are ignored by the fallback sizer.
         (d / "config.json").write_text("{}")
         return d
@@ -3001,7 +3047,8 @@ class TestWeightsSizeDedup:
         for rel, size in files.items():
             p = tmp_path / rel
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(b"\0" * size)
+            with p.open("wb") as weight:
+                weight.truncate(size)
         return {"local_dir": str(tmp_path)}
 
     def test_fp16_and_fp32_counted_once(self, tmp_path):

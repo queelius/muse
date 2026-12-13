@@ -2,6 +2,8 @@
 import asyncio
 import os
 import signal
+import weakref
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -162,6 +164,83 @@ def test_worker_holds_resource_lease_through_uvicorn(mock_pulled, mock_load):
     assert rc == 0
     assert events == [("enter", "soprano-80m"), ("exit", "soprano-80m")]
     assert not active
+
+
+def test_in_place_unload_releases_backend_before_reclaim(monkeypatch):
+    """Neither the startup frame nor the unload handler may own dead models."""
+    from fastapi.testclient import TestClient
+    from muse.cli_impl import worker
+
+    live = weakref.WeakValueDictionary()
+    closed = []
+    at_reclaim = []
+
+    class Backend:
+        def __init__(self, model_id, *, device):
+            self.model_id = model_id
+            live[model_id] = self
+
+        def close(self):
+            closed.append(self.model_id)
+
+    def serve(app, **kwargs):
+        with TestClient(app, headers={"X-Muse-Worker-Nonce": "test"}) as client:
+            added = client.post("/_internal/load", json={"model_id": "later", "operation": 1})
+            assert added.status_code == 200
+            for seq, model_id in enumerate(("startup", "later"), start=2):
+                removed = client.post(
+                    "/_internal/unload", json={"model_id": model_id, "operation": seq},
+                )
+                assert removed.status_code == 200
+                assert model_id not in removed.json()["remaining_models"]
+            assert client.get("/health").json()["models"] == ["sibling"]
+            assert closed == ["startup", "later"]
+
+    monkeypatch.setenv("MUSE_WORKER_NONCE", "test")
+    monkeypatch.setattr(worker, "known_models", lambda: {
+        mid: SimpleNamespace(modality="test") for mid in ("sibling", "startup", "later")
+    })
+    monkeypatch.setattr(worker, "get_manifest", lambda mid: {"model_id": mid})
+    monkeypatch.setattr(worker, "is_pulled", lambda mid: True)
+    monkeypatch.setattr(worker, "load_backend", Backend)
+    monkeypatch.setattr(worker, "discover_modalities", lambda dirs: {})
+    monkeypatch.setattr(worker, "light_hooks", lambda: {})
+    monkeypatch.setattr(worker, "run_uvicorn", serve)
+    monkeypatch.setattr(worker, "_reclaim_cuda_memory", lambda: at_reclaim.append(set(live)))
+
+    assert run_worker(host="127.0.0.1", port=9999, models=["sibling", "startup"], device="cpu") == 0
+    assert at_reclaim == [{"sibling", "later"}, {"sibling"}]
+    assert closed == ["startup", "later", "sibling"]
+
+
+@pytest.mark.parametrize("stage", ["registration", "router"])
+def test_worker_closes_backend_before_releasing_lease_on_setup_failure(monkeypatch, stage):
+    from contextlib import contextmanager
+    from muse.cli_impl import worker
+
+    events = []
+    backend = SimpleNamespace(model_id="sd-turbo", close=lambda: events.append("closed"))
+
+    @contextmanager
+    def lease(*args, **kwargs):
+        try:
+            yield
+        finally:
+            events.append("released")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(f"{stage} failed")
+
+    monkeypatch.setattr(worker, "_model_resource_lease", lease)
+    monkeypatch.setattr(worker, "load_backend", lambda *args, **kwargs: backend)
+    monkeypatch.setattr(worker, "is_pulled", lambda mid: True)
+    if stage == "registration":
+        monkeypatch.setattr(worker.ModalityRegistry, "register", fail)
+    else:
+        monkeypatch.setattr(worker, "discover_modalities", lambda dirs: {"broken": fail})
+    with pytest.raises(RuntimeError, match=f"{stage} failed"):
+        run_worker(host="127.0.0.1", port=9999, models=["sd-turbo"], device="cpu")
+    assert events == ["closed", "released"]
 
 
 @patch("muse.cli_impl.worker.run_uvicorn")

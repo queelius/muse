@@ -29,12 +29,13 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
 
-from muse.cli_impl.serve_util import run_uvicorn
+from muse.cli_impl.serve_util import run_uvicorn, worker_ssl_context
 
 from muse.cli_impl.idle_sweeper import IdleSweeper
 from muse.cli_impl.queueing import CapacityNotifier, ConcurrencyGate
@@ -44,6 +45,7 @@ from muse.core.catalog_store import read_catalog_snapshot as _read_catalog
 from muse.core.catalog import CatalogError, get_manifest, model_load_blocker
 
 from muse.core.memory_probe import (
+    CudaAvailability,
     auto_uses_cuda,
     available_capacity_gb,
     declared_device,
@@ -141,6 +143,8 @@ class WorkerSpec:
     # piped into the observability LogHub. Kept so teardown can join it after
     # that exact child reaches EOF instead of abandoning a daemon thread.
     log_thread: threading.Thread | None = None
+    # The pump retains its initial key even if models are added or removed in place.
+    log_key: str | None = field(default=None, init=False, compare=False)
     # Serializes every observation, wait/reap, signal, replacement, and
     # cleanup of the exact Popen generation. Without this lock, the monitor
     # can reap a leader between shutdown's identity check and killpg(), making
@@ -544,6 +548,7 @@ def spawn_worker(spec: WorkerSpec, *, device: str, log_hub: "Any | None" = None)
                 proc, new_session=popen_kwargs["start_new_session"] is True,
             )
             model_id = spec.models[0] if spec.models else "worker"
+            spec.log_key = model_id
             log_thread = threading.Thread(
                 target=_pump_worker_logs, args=(proc, model_id, log_hub),
                 daemon=True, name=f"muse-logpump-{spec.port}",
@@ -732,7 +737,7 @@ def wait_for_ready(
         if worker is not None:
             _require_worker_generation_alive(worker, expected_process)
         try:
-            r = httpx.get(url, timeout=2.0, trust_env=False)
+            r = httpx.get(url, timeout=2.0, trust_env=False, verify=worker_ssl_context())
             if r.status_code == 200:
                 if worker is not None:
                     _require_worker_generation_alive(worker, expected_process)
@@ -769,7 +774,10 @@ def check_worker_health(
     Used by the monitor thread's periodic liveness check.
     """
     try:
-        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=timeout, trust_env=False)
+        r = httpx.get(
+            f"http://127.0.0.1:{port}/health", timeout=timeout,
+            trust_env=False, verify=worker_ssl_context(),
+        )
         return bool(
             r.status_code == 200
             and (
@@ -1583,7 +1591,7 @@ def _weights_size_gb(catalog_entry: dict) -> float:
 
     Last resort in the sizing ladder: a model that was never probed and
     declares no `memory_gb` can still be sized from the bytes already on
-    disk, so it loads on demand (evicting LRU as needed) instead of being
+    disk, so it loads on demand (evicting idle models as needed) instead of being
     503'd "no memory estimate". Sums recognized weight files under the
     entry's `local_dir` (an HF snapshot dir whose weight files are symlinks
     into the blob store; `os.path.getsize` follows them). Returns 0.0 when
@@ -1782,7 +1790,7 @@ def _host_auto_uses_cuda() -> bool:
     return auto_uses_cuda(probe.gpu_free_gb(), probe_method(probe, "cuda_available"))
 
 
-def _measurement_key(device: str, auto_cuda_available: "bool | None") -> str:
+def _measurement_key(device: str, auto_cuda_available: CudaAvailability | None) -> str:
     """The `measurements.<key>` bucket for a model declared on `device`.
 
     "auto" maps to the pool it resolves to here ("cuda" or "cpu"), with the
@@ -1820,7 +1828,7 @@ class MemoryEstimate:
 
 
 def memory_estimate(
-    catalog_entry: dict, *, auto_cuda_available: "bool | None" = None,
+    catalog_entry: dict, *, auto_cuda_available: CudaAvailability | None = None,
 ) -> MemoryEstimate:
     """The entry's own size: max(declared memory_gb, measured peak).
 
@@ -1902,7 +1910,7 @@ def memory_estimate(
 
 
 def _declared_or_measured(
-    catalog_entry: dict, *, auto_cuda_available: "bool | None" = None,
+    catalog_entry: dict, *, auto_cuda_available: CudaAvailability | None = None,
 ) -> tuple[bool | None, float, str]:
     """Tier 1 of the sizing ladder as (status, gb, device); see
     `memory_estimate`."""
@@ -1941,7 +1949,7 @@ def _measurement_gb(record: Any) -> float | None:
 
 
 def _base_tier1_gb(
-    base_entry: dict, device: str, auto_cuda_available: "bool | None" = None,
+    base_entry: dict, device: str, auto_cuda_available: CudaAvailability | None = None,
 ) -> float | None:
     """A base entry's estimate for a LoRA loading on `device`: its probe
     measurement for that pool (`_measurement_key`), else its declared
@@ -1978,7 +1986,7 @@ def _base_model_memory_gb(
     catalog: "dict | None" = None,
     *,
     device: str = "auto",
-    auto_cuda_available: "bool | None" = None,
+    auto_cuda_available: CudaAvailability | None = None,
 ) -> float | None:
     """The estimate of the catalog entry `capabilities.base_model` names.
 
@@ -2018,7 +2026,7 @@ def _has_memory_data(
     catalog_entry: dict,
     *,
     catalog: "dict | None" = None,
-    auto_cuda_available: "bool | None" = None,
+    auto_cuda_available: CudaAvailability | None = None,
 ) -> tuple[bool, float, str]:
     """Return (has_data, memory_gb, device).
 
@@ -2096,6 +2104,9 @@ def _has_invalid_declared_memory(catalog_entry: dict) -> bool:
     return not math.isfinite(numeric) or numeric < 0.0
 
 
+_CapacityPools = tuple[float, float | None, CudaAvailability]
+
+
 def _capacity_pools(
     memory_probe: "Any",
     *,
@@ -2103,8 +2114,8 @@ def _capacity_pools(
     cpu_headroom_gb: float,
     gpu_budget_gb: "float | None" = None,
     cpu_budget_gb: "float | None" = None,
-) -> tuple[float, "float | None", bool]:
-    """Return hard CPU/GPU capacity and CUDA-runtime availability.
+) -> _CapacityPools:
+    """Return hard CPU/GPU capacity and a deferred CUDA-runtime check.
 
     ``model_unservable`` is a permanent-fit verdict, so production probes
     use physical total RAM/VRAM here.  Current free memory is transient and
@@ -2133,9 +2144,13 @@ def _capacity_pools(
         budget_gb=gpu_budget_gb,
         headroom_gb=gpu_headroom_gb,
     )
-    cuda_available = auto_uses_cuda(
-        gpu_free, probe_method(memory_probe, "cuda_available"),
-    )
+
+    @cache
+    def cuda_available() -> bool:
+        # Explicit placement does not need torch at all. Share the first
+        # automatic placement verdict across the entire catalog walk.
+        return auto_uses_cuda(gpu_free, probe_method(memory_probe, "cuda_available"))
+
     return cpu_available_gb, gpu_available_gb, cuda_available
 
 
@@ -2144,7 +2159,7 @@ def _servability_reason(
     *,
     cpu_available_gb: float,
     gpu_available_gb: "float | None",
-    auto_cuda_available: "bool | None" = None,
+    auto_cuda_available: CudaAvailability | None = None,
     supervisor_device: str = "auto",
     catalog: "dict | None" = None,
 ) -> "str | None":
@@ -2285,6 +2300,9 @@ def validate_catalog_at_boot(
         )
         return
 
+    if not any(entry.get("enabled", True) for entry in catalog.values()):
+        return
+
     cpu_available_gb, gpu_available_gb, cuda_available = _capacity_pools(
         memory_probe, **_director_capacity_knobs(state.director),
     )
@@ -2306,7 +2324,7 @@ def validate_catalog_at_boot(
 
 def servability_capacity(
     state: SupervisorState, *, memory_probe: "Any | None" = None,
-) -> tuple[float, "float | None", bool]:
+) -> _CapacityPools:
     """One live capacity reading for `revalidate_servability(capacity=...)`.
 
     A listing that re-checks many models probes psutil/NVML once instead of
@@ -2323,7 +2341,7 @@ def revalidate_servability(
     *,
     catalog: Mapping[str, dict] | None = None,
     memory_probe: "Any | None" = None,
-    capacity: "tuple[float, float | None, bool] | None" = None,
+    capacity: _CapacityPools | None = None,
 ) -> str | None:
     """Re-derive one model's unservable verdict against the LIVE catalog.
 
@@ -2344,7 +2362,8 @@ def revalidate_servability(
 
     Scoped to one model: no full-catalog walk. Reads live memory via the
     probe (defaults to the production adapter; tests inject a MagicMock),
-    unless the caller passes a `servability_capacity` reading.
+    unless the caller passes a `servability_capacity` reading. Listings
+    can share one catalog snapshot and capacity reading across all rows.
     Returns the current reason (None when now servable). Mutations to
     `state.unservable_reasons` are made under `state.lock`; the probe read
     and `_servability_reason` run outside the lock.
@@ -2386,12 +2405,13 @@ def backfill_manifest_memory(
     *,
     supervisor_device: str = "auto",
     resolve_placement: bool = True,
+    catalog: dict | None = None,
 ) -> dict:
     """Return a copy of `manifest` sized (and device-pinned) from the catalog.
 
     Two backfills, both drawn from the model's catalog entry:
 
-    1. **memory_gb** -- The LoadDirector sizes loads (and drives LRU eviction)
+    1. **memory_gb** -- The LoadDirector sizes loads (and drives eviction)
        from `capabilities.memory_gb`. A probed-only or never-probed model
        declares none, so without this the director would treat it as 0 GB
        ("fits anywhere", never evicting). We fill it from the sizing ladder
@@ -2416,7 +2436,8 @@ def backfill_manifest_memory(
     director entry owns accounting until unload. Memory sizing still runs
     so a concurrent unload cannot turn a subsequent cold acquire into 0 GB.
     """
-    catalog = _read_catalog()
+    if catalog is None:
+        catalog = _read_catalog()
     entry = catalog.get(model_id)
     out = manifest
     caps = manifest.get("capabilities", {}) or {}
@@ -2516,6 +2537,7 @@ def build_load_director(
         cpu_budget_gb=config.get("server.cpu_budget_gb"),
         gpu_headroom_gb=config.get("server.gpu_headroom_gb"),
         cpu_headroom_gb=config.get("server.cpu_headroom_gb"),
+        eviction_policy=config.get("server.eviction_policy"),
         cuda_available_fn=probe_method(memory_probe, "cuda_available"),
     )
 

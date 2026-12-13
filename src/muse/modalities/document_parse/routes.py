@@ -8,6 +8,7 @@ from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
 from muse.modalities._common.inference import offload_call
+from muse.modalities._common.uploads import read_bounded
 from muse.modalities.document_parse.codec import (
     VALID_OUTPUT_FORMATS,
     encode_parse_result,
@@ -18,22 +19,6 @@ from muse.modalities.document_parse.protocol import InvalidDocumentError
 
 MODALITY = "document/parse"
 
-async def _read_bounded_upload(upload: UploadFile, limit: int) -> tuple[bytes | None, JSONResponse | None]:
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = await upload.read(65536)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit:
-            return None, error_response(
-                413,
-                "payload_too_large",
-                f"document exceeds maximum size of {limit} bytes",
-            )
-        chunks.append(chunk)
-    return b"".join(chunks), None
 
 
 def build_router(registry: ModalityRegistry) -> APIRouter:
@@ -65,10 +50,12 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
 
         backend = registry.get_or_404(MODALITY, model)
 
-        raw, err = await _read_bounded_upload(file, max_document_bytes())
-        if err is not None:
-            return err
-        assert raw is not None
+        limit = max_document_bytes()
+        raw = await read_bounded(file, limit)
+        if len(raw) > limit:
+            return error_response(
+                413, "payload_too_large", f"document exceeds maximum size of {limit} bytes",
+            )
 
         try:
             validate_pdf_bytes(raw)

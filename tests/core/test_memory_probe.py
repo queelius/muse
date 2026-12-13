@@ -278,12 +278,99 @@ def test_cuda_runtime_available_accepts_rocm_torch_cuda_shape():
     assert mod.cuda_runtime_available(fake_torch) is True
 
 
+@pytest.mark.parametrize("failure", [OSError, RuntimeError])
+def test_cuda_query_failure_falls_back_to_local_runtime(monkeypatch, failure):
+    import sys
+    from types import SimpleNamespace
+    import muse.core.memory_probe as mod
+
+    # Simulate an interpreter where the child cannot be spawned, but a
+    # local import can still see the ROCm device.
+    def failed_probe():
+        monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True),
+        ))
+        raise failure("child startup or cleanup failed")
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setattr(mod, "_isolated_cuda_available", failed_probe)
+    assert mod.resolve_memory_pool(
+        "auto", gpu_free_gb=None, cuda_available=mod.cuda_runtime_available,
+    ) == "cuda"
+
+
+def test_isolated_device_check_tracks_visibility_and_missing_torch(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from muse.core import memory_probe as mod, owned_command
+
+    monkeypatch.setattr(mod, "_runtime_cache", None)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    run = Mock(side_effect=[SimpleNamespace(stdout="0"), SimpleNamespace(stdout="1")])
+    monkeypatch.setattr(owned_command, "run_owned_command", run)
+    monkeypatch.setattr(mod.importlib.util, "find_spec", lambda name: object())
+    assert mod._isolated_cuda_available() is False
+    assert mod._isolated_cuda_available() is False
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert mod._isolated_cuda_available() is True
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    monkeypatch.setattr(mod.importlib.util, "find_spec", lambda name: None)
+    assert mod._isolated_cuda_available() is False
+    assert run.call_count == 2
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("available", [True, False])
+def test_supervisor_checks_torch_once_without_retaining_it(tmp_path, available):
+    """Exercise the real child process without requiring a GPU or importing torch."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    # A fresh process avoids unloading any actual torch used by the test suite.
+    (tmp_path / "torch.py").write_text(
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "with Path('checks').open('a') as f: f.write('probe\\n')\n"
+        f"cuda = SimpleNamespace(is_available=lambda: {available})\n"
+    )
+    src = Path(__file__).resolve().parents[2] / "src"
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from muse.core.memory_probe import cuda_runtime_available
+with ThreadPoolExecutor(max_workers=4) as pool:
+    results = list(pool.map(lambda i: cuda_runtime_available(), range(8)))
+print(results, 'torch' in sys.modules)
+"""],
+        cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(src)},
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    assert result.stdout.strip() == f"{[available] * 8} False"
+    assert (tmp_path / "checks").read_text().splitlines() == ["probe"]
+
+
 def test_resolve_auto_pool_uses_cuda_runtime_without_nvml():
     import muse.core.memory_probe as mod
 
     assert mod.resolve_memory_pool(
         "auto", gpu_free_gb=None, cuda_available=True,
     ) == "cuda"
+
+
+def test_auto_placement_does_not_probe_runtime_when_nvml_has_a_reading(monkeypatch):
+    from unittest.mock import Mock
+
+    from muse.core import memory_probe, placement
+
+    detect = Mock(return_value=False)
+    monkeypatch.setattr(memory_probe, "gpu_free_gb", lambda: 0.0)
+    monkeypatch.setattr(memory_probe, "cuda_runtime_available", detect)
+    result = placement.resolve_model_placement("speech", {}, entry={})
+    assert result.device == "cuda"
+    detect.assert_not_called()
 
 
 def test_available_capacity_uses_budget_when_live_measurement_missing():

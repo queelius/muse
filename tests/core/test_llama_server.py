@@ -217,6 +217,33 @@ def test_probe_llama_server_parses_devices(tmp_path, monkeypatch, stdout, expect
     assert llama_server.probe_llama_server(exe) == expected
 
 
+def test_device_probe_reuse_is_bounded_and_retries_failures(tmp_path, monkeypatch):
+    exe = _make_executable(tmp_path / "llama-server")
+    calls = []
+    now = 100.0
+
+    def probe(path, env):
+        calls.append(path)
+        return None if len(calls) == 1 else "cuda"
+
+    monkeypatch.setattr(llama_server, "_probe_devices", probe)
+    monkeypatch.setattr(llama_server.time, "monotonic", lambda: now)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert llama_server.probe_llama_server(exe) == (False, None)
+    for _ in range(3):
+        assert llama_server.probe_llama_server(exe) == (True, "cuda")
+    assert len(calls) == 2
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    llama_server.probe_llama_server(exe)
+    assert len(calls) == 3
+    exe.write_text("new binary")
+    llama_server.probe_llama_server(exe)
+    assert len(calls) == 4
+    now += llama_server._PROBE_TTL_SECONDS
+    llama_server.probe_llama_server(exe)
+    assert len(calls) == 5
+
+
 def test_probe_llama_server_handles_timeout(tmp_path, monkeypatch):
     exe = _make_executable(tmp_path / "llama-server")
 

@@ -191,8 +191,15 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             )})
         return await _translate(req)
 
-    router.add_api_route("/v1/translate", _translate_entry, methods=["POST"])
-    router.add_api_route("/translate", _translate_entry, methods=["POST"])
+    # The handler parses JSON and LibreTranslate forms itself, so FastAPI
+    # cannot infer the request schema from its signature.
+    request_body = {"required": True, "content": {
+        media: {"schema": _TranslateRequest.model_json_schema()}
+        for media in ("application/json", "application/x-www-form-urlencoded", "multipart/form-data")
+    }}
+    for path in ("/v1/translate", "/translate"):
+        router.add_api_route(path, _translate_entry, methods=["POST"],
+                             openapi_extra={"requestBody": request_body})
 
     @router.get("/languages")
     async def languages(model: str | None = Query(default=None)):

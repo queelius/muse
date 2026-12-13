@@ -99,7 +99,8 @@ def test_full_key_lifecycle_metering_expiry_depletion_and_isolation(tmp_path: Pa
 
     # 2. Tenant cannot touch Muse's admin or telemetry endpoints through the gateway.
     assert client.get("/v1/admin/workers", headers=user_hdr).status_code == 403
-    assert client.get("/v1/telemetry/summary", headers=user_hdr).status_code == 403
+    assert client.get("/v1/telemetry/traces", headers=user_hdr).status_code == 403
+    assert client.get("/status", headers=user_hdr).status_code == 404
 
     # 3. Call /v1/text/redact -> billed ONLY on forward_ms (250ms), NOT load_ms (2500ms).
     # text/extract: $0.0005 base + $0.0004 * 0.25s = $0.0006 exactly!

@@ -1,46 +1,41 @@
-# Writing a muse model script
+# Writing a Muse model script
 
-A muse model script is a single Python file that declares one model.
-Drop it into `~/.muse/models/` (or any directory referenced by
-`$MUSE_MODELS_DIR`) and muse picks it up on the next start.
+A Python file can add a model to an existing modality. Muse imports
+scripts during discovery, so only install code you trust. Keep large
+dependencies inside the runtime constructor or a method.
 
-There is no plugin API to learn, no registration call to make, and
-no muse source file to edit. Discovery is pure file scanning.
+## Run a model without downloading weights
 
-## Minimum viable script
+Save this file as `~/.muse/models/text_stats.py`. It demonstrates the
+`embedding/text` protocol by counting characters, words and digits.
+These vectors are useful for testing the API. For semantic search, use
+a trained embedding model such as `all-minilm-l6-v2`.
 
 ```python
-# ~/.muse/models/my_embedder.py
-"""My custom embedder: 512-dim sentence embeddings."""
-from muse.modalities.embedding_text import EmbeddingResult
-
-
 MANIFEST = {
-    "model_id": "my-embedder-v1",
+    "model_id": "text-stats-demo",
     "modality": "embedding/text",
-    "hf_repo": "my-org/my-embedder",
-    "description": "My custom sentence embedder, 512 dims",
-    "license": "Apache 2.0",
-    "pip_extras": ("torch>=2.1.0", "sentence-transformers>=2.2.0"),
-    "capabilities": {
-        "dimensions": 512,
-        "context_length": 512,
-    },
+    "weights": "none",
+    "description": "Count characters, words and digits in a string",
+    "capabilities": {"device": "cpu", "dimensions": 3, "memory_gb": 0.5},
 }
 
 
 class Model:
-    """Class name must be `Model` per the discovery convention."""
     model_id = MANIFEST["model_id"]
-    dimensions = 512
+    dimensions = 3
 
-    def __init__(self, *, hf_repo, local_dir=None, device="auto", **_):
-        from sentence_transformers import SentenceTransformer
-        self._m = SentenceTransformer(local_dir or hf_repo, device=device)
+    def __init__(self, **kwargs):
+        pass  # This example needs no weights or device setup.
 
-    def embed(self, input, *, dimensions=None, **_) -> EmbeddingResult:
-        texts = [input] if isinstance(input, str) else list(input)
-        vectors = self._m.encode(texts, convert_to_numpy=True).tolist()
+    def embed(self, input, *, dimensions=None, **kwargs):
+        from muse.modalities.embedding_text import EmbeddingResult
+
+        texts = [input] if isinstance(input, str) else input
+        vectors = []
+        for text in texts:
+            counts = [len(text), len(text.split()), sum(c.isdigit() for c in text)]
+            vectors.append([float(n) for n in counts[:dimensions]])
         return EmbeddingResult(
             embeddings=vectors,
             dimensions=len(vectors[0]),
@@ -49,109 +44,83 @@ class Model:
         )
 ```
 
+Start a gateway after installing the script.
+
+```bash
+muse pull text-stats-demo
+muse serve --host 127.0.0.1 --port 8000
+```
+
+From a second terminal, check the model ID and send a request.
+
+```bash
+curl -fsS 'http://127.0.0.1:8000/v1/capabilities?model=text-stats-demo'
+curl -fsS http://127.0.0.1:8000/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"text-stats-demo","input":"Muse 12"}'
+```
+
+Expect `data[0].embedding` to contain `[7.0, 2.0, 2.0]`. The model runs
+on the CPU. The first pull sets up the Python environment and can require
+network access for dependencies. See [agent discovery](AGENT_DISCOVERY.md)
+for authenticated requests.
+
 ## MANIFEST schema
 
-Required:
+| Field | What to supply |
+|---|---|
+| `model_id` | A unique catalog ID, conventionally kebab-case. |
+| `modality` | The exact tag of an installed modality such as `audio/speech`. |
+| `hf_repo` | A Hub repository in `owner/name` form for a model with weights. |
+| `weights` | Use `"none"` to opt out of weight downloads. |
+| `description`, `license` | A short description and the applicable license. |
+| `summary`, `strengths`, `limits`, `quality_tier` | Help clients choose models. Tiers are `best`, `good` and `draft`. |
+| `pip_extras`, `system_packages` | Python dependencies and required system tools. |
+| `capabilities` | Device, memory estimate, feature flags and limits used by the modality. |
 
-- `model_id: str` - unique, kebab-case by convention
-- `modality: str` - MIME-style tag (e.g. `"audio/speech"`, `"embedding/text"`, `"image/generation"`); must match a discovered modality
-- `hf_repo: str` - HuggingFace repo in `"namespace/name"` form (not for weightless models, below)
+For a weightless script, omit `hf_repo`, `revision`, `allow_patterns` and
+`hf_artifacts`. Set a positive `capabilities.memory_gb` so the scheduler
+can budget for the process. The pull creates an empty
+`<catalog>/local/<model_id>` directory and records the script digest and
+Muse version. The model has no weight revision. Use `X-Muse-Model-Artifacts`
+to identify the code and running Muse version. See
+[the MIDI composer](../src/muse/models/midi_composer.py) for a bundled
+example.
 
-Optional (recommended):
-
-- `description: str` - one-line summary; shown by `muse models list`
-- `license: str` - SPDX-ish string
-- `pip_extras: tuple[str, ...]` - packages installed into the model's venv on `muse pull`
-- `system_packages: tuple[str, ...]` - warned about at pull time if missing from `PATH`
-- `capabilities: dict[str, Any]` - free-form metadata; splatted into `/v1/models` entries
-
-Weightless models: a bundled script with no weights to download sets
-`"weights": "none"` and omits `hf_repo` and `revision`. It must declare a
-positive `capabilities.memory_gb`, since there is nothing on disk to size.
-`muse pull` installs the venv only and creates an empty
-`<catalog>/local/<model_id>` as the model's `local_dir`; provenance is a code
-receipt (`muse_version`, `source_sha256` of the script) rather than a weights
-revision, so `/v1/models` reports `revision: null` and there is no
-`X-Muse-Model-Revision`. Its one `code` component has revision
-`muse-<running version>`, and `X-Muse-Model-Artifacts` is the first 16 hex
-characters of `sha256("<source_sha256>:<running muse version>")`: the script
-SHA alone would not change when a muse upgrade changes the library code the
-script imports. The receipt's `muse_version` is recorded, not enforced at
-load. `pixel-tools` is the first example.
-
-Recommended capability keys by modality:
-
-| Modality | Recommended `capabilities` keys |
-| --- | --- |
-| `audio/speech` | `sample_rate`, `voices`, `languages` |
-| `embedding/text` | `dimensions`, `context_length`, `matryoshka` |
-| `image/generation` | `default_size`, `recommended_steps`, `supports_cfg` |
-
-Unknown keys pass through harmlessly. Nothing validates against a
-schema; consumers look up the keys they care about.
+`/v1/models` includes manifest capabilities. `/v1/capabilities` filters
+them through [capability_keys.py](../src/muse/core/capability_keys.py).
+Use public keys such as `voices`, `sample_rate`, `dimensions` or
+`supports_inpainting` where appropriate. Classify any new bundled keys
+and keep credentials out of the manifest.
 
 ## The `Model` class
 
-- Class name must be exactly `Model` (alias at the import site if you
-  want a friendlier local name: `from muse.models.kokoro_82m import Model as KokoroModel`).
-- Must satisfy the modality's runtime-checkable Protocol:
-  - `audio/speech` - `TTSModel` in `muse.modalities.audio_speech.protocol`
-  - `embedding/text` - `EmbeddingsModel` in `muse.modalities.embedding_text.protocol`
-  - `image/generation` - `ImageModel` in `muse.modalities.image_generation.protocol`
-- Constructor signature: `__init__(self, *, hf_repo, local_dir=None, device="auto", **_)`. The catalog loader calls with these kwargs; `**_` absorbs future additions without breaking existing scripts.
-- Prefer `local_dir` over `hf_repo` when loading weights so HF cache reuse Just Works.
-- Heavy imports (`torch`, `transformers`, `diffusers`, etc.) stay inside `__init__` or function bodies, not at module top-level. This keeps `muse --help` instant and lets `muse pull` work on a machine that hasn't installed the model's deps yet.
+Expose a class as `Model`. This can be an import alias such as
+`from my_package import Embedder as Model`. Match the protocol in
+`src/muse/modalities/<name>/protocol.py`. For example, `EmbeddingsModel`
+declares `model_id`, `dimensions` and `embed`.
 
-## Scan order
+Accept the loader's keyword arguments, including `hf_repo`, `local_dir`
+and `device`. Load downloaded weights from `local_dir`. Defer imports of
+Torch, Transformers or Diffusers until the worker initializes the model.
 
-Muse discovers models in this order, first-wins on `model_id`:
+## Scan order and troubleshooting
 
-1. `src/muse/models/*.py` - bundled with muse
-2. `~/.muse/models/*.py` - per-user drop-in
-3. `$MUSE_MODELS_DIR/*.py` - explicit override (optional)
+Muse checks `src/muse/models/`, `~/.muse/models/` and then the directory
+in `MUSE_MODELS_DIR`. The first script for an ID wins. Choose a new ID
+to avoid a collision with a bundled model. Files beginning with `_`
+are ignored. Muse logs import failures and skips the broken file.
 
-Bundled models shadow user scripts that declare the same `model_id`;
-collisions are logged. To replace a bundled model, rename it or remove
-the bundled script. (This is a one-time operation; future bundled
-updates won't silently reintroduce your id.)
+To inspect discovery for the user directory alone, run this in the
+same environment as the CLI.
 
-Files starting with `_` (including `__init__.py`) are ignored. Any
-script that fails to import (missing deps, syntax error, unresolved
-reference) is logged and skipped - muse never refuses to start because
-one script broke. If a script is broken, `muse models list` won't show
-it; check logs for `skipping model script ...: import failed`.
+```python
+from pathlib import Path
+from muse.core.discovery import discover_models
 
-## Writing a new modality
-
-Rare. Modalities define wire contracts (Pydantic request shape, FastAPI
-router, codec) and are shared across many models. See
-`src/muse/modalities/audio_speech/` as a reference implementation.
-
-A modality subpackage must:
-
-- live in `src/muse/modalities/<mime_name>/` (bundled) or
-  `$MUSE_MODALITIES_DIR/<mime_name>/` (escape hatch)
-- export a module-level `MODALITY: str` (the MIME-style tag)
-- export a module-level `build_router: Callable[[ModalityRegistry], APIRouter]`
-
-Drop the subpackage into `$MUSE_MODALITIES_DIR` to register without
-forking muse. The env-var approach is intentionally undocumented in
-user-facing help: most users should extend via model scripts instead.
-
-## Verifying your script
-
-```bash
-# Confirm discovery finds it without importing the heavy deps
-python -c "from pathlib import Path; from muse.core.discovery import discover_models; \
-  print(sorted(discover_models([Path.home() / '.muse' / 'models'])))"
-
-# Register + install deps + download weights
-muse pull my-embedder-v1
-
-# Run it in the supervisor
-muse serve
+print(sorted(discover_models([Path.home() / ".muse" / "models"])))
 ```
 
-If `muse models list` doesn't include your model, run with
-`PYTHONWARNINGS=default` and check the logs for the `skipping model script`
-warning.
+If the ID is missing, check the logs for `skipping model script` and
+verify that the script exposes both `MANIFEST` and `Model`. To introduce a
+new request shape, see [adding a modality](MODALITIES.md#adding-a-modality).

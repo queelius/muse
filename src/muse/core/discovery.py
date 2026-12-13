@@ -334,7 +334,11 @@ def _valid_mcp_defaults(value: Any) -> bool:
 
 # ``light``: the route is served by the package's ``build_light_router``
 # (model-free; muse.core.light), not by ``build_router``.
-_OPTIONAL_ROUTE_KEYS = {"text_media_fields", "mcp_defaults", "light"}
+# Route eligibility in discovery mirrors the handler's model capability check.
+# A missing flag normally means no support. Some older routes opt out explicitly.
+_OPTIONAL_ROUTE_KEYS = {
+    "text_media_fields", "mcp_defaults", "light", "requires_any", "supported_by_default",
+}
 
 
 def _valid_discovery_route(route: Any) -> bool:
@@ -351,6 +355,14 @@ def _valid_discovery_route(route: Any) -> bool:
         return False
     if "light" in route and not isinstance(route["light"], bool):
         return False
+    if "requires_any" in route or "supported_by_default" in route:
+        flags = route.get("requires_any")
+        if not flags or not _str_list(flags) or not all(
+            k.startswith("supports_") and k.removeprefix("supports_").isidentifier() for k in flags
+        ):
+            return False
+        if not isinstance(route.get("supported_by_default", False), bool):
+            return False
     if not all(isinstance(route[k], t) for k, t in _DISCOVERY_ROUTE_KEYS.items()):
         return False
     # `mcp_tool` is a tool name, or None for a route with no MCP tool.

@@ -1,29 +1,40 @@
 # Pixel-art assets recipe
 
-Goal: from a text prompt to a game-ready sprite and a terrain tileset, all on
-your own muse server. The pieces are `klein-pixel-art` (image generation),
-`pixel-tools` (the `image/pixelart` modality: `/v1/images/pixelize` and
-`/v1/images/autotile`, CPU only, no weights).
+Use `klein-pixel-art` to generate a sprite and `pixel-tools` to process
+sprites, terrain and animation sheets. The `image/pixelart` tools run on
+CPU without model weights. If you already have artwork, you can skip the
+generation models and go straight to [pixelizing](#2-pixelize-with-a-hard-palette)
+or [packing frames](#3c-pack-an-existing-sprite-sheet).
+
+These commands assume a running local gateway, Bash, `jq` and `base64`.
+For a protected gateway, include the [inference bearer](AGENT_DISCOVERY.md)
+in each generation and processing request.
 
 ```bash
-muse pull flux2-klein-4b      # the FLUX.2 klein 4B base (needs a GPU); pull it first
-muse pull klein-pixel-art     # the pixel-art LoRA on that base (refused until the base is pulled)
-muse pull pixel-tools         # venv only; nothing to download
-export MUSE=http://localhost:8000
+export MUSE=${MUSE_SERVER:-http://127.0.0.1:8000}
+set -o pipefail
+muse pull pixel-tools
 ```
 
 ## 1. Generate a sprite
+
+For text-to-image generation, install the GPU model and its adapter.
+
+```bash
+muse pull flux2-klein-4b
+muse pull klein-pixel-art
+```
 
 The curated model prepends `pixel art sprite, ` to your prompt unless the
 prompt already contains `pixel art sprite` anywhere (any case). Output is 512x512 and soft: AI "pixel art" is rarely on a
 true grid.
 
 ```bash
-curl -s $MUSE/v1/images/generations -H 'content-type: application/json' -d '{
+curl -fsS "$MUSE/v1/images/generations" -H 'content-type: application/json' -d '{
   "model": "klein-pixel-art",
   "prompt": "a knight in plate armor, full body, plain background",
   "size": "512x512", "response_format": "b64_json"}' \
-  | jq -r '.data[0].b64_json' | base64 -d > knight_raw.png
+  | jq -er '.data[0].b64_json' | base64 -d > knight_raw.png
 ```
 
 `lora_scale` (extra field, 0 to 2, default 1.0) turns the style up or down per
@@ -49,12 +60,12 @@ pixels. Give the size instead: `target_size=64x64` (about 8 px cells at 512) or
 as an upscaled sprite.
 
 ```bash
-curl -s $MUSE/v1/images/pixelize -F model=pixel-tools -F image=@knight_raw.png \
+curl -fsS "$MUSE/v1/images/pixelize" -F model=pixel-tools -F image=@knight_raw.png \
   -F target_size=64x64 -F palette=db32 -F response_format=png -o knight.png
 ```
 
-`-F model=pixel-tools` is optional on both pixel routes: without it the server
-uses its first enabled `image/pixelart` model.
+`-F model=pixel-tools` is optional on all three processing routes.
+Without it the server uses its first enabled `image/pixelart` model.
 
 Palettes: `pico-8`, `db16`, `db32`, `endesga-32`, `nes`, `gameboy`, `auto:N`
 (N colours picked from the image), `none`, or `#rrggbb,#rrggbb,...`. Useful
@@ -83,12 +94,12 @@ shows where there is no grass.
 
 ```bash
 for n in "grass" "dirt"; do
-  curl -s $MUSE/v1/images/generations -H 'content-type: application/json' -d "{
+  curl -fsS "$MUSE/v1/images/generations" -H 'content-type: application/json' -d "{
     \"model\": \"klein-pixel-art\", \"size\": \"512x512\", \"response_format\": \"b64_json\",
     \"prompt\": \"seamless $n texture, top-down, pixel art\"}" \
-    | jq -r '.data[0].b64_json' | base64 -d > "$n.png"
+    | jq -er '.data[0].b64_json' | base64 -d > "$n.png"
 done
-curl -s $MUSE/v1/images/autotile -F model=pixel-tools \
+curl -fsS "$MUSE/v1/images/autotile" -F model=pixel-tools \
   -F fill=@grass.png -F base=@dirt.png -F tile_size=48 -F name=grass \
   -F response_format=zip -o grass.zip && unzip -o grass.zip
 ```
@@ -113,11 +124,11 @@ you; describe only the character.
 
 ```bash
 muse pull flux2-klein-base-4b && muse pull klein-pixel-walk
-curl -s $MUSE/v1/images/generations -H 'content-type: application/json' -d '{
+curl -fsS "$MUSE/v1/images/generations" -H 'content-type: application/json' -d '{
   "model": "klein-pixel-walk", "seed": 7, "response_format": "b64_json",
   "prompt": "A pixel art spritesheet of a witch with long black hair, wearing a pointed black hat and a dark green robe."}' \
-  | jq -r '.data[0].b64_json' | base64 -d > witch_sheet_raw.png
-curl -s $MUSE/v1/images/pixelize -F model=pixel-tools -F image=@witch_sheet_raw.png \
+  | jq -er '.data[0].b64_json' | base64 -d > witch_sheet_raw.png
+curl -fsS "$MUSE/v1/images/pixelize" -F model=pixel-tools -F image=@witch_sheet_raw.png \
   -F sheet=4x4 -F grid=4 -F palette=auto:24 -F response_format=png -o witch_sheet.png
 ```
 
@@ -126,6 +137,23 @@ shared palette. This output is on a real grid, so `grid=auto` finds the same
 4 px cell. Each sheet takes about 45 s on a 12 GB RTX 3060 once loaded. Back
 views are the least consistent frames (hair and headwear drift), as the card
 warns. `lora_scale` 0.5 to 1.0 is safe; at 1.5 the sprites smear.
+
+## 3c. Pack an existing sprite sheet
+
+Given `actor.png` with three columns and two rows, make each output
+frame 48×48 pixels and align the feet to the bottom. Supply the input
+grid as columns by rows. Leave `mirror_mode` at its default to keep
+one frame per cell.
+
+```bash
+curl -fsS "$MUSE/v1/images/spritesheet" -F image=@actor.png \
+  -F grid=3x2 -F frame_size=48x48 -F align=bottom \
+  -F response_format=zip -o actor.zip
+unzip -l actor.zip
+```
+
+The ZIP includes `atlas.png`, each individual frame under `cells/` and a
+`layout.json` file. Set `response_format=png` for just the sheet.
 
 ## 4. Import
 
@@ -140,11 +168,12 @@ warns. `lora_scale` 0.5 to 1.0 is safe; at 1.5 the sprites smear.
 
 ## Through MCP
 
-`muse mcp` exposes `muse_pixelize_image` and `muse_autotile`. `muse_autotile`
-defaults to `response_format=zip` because MCP saves outputs under content-hash
-names, which would break the tileset files' reference to `<name>_blob47.png`;
-unzip the saved file. Inputs come as `image_path` / `fill_path` / `base_path`
-(or the matching `*_url`).
+Use `muse_pixelize_image` for palette cleanup, `muse_autotile` for tilesets
+and `muse_bake_spritesheet` for `POST /v1/images/spritesheet`. Supply
+`image_path` for a sprite sheet, or the corresponding `image_url`.
+Autotile accepts `a2_path` or the `fill_path` and `base_path` inputs.
+Its MCP default is `response_format=zip` so the tileset files keep
+their references to `<name>_blob47.png`. Unzip the saved bundle together.
 
 ## Notes
 

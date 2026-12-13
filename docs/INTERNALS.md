@@ -1,10 +1,26 @@
 # Runtime internals
 
-Long-form notes on device placement extras, lazy loading and eviction, request
-queueing and observability, moved out of CLAUDE.md so it stays short.
-CLAUDE.md keeps a summary of each with the invariants that bite; the detail is here.
+## How discovery reaches clients
 
-## Device placement extras
+Each modality declares `DISCOVERY` next to its router. The gateway reads
+the declarations, combines them with catalog facts and takes a snapshot
+of the load director. It probes hardware outside the director lock.
+`/v1/capabilities` includes model options such as saved voices. The JSON
+root and Markdown guides skip that extra disk work. Their public access
+modes depend on the requesting peer and the configured authentication.
+
+For a route that only some models can serve, set `requires_any` to a
+nonempty list of public `supports_*` flags in the route declaration.
+Set `supported_by_default: True` only when the handler also treats a
+missing flag as supported. Keep the model checks in the handler. These
+declarations inform the guides, Swagger, the dashboard and MCP clients.
+
+`agent_routes.merge_openapi` builds the inference schemas over an empty
+registry and applies the gateway's `model` rules. A raw-body handler can
+supply `openapi_extra` while keeping the same parser at runtime. See
+[agent discovery](AGENT_DISCOVERY.md) for the client workflow.
+
+## Device placement
 
 **GPU-layers pin (v0.56.0, GGUF only).** `muse models set-gpu-layers <id> <N>`
 (N >= 0), `--all` (all layers on GPU, i.e. -1; a bare `-1` positional is not
@@ -16,6 +32,12 @@ default (-1). Refuses non-GGUF models (other runtimes silently ignore the kwarg)
 Takes effect on next cold load; run `muse models probe <id>` after pinning
 so admission sizing measures the split's real (smaller) VRAM peak. The
 probe honors the pin automatically (it constructs via `load_backend`).
+
+**Managed GGUFs.** Current `hf://` and `file://` GGUF chat pulls use
+`LlamaServerModel`. Its supervised `llama-server` binary is selected by
+the `llama_server.*` settings. Existing Python-binding manifests and
+GGUF decision models use the separate wheel settings below.
+
 **CUDA llama-cpp-python wheels (v0.62.1).** pip's source build is CPU-only
 without `nvcc`. `install.llama_cpp_wheel: cu130` (env `MUSE_LLAMA_CPP_WHEEL`)
 makes `muse pull` / `muse models refresh` install llama-cpp-python
@@ -32,9 +54,12 @@ uses `--no-cache-dir` because the index serves signed one-off URLs pip never reu
 With `cpu_only=True` (a cpu placement or 0 GPU layers) it first sets
 `CUDA_VISIBLE_DEVICES=""`: a CUDA build otherwise allocates VRAM and offloads
 host matmuls even at `n_gpu_layers=0`. No-op for CPU builds. See
-docs/CHAT_COMPLETION.md "GPU builds of llama-cpp-python".
-**Venv dedupe (v0.63.0).** `muse.core.venv_dedupe` hardlinks content-identical
-(SHA-256 + size + mode + uid) regular files >= 1 MiB under each model venv's
+[Python bindings](CHAT_COMPLETION.md#gpu-builds-of-llama-cpp-python).
+
+## Shared storage
+
+`muse.core.venv_dedupe` hardlinks content-identical
+(SHA-256 + size + mode + uid) regular files >= 64 KiB under each model venv's
 `site-packages` (never `bin/`, `__pycache__`, dot-prefixed transaction
 workspaces, or files changed in the last 60s), via link-to-temp + rename after
 re-checking both files' stat and comparing their bytes (the digest cache in
@@ -45,7 +70,11 @@ the canonical path. Safe because pip unlinks before writing installed files,
 which is also why `venv_transaction` hardlinks those same files
 (`venv_dedupe.is_package_file`) instead of copying when it clones a venv, so
 re-pulls keep dedupe's links and need far less free space.
-`muse storage dedupe [--dry-run]` does every venv; `dedupe_after_install` runs an
+`muse storage dedupe [--dry-run]` also checks SHA-256 blobs across
+Muse-owned weight repositories. `storage.dedupe_weights` controls the
+automatic pass after a pull. See [storage](STORAGE.md) for eligibility.
+
+For venvs, `dedupe_after_install` runs an
 `only=<venv>` pass after each successful pull/refresh (`storage.dedupe_venvs`,
 default true; never fails the install). Saves disk and shared-library page
 cache, not VRAM. First pass on the dev host: 118.5 GiB of 154 GiB.
@@ -69,240 +98,157 @@ director accounts it against its resolved device's pool only -- the
 Tier-1 static-offload simplification (automatic offload was evaluated and
 rejected; see docs/superpowers/specs/2026-07-08-gpu-layers-pin-design.md).
 
-## Lazy load + LRU eviction (v0.40.0+)
+## Lazy loading and memory pressure
 
-`muse serve` no longer eager-loads enabled models at boot. The gateway
-comes up instantly with zero workers; per-model workers spawn on first
-request and are evicted under memory pressure via on-demand LRU. Behind
-this is a runtime decoupling: catalog `enabled: true` declares "in
-service, may serve requests" but does NOT imply "in memory right now."
-A 12GB GPU can have 30 models enabled and serve them all, just not
-simultaneously; the live working set is sized to fit current free VRAM
-minus a headroom margin.
+A speech, image and text workflow can use more models than one machine
+can hold at once. `muse serve` starts with zero workers. An enabled model
+can receive requests, and its first request loads it into a worker.
+Keeping frequently used models resident avoids repeating worker startup,
+weight reads and device transfers.
 
-The orchestrator is `muse.cli_impl.load_director.LoadDirector`,
-attached to `SupervisorState`. The gateway wraps every forwarded
-request in `director.acquire(model_id)` / `director.release(model_id)`.
-`acquire` is a three-phase critical section: under-lock decision (read
-loaded set, query live free memory, pick eviction victims if needed) ->
-outside-lock load (worker spawn + `/health` poll, possibly with
-preceding evictions) -> under-lock commit (insert `LoadEntry`,
-increment refcount, update `last_touched_at`). Concurrent acquires for
-the *same* cold model collapse to one load via an `asyncio.Future` /
-`threading.Event` registered in `in_flight_loads`; concurrent acquires
-for *different* cold models proceed in parallel because the load phase
-runs outside the lock.
+The supervisor checks the configured memory pool for each load.
+`server.eviction_policy` controls which idle models in that pool make room.
 
-**Acquire runs OFF the event loop (v0.50.3+).** The gateway dispatches
-`director.acquire` via `await asyncio.to_thread(...)` under
-`asyncio.shield` (`gateway.py:_route_via_director`), NOT as a blocking
-synchronous call. A cold load takes tens of seconds (worker spawn +
-health poll); calling it synchronously froze the single gateway event
-loop and stalled EVERY concurrent request, including ones for
-already-hot models (measured: a 37s cold load stalled 6 hot requests
-~35s each -- see `examples/concurrent/RESULTS.md`). Moving it off-loop
-makes request-path acquires genuinely concurrent, which required three
-companion safety fixes the serialized path had masked:
-1. **In-flight memory reservation.** `in_flight_loads` now maps to an
-   `InFlightLoad(event, memory_gb, pool)` record, and `_decide` debits
-   the sum of same-pool in-flight loads (`_reserved_for_pool`) from
-   available memory before the fit check (the eviction no-candidates
-   re-check nets the same reservations). Without this, two concurrent
-   cold loads for different models would both pass the fit check against
-   the same live free-VRAM reading and over-commit -> OOM. The
-   reservation is deliberately conservative (it may over-reserve while a
-   worker is mid-allocation, trading a possible spurious evict/503 for
-   guaranteed no-OOM; precise per-load allocation accounting is a
-   deferred follow-up).
-2. **Cancellation-safe release.** If a request is cancelled (client
-   disconnect / timeout) while its off-loop acquire is still running,
-   `shield` keeps the acquire alive and a done-callback releases the
-   refcount if the acquire later succeeds -- else a bumped refcount leaks
-   and pins the model non-evictable forever. `_forward`'s single idempotent
-   cleanup was likewise widened to `except BaseException` so a cancel on
-   the forward leg also releases.
-3. **Overlap-gated observed-peak writeback.** `_load_and_commit` only
-   writes the self-heal peak when the load was "solo" (the sole in-flight
-   load at both endpoints of its free_before..free_after window AND no
-   concurrent load/eviction bumped `_inflight_epoch`); an overlapping
-   load or eviction pollutes the global free-memory delta the writeback
-   infers a peak from.
+- `lru` (default) unloads the least recently used eligible model first.
+- `fewest` chooses the smallest model estimated to cover the current
+  shortfall. If none covers it, Muse chooses the largest eligible model.
+  Older models win size ties. This can preserve several small models at
+  the cost of reloading a large one later.
 
-**Same-model cold-load coalescing (v0.51.0+).** Off-loop acquire fixed
-loop-blocking but left a second hazard: a burst of concurrent requests
-for the SAME cold model each dispatched their own `to_thread(acquire)`,
-and the N-1 that lost the director's singleton-collapse race parked in
-`event.wait` INSIDE ThreadPoolExecutor threads, exhausting the default
-`min(32, cpu+4)` pool and stalling unrelated hot traffic (measured 11.5s
-on the GPU box; loop stayed responsive, `/health` fine). `gateway.py`
-`_acquire_coalesced` elects ONE loader per cold model via a per-model
-`asyncio.Future` gate in `SupervisorState.cold_load_gates` (a plain dict:
-the loader election is await-free, hence atomic on the single loop thread
--- no lock, no two-loader TOCTOU). The loader runs one off-loop acquire;
-same-model waiters `await asyncio.shield(gate)` ON THE LOOP (no thread
-each). The gate is settled from a done-callback on the acquire future
-(NOT the loader body), so a loader cancelled mid-load still resolves its
-waiters; waiters `shield` so one cancellation can't poison the group;
-waiters PROPAGATE the loader's failure (no retry herd) and on success take
-their own refcount via a full re-acquire that re-decides hot-or-cold. The
-director is unchanged (its own threading collapse still serves admin
-warmup / other callers). Coalescing is same-model only; cross-model
-over-admission is still handled by the in-flight reservation above.
+During pressure eviction, an active request protects every model in
+its worker because a fallback restart would interrupt that request.
+Models in other workers remain eligible.
 
-Memory accounting is live, not declared. `muse.core.memory_probe`
+After each unload the director checks live capacity again. A shared
+pipeline can free less memory than its estimate. Only a configured budget
+can prove from accounting alone that every eligible unload would still
+leave too little room. In that case the gateway waits for transient
+pressure to clear within the queue deadline. Idle expiration
+and emergency OOM recovery keep their own selection rules.
+
+Run `python -m scripts.bench.bench_residency` for a
+[comparison on synthetic traces](benchmarks/2026-12-12-residency.md).
+
+### How a request acquires a model
+
+`SupervisorState` holds a `LoadDirector`. The gateway can acquire a
+resident worker directly. A cold request follows three phases.
+
+1. Under the director lock, check existing loads, free memory, budget,
+   headroom and eviction candidates. Reserve space for the load.
+2. Outside the lock, finish any required unloads, start the worker or add
+   the backend to a compatible worker, then check readiness.
+3. Commit the `LoadEntry` under the lock and notify same-model waiters.
+   Each acquired request holds a reference until forwarding ends, including
+   streaming and disconnect cleanup.
+
+The gateway moves blocking acquisition off the event loop. Requests for
+the same cold model share an asynchronous result. A waiter receives the
+loader's failure or acquires its own reference after success. Cancelling
+one waiter leaves the shared load running. If a cancelled request's
+acquisition succeeds later, its cleanup releases that reference.
+The director also uses a `threading.Event` in `InFlightLoad` for callers
+such as admin warmup.
+
+Different cold models can load concurrently. Each fit check accounts for
+same-pool reservations. This can temporarily count memory already allocated
+by a worker, so it can delay admission. Concurrent allocation also makes a
+change in free memory hard to attribute to one model.
+
+### Placement and load estimates
+
+For automatic placement the supervisor uses a live NVML reading when
+available. If it needs PyTorch for CUDA or ROCm detection, it reuses an
+existing import or queries a short-lived child running the same Python.
+The runtime verdict is cached for that interpreter and device visibility.
+Live free memory is sampled independently. If the child cannot run,
+the supervisor falls back to an in-process check.
+
+`muse.core.memory_probe`
 wraps `pynvml.nvmlDeviceGetMemoryInfo` (GPU) and
 `psutil.virtual_memory().available` (CPU). `nvidia-ml-py` is a soft
 dep under `[server]`: when missing (CPU-only host, AMD GPU, driver
 mismatch) `gpu_free_gb()` returns None and GPU loads either fall back
 to a declared `MUSE_GPU_BUDGET_GB` cap or 503 with `unservable_reason`.
-Every cold load also captures `free_before - free_after`; if the
-observed delta exceeds `measurements.<device>.peak_bytes` it gets
-written back via atomic write-then-rename. Estimates self-heal upward
-toward reality on every load.
+For an eligible isolated load, the director compares free memory before
+and after loading. A larger observation can raise the catalog's recorded
+peak for that pool. It cannot lower the declared estimate.
 
-A model's load size comes from a four-step sizing ladder (in
-`supervisor.py:_has_memory_data`; its docstring uses the same numbering),
-most-honest first:
+`_has_memory_data` in `src/muse/cli_impl/supervisor.py` chooses a
+load estimate in this order.
 
-1. The larger of `capabilities.memory_gb` (declared annotation) and
-   `measurements.<pool>.peak_bytes` from a probe or an observed lazy-load
-   peak for the pool the model loads into (`supervisor.memory_estimate`,
-   ruling R13): a declaration is a floor that measurements raise, never a
-   ceiling. With no declaration, the pool's measurement, else another
-   device's.
-2. *Base chase:* when neither exists and the manifest declares
-   `capabilities.base_model` (a LoRA adapter, whose own dir holds only the
-   adapter), the ladder sizes it from that base's catalog entry
-   (`supervisor._base_model_memory_gb`, one level, from the catalog the
-   caller already read). The base is a muse catalog id, or an HF repo id
-   (a raw `hf://` LoRA pull takes it from the Hub tag, e.g.
-   `black-forest-labs/FLUX.2-klein-4B`) matched against the catalog
-   entries' `hf_repo` case-insensitively, ignoring any `@revision`; the
-   largest estimate wins if several entries carry that repo. Only the
-   base's probe measurement for the pool the LoRA loads into, else its
-   declared `memory_gb`, else a measurement from another device counts.
-   It never falls back to the base's weights on disk: a klein snapshot
-   sums to ~24 GB against a ~9.5 GB offloaded peak and would make the LoRA
-   unservable. So when the base has no `memory_gb` and no probe
-   measurement (or is not in the catalog), the LoRA falls through to
-   step 3 and is sized from its own adapter weights (tens of MB) until
-   the pull probe measures the real base+adapter peak (or the first load
-   self-heals it upward). Boot validation, the request-path re-check and
-   `backfill_manifest_memory` all use it.
-3. *Weights-on-disk fallback* (v0.47.3): when neither exists, the
-   supervisor sizes the model from the bytes already in its `local_dir`
-   (sum over the HF snapshot tree, symlinks followed). A pulled model
-   that was never probed is therefore sized from its weights and loads
-   on demand rather than 503'ing with "no memory estimate." This is the
-   common case -- every `muse pull` leaves weights on disk -- so the old
-   "run `muse models probe` first" wall is gone. *GGUF exception
-   (v0.50.2):* a GGUF snapshot dir routinely holds several quant variants
-   of one model (q3/q4/q5/q8/f16), but only the declared
-   `capabilities.gguf_file` actually loads. Summing the whole tree would
-   OVERestimate wildly (a 4B q4 whose repo ships six quants sums to ~15 GB
-   vs its ~2.6 GB weight) and 503 a servable model as "exceeds device
-   capacity", so when a specific `gguf_file` is declared the sizer counts
-   that one file (every shard of it, for a split GGUF), falling back to
-   the tree walk only if it is absent on disk. This bug stayed hidden until v0.50.1 routed undeclared-device
-   models to the cuda pool, where the inflated estimate first exceeded the
-   card. *Diffusers/transformers dedup (v0.54.3):* the same over-count bites
-   any snapshot that ships redundant encodings of one component -- fp16 AND
-   fp32, `.safetensors` AND `.ckpt`/`.bin`, `model-*.safetensors` AND
-   `pytorch_model-*.bin` -- plus large non-weight blobs (dataset-attribution
-   CSVs, READMEs). Stable Audio Open summed 14.6 GB vs its ~2.6 GB real load
-   and 503'd on a 12 GB card. The tree walk now counts only WEIGHT-extension
-   files and, per component (same dir + canonical stem, with dtype tags and
-   the `model`/`pytorch_model`/`tf_model`/`flax_model` prefix normalized),
-   keeps ONE variant -- fp16 over fp32, safetensors over pickle. Counting the
-   loaded variant (not the largest) leans the estimate DOWN, the safe
-   direction: an under-estimate self-heals via the observed-peak writeback
-   and a rare OOM is recovered by the auto-restart monitor, whereas an
-   over-estimate 503s a servable model outright.
-4. Nothing sizable (no annotation, no probe, no weights on disk): the
-   model is flagged `unservable_reason` and 503s before any worker
-   spawn.
+1. Take the larger of `capabilities.memory_gb` and the measurement for
+   the target pool. Without a declaration, prefer that pool's measurement,
+   then fall back to another device's measurement.
+2. For a LoRA with no estimate, look up `capabilities.base_model` by
+   catalog ID or Hub repo. Use the base's measured or declared memory.
+   The base's entire download can substantially exceed its resident
+   memory when the runtime offloads weights.
+3. Estimate from weights in `local_dir`. Count the selected GGUF variant
+   and its shards. For other formats the scan groups equivalent weight
+   variants and ignores unrelated files. Disk size cannot predict the
+   cost of activations, caches and other requests.
+4. Without a usable estimate, the model receives an `unservable_reason`.
+   The gateway rejects a cold request before starting a worker.
 
-`backfill_manifest_memory` applies the same ladder to the manifest the
-gateway hands `director.acquire`, so the director sizes a never-probed
-model from its weights too (not from a default 0.0). A model that DOES
-fit (possibly after evicting idle LRU models) loads on demand; the
-director runs the live fit/evict decision. A model that cannot fit even
-an empty device is caught earlier by the request-path servability
-re-check (see below) and 503s at the gateway WITHOUT reaching the
-eviction loop -- deferring an impossible model to the director would
-only evict the whole idle working set before 503'ing.
+`backfill_manifest_memory` supplies the estimate on the request path.
+The supervisor checks whether the model can fit an empty device. The
+director then checks whether it can fit alongside current work.
 
-Memory-accounting settings (all optional; read via the config registry,
-so each can be set as a `MUSE_*` env var OR in `~/.muse/config.yaml` OR
-via `muse config set` -- see "Configuration" below and docs/CONFIG.md).
-As of v0.52.0 the four budget/headroom knobs are actually wired into the
-LoadDirector (before v0.52.0 they were documented but inert):
+### Memory accounting and discovery
 
-- `MUSE_GPU_BUDGET_GB` (`server.gpu_budget_gb`): declared cap on GPU
-  memory; muse uses `min(declared, live)` when both are available.
-- `MUSE_CPU_BUDGET_GB` (`server.cpu_budget_gb`): declared cap on host RAM.
-- `MUSE_GPU_HEADROOM_GB` (`server.gpu_headroom_gb`, default `1.0`):
-  subtracted from live free VRAM before deciding fit; protects against
-  driver allocations and fragmentation.
-- `MUSE_CPU_HEADROOM_GB` (`server.cpu_headroom_gb`, default `2.0`):
-  subtracted from live free RAM before deciding fit.
+For each pool, subtract resident and shutting-down models from the
+configured budget. Take the smaller of this remainder and live free
+memory, subtract headroom and pending load reservations, and clamp the
+result to zero. If only one source is available, use that source.
+See the [server settings](CONFIG.md#server) for defaults and overrides.
 
-`muse models list` shows a five-state status enum:
+`GET /v1/capabilities` reports the result under `server.logistics` as
+`ram_loadable_gb` and `vram_loadable_gb`. The root JSON and Markdown
+guides use the same calculation. Another request can change this snapshot
+before a load begins. Discovery samples hardware outside the director
+lock. The Markdown guides and JSON root skip the saved-voice option scan.
+See [agent discovery](AGENT_DISCOVERY.md).
 
-- `enabled_loaded` (filled circle): catalog-enabled and currently
-  resident on a worker.
-- `enabled_unloaded` (half circle): catalog-enabled but not resident;
-  next request triggers a cold load.
-- `disabled` (open circle): catalog-disabled; requests 503 without
-  attempting a load.
-- `recommended` (star): curated entry not yet pulled.
-- `available` (mid-dot): pullable from a resolver but not curated.
+### Catalog state and warmup
 
-The breaking behavior change is cold-start latency on first request
-to each model. A 9B GGUF can take 10-30s to load; a 3B diffusion
-model 5-15s. `muse models warmup <id>` is the manual pre-load: the
-admin endpoint `POST /v1/admin/models/{id}/warmup` runs the load
-without bumping refcount, so subsequent requests are hot. Operators
-who really want the v0.39 eager-boot semantics put a warmup loop in
-their startup script.
+`muse models list` reports five states.
 
-`muse pull` runs probe at the end (`--no-probe` opts out for
-cross-device pulls, e.g., pulling on a CPU host for later GPU
-deployment). This gives freshly-pulled models a measured memory
-estimate up front. As of v0.47.3 the estimate is no longer *required*
-to serve: even a `--no-probe` pull (or a probe that was skipped) loads
-on demand, because the supervisor falls back to sizing the model from
-its on-disk weights (step 3 of the sizing ladder above). Probe still
-matters -- it yields a more honest peak than raw weights size, and it
-self-heals on every subsequent load -- but for sizing it is an
-optimization, not a gate.
+| State | Meaning |
+|---|---|
+| `enabled_loaded` | Enabled and resident on a worker. |
+| `enabled_unloaded` | Enabled and cold. The next inference request can trigger a load. |
+| `disabled` | Pulled but disabled. An explicit inference request returns `409 model_disabled`. |
+| `recommended` | Listed in the curated catalog, awaiting installation. |
+| `available` | Discovered model script outside the curated list, awaiting installation. |
 
-The probe IS a gate on the pull itself (v0.61.0): it proves the model
-loads and runs a representative inference. A successful pull leaves the
-model `enabled: true`. If the probe fails (load error, inference error,
-or timeout), `muse pull` exits 1 and
-the entry is kept but set `enabled: false`, so weights and venv survive
-for a retry; the message points at `muse models probe <id>` then
-`muse models enable <id>`. `catalog.pull()` returns the id it installed,
-so the probe targets the right entry even on a URI re-pull. The admin
-pull job runs `muse pull` as a subprocess and therefore ends `failed`.
-Admin probe jobs wait the model's own probe timeout plus 120 s; admin pull jobs
-wait 1800 s plus the largest declared probe timeout plus 120 s (the modality is
-unknown before resolution).
-The in-venv probe worker exits 0 when the model loads but its inference
-raises (the record carries `inference_error`); `run_probe` treats that
-record as a failure (returns 6), so it fails the pull too.
-A `--no-probe` pull exits 0 and stays enabled.
+Use `muse models warmup <id>` or `POST /v1/admin/models/{model_id}/warmup`
+to load a model ahead of traffic. Warmup takes no request reference.
+An idle model can be evicted immediately under pressure.
+Repeating warmup on a loaded model leaves its LRU timestamp unchanged.
 
-Decoupling principle: `enabled` is catalog state; `loaded` is runtime
-state. Two new admin operations, `load_model_into_worker` and
-`unload_model_from_worker` (in `muse.admin.operations`), perform the
-runtime mutation *without* flipping the catalog `enabled` bit. The
-LoadDirector calls these on lazy-load and eviction paths so LRU
-eviction of model X doesn't accidentally disable X for the next
-request. The legacy `enable_model` / `disable_model` ops keep
-catalog-flip semantics for explicit operator intent and back the
-`muse models enable/disable` CLI verbs.
+`muse pull` normally runs a probe to load the backend and perform a sample
+inference. A failure, including a timeout or an `inference_error` in the
+probe record, fails the pull and disables the installed entry. Its weights
+and environment remain available. After addressing the error, run
+`muse models probe <id>` and `muse models enable <id>`.
+Use `--no-probe` to prepare a model for another device. This leaves the
+entry enabled and the scheduler uses the best available estimate.
+
+`enabled` is a catalog setting. `loaded` reports runtime state.
+`load_model_into_worker` and `unload_model_from_worker` change residency
+without changing the enabled flag. Explicit admin enable and disable
+operations update the catalog as well.
+
+### Sharing workers
+
+Models with the same catalog `python_path` already share one worker.
+To add a model, Muse reserves its idle siblings and asks the running
+worker to load only the new backend. The worker must confirm its nonce,
+the requested model and the presence of the siblings. Otherwise Muse
+falls back to restarting the worker with the complete model list.
+`server.colocate_workers` controls additional sharing across environments
+for compatible LoRA families, llama-server proxies and weightless tools.
 
 Catalog format stays backward-compatible. `measurements.<device>.peak_bytes`
 gains self-healing semantics (passively updated on every cold load),
@@ -317,50 +263,29 @@ envelope is otherwise unchanged. All these fields are written *after* the
 clobber the authoritative `id`/`object`/`created`/`owned_by`/`loaded`
 keys.
 
-The gateway's `/v1/models` lists *every enabled catalog model*, not just
-the ones with a live worker (v0.47.3). Loaded workers are aggregated
-from their own `/v1/models`; enabled-but-unloaded catalog entries are
-appended with `loaded: false` (skipping disabled models and any without
-a `python_path`). Both paths render through the shared
-`muse.core.server.build_model_entry` helper so the entry shape is
-identical whether the model is resident or cold. Before v0.47.3 the
-gateway listed only loaded workers, so a freshly-booted lazy supervisor
-reported an empty `/v1/models` until the first request warmed a worker
--- a doc-vs-code drift that hid the entire enabled-but-unloaded set from
-clients.
+### Reporting live model state
 
-Worker-reported `last_loaded_at` is filled in by the gateway, not the
-worker (v0.47.4). Per-model workers run outside the supervisor and own no
-`LoadDirector`, so their own `/v1/models` reports `last_loaded_at: null`
-even for a resident model. The gateway's `_enrich_loaded_at` joins the
-real load timestamp from `state.director.loaded[id].loaded_at` (snapshot
-under the director lock, rendered via the shared `_format_loaded_at`)
-onto each aggregated resident entry before appending the unloaded rows;
-it never overwrites an already-non-null value. `/health` is broadened the
-same way: it unions enabled-but-unloaded catalog models + modalities into
-its `models`/`modalities` sets (via `_unloaded_catalog_entries`) so a
-zero-worker lazy supervisor reports the full serviceable surface, not an
-empty one.
+The gateway unions worker reports with enabled catalog entries when
+serving `/v1/models` and `/health`. A freshly started gateway can list
+models without running a worker. The gateway fills in `last_loaded_at`
+from the director's resident entries. A worker alone lacks that history
+and reports `null`.
 
-Servability is re-checked live at request time, not frozen at boot.
-Boot and the request-path re-check share ONE verdict function,
-`_servability_reason(entry, ...)` (sizing ladder, then a device-capacity
-check against live free memory), so the two can never drift.
-`validate_catalog_at_boot` stamps `unservable_reason` once on startup;
-`revalidate_servability` re-derives the full verdict on the first
-request to a stamped model against the LIVE catalog + live free memory.
-It clears the stamp only when the model is sizable AND fits: a probe or
-weights landing after boot clears a "no memory estimate" stamp, and
-freed memory clears a stale "exceeds device capacity" stamp -- both
-without a supervisor restart. A GENUINE "exceeds device capacity" stamp
-(the model cannot fit even an empty device) is RETAINED, so the gateway
-503s `model_unservable` directly instead of routing an impossible model
-into the director's eviction loop. So `muse models probe <id>` (which
-writes a measurement to the catalog) takes effect on the *next request*.
-The mtime-cached `_read_catalog` is the read path; a probe's catalog
-write bumps the mtime so the re-check sees fresh measurements.
+`validate_catalog_at_boot` and `revalidate_servability` check the
+environment, artifact provenance, memory estimate and placement. On
+production hosts the permanent fit check uses total device memory capped
+by the configured budget, with headroom deducted. When measurement is
+unavailable, an explicit GPU budget can supply a ceiling. Current free
+memory is a separate, transient input to admission.
 
-Lock discipline:
+A new probe, a repaired environment or a fresh pull can clear an
+`unservable_reason` without a supervisor restart. The gateway rejects
+a model that cannot fit even on an empty device before evicting any
+resident models. A null reason means the prerequisites passed. Worker
+startup and inference can still fail.
+
+### Locking
+
 
 - `state.director.lock` (RLock) guards in-memory mutations of the
   loaded set, in_flight_loads, and the recent_decisions deque. Held
@@ -376,207 +301,134 @@ Lock discipline:
   `measurements` across observed-peak writebacks for *different* models
   (and every other catalog RMW), so catalog.json round-trips stay atomic.
 
-### Idle eviction (v0.40.1+)
+### Idle eviction
 
-In addition to memory-pressure LRU eviction, models can declare a
-per-model `capabilities.idle_timeout_seconds` in their manifest. A
-background sweeper thread runs every `MUSE_IDLE_SWEEP_INTERVAL_SECONDS`
-(default 30) and evicts loaded models whose `last_touched_at` exceeds
-the timeout AND whose refcount is 0. This frees memory without
-waiting for traffic-driven LRU.
+The idle sweeper checks models every 30 seconds by default. It reads
+`capabilities.idle_timeout_seconds` from the manifest, falling back to
+`server.idle_timeout_seconds` (600 seconds). A nonpositive timeout disables
+expiry for that model. Setting the global default to zero still allows
+explicit model timeouts and memory-pressure eviction.
 
-A GLOBAL default idle timeout (`server.idle_timeout_seconds`, env
-`MUSE_DEFAULT_IDLE_TIMEOUT_SECONDS`, v0.51.0+) applies to any model that
-declares no per-model `idle_timeout_seconds`. Precedence: per-model
-`capabilities.idle_timeout_seconds` wins; otherwise the global default;
-otherwise never idle-evict. As of v0.52.0 the global default is **600
-seconds (10 minutes)**, not off -- an untouched model with refcount 0 is
-reclaimed after 10 minutes by default. The value is resolved through the
-config registry (lenient: a non-numeric env/file value logs a warning and
-falls back to the 600s default, so a bad value cannot crash boot). This
-is the knob for "reclaim any idle model after N minutes" on a shared
-single-GPU box, where bundled models (which declare no per-model timeout)
-would otherwise sit resident until memory pressure.
+Before unloading, the director checks that the entry is unchanged,
+idle and past its deadline. It skips workers in transition.
+An eviction reservation remains in the memory accounting until shutdown
+finishes. A failed unload is recorded and reconciled before the memory
+can be treated as free.
 
-To DISABLE idle eviction entirely, set `server.idle_timeout_seconds` (or
-`MUSE_DEFAULT_IDLE_TIMEOUT_SECONDS`) to `0` (or any value `<= 0`); the
-IdleSweeper's `<= 0` guard then never idle-evicts, and only memory
-pressure releases a model. Per-model `capabilities.idle_timeout_seconds`
-still overrides the global default in both directions.
+### Request queueing
 
-The sweeper reuses the on-demand eviction's disable_fn primitive,
-so the orphan-worker-on-disable-failure remediation (re-insert
-LoadEntry) applies uniformly. Idle eviction is logged in
-`recent_decisions` with reason="idle_timeout:Ns".
+Two waits share the `server.queue_timeout_seconds` deadline (default
+300 seconds). A zero budget still allows work that can start immediately.
 
-Configuration:
-- Per-model: `capabilities.idle_timeout_seconds: <number>` in manifest. Null/absent = fall back to the global default.
-- Global default: `server.idle_timeout_seconds` (env `MUSE_DEFAULT_IDLE_TIMEOUT_SECONDS`), default **600** (10 min); set `<= 0` to disable. Applied to models without a per-model timeout.
-- Sweep interval: `server.idle_sweep_interval_seconds` (env `MUSE_IDLE_SWEEP_INTERVAL_SECONDS`), default 30.
+1. `ConcurrencyGate` controls the number of requests per model. It uses
+   `capabilities.max_concurrency` or `server.default_max_concurrency`
+   (zero by default, meaning unlimited). Excess requests wait in FIFO
+   order. `server.max_queue_depth` defaults to 256. A full queue returns
+   `503 queue_full`.
+2. When a load cannot fit yet, the gateway waits for a capacity change
+   and retries. It subscribes before each attempt so a release during the
+   attempt wakes it up. Active requests, reserved loads and workers shutting
+   down can cause temporary shortages. A permanent capacity failure
+   returns immediately. A wait that times out returns `503 queue_timeout`.
 
-### Request queueing (v0.55.0+)
+A modality can declare `CONCURRENCY_CEILING`. For example, each
+`decision/evaluation` model allows one active request and at most 32
+queued. The smaller positive limit wins. A global zero cannot lift a
+modality ceiling. Lowering the cap retires surplus permits as they become
+free. Raising the cap takes effect on restart.
 
-Two gateway-side mechanisms (spec docs/superpowers/specs/2026-07-08-request-queueing-design.md), both waiting ON the event loop (never in pool threads):
-
-- **Per-model concurrency cap:** `capabilities.max_concurrency` (else `server.default_max_concurrency`, default 0 = unlimited = no gating). Excess requests park FIFO on a per-model asyncio.Semaphore in `muse.cli_impl.queueing.ConcurrencyGate`. The CPU box's 32B runs with `max_concurrency: 1`.
-- **Capacity-wait:** the LoadDirector tags its capacity 503 `retryable=True` when the failure is TRANSIENT -- any of the three in-flight states holds: an in-use loaded model (refcount > 0) blocks eviction, another model's cold load is in flight (its reservation made the fit fail; v0.57.1), or an eviction is mid-flight (`director._evicting`: victim popped from `loaded` but disable_fn still shutting the worker down, so the director looks idle while VRAM is still occupied; v0.57.2). The gateway parks on `CapacityNotifier` (generation asyncio.Event, fired threadsafe by the director on release-to-zero, post-eviction, and load commit/abort) and retries under the shared deadline. Only a truly idle-and-empty device that still cannot fit the model 503s immediately.
-
-A modality may export a literal `CONCURRENCY_CEILING = {"max_concurrency": n, "max_queue_depth": n}` (AST-read by `muse.core.discovery.concurrency_ceilings`, like `MODEL_OPTIONAL_PATHS`). The gateway clamps every model of that modality to it, so no manifest, catalog edit or `server.default_max_concurrency` can raise it; `acquire_slot(..., max_queue_depth=)` takes the smaller positive of the ceiling and `server.max_queue_depth`, so a global 0 does not remove it. The gate applies a LOWERED cap live (surplus permits are retired: free ones at once, held ones as their holders release, never over-issuing); a raised cap still applies on restart. decision/evaluation declares 1 / 32.
-
-One budget covers both: `server.queue_timeout_seconds` (default 300; 0 = today's immediate-503). `server.max_queue_depth` (default 256; 0 = unbounded) fast-fails 503 `queue_full`. Timeout -> 503 `queue_timeout` (message reports actual elapsed wait). Telemetry `request` events carry `queued_ms`; `/v1/admin/memory` and `/v1/telemetry/summary` expose per-model `queue_depth`. `/v1/admin/memory` omits queue_depth when no gate is bound (unknown is never rendered as 0), while `/v1/telemetry/summary` always includes it (0 when unbound). Cold-starting models with parked waiters (not yet loaded) are visible too (v0.57.4): the summary lists them in a separate always-present `queued` array, and the admin per-model breakdown includes them as rows marked `loaded: false`. `acquire_slot` returns whether a slot was actually taken and the gateway releases only on True, so a live `server.default_max_concurrency` change can no longer desync the gate's accounting.
+`queued_ms` records time spent waiting. A successful model load has its
+own timing. `GET /status` includes per-model `queue_depth` even for cold
+models. `GET /v1/admin/memory` reports those models with `loaded: false`.
+When no gate is bound, the admin breakdown omits `queue_depth` and
+capabilities reports `null`.
 
 ## Observability
 
-`muse.observability/` (v0.51.x) is a self-contained telemetry package: a sparse single-table
-event model, a fire-and-forget recorder, a per-worker log ring buffer,
-a periodic resource sampler, and a `/dashboard` HTML page backed by a
-small set of gated JSON/SSE endpoints. It has no dependency on any
-other modality; the rest of muse depends on it only through the thin
-`record(...)` call.
+When `telemetry.enabled` is true, the supervisor initializes the SQLite
+store, recorder, sampler, VRAM tracker and log hub in `_init_telemetry`.
+The gateway mounts the dashboard and data routes. See the
+[endpoint inventory](TELEMETRY.md#http-endpoints) and
+[settings](CONFIG.md#telemetry-observability-recorder--dashboard).
 
-Import-hygiene contract: `muse.observability/__init__.py` re-exports
-`EVENT_COLUMNS`, `event_to_row`, `TelemetryStore`, `TelemetryRecorder`,
-`record`, `get_recorder`, `init_recorder`, `reset_recorder`, `Sampler`,
-and `LogHub` EAGERLY (all stdlib-only), but re-exports
-`build_dashboard_router`, `DASHBOARD_HTML`, `require_dashboard_auth`,
-and `check_dashboard_token` LAZILY via a PEP 562 module `__getattr__`,
-because `dashboard.py` and `dashboard_auth.py` import fastapi and
-sse_starlette at module top. The director, gateway, and supervisor all
-import `muse.observability.recorder` from the hot request path, and
-importing any submodule runs `__init__.py` first -- an eager dashboard
-import there would drag fastapi into `muse --help` / `muse pull`,
-violating the project's deferred-imports convention. Regression guard:
-`tests/observability/test_public_api.py` re-imports `recorder` in a
-clean subprocess and asserts `"fastapi" not in sys.modules`.
+Keep the recorder importable without FastAPI or SSE dependencies.
+`muse.observability.__getattr__` defers dashboard imports. The subprocess
+check in `tests/observability/test_public_api.py` guards this boundary.
 
-**Event model.** One sparse SQLite table, `events`
-(`muse.observability.store.TelemetryStore`), with columns
-`EVENT_COLUMNS` (`muse.observability.events`): `ts`, `type`, plus every
-field any event type might carry (`model_id`, `pool`, `gb`,
-`latency_ms`, `queued_ms`, `status`, `reason`, `cold_load_seconds`,
-`stream`, `free_vram_gb`, `free_ram_gb`, `loaded_count`,
-`in_flight_count`, `modality`) -- unset fields are `NULL`, not one
-table per event type. `event_to_row(type, ts, **fields)` builds the
-full row and raises `ValueError` on an unknown field name (a typo'd
-kwarg fails loud instead of silently writing `NULL` to the wrong
-column). Four event types are recorded today: `model_load` and
-`model_evict` (from `LoadDirector.acquire` / eviction, `pool` +
-`gb`/`cold_load_seconds`), `request` (from the gateway's forwarding
-path, `latency_ms`/`status`/`stream`/`modality`), and `sample` (from
-`Sampler`, a periodic snapshot of `free_vram_gb`/`free_ram_gb`/
-`loaded_count`/`in_flight_count`, where the supervisor feeds
-`in_flight_count` the number of in-flight COLD LOADS). The retired
-`gpu_used_gb` column was never written; old databases keep it as a
-nullable column and inserts name their columns, so they still work. `TelemetryStore.series(metric,
-since_ts, bucket_seconds)` buckets rows into a fixed set of named
-metrics (`request_rate`, `latency`, `vram`, `ram`, `load_evict`); v1
-latency is avg+max per bucket, not exact percentiles.
+### Events and request traces
 
-**Fire-and-forget recording.** `muse.observability.recorder.record(type,
-**fields)` is meant to be called from every hot path (director,
-gateway) and must never block or raise. `TelemetryRecorder` enqueues
-onto a bounded `queue.Queue` (`max_queue=10000`) and a daemon flush
-thread batches inserts into the store every `flush_interval` (0.5s
-default); when the queue is full the event is dropped and
-`recorder.dropped` increments rather than blocking the caller --
-`/v1/telemetry/summary` surfaces the running drop count so an operator
-can tell if the recorder is falling behind. Every call site
-(`load_director.py`, `gateway.py`) wraps `record(...)` in its own
-try/except so a telemetry regression can never break a real model load,
-eviction, or request. `init_recorder(store, enabled=...)` /
-`get_recorder()` / `reset_recorder()` manage a module-level singleton;
-`enabled=False` (or `telemetry.enabled: false`) swaps in a
-`_NoopRecorder` so a disabled deployment pays no queue/thread cost at
-all.
+`muse.observability.events.EVENT_COLUMNS` defines the sparse `events`
+table in `<catalog_dir>/telemetry.db`. `event_to_row` rejects unknown
+fields. `TelemetryStore` adds missing nullable columns to existing
+databases, so a field can be null on older records.
 
-**Log capture.** Each worker's stdout is piped into a per-model
-`LogHub` (`muse.observability.logs`) ring buffer, byte-bounded by
-`telemetry.log_buffer_kb` (KB, not lines), when telemetry is enabled;
-`spawn_worker(..., log_hub=state.log_hub)` in the supervisor starts a
-daemon reader thread (`_pump_worker_logs`) that tees each line to both
-the aggregate supervisor stdout and `hub.append(model_id, line)`. When
-telemetry is disabled `log_hub` stays `None` and workers spawn exactly
-as before (no reader thread, no behavior change). `LogHub` also fans
-out live lines to subscriber queues for the SSE tail;
-`subscribe_with_snapshot(id)` returns the buffered history and a live
-queue atomically for a late-connecting client (`snapshot(id)` is a plain
-copy kept for tests and diagnostics).
+| Event | Source | What it measures |
+| --- | --- | --- |
+| `model_load` | Load director | Cold load time and memory pool |
+| `model_evict` | Successful director teardown | Model, pool, size and reason |
+| `request` | Gateway | Status, latency, queue, load, forward time, evicted models and observed peak VRAM |
+| `sample` | Resource sampler | Free RAM and VRAM, used device memory, resident count and concurrent cold loads |
 
-**`/dashboard` + telemetry endpoints.** `build_dashboard_router(state)`
-(lazily imported, see above) mounts:
-- `GET /dashboard` -- a single self-contained HTML/CSS/JS page
-  (`DASHBOARD_HTML`), UN-GATED so it always loads (even with no token
-  configured yet) and prompts the browser for a token before hitting
-  any gated endpoint, storing it in `sessionStorage`.
-- `GET /v1/telemetry/summary` -- gated JSON: currently loaded models
-  (`model_id`/`pool`/`gb`/`last_used`/`queue_depth`), cold-start
-  `queued` models, `in_flight` (in-flight REQUESTS: director refcounts
-  plus gate-parked waiters. It excludes
-  requests waiting on a cold load or a capacity wait, which hold neither
-  a refcount nor a gate queue slot),
-  `in_flight_loads` (cold loads in progress),
-  `dropped_events`, and a `node` id (`state.node_url` or `state.node_id`
-  if set, else `socket.gethostname()`) naming which box a summary came
-  from.
-- `GET /v1/telemetry/series?metric=...&window=...` -- gated JSON time
-  series from `TelemetryStore.series`; unknown `metric` returns 400
-  `invalid_metric`.
-- `POST /v1/telemetry/logs-ticket` -- gated (header): mints a
-  short-lived ticket (`muse.observability.log_tickets.LogTicketStore`)
-  the dashboard exchanges for SSE access without putting the admin
-  token in a URL.
-- `GET /v1/telemetry/logs/{model_id}` -- SSE tail, authenticated INSIDE
-  the handler (not via the `require_dashboard_auth` dependency, since
-  `EventSource` sends no custom headers): a valid `?ticket=` OR an
-  `Authorization: Bearer <token>` header (for curl-style clients)
-  is accepted; `?access_token=<token>` is NOT. Once authenticated, it
-  takes the buffered history and a subscription atomically
-  (`hub.subscribe_with_snapshot`, so no line falls between them), then
-  polls every 250ms until the client disconnects, unsubscribing in a
-  `finally` so a disconnect/cancel/exception never leaks a subscriber
-  queue.
+The gateway creates a `RequestTrace`. `asyncio.to_thread` carries its
+`ContextVar` into the load director so a load or eviction can be attributed
+to the request. A streaming request ends when its body closes. Use
+`request_id` to match a trace to an `X-Muse-Request-Id` response header.
 
-**Auth.** `muse.observability.dashboard_auth.check_dashboard_token`
-mirrors the admin API's closed-by-default policy: with no `admin.token`
-configured, every gated endpoint 503s `dashboard_closed` (same token as
-`MUSE_ADMIN_TOKEN`/admin API -- there is no separate dashboard secret).
-The admin token is HEADER-ONLY everywhere: a request needs it as
-`Authorization: Bearer <token>`; there is no `?access_token=` query-param
-fallback. The one place a header alone cannot work is the SSE log
-stream (`EventSource` cannot set custom headers), which instead
-authenticates with a short-lived, random ticket
-(`telemetry.log_ticket_ttl_seconds`, default 60s) minted from the
-header-gated `POST /v1/telemetry/logs-ticket`. The ticket is reusable
-within its TTL (not single-use, so `EventSource` auto-reconnect inside
-the TTL keeps working; a reconnect after it 401s, the browser closes the
-stream, and the dashboard JS mints a new ticket and reopens it with
-backoff) and unscoped (it authorizes the logs SSE surface generally,
-matching the admin token's own all-or-nothing scope). So the admin
-token itself never rides a URL, and a leaked ticket in an access log
-is useless once its TTL elapses. The check is `muse.admin.auth.check_bearer`
-(shared with the admin API: case-insensitive `Bearer` scheme, exact
-credential, `secrets.compare_digest`); the token is never echoed in an
-error message or log line.
+`TelemetryRecorder` queues events without blocking inference. By default
+the daemon flushes batches every 0.5 seconds and the queue holds 10,000
+events. A full queue drops events. Check `dropped_events` in
+`GET /status` before interpreting counts. The supervisor
+prunes events older than `telemetry.retention_days` on an hourly schedule.
 
-**Config.** Five `telemetry.*` settings (see "Configuration" above and
-`docs/CONFIG.md`): `telemetry.enabled` (`MUSE_TELEMETRY_ENABLED`,
-default `true`), `telemetry.retention_days` (`MUSE_TELEMETRY_RETENTION_DAYS`,
-default `7`), `telemetry.log_buffer_kb` (`MUSE_TELEMETRY_LOG_BUFFER_KB`,
-default `64`), `telemetry.sample_interval_seconds`
-(`MUSE_TELEMETRY_SAMPLE_INTERVAL_SECONDS`, default `10.0`),
-`telemetry.log_ticket_ttl_seconds`
-(`MUSE_TELEMETRY_LOG_TICKET_TTL_SECONDS`, default `60.0`). The
-supervisor wires the store, recorder, sampler, and log hub together
-once at boot (`_init_telemetry`, gated on `telemetry.enabled`) and tears
-them down symmetrically on shutdown (`sampler.stop()` joins the sampler
-thread; `store.close()` closes the sqlite connection).
+### Reading load and device usage
+
+- `sample.in_flight_count` counts pending cold loads. `/status` lists
+  the corresponding IDs in `loading`. `active` counts request holds and
+  `waiting` counts callers queued at concurrency gates. Callers waiting
+  solely on capacity or a cold load are outside these counts.
+- `/status` reads the resident inventory under the director lock. Pool probes
+  and indexed timing lookups run outside that lock. The catalog cache holds
+  only static model facts. The download at `/snapshot.sqlite` reads the WAL
+  through a separate connection and includes the inventory at export time.
+
+- The sampler records `gpu_used_gb` from total minus free device memory
+  when both readings exist. `VramTracker` attributes the highest observed
+  device usage during a request to `peak_vram_gb`. Concurrent requests
+  can observe the same peak. Missing readings remain null.
+- Idle samples default to every ten seconds. During requests the default
+  is 0.25 seconds. Use the report and trace routes for request timing.
+  The `latency` series returns the mean and maximum per time bucket.
+
+### Logs and dashboard access
+
+The supervisor's `_pump_worker_logs` tees worker output to stdout and a
+`LogHub` ring buffer keyed by the first model ID at worker startup. The gateway
+resolves current colocated model IDs to this key for snapshots and streams.
+`telemetry.log_buffer_kb` limits buffered bytes. `subscribe_with_snapshot`
+returns the buffered history and a subscription together, so new lines
+arrive while a streaming client reads the history.
+
+The HTML shell is public. The data routes check `telemetry.require_auth`,
+the admin credential and trusted direct clients. A protected dashboard
+with no configured credential returns 503 `dashboard_closed` for an
+untrusted client.
+See [dashboard authentication](TELEMETRY.md#dashboard-authentication).
+
+The dashboard reads `GET /v1/telemetry/logs?model_id=<id>` using the
+same headers as `GET /status`. For streaming, clients can read
+`GET /v1/telemetry/logs/{model_id}` using the admin bearer header.
+Browser `EventSource` clients can obtain a short-lived ticket via
+`POST /v1/telemetry/logs-ticket` and pass `?ticket=` on the SSE connection.
+A ticket covers the log surface and can be reused for reconnects until
+expiry (default 60 seconds). Keep the admin token out of URLs.
 
 ### Eviction telemetry
 
-- **`model_evict` covers every director eviction** (memory-pressure LRU,
-  idle sweep, admin disable) and carries `pool` and `gb`; it is emitted from
-  `finish_eviction` once the teardown succeeds, so a failed disable records
-  no event (it logs a `disable_fn_raised` decision instead).
+`finish_eviction` records `model_evict` after teardown succeeds, including
+pressure eviction, idle sweeping and admin disable. A failed disable
+logs `disable_fn_raised` without recording a successful eviction.
+The trace's `evicted_models` field captures evictions attributable to
+that particular request under either pressure policy.
 
 ## Dead workers
 
@@ -601,61 +453,35 @@ live process, or hands a process-less spec to `revive_worker`; a refused
 spec is 409 `worker_not_revivable`, and a signalled spec the helper refuses
 is reported `revived: false` (re-enable or warm up the model instead).
 
-## Fresh-venv smoke test (CI)
+## Fresh environment tests
 
-Bundled scripts under `src/muse/models/` declare `pip_extras` covering the
-deps the runtime source-imports. The dev environment installs broad
-extras (`muse[dev,server,audio,images,embeddings]`), so transitive deps
-that `from_pretrained` (or sentence-transformers, or diffusers) ALSO
-imports at load time happen to be present. Per-model venvs created via
-`muse pull <id>` install only `muse[server]` plus the model's declared
-`pip_extras`; transitive holes show up as ImportError when the worker
-tries to load the model.
+A developer installation includes many optional dependencies. A model
+worker has only the packages installed by its pull. The
+[import audit](../tests/models/test_pip_extras_audit.py) checks direct
+dependencies. The [CI smoke test](../.github/workflows/fresh-venv-smoke.yml)
+checks selected models in isolated environments to catch missing
+transitive dependencies.
 
-The v0.30.0 audit (#110, `tests/models/test_pip_extras_audit.py`)
-catches direct-import gaps via AST scan but cannot see transitive
-imports that `from_pretrained` triggers. v0.32.0 closes that gap with
-a CI workflow:
+For a local reproduction, pick an ID from the workflow's model matrix.
 
-- `.github/workflows/fresh-venv-smoke.yml` runs on every push to main
-  and every PR. Matrix-tests the lightweight bundled models listed in
-  the workflow's `model:` matrix (16 as of v0.70: kokoro-82m, dinov2-small,
-  bart-large-cnn, bge-reranker-v2-m3, mert-v1-95m, supertonic-3, the two
-  text classifiers, trocr-base-printed, the three image/cv models,
-  ast-audioset, pixel-tools, utmos, audiobox-aesthetics).
-- Each job creates a fresh venv, installs only what `muse pull` would
-  install, then runs the in-venv probe worker (`muse _probe_worker
-  --no-inference`) to verify load. Failure surfaces a structured label
-  like `kokoro-82m: FAIL (missing dep: librosa)`.
-- Heavy / GPU-only models (sd-turbo, animatediff, stable-audio, wan,
-  large LLMs) are deferred until paid runner budget allows.
+```bash
+python scripts/smoke_fresh_venv.py --model_id dinov2-small --json
+```
 
-Local repro: `python scripts/smoke_fresh_venv.py --model_id <id>`.
-Use `--json` for machine-readable output.
-
-When you add a new bundled script and the smoke matrix should cover it,
-add the id to the matrix in `.github/workflows/fresh-venv-smoke.yml`.
-Lightweight models (under ~1 GB on disk, CPU-friendly) are good
-candidates; heavier models need GPU runners and are out of scope for
-the free-tier CI matrix.
+The smoke test can install dependencies and download model files.
+For a new lightweight CPU model, add its ID to the workflow when the
+runner can accommodate its dependencies and weights.
 
 ## Benchmarks
 
-`scripts/bench/` holds the reusable performance harness (v0.57.0):
-`bench_llm.py` (muse-vs-ollama head-to-head: generation tok/s, streaming
-TTFT/inter-token, long-prompt eval, multi-turn prefix-reuse detection,
-worker-direct vs gateway split) and `bench_modalities.py` (per-modality
-hot latencies against a live server). Reports land in `docs/benchmarks/`.
-Protocol lesson from the 2026-07-08 baseline: on thermally-scaled boxes,
-only alternating same-window comparisons are trustworthy; cross-window
-medians can differ 3x. LlamaCppModel accepts optional perf kwargs
-(n_threads, n_threads_batch, n_batch, flash_attn, use_mlock, type_k,
-type_v) via manifest capabilities; defaults match llama-cpp-python (and
-ollama's thread choice) and shipped untuned because the baseline showed
-muse already competitive (non-streaming faster than ollama; streaming
-comparison inconclusive on the noisy laptop test box -- muse 5.8-14.3 vs
-ollama 7.6-10.9 tok/s in the committed alternating run, with muse's
-within-run variance exceeding the delta).
+- `python -m scripts.bench.bench_residency` compares both eviction
+  policies on identical CPU simulations, without installing weights.
+  See the [method and results](benchmarks/2026-12-12-residency.md).
+- `scripts/bench/bench_modalities.py` measures warm request latencies
+  against a running server. Use `--help` for workload selection.
+- `scripts/bench/bench_llm.py` measures generation throughput, time to
+  first token and streaming intervals. Compare runs on the same machine
+  and alternate workloads to reduce the effect of thermal throttling.
 
 ## Probe shapes
 

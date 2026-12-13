@@ -313,6 +313,141 @@ class TestCapacityInputValidation:
 # C: on-demand LRU eviction
 # ----------------------------------------------------------------------
 
+class TestPressurePolicies:
+    """Real admission and eviction with a static budget and no model weights."""
+
+    def _director(self, residents, *, policy=None, pool="cpu", budget=11.0):
+        options = {} if policy is None else {"eviction_policy": policy}
+        director = LoadDirector(
+            enable_fn=MagicMock(return_value=9010), disable_fn=MagicMock(),
+            memory_probe=_make_probe(),
+            cpu_budget_gb=budget, gpu_budget_gb=budget,
+            cpu_headroom_gb=1, gpu_headroom_gb=1,
+            **options,
+        )
+        for i, (mid, gb) in enumerate(residents.items()):
+            director.loaded[mid] = LoadEntry(mid, 9000 + i, gb, 0, i, i, pool)
+        director._wait_for_memory_release = MagicMock(return_value=0.0)
+        return director
+
+    def test_rejects_unknown_policy(self):
+        with pytest.raises(ValueError, match="eviction_policy"):
+            self._director({}, policy="random")
+
+    @pytest.mark.parametrize("pool", ["cpu", "cuda"])
+    @pytest.mark.parametrize("policy,expected", [
+        (None, ["speech", "embed", "vision"]), ("fewest", ["text"]),
+    ])
+    def test_same_working_set_different_victims(self, policy, expected, pool):
+        director = self._director(
+            {"speech": 1, "embed": 1, "vision": 2, "text": 6}, policy=policy, pool=pool,
+        )
+        assert director.acquire("image", manifest=_manifest(4, pool)) == 9010
+        assert [c.args[0] for c in director.disable_fn.call_args_list] == expected
+        assert director._resident_for_pool(pool) <= 10
+        # A flat physical probe cannot change the need for another budget slot.
+        director._wait_for_memory_release.assert_not_called()
+
+    @pytest.mark.parametrize("sizes,need,expected", [
+        ([6, 4, 4], 4, [1]),         # smallest sufficient, oldest size tie
+        ([2, 6, 4, 5], 9, [1, 2]),   # largest first, then smallest sufficient
+        ([2, 4, 4], 8, [1, 2]),      # oldest tie on largest
+    ])
+    def test_fewest_choice(self, sizes, need, expected):
+        d = self._director(
+            {str(i): gb for i, gb in enumerate(sizes)},
+            policy="fewest", budget=sum(sizes) + 1,
+        )
+        d.warmup("incoming", manifest=_manifest(need))
+        assert [int(c.args[0]) for c in d.disable_fn.call_args_list] == expected
+        assert d.loaded["incoming"].refcount == 0
+        d._wait_for_memory_release.assert_not_called()
+
+    def test_fewest_recomputes_live_deficit_including_missing_headroom(self):
+        d = self._director({"small": 3, "medium": 6, "large": 7}, policy="fewest", budget=None)
+        d.cpu_headroom_gb = 2
+        d.memory_probe.cpu_free_gb.return_value = 0
+
+        def disable(mid):
+            # A 7 GB estimate actually returned 5 GB. Loading still needs
+            # 3 GB after accounting for headroom, not the original 8 GB.
+            d.memory_probe.cpu_free_gb.return_value += {"large": 5, "small": 3, "medium": 6}[mid]
+
+        d.disable_fn.side_effect = disable
+        d._wait_for_memory_release.return_value = 5
+        d.acquire("incoming", manifest=_manifest(6))
+        assert [c.args[0] for c in d.disable_fn.call_args_list] == ["large", "small"]
+        assert d.memory_probe.cpu_free_gb.return_value == 8
+
+    def test_fewest_honors_reservations_and_eligibility(self):
+        d = self._director({"small": 2, "fit": 4, "larger": 5}, policy="fewest", budget=16)
+        d.loaded["busy"] = LoadEntry("busy", 2, 2, 1, 0, 0, "cpu")
+        d.loaded["other"] = LoadEntry("other", 3, 4, 0, -1, 0, "cuda")
+        d.in_flight_loads["loading"] = InFlightLoad(threading.Event(), 2, "cpu")
+        d.in_flight_loads["gpu"] = InFlightLoad(threading.Event(), 6, "cuda")
+        d.acquire("incoming", manifest=_manifest(4))
+        d.disable_fn.assert_called_once_with("fit")
+
+    @pytest.mark.parametrize("policy", [None, "fewest"])
+    @pytest.mark.parametrize("blocker", ["active", "loading", "evicting", "transition"])
+    def test_preserve_idle_when_budget_proves_eviction_useless(self, policy, blocker):
+        d = self._director({"idle": 2}, policy=policy)
+        if blocker == "loading":
+            d.in_flight_loads["blocking"] = InFlightLoad(threading.Event(), 7, "cpu")
+        elif blocker == "evicting":
+            d._evicting["blocking"] = EvictingReservation("cpu", 7)
+        else:
+            d.loaded["blocking"] = LoadEntry(
+                "blocking", 2, 7, int(blocker != "transition"), 0, 0, "cpu",
+            )
+            if blocker == "transition":
+                d.begin_worker_transition(["blocking"])
+        with pytest.raises(OperationError) as exc:
+            d.acquire("incoming", manifest=_manifest(4))
+        assert exc.value.code == "model_too_large_for_device"
+        assert exc.value.retryable
+        d.disable_fn.assert_not_called()
+        d.enable_fn.assert_not_called()
+        assert "idle" in d.loaded
+
+    def test_fewest_restores_a_failed_victim_and_replans(self):
+        d = self._director({"small": 1, "stuck": 4, "fallback": 5}, policy="fewest")
+        d.disable_fn.side_effect = [RuntimeError("still alive"), None]
+        d.acquire("incoming", manifest=_manifest(4))
+        assert [c.args[0] for c in d.disable_fn.call_args_list] == ["stuck", "fallback"]
+        assert set(d.loaded) == {"small", "stuck", "incoming"}
+        assert not d._evicting and not d._eviction_claims
+
+    def test_live_pressure_can_clear_when_a_request_finishes(self):
+        # Without a hard budget, inference scratch may become available
+        # when the request ends.
+        d = self._director({"speech": 2}, budget=None)
+        d.loaded["speech"].refcount = 1
+        d.memory_probe.cpu_free_gb.return_value = 1
+        with pytest.raises(OperationError) as exc:
+            d.acquire("incoming", manifest=_manifest(2))
+        assert exc.value.retryable
+        d.disable_fn.assert_not_called()
+
+    @pytest.mark.parametrize("policy", ["lru", "fewest"])
+    def test_active_sibling_in_other_pool_protects_only_its_worker(self, policy):
+        d = self._director({"small": 4, "large": 6}, policy=policy)
+        shared_port = d.loaded["small"].worker_port
+        d.loaded["active"] = LoadEntry("active", shared_port, 8, 1, 0, 0, "cuda")
+        d.acquire("incoming", manifest=_manifest(4, "cpu"))
+        d.disable_fn.assert_called_once_with("large")
+        assert d.loaded["active"].refcount == 1
+
+    def test_do_not_evict_after_a_failed_shutdown_makes_budget_unreachable(self):
+        d = self._director({"small": 2, "stuck": 8}, policy="fewest")
+        d.disable_fn.side_effect = RuntimeError("still alive")
+        with pytest.raises(OperationError) as exc:
+            d.acquire("incoming", manifest=_manifest(4))
+        assert not exc.value.retryable
+        d.disable_fn.assert_called_once_with("stuck")
+        assert set(d.loaded) == {"small", "stuck"}
+
+
 class TestColdAcquireEvictsLRU:
     """Cold acquire on a tight budget evicts an LRU candidate via disable_fn,
     polls memory_probe for release, then loads the new model in the freed slot.
@@ -2609,21 +2744,65 @@ def test_partial_eviction_notifies_only_after_releasing_director_lock():
     director.loaded["victim"] = LoadEntry(
         "victim", 9001, 2.0, 0, now, now, "cpu",
     )
-    director._wait_for_memory_release = MagicMock(return_value=2.0)
+    # Initially either model can be unloaded. A hot acquire during the
+    # first shutdown means the remaining 4 GB are no longer reclaimable.
+    director.loaded["busy"] = LoadEntry("busy", 9002, 4.0, 0, now + 1, now, "cpu")
+    director.disable_fn.side_effect = lambda _: director.try_acquire_loaded("busy")
     ownership: list[bool] = []
     director.capacity_listener = lambda: ownership.append(
         director.lock._is_owned()
     )
 
-    with pytest.raises(OperationError, match="no evictable"):
+    with pytest.raises(OperationError) as exc:
         director._evict_lru_until_fits(
-            model_id="too-large",
+            model_id="incoming",
             shortfall_gb=4.0,
             device="cpu",
-            required_gb=10.0,
+            required_gb=6.0,
         )
 
+    director.disable_fn.assert_called_once_with("victim")
+    assert exc.value.retryable
+    assert set(director.loaded) == {"busy"}
     assert ownership == [False]
+
+
+@pytest.mark.parametrize("policy", ["lru", "fewest"])
+def test_disabled_incoming_model_stops_further_evictions(policy):
+    d = LoadDirector(
+        enable_fn=MagicMock(), disable_fn=MagicMock(), memory_probe=_make_probe(cpu_free=64),
+        cpu_budget_gb=8, cpu_headroom_gb=0, eviction_policy=policy,
+    )
+    d.loaded["first"] = LoadEntry("first", 9001, 4, 0, 0, 0)
+    d.loaded["second"] = LoadEntry("second", 9002, 4, 0, 1, 1)
+
+    def disable_incoming(victim):
+        if victim == "first":
+            claim = d.begin_model_disable("incoming")
+            d.finish_eviction(claim, success=True)
+
+    d.disable_fn.side_effect = disable_incoming
+    with pytest.raises(OperationError, match="disabled") as exc:
+        d.acquire("incoming", manifest=_manifest(memory_gb=6, device="cpu"))
+    assert exc.value.status == 409
+    d.disable_fn.assert_called_once_with("first")
+    d.enable_fn.assert_not_called()
+    assert set(d.loaded) == {"second"}
+
+
+def test_impossible_pressure_request_does_not_blame_pins_or_unload_idle():
+    d = LoadDirector(
+        enable_fn=MagicMock(), disable_fn=MagicMock(), memory_probe=_make_probe(),
+        cpu_budget_gb=8, cpu_headroom_gb=0,
+    )
+    d.loaded["idle"] = LoadEntry("idle", 9001, 2, 0, 0, 0)
+    with pytest.raises(OperationError, match="exceeds") as exc:
+        d._evict_lru_until_fits(
+            model_id="too-large", shortfall_gb=4, device="cpu", required_gb=10,
+        )
+    assert not exc.value.retryable
+    d.disable_fn.assert_not_called()
+
 
 class TestCapacitySignal:
     """Spec 2026-07-08: retryable flag + capacity_listener hooks."""
@@ -2702,7 +2881,7 @@ class TestCapacitySignal:
         claim = InFlightLoad(
             event=threading.Event(), memory_gb=8.0, pool="cuda",
         )
-        d.in_flight_loads["new"] = claim
+        d.in_flight_loads["other"] = claim
 
         with pytest.raises(OperationError):
             d._evict_lru_until_fits(
@@ -2710,8 +2889,40 @@ class TestCapacitySignal:
                 required_gb=8.0,
             )
 
-        assert d.in_flight_loads["new"] is claim
+        assert d.in_flight_loads["other"] is claim
         assert not claim.event.is_set()
+
+    @pytest.mark.parametrize("policy", ["lru", "fewest"])
+    def test_racing_claim_joins_load_even_when_no_idle_models_remain(self, policy):
+        """The other caller got the last slot while this one waited to evict."""
+        probe = _make_probe(gpu_free=1)
+        d = LoadDirector(
+            enable_fn=MagicMock(), disable_fn=MagicMock(),
+            memory_probe=probe, eviction_policy=policy,
+        )
+        manifest = _manifest(8, "cuda")
+        evict = d._evict_lru_until_fits
+
+        def race(**options):
+            probe.gpu_free_gb.return_value = 12
+            phase, claim = d._decide("new", manifest=manifest, bump_refcount=True)
+            assert phase == "load"
+            probe.gpu_free_gb.return_value = 1
+            evict(**options)
+            assert d.in_flight_loads["new"] is claim
+            assert not claim.event.is_set()
+
+        def complete(model_id, claim):
+            d.loaded[model_id] = self._entry(model_id, refcount=1)
+            del d.in_flight_loads[model_id]
+            claim.event.set()
+
+        with patch.object(d, "_evict_lru_until_fits", race), \
+                patch.object(d, "_wait_for_in_flight", complete):
+            assert d.acquire("new", manifest=manifest) == 9001
+        assert d.loaded["new"].refcount == 2
+        d.disable_fn.assert_not_called()
+        d.enable_fn.assert_not_called()
 
     def test_no_candidate_fit_recheck_preserves_another_load_claim(self):
         import threading

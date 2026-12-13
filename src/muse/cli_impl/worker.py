@@ -15,8 +15,9 @@ import os
 import signal
 import threading
 from contextlib import ExitStack
+from typing import Any
 
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from muse.cli_impl.serve_util import run_uvicorn
@@ -133,8 +134,6 @@ def _run_worker_with_leases(
                 _start_parent_watchdog(supervisor_pid)
 
     registry = ModalityRegistry()
-    routers: dict = {}
-    failures: list[str] = []
 
     # Install an early SIGTERM handler BEFORE loading models so a worker
     # terminated during startup (e.g. slow cold load or readiness mismatch)
@@ -148,6 +147,29 @@ def _run_worker_with_leases(
             raise SystemExit(143)
         prev_sigterm = signal.signal(signal.SIGTERM, _startup_sigterm)
 
+    try:
+        try:
+            app = _build_worker_app(registry, models, device, model_leases)
+        finally:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        if app is None:
+            return 2
+        run_uvicorn(app, host=host, port=port)
+        return 0
+    finally:
+        # Cover partial registration, router setup and serving with the
+        # same teardown, while run_worker still holds all resource leases.
+        _close_registry_backends(registry)
+
+
+def _build_worker_app(
+    registry: ModalityRegistry, models: list[str], device: str,
+    model_leases: dict[str, ExitStack] | None,
+) -> FastAPI | None:
+    """Keep temporary startup references out of the long-lived serving frame."""
+    routers: dict = {}
+    failures: list[str] = []
     catalog = known_models()
     to_load = [m for m in models if m in catalog]
     unknown = [m for m in models if m not in catalog]
@@ -155,36 +177,27 @@ def _run_worker_with_leases(
         log.warning("ignoring unknown models: %s", unknown)
         failures.extend(unknown)
 
-    try:
-        for model_id in to_load:
-            if not is_pulled(model_id):
-                log.error("model %s not pulled; worker cannot host it", model_id)
-                failures.append(model_id)
-                continue
-            entry = catalog[model_id]
-            log.info("loading %s (%s)", model_id, entry.modality)
-            try:
-                backend = load_backend(model_id, device=device)
-            except Exception as e:
-                log.error("failed to load %s: %s", model_id, e)
-                failures.append(model_id)
-                continue
-            manifest = get_manifest(model_id)
-            registry.register(entry.modality, backend, manifest=manifest)
-    except BaseException:
-        _close_registry_backends(registry)
-        raise
-    finally:
-        if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGTERM, prev_sigterm)
+    for model_id in to_load:
+        if not is_pulled(model_id):
+            log.error("model %s not pulled; worker cannot host it", model_id)
+            failures.append(model_id)
+            continue
+        entry = catalog[model_id]
+        log.info("loading %s (%s)", model_id, entry.modality)
+        try:
+            backend = load_backend(model_id, device=device)
+        except Exception as e:
+            log.error("failed to load %s: %s", model_id, e)
+            failures.append(model_id)
+            continue
+        _register_backend(registry, entry.modality, model_id, backend)
 
     if failures:
         log.error(
             "worker exiting (exit 2): %d/%d assigned models failed to load: %s",
             len(failures), len(models), failures,
         )
-        _close_registry_backends(registry)
-        return 2
+        return None
 
     # Always mount every discovered modality router so empty-registry
     # requests get the OpenAI envelope rather than FastAPI's default
@@ -252,8 +265,7 @@ def _run_worker_with_leases(
             try:
                 log.info("in-place loading %s (%s)", target_model_id, entry.modality)
                 backend = load_backend(target_model_id, device=target_device or device)
-                manifest = get_manifest(target_model_id)
-                registry.register(entry.modality, backend, manifest=manifest)
+                _register_backend(registry, entry.modality, target_model_id, backend)
             except Exception as exc:  # noqa: BLE001
                 log.warning("in-place load of %s failed: %s", target_model_id, exc)
                 if lease_stack is not None:
@@ -268,23 +280,14 @@ def _run_worker_with_leases(
             }
 
         def _unload_one_inplace(target_model_id: str) -> tuple[int, dict]:
-            found = registry.find(target_model_id)
-            if found is None:
+            if not _unregister_backend(registry, target_model_id):
                 return 200, {
                     "status": "not_loaded",
                     "model_id": target_model_id,
                     "remaining_models": [i.model_id for i in registry.list_all()],
                 }
-            modality, _ = found
-            backend = registry.unregister(modality, target_model_id)
-            if backend is not None:
-                close_fn = getattr(backend, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:  # noqa: BLE001
-                        log.exception("error closing unloaded backend %s", target_model_id)
-                del backend
+            # Drop the lookup result and bound close method before GC
+            # and empty_cache(), while the model lease is still held.
             _reclaim_cuda_memory()
             stack = active_leases.pop(target_model_id, None)
             if stack is not None:
@@ -342,14 +345,36 @@ def _run_worker_with_leases(
                 if key.lower() != ACCESS_HEADER.lower().encode()
             ]
             return await call_next(request)
-    # run_uvicorn sets a bounded timeout_graceful_shutdown so a standalone
-    # `muse _worker` process (or one whose supervisor SIGTERMs it) exits
-    # promptly on Ctrl-C instead of hanging on an in-flight connection.
+    return app
+
+
+def _register_backend(
+    registry: ModalityRegistry, modality: str, model_id: str, backend: Any,
+) -> None:
+    """Transfer ownership to the registry, or unwind an incomplete load."""
     try:
-        run_uvicorn(app, host=host, port=port)
-    finally:
-        _close_registry_backends(registry)
-    return 0
+        registry.register(modality, backend, manifest=get_manifest(model_id))
+    except BaseException:
+        _close_backend(model_id, backend)
+        raise
+
+
+def _unregister_backend(registry: ModalityRegistry, model_id: str) -> bool:
+    """Close the removed backend without returning an owning reference."""
+    found = registry.find(model_id)
+    if found is None:
+        return False
+    _close_backend(model_id, registry.unregister(found[0], model_id))
+    return True
+
+
+def _close_backend(model_id: str, backend: Any) -> None:
+    close_fn = getattr(backend, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:  # noqa: BLE001
+            log.exception("error closing backend %s", model_id)
 
 
 def _close_registry_backends(registry: ModalityRegistry) -> None:
@@ -359,9 +384,4 @@ def _close_registry_backends(registry: ModalityRegistry) -> None:
             backend = registry.get(info.modality, info.model_id)
         except KeyError:
             continue
-        close_fn = getattr(backend, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception:  # noqa: BLE001
-                log.exception("error closing backend %s", info.model_id)
+        _close_backend(info.model_id, backend)

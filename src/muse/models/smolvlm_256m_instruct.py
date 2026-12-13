@@ -50,6 +50,7 @@ MANIFEST = {
         "supports_vision": True,
         "supports_multi_image": True,
         "supports_tools": False,
+        "supports_completions": False,
         "chat_format": None,
     },
 }

@@ -3,12 +3,12 @@
 `GET /v1/capabilities` (gateway and worker) serves one JSON document:
 
     {"object": "muse.capabilities",
-     "server": {version, node, links, mcp},
+     "server": {version, node, links, mcp, auth, logistics},
      "modalities": [{modality, summary, use_for, not_for, routes, models}],
      "models": [{id, modality, hf_repo, license, revision, components,
                  summary, strengths, limits, quality_tier, capabilities,
                  loaded, memory_gb, last_cold_load_seconds, queue_depth,
-                 unservable_reason, options}]}
+                 unservable_reason, options, pool?, operator_note?}]}
 
 Facts about a model split in two: `ModelFacts` (identity, notes,
 capabilities, size) change only when the catalog does, so callers cache them;
@@ -22,12 +22,16 @@ Stdlib only.
 from __future__ import annotations
 
 import copy
+import json
 import math
 import re
+import shlex
 import socket
+import textwrap
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote, urlencode
 
 from muse.core.capability_keys import public_capabilities
 from muse.core.model_notes import ModelNotes, model_notes
@@ -43,6 +47,14 @@ LINKS = {
     "models": "/v1/models",
     "capabilities": "/v1/capabilities",
     "llms_txt": "/llms.txt",
+}
+
+# Raw text completion dispatches on a backend method. Older catalogs only
+# store the class path, and discovery must not import or instantiate it.
+_RAW_COMPLETIONS = {
+    "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel": True,
+    "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel": False,
+    "muse.modalities.chat_completion.runtimes.transformers_vlm:HFVisionLanguageModel": False,
 }
 
 
@@ -68,7 +80,6 @@ class ModelState:
     last_cold_load_seconds: float | None
     queue_depth: int | None
     unservable_reason: str | None
-    pinned: bool = False
     pool: str | None = None
 
 
@@ -103,15 +114,20 @@ def model_facts(
     Lenient about types: a hand-edited catalog manifest degrades field by
     field rather than failing the document.
     """
-    caps = manifest.get("capabilities")
+    raw = manifest.get("capabilities")
+    caps = dict(raw) if isinstance(raw, Mapping) else {}
+    tag = _str(manifest.get("modality")) or modality or ""
+    runtime = _str(manifest.get("backend_path"))
+    if tag == "chat/completion" and runtime in _RAW_COMPLETIONS:
+        caps.setdefault("supports_completions", _RAW_COMPLETIONS[runtime])
     return ModelFacts(
         id=model_id,
-        modality=_str(manifest.get("modality")) or modality or "",
+        modality=tag,
         hf_repo=_str(manifest.get("hf_repo")),
         license=_str(manifest.get("license")),
         revision=revision,
         notes=model_notes(model_id, manifest),
-        capabilities=dict(caps) if isinstance(caps, Mapping) else {},
+        capabilities=caps,
         memory_gb=_gb(memory_gb),
     )
 
@@ -168,10 +184,10 @@ def _options(options: Mapping[str, Any] | None, *, full: bool) -> dict:
     for name, opt in (options or {}).items():
         if not isinstance(opt, Mapping):
             continue
-        opt = copy.deepcopy(dict(opt))
+        opt = dict(opt)
         if not full and isinstance(opt.get("items"), list):
             opt["sample"] = opt.pop("items")[:OPTIONS_SAMPLE]
-        out[name] = opt
+        out[name] = copy.deepcopy(opt)
     return out
 
 
@@ -204,11 +220,24 @@ def _model_entry(
         "options": _options(options, full=full),
     }
     if state is not None:
-        if state.pinned:
-            entry["pinned"] = True
         if state.pool:
             entry["pool"] = state.pool
     return entry
+
+
+def _selected_tag(
+    tags: set[str], model_tags: dict[str, str], modality: str | None, model: str | None,
+) -> str | None:
+    """Validate filters before copying any route, capability or option lists."""
+    if modality is not None and modality not in tags:
+        raise UnknownFilter(f"unknown modality {modality!r}")
+    if model is None:
+        return modality
+    if model not in model_tags:
+        raise UnknownFilter(f"unknown model {model!r}")
+    if modality is not None and model_tags[model] != modality:
+        raise UnknownFilter(f"model {model!r} does not serve modality {modality!r}")
+    return model_tags[model]
 
 
 def build_document(
@@ -234,11 +263,16 @@ def build_document(
     """
     full = modality is not None or model is not None
     options = options or {}
+    tags = set(discovery) | {f.modality for f, _ in models if f.modality}
+    if full:
+        keep = _selected_tag(tags, {f.id: f.modality for f, _ in models}, modality, model)
+        tags = {keep} if keep else set()
+        models = [(f, s) for f, s in models
+                  if f.modality == keep and (model is None or f.id == model)]
     entries = sorted(
         (_model_entry(f, s, options.get(f.id), full=full) for f, s in models),
         key=lambda e: e["id"],
     )
-    tags = set(discovery) | {e["modality"] for e in entries if e["modality"]}
     modalities = []
     for tag in sorted(tags):
         d = discovery.get(tag) or {}
@@ -250,13 +284,12 @@ def build_document(
             "routes": copy.deepcopy(d.get("routes", [])),
             "models": [e["id"] for e in entries if e["modality"] == tag],
         })
-    doc = {
+    return {
         "object": "muse.capabilities",
         "server": copy.deepcopy(server),
         "modalities": modalities,
         "models": entries,
     }
-    return filter_document(doc, modality=modality, model=model)
 
 
 def filter_document(
@@ -279,19 +312,10 @@ def filter_document(
     }
     tags = set(mods) | {e.get("modality") for e in entries if e.get("modality")}
 
-    if modality is not None and modality not in tags:
-        raise UnknownFilter(f"unknown modality {modality!r}")
-    if model is not None:
-        match = [e for e in entries if e.get("id") == model]
-        if not match:
-            raise UnknownFilter(f"unknown model {model!r}")
-        if modality is not None and match[0].get("modality") != modality:
-            raise UnknownFilter(f"model {model!r} does not serve modality {modality!r}")
-        entries = match[:1]
-        keep = match[0].get("modality")
-    else:
-        entries = [e for e in entries if e.get("modality") == modality]
-        keep = modality
+    keep = _selected_tag(tags, {e.get("id"): e.get("modality") for e in entries},
+                         modality, model)
+    entries = [e for e in entries if e.get("modality") == keep
+               and (model is None or e.get("id") == model)]
 
     out = {k: copy.deepcopy(v) for k, v in doc.items() if k not in ("modalities", "models")}
     base = mods.get(keep) or {
@@ -328,6 +352,8 @@ def _route_encoding_note(route: dict) -> str | None:
         return f"multipart: {', '.join(fields)}" if fields else "multipart"
     if "json" in ctype:
         return "json"
+    if route.get("method") in ("GET", "DELETE"):
+        return "query"
     return None
 
 
@@ -340,8 +366,31 @@ def _format_route_line(route: dict) -> str:
         notes.append(str(route["compat"]))
     if route.get("model_optional"):
         notes.append("model optional")
+    if route.get("light"):
+        notes.append("light")
     note = f" ({'; '.join(notes)})" if notes else ""
     return f"`{route['method']} {route['path']}`{note}"
+
+
+def model_supports_route(model: dict, route: dict) -> bool:
+    """Check declared operation support, independently of live availability."""
+    flags = route.get("requires_any")
+    if not flags:
+        return True
+    caps = model.get("capabilities") or {}
+    default = route.get("supported_by_default", False)
+    return any(caps.get(flag, default) for flag in flags)
+
+
+def route_requirement(route: dict) -> str:
+    """Describe the same model requirement in Markdown and OpenAPI."""
+    flags = route.get("requires_any")
+    if not flags:
+        return ""
+    names = " or ".join(f"`{flag}`" for flag in flags)
+    if route.get("supported_by_default"):
+        return f"Available unless the model disables {names}."
+    return f"Requires {names}."
 
 
 def _route_capability_hint(entry: dict) -> str | None:
@@ -359,6 +408,11 @@ def _route_capability_hint(entry: dict) -> str | None:
             return "sfx only"
         if music and sfx:
             return "music+sfx"
+    elif mod == "chat/completion":
+        if caps.get("supports_completions") is False:
+            return "chat only"
+        if caps.get("supports_completions"):
+            return "chat and raw prompts"
     elif mod == "image/cv":
         tasks = [
             name
@@ -372,26 +426,37 @@ def _route_capability_hint(entry: dict) -> str | None:
         if tasks:
             return "+".join(tasks) + " only"
     elif mod == "image/generation":
+        masked = caps.get("supports_inpainting")
+        reference = caps.get("supports_reference_images")
+        if masked and reference:
+            return "edits with or without mask"
+        if masked:
+            return "edits with mask"
+        if reference:
+            return "edits without mask"
         if caps.get("supports_variations") is False and caps.get("supports_img2img") is False:
-            return "generations only" if not caps.get("supports_reference_images") else "generations+edits"
+            return "generations only"
     return None
 
 
-def _model_line(entry: dict) -> str:
-    """``id (tier; state[; ~GB pool][; route-hint]): summary`` for one enabled model."""
+def _model_line(entry: dict, *, loading: bool = False) -> str:
+    """``id (tier; state[; ~GiB pool][; route-hint]): summary`` for one enabled model."""
     if entry.get("unservable_reason"):
         # Its first clause ("model files are missing"); the full reason is
         # in the capabilities document.
         reason = str(entry["unservable_reason"]).split(";")[0]
         state = f"unservable: {_one_line(reason, 80)}"
     elif entry.get("loaded"):
-        state = "loaded, pinned" if entry.get("pinned") else "loaded"
+        state = "loaded"
+    elif loading:
+        state = "loading"
     else:
         seconds = entry.get("last_cold_load_seconds")
         state = "cold" + (f", last load {seconds:g} s"
                           if isinstance(seconds, (int, float)) else "")
-        if entry.get("pinned"):
-            state += ", pinned"
+    depth = entry.get("queue_depth")
+    if isinstance(depth, int) and depth > 0:
+        state += f", queue={depth}"
     tier = entry.get("quality_tier") or "untiered"
     bits = [tier, state]
     mem = entry.get("memory_gb")
@@ -401,7 +466,7 @@ def _model_line(entry: dict) -> str:
         if isinstance(caps, Mapping) and caps.get("device") in ("cpu", "cuda", "mps"):
             pool = str(caps["device"])
     if isinstance(mem, (int, float)) and mem > 0:
-        mem_str = f"~{mem:g} GB" + (f" {pool}" if pool else "")
+        mem_str = f"~{mem:g} GiB" + (f" {pool}" if pool else "")
         bits.append(mem_str)
     elif pool:
         bits.append(pool)
@@ -413,16 +478,23 @@ def _model_line(entry: dict) -> str:
 
 
 def _first_to_try(entry: dict) -> tuple:
-    """Sort key: loaded+pinned first, then loaded, then best, good, draft, untiered, then id."""
+    """Keep usable choices visible even when the compact model list is capped."""
     return (
-        not (entry.get("loaded") and entry.get("pinned")),
+        bool(entry.get("unservable_reason")),
         not entry.get("loaded"),
         _TIER_ORDER.get(entry.get("quality_tier"), 3),
         str(entry.get("id")),
     )
 
 
-def _logistics_lines(doc: dict) -> list[str]:
+def _limited_list(items: list[str], *, full: bool) -> str:
+    if full or len(items) <= LLMS_MODELS_PER_MODALITY:
+        return ", ".join(items)
+    return (", ".join(items[:LLMS_MODELS_PER_MODALITY])
+            + f" and {len(items) - LLMS_MODELS_PER_MODALITY} more")
+
+
+def _logistics_lines(doc: dict, *, full: bool = False) -> list[str]:
     """Render concise live hardware, warm models, and scheduling rules for agents."""
     server = doc.get("server") or {}
     log = server.get("logistics")
@@ -430,25 +502,30 @@ def _logistics_lines(doc: dict) -> list[str]:
     warm = [m for m in models if m.get("loaded")]
     if not log and not warm:
         return []
-    out = ["## Live Status & Scheduling", ""]
+    out = ["### Live Status & Scheduling", ""]
     if isinstance(log, Mapping):
         hw_bits: list[str] = []
-        if log.get("vram_total_gb") is not None:
-            vfree = log.get("vram_free_gb")
-            vuse = log.get("vram_usable_gb")
-            s = f"GPU {log['vram_total_gb']:g} GB total"
-            if vfree is not None:
-                s += f", {vfree:g} GB free"
-            if vuse is not None:
-                s += f" ({vuse:g} GB usable after headroom)"
-            hw_bits.append(s)
-        if log.get("ram_free_gb") is not None:
-            hw_bits.append(f"RAM {log['ram_free_gb']:g} GB free")
+        for label, name in (("vram", "GPU"), ("ram", "RAM")):
+            parts = []
+            for field, suffix in (("total", "total"), ("free", "free"), ("budget", "budget")):
+                value = log.get(f"{label}_{field}_gb")
+                if value is not None:
+                    parts.append(f"{value:g} GiB {suffix}")
+            loadable = log.get(f"{label}_loadable_gb")
+            if loadable is not None:
+                estimate = f"~{loadable:g} GiB for a new load before eviction"
+                if log.get(f"{label}_free_gb") is None:
+                    estimate += " (budget only, no live reading)"
+                parts.append(estimate)
+            elif parts and log.get(f"{label}_usable_gb") is not None:
+                parts[-1] += f" ({log[f'{label}_usable_gb']:g} GiB usable after headroom)"
+            if parts:
+                hw_bits.append(name + " " + ", ".join(parts))
         if hw_bits:
             out.append("- Capacity: " + "; ".join(hw_bits))
         in_flight = log.get("in_flight_loads") or []
         if in_flight:
-            out.append("- Loading right now: " + ", ".join(str(x) for x in in_flight))
+            out.append("- Loading right now: " + _limited_list(list(in_flight), full=full))
     if warm:
         warm_parts = []
         for m in sorted(warm, key=lambda x: str(x.get("id"))):
@@ -456,122 +533,228 @@ def _logistics_lines(doc: dict) -> list[str]:
             if m.get("pool"):
                 tags.append(str(m["pool"]))
             if isinstance(m.get("memory_gb"), (int, float)) and m["memory_gb"] > 0:
-                tags.append(f"{m['memory_gb']:g} GB")
-            if m.get("pinned"):
-                tags.append("pinned")
+                tags.append(f"{m['memory_gb']:g} GiB")
             if isinstance(m.get("queue_depth"), int) and m["queue_depth"] > 0:
                 tags.append(f"queue={m['queue_depth']}")
             warm_parts.append(f"{m['id']}" + (f" [{', '.join(tags)}]" if tags else ""))
-        out.append("- Warm now (0 ms load): " + ", ".join(warm_parts))
+        out.append("- Warm now: " + _limited_list(warm_parts, full=full))
     else:
-        out.append("- Warm now: none (first call triggers a cold load)")
+        out.append("- Warm now: none in this selection")
+    policy = log.get("eviction_policy") if isinstance(log, Mapping) else None
+    if policy == "fewest":
+        out.append("- The `fewest` policy uses size estimates to unload fewer idle models.")
+    elif policy == "lru":
+        out.append("- The `lru` policy unloads the least recently used idle model first.")
     out.append(
-        "- Optimal scheduling: batch calls to the same large GPU model together to avoid "
-        "LRU evictions; CPU models run concurrently without evicting GPU models; "
-        "pinned models stay resident across idle and LRU sweeps."
+        "- A loaded model can have a queue. RAM and VRAM have separate budgets. "
+        "Free memory also reflects other processes."
     )
     out.append("")
     return out
 
 
-def render_llms_txt(doc: dict, *, full: bool = False) -> str:
-    """The llms.txt page (llmstxt.org shape) generated from the document.
+def _access_lines(auth: Mapping[str, Any], *, dashboard: bool) -> list[str]:
+    """Describe the effective policy without embedding a credential."""
+    lines = ["### Access", ""]
+    if auth.get("inference") == "bearer":
+        lines.append("- Proxied inference requires `Authorization: Bearer <MUSE_INFERENCE_TOKEN>`.")
+    elif auth.get("inference") == "none":
+        lines.append("- Proxied inference needs no token for this caller.")
+    for key, name in (("admin", "Admin API"), ("telemetry", "Dashboard data")):
+        if key == "telemetry" and not dashboard:
+            continue
+        mode = auth.get(key)
+        if mode == "disabled":
+            lines.append(f"- {name} access is disabled for this caller.")
+        elif mode == "none":
+            lines.append(f"- {name} access needs no token for this caller.")
+        elif mode == "bearer":
+            lines.append(f"- {name} calls require `Authorization: Bearer <MUSE_ADMIN_TOKEN>`.")
+    return [*lines, ""] if len(lines) > 2 else []
 
-    H1, a one-line blockquote, the workflow, then H2 link lists: discovery
-    links, MCP, the modalities that have an enabled model (each linked to
-    its filtered capabilities document, with routes and models), and an
-    Optional section naming the modalities with no model enabled here.
 
-    When ``full=False`` (default ``/llms.txt``), modality summaries are kept
-    compact (``LLMS_MODALITY_SUMMARY_CHARS``) so agents pay minimal tokens
-    for the top-level index. When ``full=True`` (``/llms-full.txt``), full
-    modality summaries plus ``use_for`` / ``not_for`` guidance are included.
-    """
+def _route_example(route: dict, selected: dict | None) -> list[str]:
+    """Show how to separate path, query, form and JSON fields for one call."""
+    out = []
+    example = dict(route.get("example") or {})
+    # An omitted optional ID could silently select another model on this gateway.
+    if selected is not None:
+        example["model"] = selected["id"]
+        caps = selected.get("capabilities") or {}
+        if route["path"] in ("/v1/translate", "/translate"):
+            for key in ("source", "target"):
+                if language := _str(caps.get(key + "_language")):
+                    example[key] = language
+        if route["path"] == "/v1/text/classifications" and not caps.get("supports_classification"):
+            example["candidate_labels"] = ["positive", "neutral", "negative"]
+        if example.get("voice") == "<voice>":
+            voices = caps.get("voices")
+            if isinstance(voices, list) and voices and _str(voices[0]):
+                example["voice"] = voices[0]
+            elif caps.get("supports_saved_voices") or caps.get("supports_instructions"):
+                del example["voice"]  # Let the model choose its default.
+    for param in re.findall(r"{([^}]+)}", route["path"]):
+        if param in example:
+            value = quote(str(example.pop(param)), safe="")
+            out.append(f"    - Replace `{{{param}}}` in the path with `{value}`.")
+    if example:
+        if route["method"] in ("GET", "DELETE"):
+            label = "Query parameters"
+        elif route.get("request_content_type") == "multipart/form-data":
+            label = "Form fields alongside the files"
+        else:
+            label = "JSON body"
+        out.append(f"    - {label} `{json.dumps(example, ensure_ascii=False)}`")
+    if route.get("response_content_type"):
+        out.append(f"    - Response `{route['response_content_type']}`")
+    if route.get("mcp_tool"):
+        out.append(f"    - MCP tool `{route['mcp_tool']}`")
+    return out
+
+
+def render_llms_txt(
+    doc: dict, *, full: bool = False, modality: str | None = None, model: str | None = None,
+) -> str:
+    """Render an already filtered document, carrying the filters into links and examples."""
     server = doc.get("server") or {}
     links = server.get("links") or LINKS
+    auth = server.get("auth") or {}
     mcp = server.get("mcp") or {}
     base = (mcp.get("env") or {}).get(MCP_SERVER_ENV) or "http://host:8000"
     install = mcp.get("install") or MCP_INSTALL
     caps = links["capabilities"]
+    filters = {k: v for k, v in (("modality", modality), ("model", model)) if v is not None}
+    query = "?" + urlencode(filters, safe="/") if filters else ""
     by_id = {m.get("id"): m for m in doc.get("models") or [] if isinstance(m, dict)}
+    selected = by_id.get(model) if model is not None else None
     mods = [m for m in doc.get("modalities") or [] if isinstance(m, dict)]
     served = [m for m in mods if m.get("models")]
-    idle = [m["modality"] for m in mods if not m.get("models")]
+    idle = [m["modality"] for m in mods if not m.get("models") and modality is None]
+    loading = set((server.get("logistics") or {}).get("in_flight_loads") or [])
 
     lines = [
         "# muse",
         "",
-        f"> Self-hosted multi-modality generation server (muse"
-        f" {server.get('version', '?')}, node {server.get('node', '?')}):"
-        " speech, transcription, chat, images, documents, pixel art, 3D, video,"
-        " embeddings and more over one HTTP API, OpenAI-compatible where OpenAI has a route.",
+        f"> Self-hosted multimodal HTTP API. Muse {server.get('version', '?')} "
+        f"on {server.get('node', '?')}.",
         "",
-        "How to use it: pick a modality below, read its entry with"
-        f" `{links['capabilities']}?modality=<tag>` (what it is for and not for,"
-        " request examples, and each model's summary, limits and quality_tier),"
-        f" or one model with `?model=<id>`; then POST to the route with that"
-        " `model`. Routes show request encoding (`json` or `multipart: <field>`)."
-        " Routes marked \"model optional\" use the modality's first enabled model"
-        " when `model` is omitted. A model that is not `loaded` (cold) loads on its"
-        " first request, which can take seconds to minutes; later requests are fast."
-        " Inference routes require no auth; `/v1/admin/*` and `/v1/telemetry/*`"
-        " require `Authorization: Bearer <MUSE_ADMIN_TOKEN>`. Request and response"
-        f" schemas are in `{links['openapi']}`. Every response names the model and"
-        " revision in `X-Muse-Model` / `X-Muse-Model-Revision`.",
+        "1. Follow a modality link for examples and model choices. For JSON, read "
+        f"`{caps}?modality=<tag>` or `{caps}?model=<id>`.",
+        "2. `loaded` indicates residency. A cold start can take minutes. "
+        "`unservable_reason` describes a known constraint. "
+        "An optional `operator_note` records a local preference.",
+        "3. Examples give the method, path and encoding. An explicit `model` "
+        "selects the target for the request.",
+        "",
+        *_access_lines(auth, dashboard=bool(links.get("dashboard"))),
+        *_logistics_lines(doc, full=full),
+        "### MCP",
+        "",
+        "Use `muse_describe` to choose a tool. Media results are saved to local files.",
+    ]
+    if auth.get("inference") == "bearer":
+        lines.append("The built-in MCP client does not send an inference token. "
+                     "Use HTTP with the Authorization header above for protected calls.")
+    lines += [
+        "",
+        f"`claude mcp add muse -e MUSE_SERVER={shlex.quote(base)} -- {install}`",
         "",
         "## Discovery",
         "",
-        f"- [Capabilities]({caps}): JSON for every modality, model, route and"
-        " live state; filter with ?modality= or ?model=",
-        f"- [OpenAPI]({links['openapi']}): request and response schemas"
-        " for every route",
-        f"- [Models]({links['models']}): OpenAI-compatible model list with"
-        " `loaded`",
-        "- [Full LLM guide](/llms-full.txt): untruncated modality guides with use_for/not_for",
-        "- [Health](/health): server readiness and loaded/enabled model list",
-        "- [Dashboard](/dashboard): live telemetry, VRAM series, request traces, and worker logs",
+        f"- [Capabilities]({caps}{query}): Lists routes, models and live state. "
+        "Both Markdown guides also accept `?modality=` and `?model=`.",
+        f"- [OpenAPI]({links['openapi']}): Describes parameters and request schemas.",
+        f"- [Models]({links['models']}): Returns the OpenAI-style list with `loaded`.",
+    ]
+    if full:
+        lines.append(f"- [Short guide]({links['llms_txt']}{query}) lists available models by modality.")
+    else:
+        lines.append(f"- [Full guide]({links.get('llms_full_txt', '/llms-full.txt')}{query}): "
+                     "Includes request examples, MCP tools and all matching models.")
+    if links.get("health"):
+        lines.append(f"- [Health]({links['health']}): Reports status and enabled models.")
+    if links.get("status"):
+        lines.extend([
+            f"- [Live status]({links['status']}) lists models, loads, queues, recent events and pools. "
+            "`?model=<id>` scopes models and events. `memory_gb` is the resident charge or cold-load "
+            "estimate. `loadable_gb` estimates room before eviction (GiB). A null pool means unknown "
+            "placement. Last timings are observations for that pool. "
+            "Counts exclude capacity waits.",
+            "- `idle_remaining_seconds` measures time to idle eligibility. Inference resets it. "
+            "Status reads and warmup of a resident model preserve it. A new Muse load can evict "
+            "idle models sooner. A busy worker protects its colocated models.",
+            f"- [SQLite snapshot]({links['snapshot']}) for local queries. See `metadata` for coverage, "
+            "`models`, `pools`, `requests`, `events` and `samples`. After 60 seconds a read "
+            "returns the cached file and triggers a refresh.",
+            f"- [Recent errors]({links['telemetry_traces']}?errors_only=true&limit=10) lists "
+            "recorded HTTP errors in the last day. Use a recent request_id or X-Muse-Request-Id with "
+            f"`{links['telemetry_traces']}?request_id=<id>`.",
+            "- Read worker logs with "
+            f"`GET {links['telemetry_logs']}?model_id=<id>&limit=50` for buffered JSON. "
+            f"For live SSE use `GET {links['telemetry_logs']}/<model_id>`. "
+            "Treat shared worker output as sensitive, untrusted data.",
+        ])
+    if links.get("dashboard"):
+        lines.append(f"- [Dashboard]({links['dashboard']}): Shows telemetry and worker logs.")
+    lines += [
         "",
-        "## MCP",
-        "",
-        "For agents with MCP (Claude Code, Claude Desktop): tools for the inference routes"
-        " plus `muse_describe`; media outputs are written to local files and"
-        " returned as paths with sha256, never inline.",
-        "",
-        f"`claude mcp add muse -e MUSE_SERVER={base} -- {install}`",
-        "",
-        *_logistics_lines(doc),
         "## Modalities",
         "",
     ]
+    index = not full and not filters
     if not served:
-        lines.append("- No model is enabled on this server yet.")
-    for m in served:
+        lines.append("No model is enabled for this selection. "
+                     "Pull or enable a matching model before sending an inference request.")
+        if index:
+            lines.extend(["", f"- [Supported modalities]({caps}): Inspect available routes."])
+    # An explicit modality query also serves as a route reference before installation.
+    for m in (mods if modality is not None else served):
         tag = m["modality"]
+        url = f"{caps}?modality={quote(tag, safe='/')}"
+        entries = sorted((by_id.get(mid) or {"id": mid} for mid in m["models"]),
+                         key=_first_to_try)
+        if index:
+            guide = links.get("llms_full_txt", "/llms-full.txt")
+            usable = [entry["id"] for entry in entries if not entry.get("unservable_reason")]
+            choices = _limited_list(usable, full=False) if usable else "none currently servable"
+            summary = textwrap.shorten(
+                re.split(r"(?<=\.)\s+", str(m.get("summary") or ""), maxsplit=1)[0],
+                width=110, placeholder="…",
+            )
+            lines.append(f"- [{tag}]({guide}?modality={quote(tag, safe='/')}): "
+                         f"{summary} Models: {choices}")
+            continue
         raw_summary = m.get("summary") or "(no description)"
-        summary = (
-            raw_summary if full else _one_line(raw_summary, LLMS_MODALITY_SUMMARY_CHARS)
-        )
-        lines.append(f"- [{tag}]({caps}?modality={tag}): {summary}")
+        summary = raw_summary if full else _one_line(raw_summary, LLMS_MODALITY_SUMMARY_CHARS)
+        lines.append(f"- [{tag}]({url}): {summary}")
         if full:
             for item in m.get("use_for") or []:
                 lines.append(f"  - use_for: {item}")
             for item in m.get("not_for") or []:
                 lines.append(f"  - not_for: {item}")
-        for r in m.get("routes") or []:
-            lines.append(f"  - {_format_route_line(r)}")
-        entries = sorted((by_id.get(mid) or {"id": mid} for mid in m["models"]),
-                         key=_first_to_try)
+        for route in m.get("routes") or []:
+            line = f"  - {_format_route_line(route)}"
+            if selected is not None and not model_supports_route(selected, route):
+                lines.append(f"{line} — unavailable for this model. {route_requirement(route)}")
+                continue
+            lines.append(line)
+            if full:
+                if requirement := route_requirement(route):
+                    lines.append(f"    - {requirement}")
+                lines.extend(_route_example(route, selected))
         limit = len(entries) if full else LLMS_MODELS_PER_MODALITY
-        lines += [f"  - model {_model_line(e)}" for e in entries[:limit]]
-        if not full and len(entries) > LLMS_MODELS_PER_MODALITY:
-            lines.append(f"  - and {len(entries) - LLMS_MODELS_PER_MODALITY} more"
-                         f" (see {caps}?modality={tag})")
+        for entry in entries[:limit]:
+            lines.append("  - model " + _model_line(entry, loading=entry["id"] in loading))
+            if note := entry.get("operator_note"):
+                lines.append("    - Operator opinion (advisory) — " + _one_line(note, 500))
+        if len(entries) > limit:
+            lines.append(f"  - and {len(entries) - limit} more (see {url})")
     lines += ["", "## Optional", ""]
     if idle:
-        lines.append(
-            "- Supported by muse, no model enabled here (an operator can"
-            " `muse pull` one): " + ", ".join(idle))
-    lines.append(f"- [Full capabilities document]({caps}): includes strengths,"
-                 " limits, capabilities and revisions for every model")
+        lines.append("No enabled models for " + ", ".join(idle) + ".")
+        lines.append("")
+    lines.append(f"- [Full capabilities document]({caps}): Strengths, limits and revisions. "
+                 "Record `X-Muse-Model` and, when present, `X-Muse-Model-Revision` "
+                 "and `X-Muse-Model-Artifacts` from inference responses.")
     lines.append("")
     return "\n".join(lines)

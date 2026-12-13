@@ -183,6 +183,12 @@ class TestWaitForReady:
             mock_get.return_value = MagicMock(status_code=200)
             # Should return cleanly
             wait_for_ready(port=9001, timeout=5.0, poll_interval=0.01)
+            assert mock_get.call_args.kwargs["trust_env"] is False
+            context = mock_get.call_args.kwargs["verify"]
+            from muse.cli_impl.supervisor import check_worker_health
+            assert check_worker_health(port=9001)
+            assert mock_get.call_args.kwargs["trust_env"] is False
+            assert mock_get.call_args.kwargs["verify"] is context
 
     def test_accepts_only_the_matching_nonce_for_the_exact_generation(self):
         from muse.cli_impl.supervisor import wait_for_ready

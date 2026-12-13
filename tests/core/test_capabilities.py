@@ -179,6 +179,20 @@ def test_modality_without_models_is_listed_with_empty_ids():
     assert _doc([], modality="audio/transcription")["models"] == []
 
 
+def test_model_filter_skips_copying_unrelated_routes_and_voices():
+    class Unused:
+        def __deepcopy__(self, memo):
+            pytest.fail("unrelated discovery data should not be copied")
+
+    models = [(_facts("speech"), None), (_facts("asr", "audio/transcription"), None)]
+    discovery = {**DISCOVERY, "audio/transcription": {"routes": [Unused()]}}
+    options = {"asr": {"voices": {"items": [Unused()]}}}
+    doc = build_document(server=SERVER, discovery=discovery, models=models,
+                         model="speech", options=options)
+    assert [m["id"] for m in doc["models"]] == ["speech"]
+    assert [m["modality"] for m in doc["modalities"]] == ["audio/speech"]
+
+
 def test_model_of_undiscovered_modality_still_listed():
     doc = _doc([(_facts("x", "text/custom"), _state())])
     custom = next(m for m in doc["modalities"] if m["modality"] == "text/custom")
@@ -254,7 +268,7 @@ def test_llms_txt_lists_modalities_and_links():
     assert "/v1/capabilities" in text and "/openapi.json" in text
     assert "/llms.txt" not in text.split("\n", 1)[0]
     assert "audio/speech" in text and "Text-to-speech." in text
-    assert "POST /v1/audio/speech" in text
+    assert "POST /v1/audio/speech" not in text
     assert "audio/transcription" in text
     assert "kokoro-82m" in text
     assert 'MUSE_SERVER=http://box:8000' in text
@@ -279,7 +293,10 @@ def test_llms_txt_follows_llmstxt_shape():
     assert lines[0] == "# muse"
     assert lines[2].startswith("> ") and not lines[3].startswith(">")
     sections = _sections(text)
-    assert list(sections)[-1] == "Optional"
+    assert list(sections) == ["Discovery", "Modalities", "Optional"]
+    for section in sections.values():
+        items = [line for line in section.splitlines() if line.startswith("- ")]
+        assert items and all(line.startswith("- [") and "](" in line for line in items)
     # Links are relative: behind a TLS or Host-rewriting proxy a base derived
     # from the request would be wrong. Only the install line uses the base.
     assert "[Capabilities](/v1/capabilities)" in text
@@ -296,17 +313,19 @@ def test_llms_txt_states_the_workflow():
 def test_llms_txt_modalities_link_to_their_filtered_document():
     text = render_llms_txt(_doc([(_facts(), _state(last_cold_load_seconds=4.5))]))
     mods = _sections(text)["Modalities"]
-    assert ("- [audio/speech](/v1/capabilities?modality=audio/speech):"
+    assert ("- [audio/speech](/llms-full.txt?modality=audio/speech):"
             " Text-to-speech.") in mods
-    # Each enabled model: tier, live state, footprint, and summary.
-    assert "kokoro-82m (good; cold, last load 4.5 s; ~0.5 GB): Fast TTS." in mods
+    assert "Models: kokoro-82m" in mods
+    mods = render_llms_txt(_doc([(_facts(), _state(last_cold_load_seconds=4.5))]),
+                           modality="audio/speech")
+    assert "kokoro-82m (good; cold, last load 4.5 s; ~0.5 GiB): Fast TTS." in mods
 
 
 def test_llms_txt_marks_loaded_and_unservable_models():
-    loaded = render_llms_txt(_doc([(_facts(), _state(loaded=True))]))
-    assert "kokoro-82m (good; loaded; ~0.5 GB)" in loaded
-    broken = render_llms_txt(_doc([(_facts(), _state(unservable_reason="too big"))]))
-    assert "kokoro-82m (good; unservable: too big; ~0.5 GB)" in broken
+    loaded = render_llms_txt(_doc([(_facts(), _state(loaded=True))]), modality="audio/speech")
+    assert "kokoro-82m (good; loaded; ~0.5 GiB)" in loaded
+    broken = render_llms_txt(_doc([(_facts(), _state(unservable_reason="too big"))]), modality="audio/speech")
+    assert "kokoro-82m (good; unservable: too big; ~0.5 GiB)" in broken
 
 
 def test_llms_txt_moves_modalities_without_models_to_optional():
@@ -323,11 +342,92 @@ def test_llms_txt_marks_model_optional_routes():
     doc = build_document(server=SERVER, discovery=discovery,
                          models=[(_facts(), _state())])
     assert "`POST /v1/audio/speech` (json; openai:audio.speech; model optional)" in \
-        render_llms_txt(doc)
+        render_llms_txt(doc, modality="audio/speech")
+
+
+def test_model_guide_targets_the_requested_id_even_when_the_example_omits_model():
+    route = {"method": "POST", "path": "/completion", "model_optional": True,
+             "request_content_type": "application/json", "example": {"prompt": "Hello"}}
+    doc = build_document(
+        server=SERVER, discovery={"chat/completion": {"routes": [route]}},
+        models=[(_facts("chat+2", "chat/completion"), _state())], model="chat+2",
+    )
+    text = render_llms_txt(doc, full=True, model="chat+2")
+    assert '"model": "chat+2"' in text
+    assert "](/llms.txt?model=chat%2B2)" in text
+    assert "model" not in doc["modalities"][0]["routes"][0]["example"]
+
+
+@pytest.mark.parametrize("tag, caps, allowed, blocked", [
+    ("3d/generation", {"supports_image_to_3d": True},
+     "muse_generate_3d_from_image", "muse_generate_3d"),
+    ("audio/generation", {"supports_sfx": False}, "muse_generate_music", "muse_generate_sfx"),
+    ("audio/speech", {}, "muse_list_voices", "muse_save_voice"),
+    ("audio/transcription", {"supports_translation": False}, "muse_transcribe", "muse_translate_audio"),
+    ("image/generation", {"supports_reference_images": True}, "muse_edit_image", "muse_vary_image"),
+    ("image/generation", {"supports_inpainting": True}, "muse_edit_image", "muse_vary_image"),
+    ("image/cv", {"supports_detection": True}, "muse_detect_objects", "muse_estimate_depth"),
+])
+def test_model_guide_only_recommends_supported_calls(tag, caps, allowed, blocked):
+    from muse.core.discovery import modality_discovery
+
+    doc = build_document(
+        server=SERVER, discovery=modality_discovery(), model="local",
+        models=[(_facts("local", tag, caps=caps), _state())],
+    )
+    text = render_llms_txt(doc, full=True, model="local")
+    assert f"MCP tool `{allowed}`" in text
+    assert f"MCP tool `{blocked}`" not in text
+    assert "unavailable for this model" in text
+    assert "unavailable for this model" in render_llms_txt(doc, model="local")
+    # The modality reference still documents the complete API.
+    assert f"MCP tool `{blocked}`" in render_llms_txt(doc, full=True, modality=tag)
+
+
+@pytest.mark.parametrize("tag, caps, expected", [
+    ("text/classification", {"supports_zero_shot": True, "supports_classification": False},
+     '"candidate_labels"'),
+    ("text/translation", {"source_language": "en", "target_language": "de"}, '"target": "de"'),
+])
+def test_model_guide_adapts_request_fields_without_mutating_declarations(tag, caps, expected):
+    from muse.core.discovery import modality_discovery
+
+    doc = build_document(
+        server=SERVER, discovery=modality_discovery(), model="local",
+        models=[(_facts("local", tag, caps=caps), _state())],
+    )
+    before = json.dumps(doc)
+    assert expected in render_llms_txt(doc, full=True, model="local")
+    assert json.dumps(doc) == before
+
+
+@pytest.mark.parametrize("runtime, expected", [
+    ("llama_server:LlamaServerModel", True),
+    ("llama_cpp:LlamaCppModel", False),
+    ("transformers_vlm:HFVisionLanguageModel", False),
+])
+def test_existing_chat_manifests_only_recommend_supported_raw_completions(runtime, expected):
+    from muse.core.discovery import modality_discovery
+
+    manifest = {
+        "modality": "chat/completion", "capabilities": {},
+        "backend_path": "muse.modalities.chat_completion.runtimes." + runtime,
+    }
+    facts = model_facts("chat", manifest, revision=_facts().revision, memory_gb=1)
+    doc = build_document(
+        server=SERVER, discovery=modality_discovery(), model="chat",
+        models=[(facts, _state())],
+    )
+    assert doc["models"][0]["capabilities"]["supports_completions"] is expected
+    text = render_llms_txt(doc, full=True, model="chat")
+    assert "muse_chat" in text
+    assert ("muse_complete" in text) is expected
+    assert ('"n_predict"' in text) is expected
+    assert manifest["capabilities"] == {}
 
 
 def test_llms_txt_mcp_section_says_outputs_are_files():
-    mcp = _sections(render_llms_txt(_doc([(_facts(), _state())])))["MCP"]
+    mcp = render_llms_txt(_doc([(_facts(), _state())])).split("### MCP", 1)[1]
     assert 'uvx --from "museq[mcp]>=1.2" muse mcp' in mcp
     assert "file" in mcp
 
@@ -365,6 +465,8 @@ def test_worker_app_serves_capabilities(tmp_path, monkeypatch):
     doc = r.json()
     assert doc["object"] == "muse.capabilities"
     assert doc["server"]["mcp"]["env"]["MUSE_SERVER"] == "http://testserver"
+    for url in doc["server"]["links"].values():
+        assert client.get(url).status_code == 200, url
     assert [m["modality"] for m in doc["modalities"]] == ["audio/speech"]
     assert doc["modalities"][0]["models"] == ["fake-tts"]
     m = doc["models"][0]
@@ -382,10 +484,24 @@ def test_worker_app_serves_capabilities(tmp_path, monkeypatch):
 
 def test_llms_txt_keeps_unservable_reasons_short():
     reason = "model files are missing; re-run `muse pull kokoro-82m` " + "x" * 200
-    text = render_llms_txt(_doc([(_facts(), _state(unservable_reason=reason))]))
-    assert "kokoro-82m (good; unservable: model files are missing; ~0.5 GB): Fast TTS." in text
-    long = render_llms_txt(_doc([(_facts(), _state(unservable_reason="y" * 300))]))
+    text = render_llms_txt(_doc([(_facts(), _state(unservable_reason=reason))]), modality="audio/speech")
+    assert "kokoro-82m (good; unservable: model files are missing; ~0.5 GiB): Fast TTS." in text
+    long = render_llms_txt(_doc([(_facts(), _state(unservable_reason="y" * 300))]), modality="audio/speech")
     assert "y" * 78 not in long and "..." in long
+
+
+@pytest.mark.parametrize("inpaint,reference,expected", [
+    (False, False, "generations only"),
+    (True, False, "edits with mask"),
+    (False, True, "edits without mask"),
+    (True, True, "edits with or without mask"),
+])
+def test_image_edit_hint_matches_the_model(inpaint, reference, expected):
+    facts = _facts("painter", "image/generation", caps={
+        "supports_variations": False, "supports_img2img": False,
+        "supports_inpainting": inpaint, "supports_reference_images": reference,
+    })
+    assert expected in render_llms_txt(_doc([(facts, _state())]), modality="image/generation")
 
 
 def test_llms_txt_renders_live_status_scheduling_and_route_caveats():
@@ -444,23 +560,38 @@ def test_llms_txt_renders_live_status_scheduling_and_route_caveats():
         discovery=audio_gen_disc,
         models=[
             (ace, _state(loaded=False, last_cold_load_seconds=18.2, pool="cuda")),
-            (sa, _state(loaded=True, pinned=True, pool="cuda")),
+            (sa, _state(loaded=True, pool="cuda")),
         ],
     )
-    text = render_llms_txt(doc)
+    text = render_llms_txt(doc, modality="audio/generation")
     assert "## Live Status & Scheduling" in text
-    assert "GPU 12 GB total, 5.5 GB free (4 GB usable after headroom)" in text
+    assert "GPU 12 GiB total, 5.5 GiB free (4 GiB usable after headroom)" in text
     assert "Loading right now: flux2-klein-4b" in text
-    assert "Warm now (0 ms load): stable-audio-open-1.0 [cuda, 6 GB, pinned]" in text
-    assert "stable-audio-open-1.0 (good; loaded, pinned; ~6 GB cuda; music+sfx)" in text
-    assert "ace-step-v1-3.5b (best; cold, last load 18.2 s; ~8 GB cuda; music only)" in text
+    assert "Warm now: stable-audio-open-1.0 [cuda, 6 GiB]" in text
+    assert "stable-audio-open-1.0 (good; loaded; ~6 GiB cuda; music+sfx)" in text
+    assert "ace-step-v1-3.5b (best; cold, last load 18.2 s; ~8 GiB cuda; music only)" in text
+
+
+@pytest.mark.parametrize("policy,rule", [
+    ("lru", "least recently used"),
+    ("fewest", "unload fewer idle models"),
+])
+def test_llms_txt_describes_the_active_eviction_policy(policy, rule):
+    doc = _doc([(_facts(), _state(loaded=True))])
+    doc["server"]["logistics"] = {"eviction_policy": policy}
+    for full in (False, True):
+        text = render_llms_txt(doc, full=full)
+        assert f"`{policy}`" in text
+        assert rule in text
+        if policy == "fewest":
+            assert "LRU evictions" not in text
 
 
 def test_llms_txt_folds_model_summaries_to_one_short_line():
     long = "Line one of a summary\nthat wraps " + "word " * 60
     facts = _facts()
     facts = ModelFacts(**{**facts.__dict__, "notes": ModelNotes(long, (), (), "good")})
-    line = next(l for l in render_llms_txt(_doc([(facts, _state())])).splitlines()
+    line = next(l for l in render_llms_txt(_doc([(facts, _state())]), modality="audio/speech").splitlines()
                 if "kokoro-82m (" in l)
     summary = line.split("): ", 1)[1]
     assert "\n" not in summary and summary.startswith("Line one of a summary that wraps")
@@ -480,7 +611,7 @@ def _many(n, modality="audio/speech"):
 
 
 def test_llms_txt_caps_models_per_modality():
-    text = render_llms_txt(_doc(_many(20)))
+    text = render_llms_txt(_doc(_many(20)), modality="audio/speech")
     mods = _sections(text)["Modalities"]
     model_lines = [l for l in mods.splitlines() if l.startswith("  - model ")]
     assert len(model_lines) == 8
@@ -492,6 +623,19 @@ def test_llms_txt_caps_models_per_modality():
     assert ("  - and 12 more (see /v1/capabilities?modality=audio/speech)") in mods
 
 
+def test_llms_txt_keeps_servable_models_visible_and_bounds_live_lists():
+    models = [(_facts(f"blocked-{i}"), _state(unservable_reason="missing files"))
+              for i in range(12)]
+    models.append((_facts("z-usable"), _state()))
+    assert "Models: z-usable" in render_llms_txt(_doc(models))
+    many = _doc([(_facts(f"warm-{i:03d}"), _state(loaded=True)) for i in range(200)])
+    many["server"]["logistics"] = {"in_flight_loads": [f"pending-{i}" for i in range(200)]}
+    compact = render_llms_txt(many)
+    assert len(compact) < 7000 and max(map(len, compact.splitlines())) < 1000
+    assert "warm-199" not in compact
+    assert "warm-199" in render_llms_txt(many, full=True)
+
+
 def test_llms_txt_stays_small_for_a_huge_catalog():
     models = _many(250, "audio/speech") + _many(250, "audio/transcription")
     models = [(ModelFacts(**{**f.__dict__, "id": f"{f.modality[:5]}-{f.id}"}), s)
@@ -501,7 +645,7 @@ def test_llms_txt_stays_small_for_a_huge_catalog():
     for line in text.splitlines():
         if line.lstrip().startswith("- "):
             assert len(line) < 1000, line[:80]
-    assert text.count("  - model ") == 16
+    assert text.count("and 242 more") == 2
 
 
 def _voice_options(n):

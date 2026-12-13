@@ -410,6 +410,7 @@ def test_manifests_are_well_formed():
     assert not dc.get("supports_saved_voices")
     assert bc["supports_saved_voices"] is True
     assert bc["voice_cloning"] is True
+    assert bc["max_batch_size"] == bc["warm_rows"] == rt.qwen3_tts_batch.INT8_MAX_ROWS
     assert not bc.get("supports_instructions")
 
 

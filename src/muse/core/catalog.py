@@ -98,7 +98,7 @@ from muse.core.catalog_store import (
 
 def is_enabled(model_id: str) -> bool:
     """Return True if model is pulled AND enabled in the catalog."""
-    catalog = _read_catalog()
+    catalog = _read_catalog(only=model_id)
     if model_id not in catalog:
         return False
     return catalog[model_id].get("enabled", True)
@@ -122,29 +122,6 @@ def set_enabled(model_id: str, enabled: bool) -> None:
     # `enabled` flows through known_models() into the CatalogEntry
     # consumers see; without the reset, `muse models list` would
     # display the stale state until the process restarts.
-    _reset_known_models_cache()
-
-
-def is_pinned(model_id: str) -> bool:
-    """Return True if ``model_id`` is pulled AND pinned against eviction."""
-    catalog = _read_catalog()
-    entry = catalog.get(model_id)
-    if not isinstance(entry, dict):
-        return False
-    return bool(entry.get("pinned", False))
-
-
-def set_pinned(model_id: str, pinned: bool) -> None:
-    """Pin or unpin a pulled model so LRU and idle-timeout eviction skip it.
-
-    Raises KeyError if the model is not in the catalog (not pulled).
-    """
-    with _CATALOG_WRITE_LOCK:
-        catalog = _read_catalog()
-        if model_id not in catalog:
-            raise KeyError(f"model {model_id!r} is not pulled")
-        catalog[model_id]["pinned"] = bool(pinned)
-        _write_catalog(catalog)
     _reset_known_models_cache()
 
 
@@ -569,5 +546,3 @@ def _human_size(b: int) -> str:
     if b >= 1024**2:
         return f"{b / 1024**2:.0f} MB"
     return f"{b / 1024:.0f} KB"
-
-

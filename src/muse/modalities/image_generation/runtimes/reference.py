@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+from contextlib import ExitStack
 from typing import Any
 
 from muse.core.runtime_helpers import (
@@ -178,10 +179,14 @@ class DiffusersReferenceModel:
                 override_key=None,
             )
 
-        with LoadTimer(model_id, logger):
+        with LoadTimer(model_id, logger), ExitStack() as rollback:
             entry, reused = SHARED_REFERENCE_PIPELINES.acquire(pool_key, _build_base)
             self._pool_entry = entry
             self._pipe = entry.pipe
+            self._closed = False
+            # A reused pipeline already counted this model. If adapter
+            # setup fails there will be no registered backend to close.
+            rollback.callback(self.close)
             if self._lora_adapter:
                 if not reused:
                     # First adapter was loaded inside _build_base before offload placement.
@@ -204,12 +209,12 @@ class DiffusersReferenceModel:
                     "reusing shared %s base pipeline in memory for %s",
                     pipeline_class, model_id,
                 )
-        try:
-            params = inspect.signature(type(self._pipe).__call__).parameters
-        except (TypeError, ValueError):
-            params = {}
-        self._accepts_negative = "negative_prompt" in params
-        self._closed = False
+            try:
+                params = inspect.signature(type(self._pipe).__call__).parameters
+            except (TypeError, ValueError):
+                params = {}
+            self._accepts_negative = "negative_prompt" in params
+            rollback.pop_all()
 
     def close(self) -> None:
         """Release our reference (and LoRA adapter) from the shared pipeline pool."""

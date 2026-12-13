@@ -48,6 +48,7 @@ def test_set_value_bad_value_raises_and_no_write(tmp_path):
         ("server.max_request_body_mb", "0"),
         ("server.gpu_headroom_gb", "nan"),
         ("server.device", "tpu"),
+        ("server.eviction_policy", "random"),
     ],
 )
 def test_set_value_rejects_out_of_domain_value_without_writing(

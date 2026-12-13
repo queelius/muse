@@ -75,6 +75,9 @@ def _validate_value(setting: Setting, value: Any) -> Any:
     if declared_type == "float" and not math.isfinite(value):
         raise ConfigError(f"{label} must be finite, got {value!r}")
 
+    if setting.key == "server.host" and (not value or any(c.isspace() for c in value)):
+        raise ConfigError(f"{label} requires a hostname or IP address")
+
     if declared_type in {"int", "float"}:
         if setting.minimum is not None:
             below = (
@@ -152,6 +155,10 @@ def coerce(setting: Setting, raw: Any) -> Any:
 
 SETTINGS: list[Setting] = [
     # --- server ---
+    Setting("server.host", "MUSE_HOST", "str", "0.0.0.0", "server",
+            "Gateway bind address. Use 127.0.0.1 for local access only."),
+    Setting("server.port", "MUSE_PORT", "int", 8000, "server",
+            "Gateway TCP port.", minimum=1, maximum=65535),
     Setting("server.idle_sweep_interval_seconds", "MUSE_IDLE_SWEEP_INTERVAL_SECONDS",
             "float", 30.0, "server", "Seconds between idle-eviction sweeps.",
             minimum=0, minimum_exclusive=True),
@@ -159,6 +166,10 @@ SETTINGS: list[Setting] = [
             "Combined MiB of inbound request bodies retained by one gateway.", minimum=1),
     Setting("server.upload_timeout_seconds", "MUSE_UPLOAD_TIMEOUT_SECONDS", "float", 60.0, "server",
             "Maximum elapsed seconds to receive an entire request body.", minimum=0, minimum_exclusive=True),
+    Setting("server.eviction_policy", "MUSE_EVICTION_POLICY",
+            "str", "lru", "server",
+            "Choose idle models under memory pressure by recency (lru) or "
+            "estimated number of unloads (fewest).", choices=("lru", "fewest")),
     Setting("server.colocate_workers", "MUSE_COLOCATE_WORKERS",
             "bool", True, "server",
             "Colocate compatible models (base+LoRA families, llama-server GGUF "
@@ -870,32 +881,40 @@ def set_value(key: str, raw: str, *, path: pathlib.Path | None = None) -> Any:
     (the common test pattern) does not touch the singleton, since that
     path isn't the one `get_config()` reads from anyway.
     """
-    setting = SETTINGS_BY_KEY[key]           # KeyError on unknown
-    if key in BOOTSTRAP_KEYS:
-        raise ConfigError(
-            f"{key} is a bootstrap path resolved from env/default only "
-            f"(config.yaml cannot redirect the path used to locate "
-            f"itself); it cannot be set via config file. Set the "
-            f"{setting.env} environment variable instead."
-        )
-    value = coerce(setting, raw)             # strict: raises ConfigError
+    return set_values({key: raw}, path=path)[key]
+
+
+def set_values(updates: dict[str, str], *, path: pathlib.Path | None = None) -> dict[str, Any]:
+    """Validate related settings together and save in one file transaction."""
+    values = {}
+    for key, raw in updates.items():
+        setting = SETTINGS_BY_KEY[key]
+        if key in BOOTSTRAP_KEYS:
+            raise ConfigError(
+                f"{key} is a bootstrap path resolved from env/default only "
+                f"(config.yaml cannot redirect the path used to locate "
+                f"itself); it cannot be set via config file. Set the "
+                f"{setting.env} environment variable instead."
+            )
+        values[key] = coerce(setting, raw)
     target = path if path is not None else config_path()
     with _config_write_transaction(target):
         data = _read_config_for_update(target, require_owned=True)
         if not isinstance(data, dict):
             raise ConfigError(f"config file {target} is not a mapping")
-        group, leaf = key.split(".", 1)
-        group_values = data.setdefault(group, {})
-        if not isinstance(group_values, dict):
-            raise ConfigError(f"config section {group!r} is not a mapping")
-        group_values[leaf] = value
+        for key, value in values.items():
+            group, leaf = key.split(".", 1)
+            group_values = data.setdefault(group, {})
+            if not isinstance(group_values, dict):
+                raise ConfigError(f"config section {group!r} is not a mapping")
+            group_values[leaf] = value
         _write_config_text_unlocked(
             yaml.safe_dump(data, default_flow_style=False, sort_keys=True),
             target=target,
         )
     if path is None or _same_path(path, config_path()):
         reset_config()
-    return value
+    return values
 
 
 def unset_value(key: str, *, path: pathlib.Path | None = None) -> bool:

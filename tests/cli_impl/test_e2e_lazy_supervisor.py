@@ -618,7 +618,8 @@ class TestLiveServability:
 
         weights = tmp_path / "w"
         weights.mkdir()
-        (weights / "model.safetensors").write_bytes(b"\0" * 500_000_000)
+        with (weights / "model.safetensors").open("wb") as weight:
+            weight.truncate(500_000_000)
 
         _seed_catalog({
             "weighty": {

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.inference import run_locked
 from muse.modalities.music_midi.codec import (
     MIDI_CONTENT_DISPOSITION,
@@ -64,7 +65,10 @@ def _validate_key(key: str | None) -> str | None:
 def build_router(registry: ModalityRegistry) -> APIRouter:
     router = APIRouter(prefix="/v1/music", tags=[MODALITY])
 
-    @router.post("/midi")
+    @router.post("/midi", responses=media_responses(
+        "JSON score and encoded MIDI, or a MIDI file for response_format=midi.",
+        binary=(MIDI_MEDIA_TYPE,),
+    ))
     async def generate_midi(req: MidiGenerationRequest):
         try:
             canonical_key = _validate_key(req.key)

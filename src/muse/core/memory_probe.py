@@ -33,8 +33,12 @@ directly (see ``tests/core/test_memory_probe.py``).
 """
 from __future__ import annotations
 
+import importlib.util
 import logging
 import math
+import os
+import subprocess
+import sys
 import threading
 from typing import Any, Callable, Literal
 
@@ -54,6 +58,8 @@ _init_lock = threading.Lock()
 # normalizes to gibibytes.
 _BYTES_PER_GB: int = 1024 ** 3
 _TORCH_UNSET: Any = object()
+_runtime_lock = threading.Lock()
+_runtime_cache: tuple[tuple[str | None, ...], bool] | None = None
 
 
 def init_pynvml() -> bool:
@@ -223,6 +229,36 @@ def cpu_total_gb() -> float:
     return float(psutil.virtual_memory().total) / _BYTES_PER_GB
 
 
+def _isolated_cuda_available() -> bool:
+    """Check the host interpreter once without keeping torch in the supervisor."""
+    from muse.core.owned_command import run_owned_command
+
+    global _runtime_cache
+    key = (
+        sys.executable, os.environ.get("CUDA_VISIBLE_DEVICES"),
+        os.environ.get("HIP_VISIBLE_DEVICES"), os.environ.get("ROCR_VISIBLE_DEVICES"),
+    )
+    # Concurrent cold loads must not each spawn a copy of the ML stack.
+    # Cache only the runtime verdict. Live NVML availability and free
+    # memory are still checked independently for every admission.
+    with _runtime_lock:
+        if _runtime_cache is not None and _runtime_cache[0] == key:
+            return _runtime_cache[1]
+        if importlib.util.find_spec("torch") is None:
+            _runtime_cache = (key, False)
+            return False
+        result = run_owned_command(
+            [sys.executable, "-c", "import torch; print(int(torch.cuda.is_available()))"],
+            timeout=30, check=True,
+        )
+        verdict = result.stdout.strip().rpartition("\n")[2]
+        if verdict not in ("0", "1"):
+            raise ValueError("invalid torch CUDA availability response")
+        available = verdict == "1"
+        _runtime_cache = (key, available)
+        return available
+
+
 def cuda_runtime_available(torch_module: Any = _TORCH_UNSET) -> bool:
     """Whether torch can use a CUDA-compatible runtime on this host.
 
@@ -230,10 +266,16 @@ def cuda_runtime_available(torch_module: Any = _TORCH_UNSET) -> bool:
     NVML alone therefore cannot answer whether an ``auto`` runtime will
     select the CUDA pool.  The optional module argument keeps this helper
     import-light for modality runtimes and fully mockable in tests.  When it
-    is omitted, torch is imported lazily; a missing or broken installation
-    is treated as unavailable.
+    is omitted, reuse an existing import or probe in a short-lived child.
+    If isolation fails, preserve the original in-process detection so a
+    failed child query cannot cause us to size a GPU model against RAM.
     """
     if torch_module is _TORCH_UNSET:
+        if "torch" not in sys.modules:
+            try:
+                return _isolated_cuda_available()
+            except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, ImportError) as exc:
+                logger.debug("isolated CUDA check failed, checking in process: %s", exc)
         try:
             import torch as torch_module
         except Exception:  # noqa: BLE001
@@ -293,18 +335,22 @@ def check_cuda_available(checker: Callable[[], Any] | None) -> bool:
         return False
 
 
+CudaAvailability = bool | Callable[[], bool]
+
+
 def resolve_memory_pool(
     device: str,
     *,
     gpu_free_gb: float | None,
-    cuda_available: bool = False,
+    cuda_available: CudaAvailability = False,
 ) -> Literal["cuda", "cpu"]:
     """Resolve a declared device to the memory pool it consumes.
 
     Explicit CUDA always uses the CUDA pool. ``auto`` uses that pool when
     either a live NVML reading exists or torch reports a CUDA-compatible
     runtime (including ROCm). MPS and unknown devices use host-RAM
-    accounting because Muse has no separate unified-memory probe.
+    accounting because Muse has no separate unified-memory probe. A
+    deferred runtime check runs only for auto placement without NVML.
     """
     normalized = str(device or "auto").lower()
     if normalized in ("cuda", "gpu") or (
@@ -313,7 +359,11 @@ def resolve_memory_pool(
     ):
         return "cuda"
     if normalized in ("auto", ""):
-        return "cuda" if gpu_free_gb is not None or cuda_available else "cpu"
+        if gpu_free_gb is not None:
+            return "cuda"
+        if callable(cuda_available):
+            cuda_available = check_cuda_available(cuda_available)
+        return "cuda" if cuda_available else "cpu"
     return "cpu"
 
 
@@ -327,11 +377,9 @@ def auto_uses_cuda(
     reading, else the injected CUDA-runtime detector (torch, so ROCm too).
     The detector runs only when NVML has no reading.
     """
-    if gpu_free_gb is not None:
-        return True
     return resolve_memory_pool(
-        "auto", gpu_free_gb=None,
-        cuda_available=check_cuda_available(cuda_available_fn),
+        "auto", gpu_free_gb=gpu_free_gb,
+        cuda_available=cuda_available_fn if cuda_available_fn is not None else False,
     ) == "cuda"
 
 

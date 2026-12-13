@@ -24,6 +24,7 @@ from muse.core import config
 from muse.core.disconnect import ClientDisconnected, unless_disconnected
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities.decision_evaluation import validation
 from muse.modalities.decision_evaluation.codec import (
     encode_batch_response,
     encode_response,
@@ -52,6 +53,58 @@ MAX_QUEUE_DEPTH = 32
 logger = logging.getLogger(__name__)
 
 _UNAVAILABLE = {"backend_unusable", "shutting_down"}
+
+
+def _request_schema(*, batch: bool) -> dict:
+    """Document the strict parser without replacing its byte and duplicate-key checks."""
+    text = {"type": "string", "minLength": 1}
+    criteria = {
+        "choice": {
+            "type": "object", "minProperties": validation.MIN_CHOICE_OPTIONS,
+            "maxProperties": validation.MAX_CHOICE_OPTIONS,
+            "propertyNames": text, "additionalProperties": {"type": ["string", "null"]},
+        },
+        "score": {
+            "type": "array", "items": text, "uniqueItems": True,
+            "minItems": validation.MIN_SCORE_LEVELS, "maxItems": validation.MAX_SCORE_LEVELS,
+        },
+        "noul": {
+            "type": "object", "properties": {"true": text, "false": text},
+            "additionalProperties": False,
+        },
+    }
+    questions = {
+        "type": "object", "minProperties": validation.MIN_QUESTIONS,
+        "maxProperties": validation.MAX_QUESTIONS, "propertyNames": text,
+        "additionalProperties": {"oneOf": [
+            {
+                "type": "object", "additionalProperties": False,
+                "properties": {"type": {"const": kind}, "instructions": text, "criteria": rule},
+                "required": ["type", "instructions"] + ([] if kind == "noul" else ["criteria"]),
+            }
+            for kind, rule in criteria.items()
+        ]},
+    }
+    fields = {
+        "state": {"anyOf": [text, {"type": "object"}, {"type": "array", "items": {}}]},
+        "questions": questions,
+    }
+    if batch:
+        fields = {"items": {
+            "type": "array", "minItems": validation.MIN_BATCH_ITEMS,
+            "maxItems": validation.MAX_BATCH_ITEMS,
+            "items": {
+                "type": "object", "additionalProperties": False, "required": list(fields),
+                "properties": {"id": {"anyOf": [text, {"type": "null"}]}, **fields},
+            },
+        }}
+    body = {
+        "type": "object", "additionalProperties": False,
+        "required": ["model", *fields], "properties": {"model": text, **fields},
+    }
+    return {"requestBody": {
+        "required": True, "content": {"application/json": {"schema": body}},
+    }}
 
 
 async def _read_body(request: Request, *, max_bytes: int = MAX_BODY_BYTES) -> bytes:
@@ -92,7 +145,7 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
 
     router.on_shutdown.append(_close_executors)
 
-    @router.post("/v1/systemone")
+    @router.post("/v1/systemone", openapi_extra=_request_schema(batch=False))
     async def systemone(request: Request):
         try:
             req = parse_request(await _read_body(request, max_bytes=MAX_BODY_BYTES))
@@ -140,7 +193,7 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             )
         return JSONResponse(body)
 
-    @router.post("/v1/systemone/batch")
+    @router.post("/v1/systemone/batch", openapi_extra=_request_schema(batch=True))
     async def systemone_batch(request: Request):
         try:
             req = parse_batch_request(

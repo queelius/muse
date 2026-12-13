@@ -589,9 +589,14 @@ def read_catalog_snapshot() -> CatalogSnapshot:
     return CatalogSnapshot(_cached_rows())
 
 
-def _read_catalog() -> dict:
-    """Return a detached mutable copy for catalog transactions."""
-    return _deep_copy_catalog(_cached_rows())
+def _read_catalog(*, only: str | None = None) -> dict:
+    """Return a detached mutable copy for catalog transactions, optionally scoped to one model."""
+    rows = _cached_rows()
+    if only is not None:
+        if only not in rows:
+            return {}
+        rows = {only: rows[only]}
+    return _deep_copy_catalog(rows)
 
 
 def _cached_rows() -> dict:
@@ -678,15 +683,7 @@ def _cached_rows() -> dict:
 
 
 def _deep_copy_catalog(data: dict) -> dict:
-    """Shallow-then-shallow copy of the catalog dict-of-dicts.
-
-    Catalog entries are plain JSON shapes (str/number/bool/None plus dicts
-    and lists). The persisted `manifest` field is the deepest structure,
-    and callers mutate it (e.g. `_pull_via_resolver` does
-    `manifest = dict(resolved.manifest)` before storing). So a top-level
-    deep copy via `json.loads(json.dumps(data))` is the most defensive
-    cheap option; profile if this becomes a hot spot.
-    """
+    """Detach the selected JSON entries from the cached parse."""
     return json.loads(json.dumps(data))
 
 
@@ -730,4 +727,4 @@ def _write_catalog(data: dict) -> None:
 
 
 def is_pulled(model_id: str) -> bool:
-    return model_id in _read_catalog()
+    return model_id in _cached_rows()

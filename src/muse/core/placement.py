@@ -233,7 +233,7 @@ def resolve_model_placement(
     """Apply operator/manifest/request precedence using the recorded interpreter."""
     if entry is None:
         from muse.core.catalog import _read_catalog
-        entry = _read_catalog().get(model_id, {})
+        entry = _read_catalog(only=model_id).get(model_id, {})
     caps = manifest.get("capabilities") or {}
     device = effective_device(entry.get("device_override"), caps.get("device"), requested)
     layers_override = entry.get("gpu_layers_override")
@@ -261,6 +261,6 @@ def resolve_model_placement(
     pool = memory_probe.resolve_memory_pool(
         device,
         gpu_free_gb=memory_probe.gpu_free_gb() if auto else None,
-        cuda_available=memory_probe.cuda_runtime_available() if auto else False,
+        cuda_available=memory_probe.cuda_runtime_available,
     )
     return Placement(pool if device == "auto" else device, pool, layers)

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 from PIL import Image
+from tests.modalities._common.fake_imageio import FakeImageIO
 
 from muse.modalities.image_animation.codec import (
     encode_webp,
@@ -63,23 +64,7 @@ def test_encode_mp4_raises_when_imageio_unavailable():
 
 
 def test_encode_mp4_calls_imageio_when_available():
-    """mp4 uses imageio.mimwrite to produce h264 bytes."""
-    fake_imageio = type("ii", (), {})()
-    captured = {}
-    def fake_mimwrite(buf, frames, *, fps, codec, **_):
-        captured["fps"] = fps
-        captured["codec"] = codec
-        captured["n_frames"] = len(frames)
-        buf.write(b"fakeMP4DATA")
-    fake_imageio.mimwrite = fake_mimwrite
-
-    with patch(
-        "muse.modalities._common.video_codec._try_import_imageio",
-        return_value=fake_imageio,
-    ):
+    imageio = FakeImageIO()
+    with patch("muse.modalities._common.video_codec._try_import_imageio", return_value=imageio):
         out = encode_mp4(_frames(n=3), fps=12)
-
-    assert out == b"fakeMP4DATA"
-    assert captured["fps"] == 12
-    assert captured["codec"] == "h264"
-    assert captured["n_frames"] == 3
+    assert out == b"video:h264:12:3"

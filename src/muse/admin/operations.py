@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO, Callable, Literal
 
 from muse.admin.jobs import (
     Job,
@@ -40,7 +40,6 @@ from muse.cli_impl.supervisor import (
     wait_for_ready,
 )
 from muse.core.catalog import (
-    _read_catalog,
     get_manifest,
     is_enabled,
     is_pulled,
@@ -49,6 +48,7 @@ from muse.core.catalog import (
     remove as catalog_remove,
     set_enabled,
 )
+from muse.core.catalog_store import read_catalog_snapshot as _read_catalog
 from muse.core.owned_process import BoundedTail, drain_stream_into
 from muse.core.ports import find_free_port
 
@@ -110,63 +110,95 @@ def _colocation_group(model_id: str) -> str | None:
     return None
 
 
-def _try_worker_internal_load(spec: WorkerSpec, model_id: str, device: str) -> bool:
-    """Attempt to load ``model_id`` into a running worker in-place via /_internal/load."""
-    if not spec.worker_nonce:
+def _try_worker_internal_change(
+    spec: WorkerSpec, model_id: str, action: Literal["load", "unload"], *,
+    device: str | None = None,
+    raise_on_unconfirmed: bool = False,
+) -> bool:
+    """Confirm the requested change and surviving models on this worker generation."""
+    nonce = spec.worker_nonce
+    if not nonce:
         return False
     import httpx  # noqa: PLC0415
+    from muse.cli_impl.serve_util import worker_ssl_context  # noqa: PLC0415
     from muse.core import config  # noqa: PLC0415
 
-    timeout = float(config.get("server.worker_ready_timeout_seconds"))
-    url = f"http://127.0.0.1:{spec.port}/_internal/load"
+    if action == "load":
+        op_seq = spec.pending_loads.get(model_id)
+        if op_seq is None:
+            spec.control_sequence += 1
+            op_seq = spec.control_sequence
+        payload: dict[str, Any] = {"model_id": model_id, "device": device, "operation": op_seq}
+        timeout = float(config.get("server.worker_ready_timeout_seconds"))
+    else:
+        spec.control_sequence += 1
+        payload = {"model_id": model_id, "operation": spec.control_sequence}
+        timeout = 30.0
     try:
         resp = httpx.post(
-            url,
-            json={"model_id": model_id, "device": device, "operation": spec.pending_loads[model_id]},
-            headers={_WORKER_NONCE_HEADER: spec.worker_nonce},
-            trust_env=False,
+            f"http://127.0.0.1:{spec.port}/_internal/{action}",
+            json=payload,
+            headers={_WORKER_NONCE_HEADER: nonce},
             timeout=timeout,
+            trust_env=False,
+            verify=worker_ssl_context(),
         )
     except httpx.RequestError as exc:
-        raise OperationError(
-            "worker_load_unconfirmed", f"worker has not confirmed the load of {model_id!r}",
-            status=503,
-        ) from exc
-    if resp.headers.get(GENERATION_HEADER) != generation_id(spec.worker_nonce):
-        raise OperationError("worker_load_unconfirmed", "worker generation did not confirm the load", status=503)
-    if resp.status_code == 200:
-        logger.info("colocated %s in-place into worker on port %d", model_id, spec.port)
-        return True
-    logger.debug(
-        "in-place load of %s into port %d returned %d: %s",
-        model_id, spec.port, resp.status_code, resp.text[:200],
+        if raise_on_unconfirmed:
+            raise OperationError(
+                "worker_load_unconfirmed",
+                f"worker has not confirmed the {action} of {model_id!r}",
+                status=503,
+            ) from exc
+        logger.debug("in-place %s of %s on port %d failed: %s", action, model_id, spec.port, exc)
+        return False
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("in-place %s of %s on port %d failed: %s", action, model_id, spec.port, exc)
+        return False
+    if resp.headers.get(GENERATION_HEADER) != generation_id(nonce):
+        if raise_on_unconfirmed:
+            raise OperationError(
+                "worker_load_unconfirmed",
+                f"worker generation did not confirm the {action}",
+                status=503,
+            )
+        logger.debug("unconfirmed generation for %s of %s on port %d", action, model_id, spec.port)
+        return False
+    if resp.status_code != 200:
+        logger.debug(
+            "in-place %s of %s into port %d returned %d: %s",
+            action, model_id, spec.port, resp.status_code, resp.text[:200],
+        )
+        return False
+    try:
+        result = resp.json()
+    except Exception:  # noqa: BLE001
+        return False
+    members = result.get("models" if action == "load" else "remaining_models")
+    if (
+        spec.worker_nonce != nonce
+        or result.get("model_id") != model_id
+        or not isinstance(members, list)
+        or (model_id in members) != (action == "load")
+        or not (set(spec.models) - {model_id}).issubset(members)
+    ):
+        return False
+    logger.info("%sed %s in-place on worker port %d", action, model_id, spec.port)
+    return True
+
+
+def _try_worker_internal_load(spec: WorkerSpec, model_id: str, device: str) -> bool:
+    return _try_worker_internal_change(
+        spec,
+        model_id,
+        "load",
+        device=device,
+        raise_on_unconfirmed=model_id in spec.pending_loads,
     )
-    return False
 
 
 def _try_worker_internal_unload(spec: WorkerSpec, model_id: str) -> bool:
-    """Attempt to unload ``model_id`` from a multi-model worker without restarting it."""
-    if not spec.worker_nonce:
-        return False
-    import httpx  # noqa: PLC0415
-
-    spec.control_sequence += 1
-    url = f"http://127.0.0.1:{spec.port}/_internal/unload"
-    try:
-        resp = httpx.post(
-            url,
-            json={"model_id": model_id, "operation": spec.control_sequence},
-            headers={_WORKER_NONCE_HEADER: spec.worker_nonce},
-            trust_env=False,
-            timeout=30.0,
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("in-place unload of %s from port %d failed: %s", model_id, spec.port, exc)
-        return False
-    if resp.status_code == 200 and resp.headers.get(GENERATION_HEADER) == generation_id(spec.worker_nonce):
-        logger.info("unloaded %s in-place from worker on port %d", model_id, spec.port)
-        return True
-    return False
+    return _try_worker_internal_change(spec, model_id, "unload")
 
 
 def _load_on_shared_worker(
@@ -178,7 +210,12 @@ def _load_on_shared_worker(
         # read the catalog and import model metadata, so do it outside the lock.
         candidates = [
             (s, tuple(s.models)) for s in state.workers
-            if s.status == "running" and s.worker_nonce and s.job_id is None
+            if (
+                s.status == "running"
+                and s.python_path != operation.python_path
+                and s.worker_nonce
+                and s.job_id is None
+            )
         ]
         already_hosted = any(model_id in s.models for s in state.workers)
     original_members = None
@@ -562,7 +599,7 @@ def _load_model_with_ownership(
                         sibling.models = list(planned_models)
                         sibling.status = "restarting"
                         sibling.job_id = operation.token
-                        plan = "restart_sibling"
+                        plan = "extend_sibling"
                         spec_ref = sibling
                     else:
                         # Reap any stale same-venv records before adding the
@@ -629,8 +666,22 @@ def _load_model_with_ownership(
                     coalesced_owner=coalesced_owner,
                 )
 
-            if plan == "restart_sibling":
+            if plan == "extend_sibling":
                 assert planned_models is not None
+                # This interpreter already shares a worker. Keep the same
+                # exclusive sibling transition through any restart fallback.
+                if (
+                    spec_ref.worker_nonce
+                    and _try_worker_internal_load(spec_ref, model_id, state.device)
+                ):
+                    with state.lock:
+                        spec_ref.status = "running"
+                        spec_ref.job_id = None
+                    return _LoadOutcome(
+                        port=spec_ref.port,
+                        spawned_new=False,
+                        coalesced_owner=coalesced_owner,
+                    )
                 transition_failed = True
                 try:
                     _restart_worker_inplace(
@@ -778,8 +829,8 @@ def load_model_into_worker(model_id: str, *, state: SupervisorState) -> int:
          return that worker's port (the director's hot-acquire path
          normally short-circuits this, but races during boot or after
          admin-triggered enable can land here).
-      2. restart_sibling: a venv-group sibling exists and is running;
-         the existing `_restart_worker_inplace` path joins it.
+      2. extend_sibling: add the model to a running shared worker.
+         Restart a same-venv worker if it cannot confirm the new model.
       3. spawn_new: brand-new worker for this model's python_path.
 
     Concurrency contract (mirrors `enable_model`): one generation-numbered
@@ -1170,7 +1221,7 @@ def warmup_model(model_id: str, *, state: SupervisorState) -> dict:
     Lazy-load companion to `enable_model`. Differs from
     `load_model_into_worker` (the director's enable_fn) in that it goes
     through the director's full warmup pathway: decide / load / commit
-    with on-demand LRU eviction, but with the loaded LoadEntry's
+    with on-demand eviction, but with the loaded LoadEntry's
     refcount=0 so the model is immediately eligible for eviction if
     pressure arrives before any request lands.
 
@@ -1194,7 +1245,7 @@ def warmup_model(model_id: str, *, state: SupervisorState) -> dict:
       OperationError("director_unavailable", status=503): supervisor
         state has no director (supervisor not booted).
       OperationError("model_too_large_for_device", status=503): from
-        the director when on-demand LRU eviction can't free enough.
+        the director when on-demand eviction can't free enough.
     """
     catalog_known = known_models()
     if model_id not in catalog_known:

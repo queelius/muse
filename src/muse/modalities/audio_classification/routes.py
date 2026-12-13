@@ -18,8 +18,7 @@ from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
 from muse.modalities._common.uploads import (
-    read_upload,
-    run_on_spooled_upload,
+    run_on_file_upload,
     upload_suffix,
 )
 from muse.modalities.audio_classification.codec import (
@@ -62,20 +61,18 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         backend = registry.get_or_404(MODALITY, model)
 
         cap = _max_bytes()
-        raw = await read_upload(
-            file, max_bytes=cap, limit=f"MUSE_AUDIO_CLS_MAX_BYTES={cap}",
-        )
-        if isinstance(raw, JSONResponse):
-            return raw
 
         def _call(path: str):
             with backend._inference_lock:
                 return backend.classify(path)
 
         try:
-            results = await run_on_spooled_upload(
-                raw, _call, suffix=upload_suffix(file.filename),
+            results = await run_on_file_upload(
+                file, _call, suffix=upload_suffix(file.filename),
+                max_bytes=cap, limit=f"MUSE_AUDIO_CLS_MAX_BYTES={cap}",
             )
+            if isinstance(results, JSONResponse):
+                return results
         except Exception:  # noqa: BLE001
             # Log the real exception server-side but never leak it to the
             # client: str(e) can carry internal filesystem paths, CUDA

@@ -34,6 +34,22 @@ class TestLoadDirectorBudgetsAndHeadroom:
     config instead of leaving them at the LoadDirector's hardcoded
     (None, None, 1.0, 2.0) defaults."""
 
+    @pytest.mark.parametrize("raw,expected", [
+        (None, "lru"), (" Fewest ", "fewest"), ("unknown", "lru"),
+    ])
+    def test_eviction_policy(self, monkeypatch, raw, expected):
+        from muse.cli_impl.supervisor import build_load_director
+
+        if raw is None:
+            monkeypatch.delenv("MUSE_EVICTION_POLICY", raising=False)
+        else:
+            monkeypatch.setenv("MUSE_EVICTION_POLICY", raw)
+        cfg.reset_config()
+        director = build_load_director(
+            enable_fn=lambda mid: 9001, disable_fn=lambda mid: None, memory_probe=object(),
+        )
+        assert director.eviction_policy == expected
+
     def test_director_gets_headroom_from_config(self, monkeypatch):
         monkeypatch.setenv("MUSE_GPU_HEADROOM_GB", "3.0")
         cfg.reset_config()
@@ -137,3 +153,52 @@ class TestServerDeviceResolution:
         from muse.cli import _resolve_serve_device
 
         assert _resolve_serve_device(None) == "auto"
+
+
+def test_serve_binding_follows_flags_env_file_defaults(monkeypatch):
+    from typer.testing import CliRunner
+    from muse.cli import app
+
+    calls = []
+    monkeypatch.setattr("muse.cli_impl.serve.run_serve", lambda **kw: calls.append(kw))
+    monkeypatch.delenv("MUSE_HOST", raising=False)
+    monkeypatch.delenv("MUSE_PORT", raising=False)
+
+    def binding(*args):
+        result = CliRunner().invoke(app, ["serve", *args])
+        assert result.exit_code == 0, result.output
+        return calls[-1]["host"], calls[-1]["port"]
+
+    assert binding() == ("0.0.0.0", 8000)
+    cfg.set_value("server.host", "127.0.0.1")
+    cfg.set_value("server.port", "9080")
+    assert binding() == ("127.0.0.1", 9080)
+    monkeypatch.setenv("MUSE_HOST", "localhost")
+    monkeypatch.setenv("MUSE_PORT", "9081")
+    assert binding() == ("localhost", 9081)
+    assert binding("--host", "::1", "--port", "9082") == ("::1", 9082)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("server.host", ""), ("server.host", "   "), ("server.port", "0"), ("server.port", "65536"),
+])
+def test_invalid_binding_is_rejected(key, value):
+    with pytest.raises(cfg.ConfigError):
+        cfg.set_value(key, value)
+    assert not cfg.config_path().exists()
+
+
+def test_dev_console_keeps_access_status_but_omits_query_and_wire_logs():
+    import logging
+    from muse.cli import _dev_console
+
+    access = logging.getLogger("uvicorn.access").makeRecord(
+        "uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+        ("client", "GET", "/v1/telemetry/logs/music?ticket=sensitive", "1.1", 200), None,
+    )
+    assert _dev_console(access)
+    assert access.getMessage() == 'client - "GET /v1/telemetry/logs/music HTTP/1.1" 200'
+    wire = logging.getLogger("httpcore").makeRecord(
+        "httpcore", logging.DEBUG, __file__, 1, "wire data", (), None,
+    )
+    assert not _dev_console(wire)

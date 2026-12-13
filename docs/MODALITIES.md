@@ -1,8 +1,12 @@
 # Modality notes
 
-Per-modality design and behaviour notes, moved out of CLAUDE.md so it stays
-short. CLAUDE.md keeps the one-line summary of each modality; read the matching
-section here before changing a modality. Specs live under docs/superpowers/specs/.
+Use the [route index](../README.md#http-endpoints) to find the HTTP path.
+For the models and examples available on your gateway, read
+`/llms-full.txt?modality=<tag>` or the [capabilities document](AGENT_DISCOVERY.md).
+The notes below describe the implementations and their input constraints.
+For a new wire format, see [adding a modality](#adding-a-modality).
+
+## Speech and transcription
 
 Speech `timestamps: true` returns JSON with the audio and its SHA-256, one
 entry per whitespace-separated written word, and native timing provenance.
@@ -28,6 +32,8 @@ Qwen3-ASR validates `language` before decoding and decodes at most
 600 s); longer audio returns 413 (it used to inherit alignment's 300 s
 default silently).
 For pronunciation checks omit `prompt`, whose context biases the listener.
+
+## Designed and saved voices
 
 Designed and saved speech voices (Qwen3-TTS; spec
 `docs/superpowers/specs/2026-11-20-npc-voices-design.md`). `POST
@@ -62,10 +68,11 @@ more GPU per second of audio. In clone mode qwen-tts's one-call audio is one
 sample longer for ~5% of line lengths (its float cut keeps one reference
 sample); the stream is exactly the generated frames. A stream holds the
 model until it ends, unless the hidden capability `max_batch_size` is above 1
-(default 1, today's path): then one engine thread
+(runtime default 1). The 0.6B Base manifest uses two rows and warms both
+on load. VoiceDesign stays at one. When batching is active, one engine thread
 (`audio_speech/runtimes/qwen3_tts_batch.py`) shares each 12 Hz frame among up
 to that many requests (lines join at a frame boundary and leave at their own
-EOS; products of more than 4 rows read float layer weights kept beside the
+EOS; products of more than 2 rows read float layer weights kept beside the
 int8), paces streams to `stream_lead_seconds` (1.5) ahead of playback, and the
 route's lock admits that many requests. There a stream's chunks are
 deadline-driven instead of the doubling schedule: a line's pending frames go
@@ -78,8 +85,9 @@ its first chunk is sized from the running mean while there is headroom
 (under 10 live rows and f under 40 ms) and is the long chunk otherwise, and
 lines joining in the same pass are sized for the bucket they land in. Whole lines
 decode chunk by chunk as they generate. `warm_rows` (hidden, default 0)
-allocates that many rows and captures their frame graphs and the padded
-prefill lengths at load (0.6B: 2.5 -> 3.1 GiB at 8 rows, 3.6 GiB at 16);
+allocates that many rows and captures their frame graphs at load. Up to
+two rows warm just the reference prompt. Wider warmups also capture the
+other padded prefill lengths (0.6B: 2.5 -> 3.1 GiB at 8 rows, 3.6 GiB at 16);
 without it the first growth to each bucket recaptures graphs mid-stream
 (measured: up to 256 ms late on lines already playing). Running out of
 memory while growing the state keeps the live lines (more rows: the engine
@@ -137,9 +145,11 @@ takes per arm and model, ASR errors were identical and UTMOS naturalness
 differed by under 0.01. In float, on an RTX 3060 a short line
 takes about 0.5 s on the 0.6B and 0.8 s on the 1.7B (RTF ~0.17 and ~0.24;
 a frame is 11.5 ms and 17.6 ms of GPU time), from about 7 s and 11 s per
-short line with upstream's loops. Every
-saved voice's clone prompt stays cached once used (capacity
-`limits.max_saved_voices` plus bundled). An unknown `voice` is 400
+short line with upstream's loops.
+
+### Voice catalog
+
+An unknown `voice` is 400
 `voice_not_found` (also before a stream starts, via the backend's
 `check_voice`); a stored voice that cannot be read is 500 `voice_unreadable`
 with no paths. Saved voices form a catalog. Besides the clip and transcript,
@@ -152,10 +162,11 @@ chars), `notes` (what it is for, at most 2000 chars) and `design`
 4096 chars), plus server-set `created_at` / `updated_at`. Input is
 normalized (lowercased, trimmed, outer slashes stripped; a comma string is
 accepted for tags; an empty string or null clears a field); a rule violation
-is 400 `invalid_voice_metadata` naming the field. Voices are managed on
-`/v1/audio/speech/voices`; every route but `POST` is a light route
-(`muse.core.light`): the gateway answers it from disk and never loads the
-model.
+returns 400 `invalid_voice_metadata` naming the field. Manage voices at
+`/v1/audio/speech/voices`. The gateway serves saved-voice reads, updates
+and deletes from disk. Creating a voice and listing a model's built-in
+presets can start a worker.
+
 - `GET ?model=&category=&tag=&q=` returns `{"object": "list", model, voices:
   [names], data: [entries], categories: [{path, count}]}`. `category`
   matches the path and everything below it, `tag` repeats (all must match),
@@ -206,17 +217,23 @@ Every process (gateway and worker) takes the voice root's advisory lock
 stdlib-only `voice_catalog.py`), so a reader in one process never sees
 another's half-finished swap. The count cap `limits.max_saved_voices`
 (default 200 per model) is read when the model loads, so a change needs a
-reload. The clone prompt is cached per voice (LRU of 32) keyed by the files'
-stat identity, so an edit or delete from the gateway is picked up on the next
-line (a metadata edit costs one re-encode). Design-then-clone, the intended
-workflow for a recurring character:
-1. Audition on the VoiceDesign model with `instructions` until a take fits.
-2. Save that take with its exact text as the transcript: `POST /v1/audio/speech/voices` on `qwen3-tts-0.6b-base`, `name: grimbold`, plus `category`, `description` and the `design_instructions` you used.
-3. Speak every later line on the Base model with `voice: "grimbold"`; it holds tighter than re-describing each line.
-4. For a one-off emotional line, go back to the VoiceDesign model with `instructions`.
+reload. The clone prompt cache holds up to that limit plus the bundled
+voices. It uses the voice name and the files' identities as the key.
+Changes made through the gateway are visible on the next request.
 
-`audio/quality` is muse's twenty-first modality. `POST
-/v1/audio/quality` accepts multipart `file` plus optional `model` and
+For a recurring character, use this workflow.
+
+1. Audition takes on the VoiceDesign model with `instructions`.
+2. Save the chosen audio and its exact transcript with
+   `POST /v1/audio/speech/voices` on `qwen3-tts-0.6b-base`. Include a
+   `name` such as `grimbold`. Save the category, description and
+   `design_instructions` to help reproduce the take.
+3. Synthesize later lines with the Base model and `voice: "grimbold"`.
+4. For a new performance, return to VoiceDesign with revised instructions.
+
+## Audio quality
+
+`POST /v1/audio/quality` accepts multipart `file` plus optional `model` and
 returns `{id, object, model, primary_score, scores, metadata}`. Each
 named score carries `value`, nominal `minimum` / `maximum`, and a
 direction (`higher_is_better`, `lower_is_better`, or `descriptive`),
@@ -239,8 +256,9 @@ since its Hub card carries that generic tag. Curated aliases are
 judges such as SpeechJudge are deferred to a separate comparison
 route/capability rather than overloading this single-ended contract.
 
-`audio/alignment` is muse's twenty-second modality. `POST
-/v1/audio/alignments` accepts multipart `file` + trusted reference `text`,
+## Alignment and decoding
+
+`POST /v1/audio/alignments` accepts multipart `file` + trusted reference `text`,
 plus optional `model` and `language`, and returns `{id, object, model, text,
 language, duration_seconds, words, metadata}`. Each word has `word`, `start`,
 `end`, and an uncalibrated confidence derived from the mean probability of its
@@ -272,19 +290,23 @@ librosa, soundfile): it matches decoder exception class names and
 decoder-specific phrases, never bare "decode"/"ffmpeg"/"torchcodec", and
 never an ImportError.
 
-`decision/evaluation` is muse's twenty-fourth modality (docs/DECISIONS.md).
+## Decisions
+
+Both [decision routes](DECISIONS.md) require a model ID.
+`POST /v1/systemone/batch` accepts 1–64 independent `items` and returns
+results in input order. The 512 KiB batch limit covers the whole body.
+
 `POST /v1/systemone` takes `{model, state, questions}` (a text-only subset of
 TypeSafe's System One: Choice, Score, Noul; `model` is always required, no
 default) and returns `{model, answers, usage}` built by the shared codec from
 complete per-question distributions; confidence is concentration (Choice
 `(max p - 1/K)/(1 - 1/K)`, Score an ordered-spread statistic), never
-correctness, and `output_tokens` is 0. `validation.parse_request` is the one
-strict parser (raw bytes, duplicate keys at any depth, non-finite numbers,
-unknown/media fields, UTF-8 byte limits); the package exports
-`STRICT_REQUEST_PARSERS = {"/v1/systemone": "...:parse_request"}`, a generic
-AST-read seam the gateway runs on the raw body BEFORE model selection (its
-lenient `json.loads` would keep the last of two `model` keys), routing by the
-parsed `.model`. Two runtimes: `DecisionLlamaCppModel` renders
+correctness, and `output_tokens` is 0. The `STRICT_REQUEST_PARSERS` declaration maps the two paths to
+`validation.parse_request` and `validation.parse_batch_request`. The
+gateway checks the raw JSON for duplicate keys, non-finite numbers,
+unknown fields, media and byte limits before using the parsed model ID.
+
+Two runtimes: `DecisionLlamaCppModel` renders
 evalengine/decision-0.8b-gguf's published no-thinking prompt (framing parsed
 for special tokens, user JSON as literal text), rejects any question over
 2,048 tokens before evaluating any, and softmaxes `get_logits_ith(-1)` over the
@@ -312,14 +334,27 @@ usable). The worker route wraps execution in
 `muse.core.disconnect.unless_disconnected` (Starlette/uvicorn never cancel a
 non-streaming handler on client disconnect, so it races the work against
 the `http.disconnect` message), and the package exports
-`CANCEL_ON_DISCONNECT_PATHS = ("/v1/systemone",)`, a generic AST-read seam
+`CANCEL_ON_DISCONNECT_PATHS = ("/v1/systemone", "/v1/systemone/batch")`, a generic AST-read seam
 (`discovery.disconnect_cancellable_paths`) that makes the gateway close its
 worker connection, release its slot/refcount and record 499 when the
 client leaves while the worker is still producing headers. Only declare it
 where the worker owns admission, or a freed gateway slot could put two
 runs on one backend.
-PROBE_DEFAULTS runs one Choice, Score and Noul question. No per-model
-inference authorization exists in muse, so there is no 403 path.
+`PROBE_DEFAULTS` runs one Choice, Score and Noul question. Both routes
+use the [gateway inference access policy](CONFIG.md#access-to-the-gateway).
+
+## Documents and entity extraction
+
+`document/parse` takes a PDF in the multipart `file` part of
+`POST /v1/documents/parse`. Request `output_format=markdown` to extract a
+document for downstream text work. The default PDF cap is 50 MiB.
+
+`text/extract` uses JSON. Send `text` and an array of `labels` to
+`POST /v1/text/extract` for spans with character offsets. Send `text` to
+`POST /v1/text/redact` to replace detected spans. Review the result for
+missed or incorrect matches before sharing it.
+
+## Text classification
 
 Text routes (`/v1/moderations`, `/v1/text/classifications`, `/v1/embeddings`,
 `/v1/rerank`, `/v1/summarize`, `/v1/translate`) share
@@ -331,17 +366,16 @@ the setting's default rather than rejecting every request (the same holds
 for `MUSE_ASR_MAX_MB`). Zero-shot classification also bounds inputs x
 `candidate_labels` at 16,384 NLI pairs per request (400 `invalid_parameter`).
 
-`text/rerank` is muse's first Cohere-compat modality (rather than
-OpenAI-compat): OpenAI has no rerank API, and Cohere's `/v1/rerank` is
-the de-facto standard that downstream tooling (LangChain, LlamaIndex,
-Haystack) expects. Response envelope mirrors Cohere's: `results[]`
+## Reranking
+
+`POST /v1/rerank` accepts a query and candidate documents. The
+Cohere-compatible response includes `results[]`
 with `index` + `relevance_score`, optional `document.text`, plus
 `meta.billed_units.search_units` for SDK compatibility.
 
-`text/summarization` is muse's second Cohere-compat modality (after
-text/rerank). OpenAI has no summarization API; Cohere's `/v1/summarize`
-was the de-facto reference until its 2024 deprecation, and the wire
-shape is what summarization tooling expects. Request: `{text, length,
+## Summarization
+
+`POST /v1/summarize` accepts the Cohere-style request `{text, length,
 format, model}`. Response: `{id, model, summary, usage, meta}`.
 `length` ("short"|"medium"|"long") deterministically maps to
 `max_new_tokens` in the runtime: short=80, medium=180, long=400.
@@ -354,10 +388,10 @@ is dialog-tuned. The HF resolver sniffs any `summarization`-tagged
 repo at priority 110 and serves it via `BartSeq2SeqRuntime` over
 `transformers.AutoModelForSeq2SeqLM` (BART, PEGASUS, T5).
 
-`text/translation` (v0.58.0) is muse's twentieth modality and its
-first LibreTranslate-compat one -- self-hosted translation clients
-(LibreTranslate SDKs, the `libretranslate` CLI) work against muse
-unmodified. Wire shape: `POST /v1/translate` and the bare `POST
+## Translation
+
+The `text/translation` package supports LibreTranslate clients sending JSON
+or form data. Repeated `q` form fields make a batch. `POST /v1/translate` and the bare `POST
 /translate` alias (LT clients hardcode that path) take `{q, source,
 target, format?, model?}` (`q` is a string or list[str]; scalar in ->
 scalar out) and return `{translatedText}`; `GET /languages` returns
@@ -406,6 +440,14 @@ default 20000, read per-request) -> 400 `input_too_long`.
 explicitly deferred; v1 returns a structured 400
 `source_detection_not_supported`.
 
+## Text embeddings
+
+Send a string or a list of strings as `input` to `POST /v1/embeddings`
+(`embedding/text`). Set `model` explicitly. Check the model's `dimensions`
+and keep one model and revision for a vector index and its queries.
+
+## Image embeddings
+
 `image/embedding` is muse's first image-to-vector modality. The wire
 envelope at `POST /v1/images/embeddings` mirrors `/v1/embeddings`
 exactly (`{object: "list", data, model, usage}`) so OpenAI SDK clients
@@ -426,6 +468,8 @@ embedding/text and image-generation file-pattern) and serves it via
 the right pooling per architecture: CLIP `image_embeds` >
 SigLIP/DINOv2 `pooler_output` > DINOv2 base `last_hidden_state[:, 0]`
 (CLS token).
+
+## Audio embeddings
 
 `audio/embedding` is muse's first audio-to-vector modality. Wire shape
 is multipart-in (one or more `file` parts, mirroring
@@ -457,8 +501,28 @@ embedding) resolve the model before reading the upload, so an unknown
 model 404s without reading up to 50 MB, and `run_on_spooled_upload` writes
 the temp file on the worker thread.
 
-`audio/generation` is muse's first modality with TWO URL routes mounted
-on ONE MIME tag. `/v1/audio/music` and `/v1/audio/sfx` share the same
+## Audio analysis and processing
+
+Each route takes a multipart `file`. Choose a model and operation for the
+result you need.
+
+| Modality | Route | Inputs and result |
+|---|---|---|
+| `audio/classification` | `POST /v1/audio/classifications` | Supply `model` and optionally `top_k` for ranked sound, language or emotion labels. |
+| `audio/diarization` | `POST /v1/audio/diarize` | Use `min_speakers` and `max_speakers` for speaker turns. Combine them with a transcription for speaker-attributed text. |
+| `audio/separation` | `POST /v1/audio/separate` | Choose `stems` such as `vocals,instrumental` to split a recording. |
+| `audio/process` | `POST /v1/audio/process` | Trim silence, set peak level, resample or loop. Request `response_format=audio` for raw audio. |
+
+## Symbolic music
+
+`music/midi` exposes `POST /v1/music/midi`. The CPU `midi-composer` takes
+a prompt, optional seed and score settings. The default JSON includes
+`score`, `metadata` and `midi_b64`. Select `response_format: "midi"` to
+write a MIDI file directly. See the [working example](AGENT_DISCOVERY.md#try-a-complete-request).
+
+## Music and sound generation
+
+`POST /v1/audio/music` and `POST /v1/audio/sfx` share the same
 request body, codec, registry surface, and runtime. The only per-route
 difference is the manifest capability key consulted: `supports_music`
 or `supports_sfx`. When a flag is False (or a future MusicGen-only
@@ -502,57 +566,302 @@ unit tests. The `cpu_offload` / `overlapped_decode` / `torch_compile`
 low-VRAM knobs are exposed as optional manifest capabilities (default
 off) and forwarded to the pipeline constructor.
 
-Image inputs and the error table (all image, video and 3D routes, and
-chat's VLM path). Ingress lives in `muse.modalities._common.images`: the
-bounded read or URL fetch is async I/O, and the pixel decode (uploads and
-data URLs alike) runs in a worker thread. Its typed errors map to one
-table, adopted from image/pixelart in this release (a behaviour change:
-these were 400 `invalid_parameter` on most routes): byte cap -> 413
-`payload_too_large`; side or pixel cap (per image or the batch total) ->
-413 `input_too_large`; empty, malformed or undecodable -> 400
-`invalid_image`; a refused or failed URL fetch and other bad fields -> 400
-`invalid_parameter`. An http(s) image URL whose body exceeds the byte cap
-is 413 `payload_too_large` too (`muse.core.net_fetch` raises the typed
-`ResponseTooLargeError`). PIL's
-decompression-bomb refusal counts as the pixel cap (413). Size messages
-name the setting that raises the cap.
-Out-of-range JSON fields are still 422 `invalid_request` (Pydantic); their
-multipart twins (`/edits`, `/variations`, `/upscale`) are 400
-`invalid_parameter` with the same ranges, via `_common/fields.py`. Routes
-run the backend call AND the output encoding (PNG/WebP/GIF/MP4/GLB/depth/
-masks) off the event loop through `_common/inference.offload_call`
-(n-result routes use `produce_each`: lock per result, each result closed
-once encoded, remaining results skipped after a cancel), so a long encode
-can no longer stall `/health` into a monitor restart. Backend failures
-reach the app's generic 500 handler.
+## Image inputs
 
-The `/v1/images/generations` route also accepts optional `image` (data URL or http(s):// URL) + `strength` (0.0 to 1.0, default 0.5) fields for img2img since v0.17.0. OpenAI SDK clients pass them via `extra_body`:
+Image uploads, video and 3D image inputs, and vision chat share the
+decoder in `muse.modalities._common.images`. Consult the
+[request limits](CONFIG.md#limits-per-modality-request-caps) before
+submitting large images or a batch of references.
 
-    client.images.generate(prompt="oil painting", model="sdxl-turbo",
-                           extra_body={"image": "data:image/png;base64,...", "strength": 0.6})
+| HTTP status | Error code | What to check |
+| --- | --- | --- |
+| 413 | `payload_too_large` | Upload or fetched image exceeds the byte limit. |
+| 413 | `input_too_large` | Check side length, pixels per image, total pixels and decompression limits. |
+| 400 | `invalid_image` | The input is empty, malformed or undecodable. |
+| 400 | `invalid_parameter` | Check URL access and multipart field ranges. |
+| 422 | `invalid_request` | Check JSON types and field ranges against `/openapi.json`. |
 
-Models advertise support via `capabilities.supports_img2img`. Requests for non-supporting models return 400.
+The worker reads uploads asynchronously and runs pixel decoding,
+inference and output encoding off the event loop. For multiple results,
+`_common.inference.produce_each` encodes and closes each result before
+moving on. A cancelled request can skip the remaining results.
 
-The `image/generation` modality also exposes `/v1/images/edits` (inpainting) and `/v1/images/variations` (alternates of one image, no prompt) since v0.21.0. Both are multipart/form-data routes that mount on the same modality. Inpainting takes `image` + `mask` + `prompt` and routes to `backend.inpaint(...)`, which lazy-loads `AutoPipelineForInpainting.from_pipe(self._pipe)` to share VRAM with the loaded t2i pipeline. Variations takes `image` only and routes to `backend.vary(...)`, which delegates to the existing img2img path with empty prompt and high strength (default 0.85). Capability flags `supports_inpainting` and `supports_variations` gate the routes; OpenAI SDK clients use `client.images.edit(image=..., mask=..., prompt=..., model=...)` and `client.images.create_variation(image=..., model=...)` natively.
+## Image generation and editing
 
-Multi-reference edits and gpt-image request fields (v0.68.0, spec docs/superpowers/specs/2026-10-22-local-image-models-design.md). `/v1/images/edits` merges `image` parts then `image[]` parts (the OpenAI SDK list shape) and `mask` is optional. With a mask: exactly one image, inpaint as before (unused `steps`/`seed`/`guidance`/`negative_prompt` are reported as ignored). Without a mask: the model must declare `supports_reference_images` (else 400 `reference_images_not_supported`, pointing at `/v1/capabilities?modality=image/generation`), at most `max_reference_images` (400 `too_many_images`; `MAX_EDIT_IMAGES = 16` is checked before any decode), each reference at least 64 px with aspect ratio at most 8:1; the route calls the optional `backend.edit(prompt, images=[...], ...)` (`ReferenceImageModel` protocol). Both routes go through `image_generation/options.py`: `size` omitted or `auto` means the model's `default_size` only for models that declare `size_multiple`/`max_pixels` (others keep 512x512); those models get sizes scaled down (never up) to `max_pixels` and the quality preset's cap, then rounded down to the multiple; `quality` low/medium/high/auto (dall-e `standard`/`hd` alias medium/high) maps to `capabilities.quality_presets`; `output_format` png/jpeg/webp with `output_compression`; `background` auto/opaque (`transparent` is 400 `background_not_supported`); `moderation` and `style` are accepted and ignored. Responses add `size` (as produced), `quality`, `output_format`, `background` and `metadata.ignored` (accepted fields that had no effect); models without quality presets, and variations, echo `quality: "auto"`/`background: "auto"`, values OpenAI does not document for responses (its Python SDK does not validate them). `runtimes/reference.py:DiffusersReferenceModel` loads any diffusers pipeline class named by `capabilities.pipeline_class` that takes `image=[...]`, placed by `muse.modalities._common.offload.place_pipeline(..., override_key=None)` (the video-only `server.video_cpu_offload` override never applies to image models). The HF plugin routes `flux.2-klein`/`flux2-klein` repos (not `base` ones, unless a curated entry for that repo sets `reference_runtime: true`, which also gives it and LoRAs on it undistilled presets: 28 steps, real guidance 4.0, low/medium/high 20/28/50) to it with `cpu_offload: model`, 4-step presets, `max_reference_images: 4`, `size_multiple: 16`, `max_pixels: 4194304`; its download allow-list includes `*/*.jinja` (klein's Qwen3 chat template lives only in `tokenizer/chat_template.jinja`). Klein's offload parks ~16 GB in host RAM that the LoadDirector does not count. The image probe also runs one `edit` for models with `supports_reference_images`, and fails (so a pull disables the model) when the generate or edit output looks degenerate (`image_generation/probe_check.py`, numpy+PIL imported lazily in the model venv): on luminance box-downsampled to <=256 px, std < 2.0 (flat) or lag-1 spatial autocorrelation (mean of horizontal and vertical) < 0.5 (noise-like); the autocorrelation test is skipped when the source image's short side (before downsampling) is under 128 px (1x pixel art reads ~0.45 at 16 px, and nearest-upsampling would hide noise). Calibrated: noise reads ~0, 57 local real images >= 0.62 (raw generations >= 0.84). LoRA on klein: the reference runtime accepts `lora_adapter` / `base_model` and a per-request `lora_scale` (`set_adapters` with `lora_scale * capabilities.lora_scale_factor`; shared base resolution in `runtimes/_lora.py:resolve_lora_base`). When `lora_scale_factor` is not set, both LoRA runtimes (this one and the SDXL diffusers one, whose `cross_attention_kwargs` scale it multiplies) derive it at load from the adapter file's safetensors header (stdlib only, no tensor bytes; `_lora.resolve_lora_scale_factor`): sqrt(r)/lora_alpha when diffusers' `__metadata__["lora_adapter_metadata"]` declares `<component>.use_rslora` with one r/alpha across components, no rank/alpha patterns, and the file has no `.alpha` tensors (peft would scale by alpha/sqrt(r), ComfyUI by 1); else 1.0, with a warning when the header is corrupt or ambiguous. An explicit capability always wins. The HF plugin routes klein-based LoRAs to the reference runtime, preferring `pytorch_lora_weights.safetensors`. The `prompt_prefix` capability is prepended by the route unless the prompt already contains its phrase (the prefix without its trailing separator), case-insensitively (`metadata.prompt_prefix_applied`). Curated `klein-pixel-art` (hf://Limbicnation/pixel-art-lora, base `flux2-klein-4b`, 512x512, 4 steps, prefix "pixel art sprite, ", `lora_scale_factor: 0.0625` because its rsLoRA metadata makes diffusers scale it 16x and an adapter weight of 0.25+ destroys the image, so `lora_scale` 1.0 equals the card's ComfyUI strength 1.0) feeds `/v1/images/pixelize`. Curated `flux2-klein-base-4b` (opted in) carries `klein-pixel-walk` (hf://svntax-dev/pixel_spritesheet_4walk_small_lora_v1, a plain rank-32 ai-toolkit LoRA so no `lora_scale_factor`; `prompt_prefix` is the card's 4x4 template sentence; 512x512): one image is a 4x4 walk sheet (down/left/right/up rows), pixelized with `sheet=4x4 grid=4 palette=auto:24` to 32x32 frames (the go/no-go spike passed 4/4; docs/benchmarks/2026-10-28-pixel-assets-acceptance.md). When a LoRA repo ships its final weight next to numbered intermediate checkpoints (`<stem>_<digits>.safetensors`), the plugin downloads only the final one. An unprobed LoRA (any manifest with `capabilities.base_model`, no `memory_gb` and no measurement of its own) is sized by the supervisor's ladder from its base's catalog entry, found by muse id or, for a raw `hf://` pull whose Hub tag names an HF repo, by that entry's `hf_repo`: the base's probe measurement for the LoRA's pool, else its `memory_gb`, never the base's weights on disk (see "Lazy load + LRU eviction"). When the base has neither (or is not in the catalog), the LoRA is sized from its own adapter weights, so a non-curated `hf://` klein LoRA pulled with `--no-probe` starts under-sized until probed; the pull probe measures it and later loads self-heal the estimate upward. `scripts/bench/image_compare.py` runs a case file (or a youtube-channel `visuals.yaml`, read-only) through muse models and, with `OPENAI_API_KEY`, gpt-image-2, writing `results.json` and an `index.html` contact sheet.
+All three `image/generation` routes require `model`. Inspect the model's
+capabilities at `/v1/capabilities?modality=image/generation` first.
 
-`image/upscale` (v0.25.0) is muse's super-resolution modality: a separate MIME tag from `image/generation` because the runtime backbone is different (`StableDiffusionUpscalePipeline`, not `AutoPipelineForText2Image`). Wire shape at `POST /v1/images/upscale` is multipart/form-data (mirroring `/v1/images/edits`), with `image` as the source file plus `model`, `scale`, optional `prompt`, `negative_prompt`, `steps`, `guidance`, `seed`, `n`, and `response_format` as Form fields. Output envelope mirrors `/v1/images/generations`: `{created, data: [{b64_json|url, revised_prompt}]}`. The bundled `stable-diffusion-x4-upscaler` (CreativeML OpenRAIL++-M, ~3GB, fixed 4x) is the default; the HF resolver plugin (priority 105) sniffs other diffusers-shape upscalers (`model_index.json` + `image-to-image` tag + upscaler-name allowlist). The `supported_scales` capability gates the request `scale` parameter (returns 400 for unsupported values; SD x4 supports `[4]` only); an omitted `scale` uses `capabilities.default_scale`. An env-tunable input-side cap (`MUSE_UPSCALE_MAX_INPUT_SIDE`, default 1024; over it is 413 `input_too_large`) prevents runaway VRAM use on oversized inputs; the cap is read per-request, so changes take effect on the next request, not at supervisor restart. GAN-based upscalers (AuraSR, Real-ESRGAN) need separate non-diffusers runtimes and are deferred to v1.next.
+| POST path | Request | Required model support |
+| --- | --- | --- |
+| `/v1/images/generations` | JSON `prompt`, optionally `image` and `strength` | `supports_img2img` when supplying an image |
+| `/v1/images/edits` | Multipart `prompt`, one `image` and a `mask` | `supports_inpainting` |
+| `/v1/images/edits` | Multipart `prompt` and one or more images without a mask | `supports_reference_images` |
+| `/v1/images/variations` | Multipart `image`, no prompt | `supports_variations` |
 
-`image/vectorization` (v0.59.0) is muse's raster-to-SVG modality. `POST /v1/images/vectorize` accepts multipart `image` plus optional `model`, `max_new_tokens` (1-7680), `temperature` (0-2), `top_p`, `num_beams` (1-8), `seed`, and `response_format` (`json` or `svg`). JSON returns `{id, object, model, mime_type, svg, source_size, width, height, view_box, seed, usage, metadata}`; raw mode returns `image/svg+xml`, ready to save or pass to an SVG consumer such as Manim. The bundled and curated `starvector-1b-im2svg` model uses the Apache-2.0 official mixed-precision checkpoint (~5.14GB on disk, loaded fp16 with ~7GB working memory, suitable for a 12GB GPU). Supply-chain policy is exact-only: `muse pull` pins HF revision `380ab95d25a8e9ab1dc825debe238b4953ae13b9`, downloads only config/tokenizer/safetensors data, and instantiates Muse's audited inference-only architecture; there is intentionally no broad HF resolver and no `trust_remote_code`. The output boundary accepts a static SVG subset and rejects scripts, event handlers, foreign objects, embedded rasters, remote/data URLs (protocol-relative `//host` included), backslashes in attribute or style values (a CSS escape such as `\75rl(` spells `url(`), DTDs/entities, oversized documents, or excessive element nesting. Input long side defaults to 2048 pixels and is configurable with `MUSE_VECTORIZATION_MAX_INPUT_SIDE`. This model is aimed at icons, logos, flat illustrations, and technical diagrams rather than photographs.
+For image-to-image generation, use a data URL or HTTP(S) URL and a
+`strength` between 0 and 1. The Diffusers runtime defaults to 0.5.
+With the OpenAI Python client, pass both values in `extra_body`.
 
-`image/segmentation` (v0.26.0) is muse's promptable-segmentation modality. Wire shape at `POST /v1/images/segment` is multipart/form-data: `image` as the source file plus `model`, `mode` (auto/points/boxes/text), `prompt` (text mode), `points` (JSON-encoded `[[x, y], ...]`), `boxes` (JSON-encoded `[[x1, y1, x2, y2], ...]`), `mask_format` (`png_b64` or `rle`), and `max_masks` as Form fields. Output: `{id, model, mode, image_size, masks: [{index, score, mask, bbox, area}]}`. Mode dispatch is capability-gated end-to-end: `supports_automatic`, `supports_point_prompts`, `supports_box_prompts`, `supports_text_prompts`. The gate defaults to deny: a mode whose flag the manifest does not declare as true returns 400 before the runtime is invoked. The bundled `sam2-hiera-tiny` (Apache 2.0, ~40MB, point/box/auto, no text) is the default; curated `sam2-hiera-base-plus` and `sam2-hiera-large` extend the family. The HF resolver plugin (priority 110) claims only what `SAM2Runtime` (`AutoModelForMaskGeneration`) can load: `mask-generation`-tagged repos, plus `image-segmentation`-tagged repos with a SAM-family name; SegFormer, Mask2Former, OneFormer, BiRefNet, DETR-panoptic and CLIPSeg are not claimed (text prompts need a CLIPSeg runtime, deferred). Mask formats: `png_b64` (portable, viewable) or `rle`, muse's own compact run-length format `{"size": [H, W], "counts": "p:<r0>,<r1>,..."}` (column-major runs alternating 0/1, starting with the leading 0-run). It follows COCO's size and order conventions but is NOT COCO's compressed counts, so pycocotools cannot decode it; use `image_segmentation.codec.decode_mask_rle` or split the counts on commas. Encoding is vectorised with numpy and runs off the event loop. Axis-order discipline at the wire layer: `image_size` is `[W, H]` (PIL convention); RLE `size` is `[H, W]` (COCO convention); `bbox` is `[x, y, w, h]` (COCO bbox convention).
+Edits combine `image` parts followed by `image[]` parts. The server
+rejects more than 16 images before decoding. Check `max_reference_images`
+for a lower model limit. Each unmasked reference needs sides of at least
+64 pixels and an aspect ratio no greater than 8:1. Masked edits ignore
+`steps`, `seed`, `guidance`, `negative_prompt` and `lora_scale`.
 
-`image/cv` (v0.37.0) is muse's image-CV-primitives umbrella, hosting three routes on one MIME tag: `POST /v1/images/depth` (depth estimation), `POST /v1/images/keypoints` (pose / keypoint detection), `POST /v1/images/detect` (object detection). Three sibling runtimes: `HFDepthRuntime` over `AutoModelForDepthEstimation`, config-dispatched `HFKeypointRuntime` (explicit `VitPoseForPoseEstimation` for ViTPose; the generic auto class for other supported keypoint families), and `HFObjectDetectionRuntime` over `AutoModelForObjectDetection`. Capability flags `supports_depth` / `supports_keypoints` / `supports_detection` on each model's manifest gate which route accepts it; mismatch returns 400 `wrong_primitive`. The depth route's `response_format` field selects between `png16` (16-bit grayscale PNG, default; quantized into the value range so the full 16-bit precision tracks the actual depth bounds) and `float32` (raw little-endian bytes, fully precise but ~4x payload). The keypoint runtime's v1 ViTPose flow takes a single full-image bbox per call; multi-person pose extraction needs an upstream person detector and is deferred. Bundled defaults: `depth-anything-v2-small` (relative depth, ~25M, Apache 2.0), `vitpose-base-simple` (COCO 17-keypoint pose, ~85M, Apache 2.0; Transformers >=4.48 plus SciPy), `detr-resnet-50` (COCO 80-class detection, ~41M, Apache 2.0; `pip_extras` includes `timm` for the ResNet backbone). Curated additions: `depth-anything-v2-base` (larger), `zoedepth-nyu-kitti` (metric meters), `dpt-large` (classic), `rtdetr-r50vd` (faster detection). The single HF plugin (priority 110) dispatches per primitive via tag (`depth-estimation`, `keypoint-detection`, `object-detection`) with repo-name fallbacks matched on the repo name only (not the org) and naming loadable families (`depth-anything`, `dpt`, `zoedepth`, `midas`; `detr`, `yolos`, `rt-detr`; no bare `depth`, which matched ControlNet-depth repos, and no OWL-ViT, a zero-shot detector outside `AutoModelForObjectDetection`); `metric_depth: True` auto-derives from the repo name (`zoedepth`, `metric`).
+### Output options
 
-`image/ocr` (v0.36.0) is muse's image-to-text modality. Wire shape at `POST /v1/images/ocr` is multipart/form-data: `image` as the source file plus optional `model`, `prompt` (Nougat-style task hint; TrOCR ignores), and `max_new_tokens` (validated to [1, 4096]). Output envelope mirrors `/v1/audio/transcriptions`: `{id, model, text, usage: {completion_tokens}}`. Single runtime `HFVision2SeqRuntime` over `transformers.AutoModelForVision2Seq` + `AutoProcessor`; the processor handles per-family preprocessing (TrOCRProcessor, NougatProcessor) automatically. The bundled `trocr-base-printed` (MIT, 334M, English printed text) is the default; curated additions cover handwriting (`trocr-large-handwritten`, MIT), academic papers with math/LaTeX (`nougat-base`, **CC-BY-NC-4.0**, non-commercial), and math-formula-only (`texteller`, MIT). The HF plugin (priority 110) sniffs `image-to-text`-tagged repos but explicitly excludes `image-text-to-text` (those are VLMs, reserved for the future #97 `image/description` modality). Capability flags `supports_handwritten` and `supports_math` are advisory only (surfaced in `/v1/models` for client-side filtering, not server-enforced). Donut/DocVQA structured-document variants are out of scope for v1; they may land later as a separate `image/document` modality.
+Generation and editing accept these fields.
 
-`image/pixelart` (spec docs/superpowers/specs/2026-10-28-retro-pixel-assets-design.md, recipe docs/PIXELART.md) is muse's pixel-art toolbox: CPU-only, deterministic, no weights. `POST /v1/images/pixelize` takes multipart `image` plus `grid` (`auto`/N) or `target_size` (mutually exclusive), `palette` (`pico-8`, `db16`, `db32`, `endesga-32`, `nes`, `gameboy`, `auto:N`, `none`, or `#rrggbb,...`; default `auto:32`), `background`, `remove_enclosed` (default false; with `background=auto` also keys enclosed background-coloured regions of at least max(4 cells, 0.05% of the grid), measured after the grid is known and before the cell vote), `alpha_threshold`, `cleanup` (default: clean only after a grid snap), `outline`, `seamless`, `sheet`, `preview_scale` and `response_format` (`json` -> `{id, object: "image.pixelize", model, data, grid, size, palette, background_removed, metadata}`, or raw `png`). `POST /v1/images/autotile` takes `a2` (an existing RPG Maker block, alpha-hardened at 128) OR `fill` (+ optional `base`) plus edge style fields, `tile_size`, `palette`, `name` and `response_format` (`json` with `files.{a2,blob47}.b64_json`, `godot_tres`, `tiled_tsx` and `layout`, or a `zip` of `<name>_a2.png`, `<name>_blob47.png`, `<name>.tres`, `<name>.tsx`, `<name>_layout.json`). The blob sheet follows RPG Maker MV `FLOOR_AUTOTILE_TABLE` (rpgtkoolmv/corescript@182e3144, MIT; attribution in the source), keeps shape 46 and drops 47; `BlobTile` x/y are in tile units and `mask` is the reduced 8-neighbour bitmask (N=1, NE=2, E=4, SE=8, S=16, SW=32, W=64, NW=128). Caps: `limits.pixelart_max_input_side` (`MUSE_PIXELART_MAX_INPUT_SIDE`, default 4096, read per request) bounds each input side and the pixelize preview's long side (art size x `preview_scale`, rejected before the preview is allocated) -> 413 `input_too_large`; byte-cap overflow is 413 `payload_too_large`. Both paths are in the package's `MODEL_OPTIONAL_PATHS`, so a request without `model` (JSON or multipart) gets the first enabled image/pixelart model through the gateway's default-model seam. The runtime `PixelTools` (Pillow + numpy, imported lazily) is the bundled `pixel-tools` (CPU, `memory_gb` 1.5) and is a weightless model (below). `scripts/bench/pixel_compare.py` runs `pixel_cases.yaml` (8 sprite prompts x `db32` / `auto:16` / `db32` at `target_size` 64x64, plus a grass-over-dirt autotile; generated sprites have no consistent grid, so `grid=auto` usually reports none and `target_size` is the recipe's default for them) against a live server and writes `results.json` plus an `index.html` sheet whose autotile section paints a random 16x12 map from the blob tiles by mask so seams show.
+- `size` accepts `WxH` or `auto`. Models with `size_multiple` or `max_pixels`
+  use their declared `default_size` when available. Otherwise the default
+  is `512x512`. Muse applies pixel caps and rounds to the required multiple.
+  Read the actual `size` from the response.
+- `quality` accepts `low`, `medium`, `high` or `auto`. The aliases `standard`
+  and `hd` select medium and high. Models with presets default to medium.
+- `output_format` accepts `png` (default), `jpeg` or `webp`.
+  `output_compression` applies to JPEG and WebP. `background` accepts
+  `auto` or `opaque`. For transparency, see [matting](#mask-filling-and-foreground-extraction).
+- Check `metadata.ignored` for fields with no effect, including `style`
+  and `moderation`. The default `data[].b64_json` contains encoded bytes.
+  With `response_format=url`, `data[].url` contains a data URL.
 
-`video/generation` (v0.27.0) is muse's narrative-clip modality, the heaviest yet. Wire shape at `POST /v1/video/generations` is JSON-only (no multipart) with `prompt` plus optional `model`, `duration_seconds` (0.5 to 30), `fps` (1 to 60), `size` (WxH string), `seed`, `negative_prompt`, `steps`, `guidance`, `response_format` (`mp4` default, `webm`, or `frames_b64`), and `n` (capped at 2 because each video is heavy). Output envelope mirrors `/v1/images/animations`: `{data: [{b64_json}], model, metadata: {frames, fps, duration_seconds, format, size}}`. Two distinct runtimes ship under the same MIME tag: `WanRuntime` (`diffusers.WanPipeline` or `DiffusionPipeline` fallback) and `CogVideoXRuntime` (`diffusers.CogVideoXPipeline`); the HF resolver dispatches per architecture. The bundled `wan2-1-t2v-1-3b` (Apache 2.0, 5s clips at 832x480) bundles a UMT5-XXL text encoder (~11GB at fp16) alongside its 1.3B transformer, so a full-resident load is ~11-12GB and OOMs a 12GB card; the earlier "~3GB / fits 8GB" claim counted only the transformer and was wrong. Curated additions: `cogvideox-2b` (~6GB at fp16, 6s at 720x480, fits 12GB) and `ltx-video` (~13GB, 30fps at 1216x704, requires 16GB+). The HF plugin (priority 105) sniffs `text-to-video`-tagged repos whose name (not org) matches one of `wan` (as a name token, so `wangfuyun/AnimateLCM` stays with image/animation), `cogvideox`, `ltx-video`, `mochi`, or `hunyuan`. LTX/Mochi/Hunyuan currently fall back to `WanRuntime`; their dedicated runtimes ship in v1.next. Distinction from `image/animation`: animation is short looping clips (16 frames @ 8fps = 2s, default `loop=true`, animated WebP), video is narrative clips (5s+, single play, no loop field, mp4). The mp4 / webm / frames_b64 encoders are shared with image/animation (`_common/video_codec.py`, one `to_pil` convention: float frames are [0, 1]); webm is vp9 with vp8 fallback (when ffmpeg lacks vp9). A missing imageio for mp4/webm is 400 before generation, and so is a `frames_b64` clip whose frame count (`duration_seconds` x `fps` x `n`) is known to exceed `MUSE_VIDEO_MAX_FRAMES_B64`; otherwise the cap is checked as results arrive. All bundled video models declare `device: "cuda"`; CPU inference would take 10 to 30 minutes per clip and isn't a useful default.
+### Reference models and adapters
 
-CPU offload (v0.52.1) is a per-model capability, not a bool: `capabilities.cpu_offload` is `"model"` (`pipe.enable_model_cpu_offload(device=...)`, whole-component granularity, peak VRAM ~ largest single component), `"sequential"` (`pipe.enable_sequential_cpu_offload(device=...)`, sub-module granularity, fits <=12GB but slower), or absent/`false` (today's plain `.to(device)` move, unchanged default for models that do not set it). Offload and `.to(device)` are mutually exclusive; offload applies on any non-cpu device (cuda, and mps too), the `device != "cpu"` guard. `capabilities.vae_tiling: true` calls `enable_vae_tiling()` plus `enable_vae_slicing()` (best-effort, guarded by `hasattr`) after placement, to cap the VAE-decode spike at higher resolutions. `WanRuntime` and `CogVideoXRuntime` (which the bundled `wan2-1-t2v-1-3b` script aliases as its `Model`) dispatch through one shared helper, `muse.modalities._common.offload.place_pipeline`. The registry setting `server.video_cpu_offload` (env `MUSE_VIDEO_CPU_OFFLOAD`, opt_str, default unset) globally overrides the per-model capability across every video model: `model`, `sequential`, or `off`/`false`/`none` to force plain placement even on a model that declares offload; unset falls through to the capability. `wan2-1-t2v-1-3b` sets `cpu_offload: "sequential"` and `vae_tiling: true` by default (guarantees load+generate on 8-12GB out of the box) and a corrected `memory_gb: 5.0` (an honest sequential-peak estimate; `muse models probe` self-heals it to the measured value). A bigger-card operator who wants speed over headroom sets `server.video_cpu_offload model` (or `off`).
+`DiffusersReferenceModel` loads the declared `pipeline_class`. The
+FLUX.2 Klein reference configuration allows four references, a size
+multiple of 16 and at most 4,194,304 pixels. `flux2-klein-4b` uses four
+steps by default. The undistilled `flux2-klein-base-4b` uses 28.
+CPU offload also consumes host RAM. Leave room for that separately from
+the VRAM budget. `server.video_cpu_offload` applies only to video.
 
-`3d/generation` (v0.41.0 through v0.45.0) hosts four concrete runtimes under one MIME tag, dispatched per-family via `_family_for(repo_id)` in `model_3d_generation/hf.py`. `TripoSRRuntime` (v0.41.0+) is the bundled default for image-to-3D. `ShapERuntime` (v0.43.0+) wraps `diffusers.ShapEPipeline` for text-to-3D; it follows the deferred-imports pattern (module-level sentinels for `torch`, `ShapEPipeline`, `trimesh`; `_ensure_deps()` populates them lazily). `TRELLISRuntime` (v0.44.0+) wraps Microsoft's TRELLIS SDK via `transformers` AutoPipeline with `trust_remote_code=True` for image-to-3D. `Hunyuan3DRuntime` (v0.45.0+) is the fourth runtime and the first to support BOTH image-to-3D and text-to-3D from one model; it wraps Tencent's `hy3dgen` SDK with `trust_remote_code=True`. Internally, text-to-3D is a two-stage pipeline: text generates an image via `HunyuanDiTPipeline`, then the image is lifted to a mesh via `Hunyuan3DDiTFlowMatchingPipeline`. The `_Family.trust_remote_code` flag flows into the synthesized manifest's `capabilities.trust_remote_code`, which the runtime constructor reads via the kwargs splat. The per-family dispatch adds one `_Family` constant plus one dispatch branch in `_family_for` plus one runtime file under `runtimes/` per new runtime. Shap-E is text-only: the curated `shap-e` entry declares `supports_image_to_3d: False` and `supports_text_to_3d: True`; a request to `/v1/3d/from-image` with `model=shap-e` returns 400 before the runtime is invoked. TRELLIS is image-only: the curated entry (renamed from `trellis-text-image` to `trellis-image` in v0.44.0) declares `supports_text_to_3d: False`. Hunyuan3D-2 declares both flags True. GLB output flows through the existing codec: `trimesh.Trimesh` assembles vertices and faces from the pipeline output, then `mesh.export(file_type="glb")` yields the bytes. A companion `_pip_extras_for(runtime_path)` helper mirrors the dispatch shape so each runtime's venv installs only the deps it needs. After v0.45.0, task #108 is closed. Wonder3D is deferred indefinitely (multi-view plus NeuS reconstruction does not fit muse's one-pipeline-call runtime model). The HF plugin sniffs only family names with a runtime (TripoSR, Shap-E, TRELLIS, Hunyuan3D), matched on the repo name; an `image-to-3d` / `text-to-3d` tag alone, Wonder3D or InstantMesh no longer resolve (they fell back to TripoSR and failed at load). Curated pulls name the modality and skip the sniff, so `_resolve` applies the same family check and raises `ResolverError` for anything else; the old `wonder3d-base` curated entry is removed. `/v1/3d/from-image` normalizes the decoded image off the event loop: RGBA when it has transparency (so TRELLIS and Hunyuan3D see the alpha cutout), RGB otherwise (P, L, CMYK, I;16, ...); TripoSR converts to RGB itself. The byte cap (`MUSE_3D_INPUT_MAX_BYTES`) is 413 `payload_too_large`.
+Pull a LoRA's `base_model` first. The route inserts `prompt_prefix` once
+and reports `metadata.prompt_prefix_applied` when configured. The runtime
+multiplies `lora_scale` by `lora_scale_factor`. When omitted, the factor is
+derived from compatible rank-stabilized LoRA metadata or defaults to 1.
+See the [pixel-art recipe](PIXELART.md) for scale and trigger examples.
 
-`chat/completion` (v0.42.0+) accepts vision-language models via the OpenAI multimodal `messages` shape: `content: [{type: text}, {type: image_url, image_url: {url: ...}}]`. The route's pre-dispatch step (`_decode_image_parts` in `routes.py`) walks `messages`, validates capability flags (`supports_vision`, `supports_multi_image`) on the loaded model, decodes each `image_url` via the existing `decode_image_input` helper (data URLs + `http(s)://` with SSRF guard), and rewrites the part to a muse-internal `{type: image, image: <PIL.Image>}` shape before calling the backend's `chat()` / `chat_stream()`. Capability mismatches return 400 `vision_not_supported` or `too_many_images`; bad images return 400 `invalid_image`. The runtime is `HFVisionLanguageModel` (`muse.modalities.chat_completion.runtimes.transformers_vlm`); bundled default is `smolvlm-256m-instruct` (~500MB, CPU-runnable). Curated extends with SmolVLM-Instruct, Qwen2-VL-2B/7B, and LLaVA-1.5-7B. Its stream opens with an `{"role": "assistant"}` delta; closing the stream (client disconnect) sets a stopping criterion and joins the `generate()` thread before the route releases the model lock, and a request `seed` runs under `torch.random.fork_rng` so it never reseeds the process RNG.
+Run the pull probe to measure the adapter with its base. For an unmeasured
+adapter, Muse can use the base's [load estimate](INTERNALS.md#placement-and-load-estimates).
+The image probe also tests a reference edit when supported and rejects
+flat or noise-like output. See `image_generation/probe_check.py` for the
+thresholds and `scripts/bench/image_compare.py` for side-by-side samples.
+
+## Mask filling and foreground extraction
+
+For `image/inpaint`, supply multipart `image` and `mask` parts to
+`POST /v1/images/inpaint`. The mask controls which pixels to fill.
+Use `/v1/images/edits` with a compatible model for a prompt-guided edit.
+
+For `image/matting`, upload `image` to `POST /v1/images/matting` to
+extract an RGBA foreground. `sprite-matte` handles simple backgrounds
+on CPU. Choose a neural model for more complex backgrounds.
+
+## Upscaling
+
+Send multipart `image` and `model` to `POST /v1/images/upscale`. For
+`stable-diffusion-x4-upscaler`, omit `scale` or use `4`. Other models
+advertise `supported_scales` and `default_scale`. An unsupported scale
+returns 400. An input side over `limits.upscale_max_input_side` (1024
+pixels by default) returns 413.
+
+Use `prompt`, `negative_prompt`, `steps`, `guidance` or `seed` to guide
+diffusion. Request `n` results and read `data[].b64_json`, or set
+`response_format=url` for data URLs.
+
+## Vectorization
+
+For icons, logos and line drawings, upload a multipart `image` to
+`POST /v1/images/vectorize`. The gateway can select the model. The
+default input side limit is 2048 pixels. Set `max_new_tokens` (1–7680),
+`temperature`, `top_p`, `num_beams` and `seed` to control decoding.
+
+The default JSON includes `svg`, dimensions, `view_box` and usage.
+Set `response_format=svg` for an `image/svg+xml` body. Muse accepts a
+static SVG subset and rejects active content, external references,
+embedded rasters, DTDs, entities and oversized or deeply nested documents.
+
+The bundled `starvector-1b-im2svg` script pins a specific Hub revision.
+It downloads model data and uses the inference implementation in Muse.
+There is no generic Hub resolver for this modality.
+
+## Segmentation
+
+Send multipart `image` and `model` to `POST /v1/images/segment`. Select a
+`mode` supported by the model. `sam2-hiera-tiny` supports the first three
+modes below. Selecting an unsupported mode returns 400.
+
+| Mode | Extra form field | Capability |
+| --- | --- | --- |
+| `auto` (default) | None | `supports_automatic` |
+| `points` | `points` as JSON, e.g. `[[24,32]]` | `supports_point_prompts` |
+| `boxes` | `boxes` as JSON, e.g. `[[4,8,48,56]]` | `supports_box_prompts` |
+| `text` | `prompt` | `supports_text_prompts` |
+
+`max_masks` defaults to 16. Each mask has a score, area and `bbox` in
+`[x,y,width,height]` order. `image_size` is `[width,height]`.
+
+The default `mask_format=png_b64` returns base64 PNGs. For `rle`, the
+`size` order is **height, width**. The `counts` string starts with `p:`
+followed by comma-separated column-major runs, beginning with zeros.
+Use `muse.modalities.image_segmentation.codec.decode_mask_rle` to read
+it. COCO's compressed-count decoder cannot read this representation.
+
+## Computer vision
+
+All three `image/cv` routes take multipart `image` and `model`.
+A model without the required capability returns 400 `wrong_primitive`.
+
+| POST path | Capability | Example model |
+| --- | --- | --- |
+| `/v1/images/depth` | `supports_depth` | `depth-anything-v2-small` |
+| `/v1/images/keypoints` | `supports_keypoints` | `vitpose-base-simple` |
+| `/v1/images/detect` | `supports_detection` | `detr-resnet-50` |
+
+- Decode `depth_map` from base64. The default `png16` maps the reported
+  `min_depth` and `max_depth` to a 16-bit grayscale PNG. Set
+  `response_format=float32` for little-endian floats. Check `metric_depth`
+  before interpreting values as distances.
+- For keypoints, ViTPose uses a single box covering the image. Crop to
+  each subject first for a multi-person scene.
+- Keypoints and detection accept `threshold`. Detection also accepts
+  `max_detections`.
+
+## Optical character recognition
+
+Send multipart `image` and `model` to `POST /v1/images/ocr`. The JSON
+response includes `text` and `usage.completion_tokens`. Limit the output
+with `max_new_tokens` (1–4096). TrOCR ignores the optional task `prompt`.
+
+Use `trocr-base-printed` for printed English, `trocr-large-handwritten`
+for handwriting and `texteller` for formulas. The curated `nougat-base`
+entry is marked non-commercial. Check the model's terms before use.
+For PDFs, use [document parsing](#documents-and-entity-extraction).
+For questions about an image, use [vision chat](#chat-and-vision-models).
+
+## Pixel art
+
+The bundled `pixel-tools` model runs on CPU without model weights. All
+three `image/pixelart` routes accept multipart input. Omit `model` to use
+the gateway's first enabled model for this modality.
+
+- `POST /v1/images/pixelize` takes an `image`. Use `grid=auto` for existing
+  pixel art or `target_size=64x64` for a generated sprite. Choose either
+  a fixed grid or a target size. Set `palette` to a named palette, hex
+  colors, `none` or `auto:N` (default `auto:32`). Use `response_format=png`
+  for the image alone.
+- `POST /v1/images/autotile` takes an existing `a2` block or a `fill`
+  with an optional `base`. Use `response_format=zip` to keep the two PNGs,
+  Godot and Tiled files and layout JSON together. Layout coordinates are
+  in tiles. The eight neighbor bits run clockwise from north (1) to
+  northwest (128).
+- `POST /v1/images/spritesheet` takes an `image`. Describe the input as
+  columns by rows (`grid=3x2`) and each output frame as width by height
+  (`frame_size=48x48`). Set `align` to `bottom` or `center`. Choose JSON,
+  PNG or ZIP output with `response_format`.
+
+All three return JSON by default over HTTP. `limits.pixelart_max_input_side`
+also bounds the scaled pixelize preview. See the [pixel-art recipe](PIXELART.md)
+for a complete workflow, [MCP defaults](PIXELART.md#through-mcp) and
+[example outputs](benchmarks/2026-10-28-pixel-assets-acceptance.md).
+
+## Animation
+
+Send JSON `model` and `prompt` to `POST /v1/images/animations`. Use
+`frames` (4–64, default 16), `fps` (1–30) and `loop` (default true) for a
+short clip. A starting `image` needs `supports_image_to_animation`. Use
+a data URL or HTTP(S) URL and optionally set `strength` from 0 to 1.
+`response_format` accepts `webp` (default), `gif`, `mp4` or `frames_b64`.
+
+## Video generation
+
+Send JSON `model` and `prompt` to `POST /v1/video/generations`. Set
+`duration_seconds` (0.5–30), `fps` (1–60), `size` (`WxH`) and `n` (1–2).
+The route also limits the total pixels across all requested frames.
+Reduce the size, duration, frame rate or result count if it rejects the
+combined request.
+
+Choose `mp4` (default) or `webm` for a compressed clip. Both require
+`imageio` in the worker. With `frames_b64`, each PNG becomes a separate
+`data[].b64_json` entry in order. The default limit across all clips
+is 240 frames (`limits.video_max_frames_b64`). For both animation and
+video, `metadata` describes the first result's dimensions, frame count,
+frame rate, duration and format.
+
+### Video memory
+
+`wan2-1-t2v-1-3b` uses sequential CPU offload and VAE tiling by default.
+Allow for the text encoder, generator and decoder when sizing the worker.
+The declared estimate cannot guarantee that a particular resolution will
+fit. Inspect the live [memory estimates](AGENT_DISCOVERY.md) and probe
+with the intended placement.
+
+Leave `server.video_cpu_offload` unset to use each model's choice. An
+override affects all video models.
+
+| Value | Placement |
+| --- | --- |
+| `sequential` | Transfer submodules as needed to reduce peak device memory. |
+| `model` | Transfer whole components, trading more device memory for fewer transfers. |
+| `off` | Keep the pipeline on the selected device. |
+
+Muse provides Wan and CogVideoX runtimes. Check the individual catalog
+notes before selecting other families. For example, `ltx-video` uses an
+untested Wan fallback.
+
+## 3D generation
+
+Select a `3d/generation` model by direction. A mismatch returns 400
+`unsupported_route` before inference.
+
+| POST path | Required input | Capability | Example models |
+| --- | --- | --- | --- |
+| `/v1/3d/generations` | JSON `model` and `prompt` | `supports_text_to_3d` | `shap-e`, `hunyuan3d-2` |
+| `/v1/3d/from-image` | Multipart `model` and `image` | `supports_image_to_3d` | `triposr`, `trellis-image`, `hunyuan3d-2` |
+
+The image route preserves transparency for runtimes that use it. Its
+byte limit is `limits.model_3d_input_max_bytes`. Both routes accept `n`
+and `seed` and return GLB assets as `data[].b64_json`. Request
+`response_format=url` for inline data URLs.
+
+The Hub resolver recognizes TripoSR, Shap-E, TRELLIS and Hunyuan3D by
+family name. TRELLIS and Hunyuan3D use their own SDKs and can require
+native CUDA dependencies. Hunyuan3D text generation first creates an
+image, then converts it to a mesh.
+
+## Chat and vision models
+
+For `POST /v1/chat/completions`, use an enabled `chat/completion` model
+with `supports_vision`, such as `smolvlm-256m-instruct`. Put text and
+`image_url` parts in a message's `content` array. Muse counts images
+across the **whole conversation**. A second image requires
+`supports_multi_image`. Check for 400 `vision_not_supported` or
+`too_many_images` before retrying with another model.
+
+See the [vision client example](CHAT_COMPLETION.md#vision-and-raw-prompts)
+and [chat guide](CHAT_COMPLETION.md) for streaming, the managed GGUF
+runtime, `/v1/completions` and the `/completion` compatibility path.
+
+## Adding a modality
+
+Use a [model script](MODEL_SCRIPTS.md) or [Hub plugin](HF_PLUGINS.md)
+if an existing route already fits the task. For a new protocol, follow
+[the MIDI package](../src/muse/modalities/music_midi/).
+
+1. Create a package in `src/muse/modalities/` or `MUSE_MODALITIES_DIR`.
+   Use underscores for the directory and a unique slash-separated tag
+   for `MODALITY`. The bundled directories are scanned first.
+2. Define the backend protocol, response codec, routes and client.
+   Export `build_router(registry)` from `__init__.py`. Keep heavyweight
+   dependencies inside runtime loaders. Supply a small `PROBE_DEFAULTS`
+   call to exercise the model after installation.
+3. Declare `DISCOVERY` as a literal dictionary in `__init__.py`. Give
+   each route a method, path, content types, compatibility tag, MCP
+   name, file and media fields, and an example. Use `None` for an
+   HTTP-only tool name. Mark optional model paths in `MODEL_OPTIONAL_PATHS`.
+   Explain [capability requirements](INTERNALS.md#how-discovery-reaches-clients)
+   and list alternative response media types in the router's OpenAPI schema.
+4. Update the [endpoint index](../README.md#http-endpoints). Add route,
+   codec and client tests under `tests/modalities/<name>/`. Check the
+   [discovery tests](AGENT_DISCOVERY.md#keep-discovery-current) and open
+   `/llms-full.txt?modality=<tag>` on a fresh gateway. The guide can show
+   the request shape before you install a model.

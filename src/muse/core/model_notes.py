@@ -21,9 +21,12 @@ Stdlib-only; `muse.core.curated` is imported lazily because it imports
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -120,3 +123,28 @@ def _lenient(d: Mapping[str, Any], model_id: str) -> ModelNotes:
         _strs(d.get("limits")),
         tier if isinstance(tier, str) and tier in QUALITY_TIERS else None,
     )
+
+
+def operator_notes() -> dict[str, str]:
+    """Optional public observations from this installation's operator."""
+    from muse.core import config, securefs
+
+    path = Path(config.get("paths.catalog_dir")).expanduser() / "public-model-notes.json"
+    try:
+        if not path.exists():
+            return {}
+        fd = securefs.open_regular_file(
+            path, os.O_RDONLY, label="model notes", error=ValueError, require_single_link=True,
+        )
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError
+        return {key: text.strip() for key, text in data.items()
+                if isinstance(text, str) and text.strip()}
+    except (OSError, ValueError, RecursionError):
+        logger.warning("ignoring invalid public model notes")
+        return {}

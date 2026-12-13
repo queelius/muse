@@ -75,21 +75,27 @@ complete. Normal successful transactions remove their own backups; leftover
 `--include-unreferenced`. Inspect them and verify the canonical environment
 before manually recovering or removing a backup.
 
-## Deduplicating venvs
+## Deduplicating environments and weights
 
-Every model venv carries its own copy of the same large payloads: Torch,
-Triton, the CUDA runtime libraries, llama.cpp builds. `muse storage dedupe`
-replaces content-identical copies with hardlinks to one file:
+Separate environments can contain identical copies of Torch, Triton and
+CUDA libraries. Model repositories can also share weight files such as
+text encoders. `muse storage dedupe` checks both stores and replaces
+matching copies with hardlinks. Preview the savings before applying them.
 
 ```bash
 muse storage dedupe --dry-run   # report only (it still reads and hashes)
 muse storage dedupe
 ```
 
-- **What it links.** Regular files of at least 1 MiB under each venv's
+- **Environment files.** Regular files of at least 64 KiB under each venv's
   `lib/python*/site-packages`, when SHA-256, size, permissions and owner all
   match. `bin/` scripts, `__pycache__`, transaction workspaces
   (`.MODEL.transaction-*`) and files changed in the last minute are skipped.
+- **Weight blobs.** The same size threshold applies to regular files under
+  `models--*/blobs/` in Muse's weights store. Both files must match their
+  64-character SHA-256 filename. Incomplete downloads and symlinks are
+  skipped. Removing a repository releases its link while other references
+  keep the data alive.
 - **Why it is safe.** pip never edits an installed file in place: its wheel
   installer unlinks a path before writing new contents, and uninstall moves
   files aside. An upgrade in one venv therefore breaks that venv's link and
@@ -101,11 +107,12 @@ muse storage dedupe
   share its page-cache pages, so host RAM use drops when several venvs load
   the same Torch or CUDA libraries. VRAM is unaffected: CUDA loads kernels
   into each process.
-- **Automatic after installs.** After every successful pull or refresh,
-  Muse links that venv's files to identical copies in the others
-  (`storage.dedupe_venvs`, default `true`). A refresh first clones the venv,
-  so the clone is full size until this pass relinks it. Nothing else ever
-  needs a manual pass, except a venv built before this feature.
+- **Automatic after installs.** `storage.dedupe_venvs` links matching
+  packages after a pull or refresh. `storage.dedupe_weights` checks weight
+  blobs after Hugging Face pulls. Both default to `true`. For unpinned
+  Torch requirements, `install.align_torch_version` prefers a compatible
+  version already installed in a sibling environment. Use a manual pass
+  to check existing installations.
 
 On the 2026-10-19 development host, the first pass linked 2,341 of 2,762
 large files across 33 venvs and reclaimed 118.5 GiB (the venvs went from

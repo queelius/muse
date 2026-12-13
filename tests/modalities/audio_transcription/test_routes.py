@@ -53,6 +53,38 @@ def test_transcriptions_returns_json_by_default():
     assert kwargs["task"] == "transcribe"
 
 
+def test_large_recording_reaches_decoder_in_order_without_whole_file_read(monkeypatch):
+    from pathlib import Path
+    from starlette.datastructures import UploadFile
+
+    reads = []
+    read = UploadFile.read
+
+    async def record(upload, size=-1):
+        reads.append(size)
+        return await read(upload, size)
+
+    monkeypatch.setattr(UploadFile, "read", record)
+    data = bytes(range(256)) * (10 * 1024) + b"end"
+    paths = []
+
+    def transcribe(path, **kwargs):
+        paths.append(Path(path))
+        assert paths[0].read_bytes() == data
+        assert paths[0].suffix == ".flac"
+        return _fake_result()
+
+    backend = MagicMock()
+    backend.transcribe.side_effect = transcribe
+    response = _make_client(backend).post(
+        "/v1/audio/transcriptions", files={"file": ("a.flac", data, "audio/flac")},
+        data={"model": "whisper-tiny"},
+    )
+    assert response.status_code == 200
+    assert reads and all(0 < size <= 1024**2 for size in reads)
+    assert not paths[0].exists()
+
+
 def test_translations_forces_task_translate_and_drops_language():
     backend = MagicMock()
     backend.transcribe.return_value = _fake_result(task="translate", language="en")

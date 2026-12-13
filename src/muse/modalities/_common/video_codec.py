@@ -71,9 +71,53 @@ def frame_dimensions(frame: Any) -> tuple[int, int]:
     return int(width), int(height)
 
 
-def _rgb_arrays(frames: list[Any]) -> list[Any]:
+def _rgb_frame(frame: Any):
+    """Normalize one frame, reusing already contiguous uint8 RGB data."""
     import numpy as np
-    return [np.array(to_pil(f).convert("RGB")) for f in frames]
+
+    if (
+        isinstance(frame, np.ndarray) and frame.dtype == np.uint8
+        and frame.ndim == 3 and frame.shape[2] == 3
+    ):
+        return np.ascontiguousarray(frame)
+    image = to_pil(frame)
+    return np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
+
+
+def _write_video(
+    imageio: Any, frames: list[Any], *, codec: str, fallback: str | None = None,
+    **options: Any,
+) -> bytes:
+    """Feed the encoder incrementally without a second full clip in RAM."""
+    primary = codec
+    while True:
+        buf = io.BytesIO()
+        converting = False
+        try:
+            with imageio.get_writer(buf, mode="I", codec=codec, **options) as writer:
+                for frame in frames:
+                    converting = True
+                    rgb = _rgb_frame(frame)
+                    converting = False
+                    writer.append_data(rgb)
+                    del rgb
+            result = buf.getvalue()
+            if not result:
+                # FFmpeg can report a missing codec only on stderr.
+                raise UnsupportedFormatError(f"{codec} encoder produced no video")
+            return result
+        except Exception as exc:  # noqa: BLE001
+            # Retrying with a different encoder cannot fix an invalid
+            # input frame or a failed tensor transfer. Preserve those
+            # errors for the route's existing error handling.
+            if converting or fallback is None or isinstance(exc, MemoryError):
+                raise
+            if codec == fallback:
+                raise UnsupportedFormatError(
+                    f"webm encode failed ({primary} and {fallback} both errored): {exc}"
+                ) from exc
+            logger.warning("%s encode failed (%s); falling back to %s", codec, exc, fallback)
+            codec = fallback
 
 
 def encode_mp4(frames: list[Any], fps: int) -> bytes:
@@ -81,36 +125,15 @@ def encode_mp4(frames: list[Any], fps: int) -> bytes:
     imageio = _imageio_or_raise("mp4")
     if not frames:
         raise ValueError("encode_mp4: frames list is empty")
-    buf = io.BytesIO()
-    imageio.mimwrite(
-        buf, _rgb_arrays(frames), fps=fps, codec="h264", format="mp4",
-        quality=8,
-    )
-    return buf.getvalue()
+    return _write_video(imageio, frames, fps=fps, codec="h264", format="mp4", quality=8)
 
 
 def encode_webm(frames: list[Any], fps: int) -> bytes:
-    """Encode frames as vp9 WebM via imageio, falling back to vp8 (with a
-    warning) when the ffmpeg build lacks vp9. Raises UnsupportedFormatError
-    if both fail."""
+    """Encode VP9 WebM, replaying the source frames for a VP8 fallback."""
     imageio = _imageio_or_raise("webm")
     if not frames:
         raise ValueError("encode_webm: frames list is empty")
-    arrays = _rgb_arrays(frames)
-    buf = io.BytesIO()
-    try:
-        imageio.mimwrite(buf, arrays, fps=fps, codec="vp9", format="webm")
-        return buf.getvalue()
-    except Exception as e:  # noqa: BLE001
-        logger.warning("vp9 encode failed (%s); falling back to vp8", e)
-    buf = io.BytesIO()
-    try:
-        imageio.mimwrite(buf, arrays, fps=fps, codec="vp8", format="webm")
-        return buf.getvalue()
-    except Exception as e2:  # noqa: BLE001
-        raise UnsupportedFormatError(
-            f"webm encode failed (vp9 and vp8 both errored): {e2}"
-        ) from e2
+    return _write_video(imageio, frames, fps=fps, codec="vp9", fallback="vp8", format="webm")
 
 
 def encode_frames_b64(frames: list[Any]) -> list[str]:

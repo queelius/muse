@@ -147,6 +147,48 @@ def test_colocation_group_classifies_safe_families(monkeypatch):
     assert ops._colocation_group("qwen3-tts") is None
 
 
+@pytest.mark.parametrize("action", ["load", "unload"])
+@pytest.mark.parametrize("fault", [
+    None, "stale_nonce", "other_model", "unchanged", "lost_sibling", "bad_json",
+])
+def test_internal_change_requires_confirmed_membership(monkeypatch, action, fault):
+    import httpx
+
+    from muse.cli_impl.serve_util import worker_ssl_context
+    from muse.cli_impl.worker_identity import GENERATION_HEADER, generation_id
+
+    spec = WorkerSpec(
+        models=["a", "b"], python_path="/venv/bin/python", port=9001,
+        device="cpu", status="running", worker_nonce="current",
+    )
+    calls = []
+
+    def respond(url, **kwargs):
+        calls.append((url, kwargs))
+        nonce = "stale" if fault == "stale_nonce" else "current"
+        payload = {"model_id": "other" if fault == "other_model" else "b"}
+        members = [] if fault == "lost_sibling" else ["a"]
+        if (action == "load") != (fault == "unchanged"):
+            members.append("b")
+        payload["models" if action == "load" else "remaining_models"] = members
+        return httpx.Response(
+            200, headers={GENERATION_HEADER: generation_id(nonce)},
+            json=payload if fault != "bad_json" else None,
+        )
+
+    monkeypatch.setattr(httpx, "post", respond)
+    if action == "load":
+        changed = ops._try_worker_internal_load(spec, "b", "cpu")
+    else:
+        changed = ops._try_worker_internal_unload(spec, "b")
+    assert changed is (fault is None)
+    (url, kwargs), = calls
+    assert url == f"http://127.0.0.1:9001/_internal/{action}"
+    assert kwargs["headers"]["X-Muse-Worker-Nonce"] == "current"
+    assert kwargs["trust_env"] is False
+    assert kwargs["verify"] is worker_ssl_context()
+
+
 def test_unload_model_uses_inplace_unload_without_restarting_worker(monkeypatch):
     spec = WorkerSpec(
         models=["npc-a", "npc-b"],
@@ -197,9 +239,15 @@ def test_lost_load_reply_keeps_generation_until_reconciled(monkeypatch):
             resident.add(json["model_id"])
             if len(sequence) == 1:
                 raise httpx.ReadTimeout("reply lost")
+            payload = {"status": "loaded", "model_id": json["model_id"], "models": sorted(resident)}
         else:
             resident.remove(json["model_id"])
-        return httpx.Response(200, headers={GENERATION_HEADER: generation_id("test-key")})
+            payload = {
+                "status": "unloaded",
+                "model_id": json["model_id"],
+                "remaining_models": sorted(resident),
+            }
+        return httpx.Response(200, headers={GENERATION_HEADER: generation_id("test-key")}, json=payload)
 
     monkeypatch.setattr(httpx, "post", worker)
     with pytest.raises(ops.OperationError, match="not confirmed"):

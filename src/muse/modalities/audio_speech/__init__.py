@@ -43,7 +43,8 @@ DISCOVERY = {
         "/v1/audio/speech/voices/{name}, audition its reference clip with GET "
         "/v1/audio/speech/voices/{name}/audio, edit metadata with PATCH "
         "/v1/audio/speech/voices/{name}, and delete with DELETE "
-        "/v1/audio/speech/voices/{name}?model=. None of these load a model."
+        "/v1/audio/speech/voices/{name}?model=. Saved-voice operations use the "
+        "catalog. Listing a model's preset voices can require a worker."
     ),
     "use_for": [
         "narration and voiceover for a video from a written script",
@@ -85,7 +86,7 @@ DISCOVERY = {
             "mcp_tool": "muse_list_voices",
             "file_fields": [],
             "media_fields": [],
-            "example": {"model": "<model>", "category": "narrator"},
+            "example": {"model": "<model>"},
             "light": True,
         },
         {
@@ -95,6 +96,7 @@ DISCOVERY = {
             "response_content_type": "application/json",
             "compat": None,
             "mcp_tool": "muse_get_voice",
+            "requires_any": ["supports_saved_voices"],
             "file_fields": [],
             "media_fields": [],
             "example": {"model": "<model>", "name": "narrator"},
@@ -107,6 +109,7 @@ DISCOVERY = {
             "response_content_type": "audio/wav",
             "compat": None,
             "mcp_tool": "muse_get_voice_audio",
+            "requires_any": ["supports_saved_voices"],
             "file_fields": [],
             "media_fields": [],
             "example": {"model": "<model>", "name": "narrator"},
@@ -119,6 +122,7 @@ DISCOVERY = {
             "response_content_type": "application/json",
             "compat": None,
             "mcp_tool": "muse_update_voice",
+            "requires_any": ["supports_saved_voices"],
             "file_fields": [],
             "media_fields": [],
             "example": {
@@ -136,6 +140,7 @@ DISCOVERY = {
             "response_content_type": "application/json",
             "compat": None,
             "mcp_tool": "muse_save_voice",
+            "requires_any": ["supports_saved_voices"],
             "file_fields": ["audio"],
             "media_fields": [],
             "example": {
@@ -157,6 +162,7 @@ DISCOVERY = {
             "response_content_type": "application/json",
             "compat": None,
             "mcp_tool": "muse_delete_voice",
+            "requires_any": ["supports_saved_voices"],
             "file_fields": [],
             "media_fields": [],
             "example": {"model": "<model>", "name": "grimbold"},

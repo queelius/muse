@@ -275,6 +275,92 @@ def test_reference_lora_loads_adapter_before_offload(monkeypatch):
     assert pipe.lora_loads == [("/w/lora", {"adapter_name": "lora"})]
 
 
+def test_failed_adapter_load_releases_its_share_of_the_base(monkeypatch):
+    from muse.modalities.image_generation.runtimes._lora import SharedPipelinePool
+
+    monkeypatch.setattr(f"{MOD}.SHARED_REFERENCE_PIPELINES", SharedPipelinePool())
+    monkeypatch.setattr(f"{MOD}.resolve_model_source", lambda mid: "/w/base")
+    base, pipe, cls, _ = _build(local_dir="/w/base")
+    pipe.load_lora_weights = MagicMock(side_effect=RuntimeError("bad adapter"))
+    with pytest.raises(RuntimeError, match="bad adapter"):
+        DiffusersReferenceModel(
+            hf_repo="org/adapter", model_id="adapter", local_dir="/w/adapter",
+            device="cuda", lora_adapter=True, base_model="klein",
+        )
+    # The live base still works. Its final close must release the pool entry.
+    base.generate("test", width=8, height=8)
+    base.close()
+    base.close()
+    replacement = DiffusersReferenceModel(
+        hf_repo="org/klein", model_id="klein", local_dir="/w/base", device="cuda",
+    )
+    assert cls.from_pretrained.call_count == 2
+    replacement.close()
+
+
+def test_interrupted_attachment_removes_partial_adapter_and_reselects_sibling():
+    from muse.modalities.image_generation.runtimes._lora import SharedPipelinePool
+
+    pool = SharedPipelinePool()
+    pipe = MagicMock()
+    entry, _ = pool.acquire(("base",), lambda: pipe)
+    pool.attach_adapter(entry, "good", "/good")
+    pool.activate_adapter(entry, "good", 0.5)
+    pipe.load_lora_weights.side_effect = RuntimeError("interrupted")
+    with pytest.raises(RuntimeError, match="interrupted"):
+        pool.attach_adapter(entry, "bad", "/bad")
+    pipe.delete_adapters.assert_called_once_with("bad")
+    assert entry.adapters == {"good": "/good"}
+    pool.activate_adapter(entry, "good", 0.5)
+    assert pipe.set_adapters.call_count == 2
+
+
+@pytest.mark.parametrize("failure", ["reactivate", "cannot_delete", "missing_delete", "success"])
+def test_base_output_is_neutral_after_adapter_mutation(failure):
+    from muse.modalities.image_generation.runtimes._lora import SharedPipelinePool
+
+    class Pipe:
+        active = None
+
+        def load_lora_weights(self, source, adapter_name):
+            self.active = adapter_name
+            if adapter_name == "new" and failure != "success":
+                raise RuntimeError("interrupted")
+
+        def delete_adapters(self, name):
+            if failure == "cannot_delete":
+                raise RuntimeError("partial weights remain")
+            self.active = "good"
+
+        def disable_lora(self):
+            self.active = None
+
+        def set_adapters(self, names, adapter_weights):
+            self.active = names[0]
+
+    pipe = Pipe()
+    if failure == "missing_delete":
+        pipe.delete_adapters = None
+    pool = SharedPipelinePool()
+    entry, _ = pool.acquire(("base",), lambda: pipe)
+    if failure in ("reactivate", "success"):
+        pool.attach_adapter(entry, "good", "/good")
+        with entry.lock:
+            pool.activate_adapter(entry, None, None)
+    assert pipe.active is None
+    if failure == "success":
+        pool.attach_adapter(entry, "new", "/new")
+    else:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            pool.attach_adapter(entry, "new", "/new")
+    with entry.lock:
+        pool.activate_adapter(entry, None, None)
+        assert pipe.active is None
+        if "good" in entry.adapters:
+            pool.activate_adapter(entry, "good", 0.5)
+            assert pipe.active == "good"
+
+
 def test_reference_lora_missing_base_raises(monkeypatch):
     # resolve_model_source echoes an unpulled muse id back verbatim.
     with pytest.raises(RuntimeError, match="is not pulled"):

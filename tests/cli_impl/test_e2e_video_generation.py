@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from tests.modalities._common.fake_imageio import FakeImageIO
 
 from muse.core.registry import ModalityRegistry
 from muse.core.server import create_app
@@ -68,22 +69,10 @@ def _build_client():
     return TestClient(app)
 
 
-def _fake_imageio(format_marker: bytes):
-    fake = type("ii", (), {})()
-
-    def fake_mimwrite(buf, frames, *, fps, codec, format, **_):
-        buf.write(
-            format_marker + f":{codec}:{fps}:{len(frames)}".encode()
-        )
-
-    fake.mimwrite = fake_mimwrite
-    return fake
-
-
 @pytest.mark.timeout(10)
 def test_video_e2e_default_mp4_envelope():
     client = _build_client()
-    fake = _fake_imageio(b"FAKEMP4")
+    fake = FakeImageIO(b"FAKEMP4")
     with patch(
         "muse.modalities._common.video_codec._try_import_imageio",
         return_value=fake,
@@ -107,7 +96,7 @@ def test_video_e2e_default_mp4_envelope():
 @pytest.mark.timeout(10)
 def test_video_e2e_webm_envelope():
     client = _build_client()
-    fake = _fake_imageio(b"FAKEWEBM")
+    fake = FakeImageIO(b"FAKEWEBM")
     with patch(
         "muse.modalities._common.video_codec._try_import_imageio",
         return_value=fake,
@@ -149,7 +138,7 @@ def test_video_e2e_frames_b64_envelope():
 @pytest.mark.timeout(10)
 def test_video_e2e_n_2_returns_two_videos():
     client = _build_client()
-    fake = _fake_imageio(b"FAKEMP4")
+    fake = FakeImageIO(b"FAKEMP4")
     with patch(
         "muse.modalities._common.video_codec._try_import_imageio",
         return_value=fake,

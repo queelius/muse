@@ -26,7 +26,7 @@ MODEL_OPTIONAL_PATHS = ("/v1/text/extract", "/v1/text/redact")
 DISCOVERY = {
     "summary": (
         "Zero-shot entity extraction and PII redaction. Extracts character-level "
-        "spans for any user-supplied labels or redacts PII without LLM hallucination."
+        "spans for supplied labels or replaces detected personal information in text."
     ),
     "use_for": [
         "extracting named entities, fields, or custom spans with exact character offsets",

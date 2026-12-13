@@ -177,7 +177,8 @@ class TestWarmupBackfillsMemory:
 
         weights_dir = tmp_path / "weights" / "fake-model"
         weights_dir.mkdir(parents=True)
-        (weights_dir / "model.bin").write_bytes(b"x" * (50 * 1024 * 1024))
+        with (weights_dir / "model.bin").open("wb") as weight:
+            weight.truncate(50 * 1024 * 1024)
 
         catalog_path = _catalog_path()
         catalog_path.parent.mkdir(parents=True, exist_ok=True)

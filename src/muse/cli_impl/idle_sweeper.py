@@ -35,6 +35,7 @@ sweeper.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from typing import TYPE_CHECKING, Callable
@@ -43,6 +44,18 @@ if TYPE_CHECKING:
     from muse.cli_impl.load_director import LoadDirector, LoadEntry
 
 logger = logging.getLogger(__name__)
+
+
+def idle_timeout(manifest: dict, default: float | None) -> float | None:
+    """Effective inactivity limit shared by the sweeper and read-only status."""
+    value = (manifest.get("capabilities") or {}).get("idle_timeout_seconds")
+    if value is None:
+        value = default
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
 class IdleSweeper:
@@ -104,7 +117,9 @@ class IdleSweeper:
         """
         # 1. Snapshot under lock; drop lock for filtering.
         with self.director.lock:
-            loaded_snapshot = list(self.director.loaded.values())
+            loaded_snapshot = [
+                e for e in self.director.loaded.values() if not e.refcount
+            ]
 
         # 2. Filter without lock.
         candidates: list[tuple["LoadEntry", float]] = []
@@ -127,30 +142,8 @@ class IdleSweeper:
                 )
                 continue
 
-            idle_timeout = (
-                manifest.get("capabilities", {}).get("idle_timeout_seconds")
-            )
-            if idle_timeout is None:
-                # No per-model timeout: fall back to the global default
-                # (MUSE_DEFAULT_IDLE_TIMEOUT_SECONDS). Still None means the
-                # operator opted out globally -> never idle-evict this model.
-                idle_timeout = self.default_idle_timeout_seconds
-            if idle_timeout is None:
-                continue
-            try:
-                idle_timeout_f = float(idle_timeout)
-            except (TypeError, ValueError):
-                # Operator put a non-numeric in the manifest. Skip.
-                logger.warning(
-                    "idle sweeper: %r has non-numeric idle_timeout_seconds=%r; skipping",
-                    entry.model_id, idle_timeout,
-                )
-                continue
-            if idle_timeout_f <= 0:
-                # Operator typo (0 or negative). Defensive skip.
-                continue
-
-            if entry.refcount > 0 or getattr(entry, "pinned", False):
+            idle_timeout_f = idle_timeout(manifest, self.default_idle_timeout_seconds)
+            if idle_timeout_f is None or entry.refcount > 0:
                 continue
 
             if now - entry.last_touched_at < idle_timeout_f:

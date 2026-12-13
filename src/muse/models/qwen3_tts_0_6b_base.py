@@ -56,6 +56,10 @@ MANIFEST = {
         # frame time, 0.5 GiB less VRAM, speech measured unchanged (ASR,
         # UTMOS, blind listening); see docs/MODALITIES.md.
         "int8_weights": True,
+        # Share generation across two lines while retaining only int8
+        # layer weights on CUDA. CPU keeps the serialized fallback.
+        "max_batch_size": 2,
+        "warm_rows": 2,
         # Streaming chunk schedule in 12 Hz frames (80 ms each): a short
         # first chunk for a fast start, then doubling up to the steady size.
         "stream_first_frames": 2,

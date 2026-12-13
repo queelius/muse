@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse, Response
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.images import (
     read_and_decode_upload,
     read_and_decode_uploads,
@@ -102,7 +103,10 @@ async def _run(backend, call, inputs: list):
 def build_router(registry: ModalityRegistry) -> APIRouter:
     router = APIRouter(prefix="/v1/images", tags=[MODALITY])
 
-    @router.post("/pixelize")
+    @router.post("/pixelize", responses=media_responses(
+        "JSON or a PNG file for response_format=png.",
+        binary=("image/png",),
+    ))
     async def pixelize(
         image: UploadFile = File(...),
         model: str | None = Form(None),
@@ -187,7 +191,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             return Response(content=out, media_type="image/png")
         return JSONResponse(content=out)
 
-    @router.post("/autotile")
+    @router.post("/autotile", responses=media_responses(
+        "JSON or a ZIP tileset bundle for response_format=zip.",
+        binary=("application/zip",),
+    ))
     async def autotile(
         a2: UploadFile | None = File(None),
         fill: UploadFile | None = File(None),
@@ -287,7 +294,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             )
         return JSONResponse(content=out)
 
-    @router.post("/spritesheet")
+    @router.post("/spritesheet", responses=media_responses(
+        "JSON, a PNG sheet or a ZIP bundle according to response_format.",
+        binary=("image/png", "application/zip"),
+    ))
     async def spritesheet(
         image: UploadFile = File(...),
         model: str | None = Form(None),

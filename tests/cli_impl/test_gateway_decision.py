@@ -274,6 +274,7 @@ def test_only_systemone_cancels_its_worker_call_on_disconnect():
     ("/v1/systemone/", True),
     ("/v1/systemone/batch", True),
     ("/v1/systemone/batch/", True),
+    ("/tools/muse/v1/systemone/batch", True),
     ("/v1/other", False),
 ])
 async def test_route_watches_disconnect_only_for_declared_paths(path, expected):
@@ -285,6 +286,7 @@ async def test_route_watches_disconnect_only_for_declared_paths(path, expected):
     req = MagicMock()
     req.method = "POST"
     req.url.path = path
+    req.scope = {"root_path": "/tools/muse" if path.startswith("/tools/muse/") else ""}
     seen = {}
 
     async def fake_forward(*args, **kwargs):

@@ -1,6 +1,7 @@
 """Tests for the gateway proxy FastAPI app."""
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+import ssl
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -251,17 +252,24 @@ class TestExtractModel:
         assert model is None
 
     @pytest.mark.asyncio
-    async def test_extracts_model_from_multipart_form_body(self):
+    async def test_extracts_model_from_multipart_form_body(self, monkeypatch):
         """POST with multipart/form-data: model is form['model'].
 
         OpenAI's audio.transcriptions / audio.translations / images.edits
         / images.variations endpoints all use multipart and put the model
         in a form field, so the gateway must support extraction here.
         """
-        # Use a real Starlette Request because request.form() needs the
-        # full receive-channel machinery; MagicMock doesn't carry that.
+        from starlette.datastructures import UploadFile
         from starlette.requests import Request
 
+        closed = []
+        close = UploadFile.close
+
+        async def track_close(upload):
+            await close(upload)
+            closed.append(upload)
+
+        monkeypatch.setattr(UploadFile, "close", track_close)
         body = (
             b"--boundary\r\n"
             b'Content-Disposition: form-data; name="model"\r\n\r\n'
@@ -293,8 +301,38 @@ class TestExtractModel:
         request = Request(scope, receive=receive)
         model = await extract_model_from_request(request)
         assert model == "whisper-tiny"
-        upload = request._form.get("file")
+        upload, = closed
         assert upload.file.closed is True
+        assert upload.size == 0
+        assert await request.body() == body
+
+    @pytest.mark.parametrize("last_is_file", [False, True])
+    async def test_multipart_routing_skips_file_data_but_respects_field_order(
+        self, last_is_file, monkeypatch,
+    ):
+        from starlette.datastructures import UploadFile
+        from starlette.requests import Request
+
+        write = AsyncMock()
+        monkeypatch.setattr(UploadFile, "write", write)
+        last = b'; filename="spoof.txt"' if last_is_file else b""
+        body = (
+            b'--b\r\nContent-Disposition: form-data; name="model"\r\n\r\nfirst\r\n'
+            b'--b\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n\r\n'
+            + b"A" * (2 * 1024 * 1024)
+            + b'\r\n--b\r\nContent-Disposition: form-data; name="model"' + last
+            + b"\r\n\r\nsecond\r\n--b--\r\n"
+        )
+        scope = {
+            "type": "http", "method": "POST",
+            "headers": [(b"content-type", b"multipart/form-data; boundary=b")],
+        }
+        receive = AsyncMock(return_value={"type": "http.request", "body": body})
+        request = Request(scope, receive=receive)
+        assert await extract_model_from_request(request) == (None if last_is_file else "second")
+        write.assert_not_awaited()
+        assert await request.body() == body
+        receive.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_returns_none_when_multipart_body_has_no_model_field(self):
@@ -339,6 +377,80 @@ class TestWorkerRoute:
 
 
 class TestBoundedRequestBody:
+    @pytest.mark.asyncio
+    async def test_replays_original_chunks_then_passes_through_disconnect(self):
+        chunks = [bytes(64 * 1024), bytes(32 * 1024)]
+        receive = AsyncMock(side_effect=[
+            {"type": "http.request", "body": chunks[0], "more_body": True},
+            {"type": "http.request", "more_body": True},
+            {"type": "http.request", "body": chunks[1], "more_body": True},
+            {"type": "http.request", "body": b""},
+            {"type": "http.disconnect"},
+        ])
+
+        async def downstream(scope, replay, send):
+            # Even chunked requests must be checked in full before dispatch.
+            assert receive.await_count == 4
+            for i, chunk in enumerate(chunks):
+                message = await replay()
+                assert message["type"] == "http.request"
+                assert message["body"] is chunk
+                assert message["more_body"] is (i == 0)
+            assert await replay() == {"type": "http.disconnect"}
+
+        await RequestBodyLimitMiddleware(downstream, limit=96 * 1024)(
+            {"type": "http"}, receive, None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_tiny_fragments_replay_in_bounded_blocks(self):
+        data = bytes(range(256)) * 256
+        parts = iter(data)
+
+        async def receive():
+            byte = next(parts, None)
+            return {
+                "type": "http.request",
+                "body": bytes([byte]) if byte is not None else b"",
+                "more_body": byte is not None,
+            }
+
+        async def downstream(scope, replay, send):
+            chunks = []
+            while True:
+                message = await replay()
+                assert type(message["body"]) is bytes
+                chunks.append(message["body"])
+                if not message["more_body"]:
+                    break
+            assert b"".join(chunks) == data
+            assert len(chunks) <= 16
+
+        await RequestBodyLimitMiddleware(downstream, limit=len(data))(
+            {"type": "http"}, receive, None,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("disconnected", [True, False])
+    async def test_empty_body_and_disconnect_while_reading(self, disconnected):
+        messages = (
+            [{"type": "http.request", "body": b"part", "more_body": True},
+             {"type": "http.disconnect"}]
+            if disconnected else [{"type": "http.request"}]
+        )
+
+        async def downstream(scope, replay, send):
+            if disconnected:
+                assert await replay() == {"type": "http.disconnect"}
+            else:
+                assert await replay() == {
+                    "type": "http.request", "body": b"", "more_body": False,
+                }
+
+        await RequestBodyLimitMiddleware(downstream, limit=8)(
+            {"type": "http"}, AsyncMock(side_effect=messages), None,
+        )
+
     @pytest.mark.asyncio
     async def test_global_middleware_rejects_chunked_body_before_route(self):
         called = False
@@ -1011,6 +1123,24 @@ class TestAdminMount:
         assert body["error"]["code"] == "model_not_found"
 
 
+@pytest.mark.asyncio
+async def test_loopback_clients_share_trust_setup_but_no_request_state():
+    from muse.cli_impl.gateway import _worker_client
+
+    with patch("muse.cli_impl.gateway.httpx.AsyncClient", wraps=httpx.AsyncClient) as make:
+        async with _worker_client(1.0) as first:
+            first.cookies.set("private", "value")
+        async with _worker_client(2.0) as second:
+            assert not second.cookies
+            assert first.is_closed
+
+    first_call, second_call = make.call_args_list
+    context = first_call.kwargs["verify"]
+    assert context is second_call.kwargs["verify"]
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert first_call.kwargs["trust_env"] is False
+
+
 class TestAggregationTimeout:
     """/v1/models and /health build a per-worker httpx.AsyncClient to fan
     out GET requests. Before this fix that client's timeout was hardcoded
@@ -1041,7 +1171,7 @@ class TestAggregationTimeout:
 
             client.get("/v1/models")
 
-        mock_client_cls.assert_called_once_with(trust_env=False, timeout=5.0)
+        mock_client_cls.assert_called_once_with(timeout=5.0, trust_env=False, verify=ANY)
 
     def test_v1_models_uses_configured_aggregation_timeout(self):
         routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
@@ -1063,7 +1193,7 @@ class TestAggregationTimeout:
 
             client.get("/v1/models")
 
-        mock_client_cls.assert_called_once_with(trust_env=False, timeout=12.5)
+        mock_client_cls.assert_called_once_with(timeout=12.5, trust_env=False, verify=ANY)
 
     def test_health_uses_configured_aggregation_timeout(self):
         routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
@@ -1087,7 +1217,7 @@ class TestAggregationTimeout:
 
             client.get("/health")
 
-        mock_client_cls.assert_called_once_with(trust_env=False, timeout=12.5)
+        mock_client_cls.assert_called_once_with(timeout=12.5, trust_env=False, verify=ANY)
 
     def test_aggregation_timeout_reads_config_when_not_passed(self, monkeypatch):
         """The `None` sentinel (build_gateway's default) resolves through
@@ -1112,7 +1242,7 @@ class TestAggregationTimeout:
 
             client.get("/v1/models")
 
-        mock_client_cls.assert_called_once_with(trust_env=False, timeout=9.0)
+        mock_client_cls.assert_called_once_with(timeout=9.0, trust_env=False, verify=ANY)
 
 
 # ---------------------------------------------------------------------------

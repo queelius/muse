@@ -106,6 +106,17 @@ def test_config_set_unknown_key_exits_2(monkeypatch, tmp_path):
     assert r.exit_code == 2
 
 
+def test_config_redacts_inference_token(monkeypatch, tmp_path):
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    cfg.reset_config()
+    key = "server.inference_token"
+    for args in (["set", key, "local-inference-value"], ["get", key], ["show"], ["show", "--json"]):
+        result = runner.invoke(app, ["config", *args])
+        assert result.exit_code == 0
+        assert "local-inference-value" not in result.stdout
+    assert next(r for r in json.loads(result.stdout) if r["key"] == key)["value"] == "set"
+
+
 def test_config_show_redacts_admin_token(monkeypatch, tmp_path):
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
     monkeypatch.setenv("MUSE_ADMIN_TOKEN", "super-secret-value")

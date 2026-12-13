@@ -5,8 +5,9 @@
   both `read_upload` and `_common.images.read_image_file`.
 - `read_upload`: `read_bounded` for the audio-input routes, mapping
   empty -> 400 and oversize -> 413 (`payload_too_large`).
-- `run_on_spooled_upload`: write the bytes to a temp file and run the
-  synchronous backend call on it, both off the event loop. The temp file is
+- `run_on_file_upload`: copy an upload in blocks and run a backend that
+  expects a path. `run_on_spooled_upload` accepts in-memory bytes instead.
+  Writes and inference both run off the event loop. The temp file is
   removed by the worker thread once the call finishes, so a cancelled
   request (client disconnect) cannot delete the file while the backend
   is still reading it; work cancelled before it started is cleaned up
@@ -19,6 +20,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import os
@@ -36,6 +38,7 @@ from muse.modalities._native_offload import run_native_offload
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+_COPY_BLOCK = 1024 * 1024
 
 # Exception class names raised by decoders for undecodable input:
 # PyAV (InvalidDataError), audioread (NoBackendError, DecodeError),
@@ -69,16 +72,38 @@ async def read_bounded(upload: Any, max_bytes: int) -> bytes:
     or absent (test doubles).
     """
     try:
+        # A rolled-over temporary file can allocate the entire requested
+        # size before reading. Starlette counts the bytes as it spools.
+        # Read one extra byte so a stale size cannot truncate the upload
+        # or bypass the cap.
+        size = getattr(upload, "size", None)
+        if type(size) is int and 0 <= size < max_bytes:
+            data = await upload.read(size + 1)
+            if len(data) > size:
+                data += await upload.read(max_bytes + 1 - len(data))
+            return data
         return await upload.read(max_bytes + 1)
     finally:
-        close = getattr(upload, "close", None)
-        if callable(close):
-            try:
-                outcome = close()
-                if inspect.isawaitable(outcome):
-                    await outcome
-            except Exception:  # noqa: BLE001
-                logger.debug("failed to close upload", exc_info=True)
+        await _close_upload(upload)
+
+
+async def _close_upload(upload: Any) -> None:
+    close = getattr(upload, "close", None)
+    if callable(close):
+        try:
+            outcome = close()
+            if inspect.isawaitable(outcome):
+                await outcome
+        except Exception:  # noqa: BLE001
+            logger.debug("failed to close upload", exc_info=True)
+
+
+def _upload_error(size: int, max_bytes: int, limit: str, label: str) -> JSONResponse | None:
+    if size == 0:
+        return error_response(400, "invalid_parameter", f"{label} is empty")
+    if size > max_bytes:
+        return error_response(413, "payload_too_large", f"{label} exceeds {limit}")
+    return None
 
 
 async def read_upload(
@@ -95,13 +120,7 @@ async def read_upload(
     message (e.g. ``"MUSE_AUDIO_QUALITY_MAX_BYTES=52428800"``).
     """
     data = await read_bounded(upload, max_bytes)
-    if not data:
-        return error_response(400, "invalid_parameter", f"{label} is empty")
-    if len(data) > max_bytes:
-        return error_response(
-            413, "payload_too_large", f"{label} exceeds {limit}",
-        )
-    return data
+    return _upload_error(len(data), max_bytes, limit, label) or data
 
 
 def upload_suffix(filename: str | None, default: str = ".wav") -> str:
@@ -116,6 +135,53 @@ def _unlink_quietly(path: str) -> None:
         pass
 
 
+async def run_on_file_upload(
+    upload: UploadFile,
+    call: Callable[[str], T],
+    *,
+    max_bytes: int,
+    limit: str,
+    suffix: str,
+    label: str = "audio file",
+) -> T | JSONResponse:
+    """Copy at most the byte cap to a private path, then hand it to the backend.
+
+    Keep ownership of the path until copying and closing the original
+    upload succeed. Cancellation during the copy never starts inference.
+    """
+    path = None
+    try:
+        try:
+            block = await upload.read(min(_COPY_BLOCK, max_bytes + 1))
+            total = len(block)
+            # Small clips fit in one read. An extra byte of space confirms
+            # EOF, so we can write and decode them in one thread hop.
+            complete = total < _COPY_BLOCK and total == getattr(upload, "size", None)
+            if 0 < total <= max_bytes and not complete:
+                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as dest:
+                    path = dest.name
+                    while block and total <= max_bytes:
+                        await asyncio.to_thread(dest.write, block)
+                        del block
+                        block = await upload.read(min(_COPY_BLOCK, max_bytes + 1 - total))
+                        total += len(block)
+                    await asyncio.to_thread(dest.flush)
+        finally:
+            await _close_upload(upload)
+    except BaseException:
+        if path is not None:
+            _unlink_quietly(path)
+        raise
+    error = _upload_error(total, max_bytes, limit, label)
+    if error is not None:
+        if path is not None:
+            _unlink_quietly(path)
+        return error
+    if path is None:
+        return await run_on_spooled_upload(block, call, suffix=suffix)
+    return await _run_on_path(path, call)
+
+
 async def run_on_spooled_upload(
     data: bytes,
     call: Callable[[str], T],
@@ -126,18 +192,27 @@ async def run_on_spooled_upload(
 
     The file is always removed, and never before `call` has returned.
     """
-    # Create the (empty) file here so cleanup always has a path; write the
-    # up-to-100 MB body on the worker thread, not the event loop.
-    fd, path = tempfile.mkstemp(suffix=suffix)
-    os.close(fd)
+    def _write_and_call() -> T:
+        fd, path = tempfile.mkstemp(suffix=suffix)
+        try:
+            with open(fd, "wb") as handle:
+                handle.write(data)
+            return call(path)
+        finally:
+            _unlink_quietly(path)
+
+    # Queued work owns no file until the native thread starts.
+    return await run_native_offload(_write_and_call)
+
+
+async def _run_on_path(path: str, call: Callable[[str], T]) -> T:
+    """Transfer cleanup to the thread that owns a completed temporary file."""
     started = False
 
     def _work() -> T:
         nonlocal started
         started = True
         try:
-            with open(path, "wb") as handle:
-                handle.write(data)
             return call(path)
         finally:
             _unlink_quietly(path)
@@ -150,7 +225,13 @@ async def run_on_spooled_upload(
 
     # Not unlinked on this coroutine's own unwind: a cancelled await
     # leaves the queued/running work alive, and it still needs the file.
-    return await run_native_offload(_work, cleanup_abandoned=_cleanup_abandoned)
+    try:
+        return await run_native_offload(_work, cleanup_abandoned=_cleanup_abandoned)
+    except Exception:
+        # Executor submission can fail before the native wrapper starts.
+        # Cancellation stays with the offload ownership handshake above.
+        _cleanup_abandoned(None)
+        raise
 
 
 def looks_like_audio_decode_error(exc: BaseException) -> bool:

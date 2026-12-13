@@ -556,12 +556,21 @@ def test_other_frame_errors_still_turn_the_engine_off(talker, monkeypatch):
 # -- warm-up ------------------------------------------------------------------------------
 
 
-def test_warm_allocates_the_rows_and_leaves_no_lines(talker):
+def test_warm_allocates_the_rows_and_leaves_no_lines(talker, monkeypatch):
     ft = _fast(talker)
     eng = _engine(ft, max_rows=8)
     try:
+        states = []
+        frame = eng.talker.frame
+
+        def track_state():
+            states.append(eng.talker.st)
+            return frame()
+
+        monkeypatch.setattr(eng.talker, "frame", track_state)
         eng.warm(5, prepare=lambda: _req(ft, 1, max_new=6))
         assert eng.talker.st.rows == 8 and eng.talker.live == 0
+        assert states and all(st is eng.talker.st for st in states)
         assert {1, 2, 4, 8} <= eng.talker.buckets_used
         h = eng.submit(lambda: _req(ft, 2, max_new=4), stream=False)
         assert len(h.result(timeout=30)) == 3 * 3
@@ -713,3 +722,27 @@ def test_runtime_warms_and_passes_the_client_buffer(make):
         assert cold._engine.talker.st is None  # default: no warm-up, nothing allocated
     finally:
         cold._engine.close()
+
+
+def test_close_stops_engine_and_is_idempotent(make):
+    model = make("clone", max_batch_size=2, warm_rows=2)
+    engine = model._engine
+    assert engine._thread.is_alive()
+    model.close()
+    model.close()
+    assert not engine._thread.is_alive()
+    assert model._engine is None
+
+
+def test_failed_warmup_releases_engine_and_serves_serially(make, monkeypatch):
+    engines = []
+
+    def fail(engine, *args, **kwargs):
+        engines.append(engine)
+        raise batch.EngineUnavailable("test warmup failure")
+
+    monkeypatch.setattr(batch.Engine, "warm", fail)
+    model = make("clone", max_batch_size=2, warm_rows=2)
+    assert model._engine is None and not engines[0]._thread.is_alive()
+    assert isinstance(model._inference_lock, type(threading.Lock()))
+    assert len(model.synthesize(TEXTS[0]).audio) > 0

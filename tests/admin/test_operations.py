@@ -154,6 +154,25 @@ def accounted_workers(tmp_catalog, state, monkeypatch):
 
 
 class TestDirectorWorkerAccounting:
+    def test_cold_warmup_does_not_copy_unrelated_catalog_entries(
+        self, accounted_workers, monkeypatch,
+    ):
+        from muse.admin import operations
+        from muse.core import catalog_store
+
+        state, _ = accounted_workers
+        whole_copies = []
+        orig_copy = catalog_store._deep_copy_catalog
+
+        def track(data):
+            if isinstance(data, dict) and {"runtime-a", "runtime-b"} <= data.keys():
+                whole_copies.append(set(data))
+            return orig_copy(data)
+
+        monkeypatch.setattr(catalog_store, "_deep_copy_catalog", track)
+        operations.warmup_model("runtime-a", state=state)
+        assert whole_copies == []
+
     def test_admin_enable_registers_idle_resident_with_director(self, accounted_workers, store):
         # Bypassing director warmup leaves a real worker absent from residency.
         from muse.core.catalog import set_enabled
@@ -227,6 +246,30 @@ class TestDirectorWorkerAccounting:
         with pytest.raises(OperationError):
             state.director.acquire("runtime-b", manifest=manifests["runtime-b"])
         assert [spec.models for spec in state.workers] == [["runtime-a"]]
+
+    def test_busy_same_environment_family_does_not_attempt_inplace_load(
+        self, accounted_workers, monkeypatch,
+    ):
+        from muse.admin import operations
+        from muse.core.catalog import _read_catalog
+
+        state, manifests = accounted_workers
+        catalog = _read_catalog()
+        catalog["runtime-b"]["python_path"] = catalog["runtime-a"]["python_path"]
+        _seed_catalog(catalog)
+        state.director.cpu_budget_gb = 32.0
+        state.director.acquire("runtime-a", manifest=manifests["runtime-a"])
+        spec = state.workers[0]
+        spec.worker_nonce = "nonce"
+        load = MagicMock(return_value=False)
+        monkeypatch.setattr(operations, "_colocation_group", lambda _: "shared")
+        monkeypatch.setattr(operations, "_try_worker_internal_load", load)
+        with pytest.raises(OperationError) as busy:
+            state.director.warmup("runtime-b", manifest=manifests["runtime-b"])
+        assert busy.value.code == "model_in_use"
+        load.assert_not_called()
+        assert spec.models == ["runtime-a"]
+        state.director.release("runtime-a")
 
     @pytest.mark.parametrize("transition", ["load", "unload", "disable"])
     def test_shared_worker_transition_preserves_busy_sibling(
@@ -308,8 +351,9 @@ class TestDirectorWorkerAccounting:
         assert cleanup_required.value.code == "model_cleanup_required"
         assert state.worker_operations == {}
 
-    def test_shared_restart_excludes_new_sibling_acquires_until_settled(
-        self, accounted_workers, monkeypatch,
+    @pytest.mark.parametrize("inplace", [None, True, False])
+    def test_shared_load_excludes_new_sibling_acquires_until_settled(
+        self, accounted_workers, monkeypatch, inplace,
     ):
         # Checking idle once without excluding new acquires permits a kill race.
         from muse.admin import operations
@@ -320,18 +364,66 @@ class TestDirectorWorkerAccounting:
         _seed_catalog(catalog)
         state.director.cpu_budget_gb = 32.0
         state.director.warmup("runtime-a", manifest=manifests["runtime-a"])
+        spec = state.workers[0]
+        generation = spec.process
+        if inplace is not None:
+            spec.worker_nonce = "nonce"
         rejected = []
+        attempts = []
 
-        def readiness(**kwargs):
+        def check_busy():
             with pytest.raises(OperationError) as busy:
                 state.director.acquire("runtime-a", manifest=manifests["runtime-a"])
             rejected.append(busy.value.retryable)
 
-        monkeypatch.setattr(operations, "wait_for_ready", readiness)
+        def internal_load(worker, model_id, device):
+            assert worker is spec and worker.job_id is not None
+            assert state.worker_operations
+            attempts.append((model_id, device))
+            check_busy()
+            return inplace
+
+        monkeypatch.setattr(operations, "_try_worker_internal_load", internal_load)
+        monkeypatch.setattr(operations, "wait_for_ready", lambda **kwargs: check_busy())
         state.director.warmup("runtime-b", manifest=manifests["runtime-b"])
 
-        assert rejected == [True]
+        assert attempts == ([] if inplace is None else [("runtime-b", state.device)])
+        assert rejected == ([True, True] if inplace is False else [True])
+        assert (spec.process is generation) == (inplace is True)
+        assert spec.models == ["runtime-a", "runtime-b"]
+        assert spec.status == "running" and spec.job_id is None
+        assert state.worker_operations == {}
         assert state.director.acquire("runtime-a", manifest=manifests["runtime-a"]) == 9200
+        assert state.director.acquire("runtime-b", manifest=manifests["runtime-b"]) == 9200
+
+    def test_failed_family_load_does_not_try_the_same_worker_twice(
+        self, accounted_workers, monkeypatch,
+    ):
+        from muse.admin import operations
+        from muse.core.catalog import _read_catalog
+
+        state, manifests = accounted_workers
+        catalog = _read_catalog()
+        catalog["runtime-b"]["python_path"] = catalog["runtime-a"]["python_path"]
+        _seed_catalog(catalog)
+        state.director.cpu_budget_gb = 32.0
+        state.director.warmup("runtime-a", manifest=manifests["runtime-a"])
+        spec = state.workers[0]
+        spec.worker_nonce = "nonce"
+        generation = spec.process
+        attempts = []
+
+        def reject(worker, model_id, device):
+            attempts.append(model_id)
+            return False
+
+        monkeypatch.setattr(operations, "_colocation_group", lambda model: "shared")
+        monkeypatch.setattr(operations, "_try_worker_internal_load", reject)
+        state.director.warmup("runtime-b", manifest=manifests["runtime-b"])
+
+        assert attempts == ["runtime-b"]
+        assert spec.process is not generation
+        assert spec.models == ["runtime-a", "runtime-b"]
 
     @pytest.mark.parametrize("transition", ["load", "unload", "disable"])
     @pytest.mark.parametrize("cleanup", ["complete", "retained"])

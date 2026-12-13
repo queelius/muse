@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 from PIL import Image
+from tests.modalities._common.fake_imageio import FakeImageIO
 
 from muse.modalities.video_generation.codec import (
     UnsupportedFormatError,
@@ -35,122 +36,101 @@ def test_encode_mp4_raises_when_imageio_unavailable():
 
 
 def test_encode_mp4_calls_imageio_with_h264():
-    fake_imageio = type("ii", (), {})()
-    captured = {}
-
-    def fake_mimwrite(buf, frames, *, fps, codec, format, **_):
-        captured["fps"] = fps
-        captured["codec"] = codec
-        captured["format"] = format
-        captured["n_frames"] = len(frames)
-        buf.write(b"fakeMP4DATA")
-
-    fake_imageio.mimwrite = fake_mimwrite
-
-    with patch(
-        "muse.modalities._common.video_codec._try_import_imageio",
-        return_value=fake_imageio,
-    ):
+    imageio = FakeImageIO()
+    with patch("muse.modalities._common.video_codec._try_import_imageio", return_value=imageio):
         out = encode_mp4(_frames(n=3), fps=12)
-
-    assert out == b"fakeMP4DATA"
-    assert captured["fps"] == 12
-    assert captured["codec"] == "h264"
-    assert captured["format"] == "mp4"
-    assert captured["n_frames"] == 3
+    assert out == b"video:h264:12:3"
+    assert imageio.calls[0]["format"] == "mp4"
+    assert imageio.calls[0]["quality"] == 8
 
 
-def test_encode_mp4_empty_frames_raises():
-    fake_imageio = type("ii", (), {})()
-    fake_imageio.mimwrite = lambda *a, **k: None
-    with patch(
-        "muse.modalities._common.video_codec._try_import_imageio",
-        return_value=fake_imageio,
-    ):
+@pytest.mark.parametrize("encode", [encode_mp4, encode_webm])
+def test_no_frames_rejected_before_opening_writer(encode):
+    imageio = FakeImageIO()
+    with patch("muse.modalities._common.video_codec._try_import_imageio", return_value=imageio):
         with pytest.raises(ValueError, match="empty"):
-            encode_mp4([], fps=8)
+            encode([], fps=8)
+    assert not imageio.calls
+
+
+@pytest.mark.parametrize("encode", [encode_mp4, encode_webm])
+def test_writes_frame_before_converting_the_next(encode):
+    import numpy as np
+
+    imageio = FakeImageIO()
+
+    class Frames(list):
+        def __iter__(self):
+            for i, frame in enumerate(super().__iter__()):
+                yield frame
+                assert len(imageio.calls[0]["pixels"]) == i + 1
+
+    pixels = np.full((8, 16, 3), 23, dtype=np.uint8)
+    pixels.setflags(write=False)
+    frames = Frames([
+        Image.new("RGBA", (16, 8), (1, 2, 3, 4)),
+        np.full((8, 16), 0.5, dtype=np.float32),
+        pixels, pixels[:, ::-1],
+    ])
+    with patch("muse.modalities._common.video_codec._try_import_imageio", return_value=imageio):
+        encode(frames, fps=24)
+    assert imageio.calls[0]["pixels"] == [(1, 2, 3), (127,) * 3, (23,) * 3, (23,) * 3]
 
 
 def test_encode_webm_raises_when_imageio_unavailable():
-    with patch(
-        "muse.modalities._common.video_codec._try_import_imageio",
-        return_value=None,
-    ):
+    with patch("muse.modalities._common.video_codec._try_import_imageio", return_value=None):
         with pytest.raises(UnsupportedFormatError, match="imageio"):
             encode_webm(_frames(), fps=8)
 
 
 def test_encode_webm_calls_imageio_with_vp9():
-    fake_imageio = type("ii", (), {})()
-    captured = {}
-
-    def fake_mimwrite(buf, frames, *, fps, codec, format, **_):
-        captured["fps"] = fps
-        captured["codec"] = codec
-        captured["format"] = format
-        buf.write(b"fakeWEBM")
-
-    fake_imageio.mimwrite = fake_mimwrite
-
-    with patch(
-        "muse.modalities._common.video_codec._try_import_imageio",
-        return_value=fake_imageio,
-    ):
+    imageio = FakeImageIO()
+    with patch("muse.modalities._common.video_codec._try_import_imageio", return_value=imageio):
         out = encode_webm(_frames(n=2), fps=24)
-
-    assert out == b"fakeWEBM"
-    assert captured["codec"] == "vp9"
-    assert captured["format"] == "webm"
+    assert out == b"video:vp9:24:2"
+    assert imageio.calls[0]["format"] == "webm"
 
 
-def test_encode_webm_falls_back_to_vp8_on_vp9_failure():
-    fake_imageio = type("ii", (), {})()
-    calls = {"n": 0, "codecs": []}
-
-    def fake_mimwrite(buf, frames, *, fps, codec, format, **_):
-        calls["n"] += 1
-        calls["codecs"].append(codec)
-        if codec == "vp9":
-            raise RuntimeError("ffmpeg has no vp9 support in this build")
-        buf.write(b"vp8DATA")
-
-    fake_imageio.mimwrite = fake_mimwrite
-
-    with patch(
-        "muse.modalities._common.video_codec._try_import_imageio",
-        return_value=fake_imageio,
-    ):
+def test_encode_webm_restarts_at_frame_zero_on_vp9_failure():
+    imageio = FakeImageIO(fail=("vp9",))
+    with patch("muse.modalities._common.video_codec._try_import_imageio", return_value=imageio):
         out = encode_webm(_frames(), fps=24)
+    assert out == b"video:vp8:24:3"
+    assert [call["codec"] for call in imageio.calls] == ["vp9", "vp8"]
+    assert imageio.calls[1]["pixels"] == [(i * 40, 100, 200) for i in range(3)]
 
-    assert out == b"vp8DATA"
-    assert calls["codecs"] == ["vp9", "vp8"]
+
+def test_encode_webm_falls_back_on_empty_output():
+    imageio = FakeImageIO(empty=("vp9",))
+    with patch("muse.modalities._common.video_codec._try_import_imageio", return_value=imageio):
+        assert encode_webm(_frames(), fps=24) == b"video:vp8:24:3"
+    assert [call["codec"] for call in imageio.calls] == ["vp9", "vp8"]
+
+
+@pytest.mark.parametrize("encode", [encode_mp4, encode_webm])
+def test_video_refuses_empty_output(encode):
+    imageio = FakeImageIO(empty=("h264", "vp9", "vp8"))
+    with patch("muse.modalities._common.video_codec._try_import_imageio", return_value=imageio):
+        with pytest.raises(UnsupportedFormatError):
+            encode(_frames(), fps=24)
+
+
+def test_encode_webm_propagates_frame_errors_without_retrying():
+    imageio = FakeImageIO()
+    frames = _frames()
+    with patch("muse.modalities._common.video_codec._try_import_imageio", return_value=imageio), \
+            patch("muse.modalities._common.video_codec.to_pil",
+                  side_effect=[frames[0], RuntimeError("CUDA out of memory")]):
+        with pytest.raises(RuntimeError, match="CUDA out of memory"):
+            encode_webm(frames, fps=24)
+    assert [call["codec"] for call in imageio.calls] == ["vp9"]
 
 
 def test_encode_webm_raises_when_both_vp9_and_vp8_fail():
-    fake_imageio = type("ii", (), {})()
-
-    def fake_mimwrite(*_args, **_kwargs):
-        raise RuntimeError("ffmpeg lacks both vp9 and vp8")
-
-    fake_imageio.mimwrite = fake_mimwrite
-
-    with patch(
-        "muse.modalities._common.video_codec._try_import_imageio",
-        return_value=fake_imageio,
-    ):
+    imageio = FakeImageIO(fail=("vp9", "vp8"))
+    with patch("muse.modalities._common.video_codec._try_import_imageio", return_value=imageio):
         with pytest.raises(UnsupportedFormatError, match="vp9 and vp8"):
             encode_webm(_frames(), fps=24)
-
-
-def test_encode_webm_empty_frames_raises():
-    fake_imageio = type("ii", (), {})()
-    fake_imageio.mimwrite = lambda *a, **k: None
-    with patch(
-        "muse.modalities._common.video_codec._try_import_imageio",
-        return_value=fake_imageio,
-    ):
-        with pytest.raises(ValueError, match="empty"):
-            encode_webm([], fps=8)
 
 
 def test_encode_frames_b64_returns_per_frame_base64():

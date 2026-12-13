@@ -13,7 +13,7 @@ version = "0.71.1"
 authors = [
   { name="Alex Towell", email="lex@metafunctor.com" },
 ]
-description = "Self-hostable OpenAI-compatible multi-modality AI server: 23 modalities (chat, image, audio, video, 3D, embeddings, OCR, vectorization), plugin runtimes (PyTorch, diffusers, llama-cpp-python)."
+description = "Self-hosted multimodal AI server with OpenAI-compatible endpoints, on-demand model loading, live API discovery and MCP tools."
 readme = "README.md"
 requires-python = ">=3.10"
 keywords = [

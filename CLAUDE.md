@@ -4,34 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-Muse is a multi-modality generation server and client. It currently supports
-twenty-five modalities:
-
-- **audio/alignment**: trusted reference transcript to word timestamps via `/v1/audio/alignments` (Qwen3 ForcedAligner 0.6B curated; multipart audio + text; 11 languages; per-word start/end and uncalibrated timestamp confidence)
-- **audio/classification**: audio event / emotion / language classification via `/v1/audio/classifications` (ast-audioset bundled, 527-class multi-label; emotion + speech-commands + language-ID via the resolver; multipart upload + per-input list of `{label, score}` pairs mirroring `/v1/text/classifications`; decodes at most `capabilities.max_duration_seconds`, default 60 s, and ignores the rest)
-- **audio/embedding**: audio-to-vector via `/v1/audio/embeddings` (mert-v1-95m bundled; CLAP, MERT, wav2vec family via the resolver; multipart upload + OpenAI-shape envelope mirroring `/v1/embeddings`)
-- **audio/generation**: text-to-music + text-to-SFX via `/v1/audio/music` and `/v1/audio/sfx` (Stable Audio Open 1.0 bundled; ACE-Step v1 3.5B for full songs with optional structured lyrics + instrumentals; per-model capability gates on `supports_music` / `supports_sfx`; optional `lyrics` field on `/v1/audio/music`)
-- **audio/quality**: single-ended speech naturalness and audio production-quality assessment via `/v1/audio/quality` (UTMOS 1-5 naturalness MOS + Meta Audiobox Aesthetics four-axis 1-10 scoring via curated HF models; multipart upload; named scaled scores with a model-selected `primary_score`)
-- **audio/speech**: text-to-speech via `/v1/audio/speech` (Kokoro with `timestamps` / `pronunciations`, Soprano, Bark, Supertonic-3: an ONNX on-device CPU engine, 31 languages, preset voice styles; Qwen3-TTS: `qwen3-tts-1.7b-voicedesign` designs a voice from an `instructions` description, `qwen3-tts-0.6b-base` clones saved voices (bundled `narrator`) that form a catalog on `/v1/audio/speech/voices`: category paths, tags, description, notes and design instructions; `POST` saves (worker), while list/filter, `GET /{name}`, `GET /{name}/audio`, `PATCH` and `DELETE` are light routes served from disk under a cross-process lock (`voice_catalog.py`))
-- **audio/transcription**: speech-to-text via `/v1/audio/transcriptions` and `/v1/audio/translations` (Qwen3-ASR-1.7B transcripts and Systran faster-whisper family; any CT2 Whisper on HF)
-- **chat/completion**: text-to-text LLMs AND vision-language models via `/v1/chat/completions` (OpenAI-compatible incl. tools + streaming + multimodal `messages` content; powered by llama-cpp-python for GGUF chat; `transformers.AutoModelForImageTextToText` for VLMs; SmolVLM, Qwen2-VL, LLaVA via the resolver)
-- **decision/evaluation**: typed Choice / Score / Noul decisions via `/v1/systemone` (a text-only subset of TypeSafe's System One wire shape; explicit `model` required; Decision-0.8B Q8 GGUF scored by option-letter logits and Decima-base INT8 ONNX on CPU, both exact-repo and commit-pinned; complete probability distributions, never generated text; see docs/DECISIONS.md)
-- **embedding/text**: text-to-vector via `/v1/embeddings` (MiniLM, Qwen3-Embedding, NV-Embed-v2; any sentence-transformers HF repo via the resolver)
-- **image/animation**: text-to-animation via `/v1/images/animations` (AnimateDiff: 16-frame loops, animated WebP/GIF/MP4 output)
-- **image/embedding**: image-to-vector via `/v1/images/embeddings` (dinov2-small bundled; CLIP, SigLIP, DINOv2 family via the resolver; OpenAI-shape wire envelope mirroring `/v1/embeddings`)
-- **image/generation**: text-to-image and img2img via `/v1/images/generations`, plus multi-reference edits on `/v1/images/edits` (FLUX.2 klein 4B curated as `flux2-klein-4b`, klein base 4B as `flux2-klein-base-4b` with the `klein-pixel-walk` 4x4 walk-sheet LoRA, SD-Turbo, SDXL-Turbo, FLUX.1-schnell, any diffusers HF repo; LoRA adapters via lora_adapter/base_model capabilities (pixel-art-xl curated, pre-paired with sdxl-turbo; per-request lora_scale; muse pull --base overrides the declared base))
-- **image/cv**: image CV primitives (depth, keypoints, object detection) via `/v1/images/depth`, `/v1/images/keypoints`, `/v1/images/detect` (depth-anything-v2-small + vitpose-base-simple + detr-resnet-50 bundled; ZoeDepth + DPT-large + RT-DETR via the resolver; multipart upload; capability flags `supports_depth` / `supports_keypoints` / `supports_detection` gate per route; depth supports `png16` (16-bit grayscale, default) or `float32` raw bytes via `response_format`)
-- **image/ocr**: image-to-text via `/v1/images/ocr` (trocr-base-printed bundled; Nougat / TexTeller / TrOCR-handwritten via the resolver; multipart upload, optional `prompt` for task hints, optional `max_new_tokens`; OpenAI-shape envelope mirroring `/v1/audio/transcriptions`)
-- **image/pixelart**: deterministic pixel-art tools via `/v1/images/pixelize` (grid snap, named/auto palettes, hard alpha, cleanup, outline, seamless, shared-palette sheets) and `/v1/images/autotile` (RPG Maker A2 block + blob-47 sheet + Godot 4 `.tres` / Tiled `.tsx`) (pixel-tools bundled; CPU, weightless; multipart upload; JSON or raw PNG / zip; see docs/PIXELART.md)
-- **image/segmentation**: promptable segmentation via `/v1/images/segment` (sam2-hiera-tiny bundled; SAM-2 family via the resolver; multipart upload, mode dispatch auto/points/boxes/text gated by capability flags; masks emitted as base64 PNG or muse's `p:` run-length format, not COCO-decodable)
-- **image/upscale**: image-to-image super-resolution via `/v1/images/upscale` (stable-diffusion-x4-upscaler bundled; multipart upload, OpenAI-shape envelope; 4x diffusion-based upscaling; capability-gated on `supported_scales`; env-tunable input cap via `MUSE_UPSCALE_MAX_INPUT_SIDE`)
-- **image/vectorization**: raster-to-static-SVG via `/v1/images/vectorize` (StarVector-1B im2svg bundled; multipart upload; JSON or raw `image/svg+xml`; pinned, local architecture with no Hub code execution; active SVG content rejected)
-- **text/classification**: text moderation via `/v1/moderations` and full label distribution via `/v1/text/classifications` (any HF text-classifier or zero-shot NLI; bundled twitter-roberta sentiment + deberta-v3 zero-shot; capability-gated dispatch on `supports_classification` / `supports_zero_shot`)
-- **text/rerank**: cross-encoder rerank via `/v1/rerank` (bge-reranker-v2-m3 bundled; any cross-encoder reranker on HF; Cohere-compat wire shape)
-- **text/summarization**: BART/PEGASUS seq2seq summarization via `/v1/summarize` (bart-large-cnn bundled; any summarization-tagged HF repo via the resolver; Cohere-compat wire shape)
-- **text/translation**: machine translation via `/v1/translate` and the bare `/translate` alias, plus `GET /languages` (LibreTranslate-compat wire shape; m2m100-418m bundled, ~2GB CPU-runnable; NLLB-200-distilled-600M and Opus-MT en-es/en-de curated via the resolver; the gateway's `MODEL_OPTIONAL_PATHS` default-model seam resolves the model when LibreTranslate clients omit `model` entirely)
-- **video/generation**: text-to-video via `/v1/video/generations` (wan2-1-t2v-1-3b bundled with sequential CPU offload by default to fit 8-12GB GPUs; Wan / CogVideoX / LTX-Video families via the resolver; narrative clips up to 30s; mp4/webm/frames_b64 output; GPU-required; `cpu_offload` capability (model|sequential) + `vae_tiling`, globally overridable via `server.video_cpu_offload`)
-- **3d/generation**: image-to-3d via `/v1/3d/from-image` and text-to-3d via `/v1/3d/generations` (triposr bundled; TRELLIS, Hunyuan3D-2, Shap-E via the resolver; Shap-E is text-to-3D only via `diffusers.ShapEPipeline`; GLB output as `data:model/gltf-binary;base64,...` URL or b64_json; capability flags `supports_text_to_3d` / `supports_image_to_3d` gate per route; work and GLB encoding off the event loop like video/generation)
+Muse serves speech, text, images, video, 3D and other models through a
+shared HTTP gateway. Use the [HTTP index](README.md#http-endpoints) for the
+bundled routes, `muse.core.discovery.modality_discovery()` for installed
+declarations and `/v1/capabilities` for an actual server's catalog.
 
 Per-modality wire details, runtimes, caps and history are in `docs/MODALITIES.md`
 (read the modality's section before changing it). Topic docs: `docs/PIXELART.md`,
@@ -48,7 +24,7 @@ In addition to the per-modality routes, muse also exposes an admin
 REST API under `/v1/admin/*` (v0.28.0+) for runtime model control
 without restarting `muse serve`: enable, disable, probe, pull, remove,
 plus worker introspection and async-job tracking. Closed-by-default
-behind `MUSE_ADMIN_TOKEN`. See "Admin REST API" below.
+behind `MUSE_ADMIN_TOKEN` unless the direct peer is trusted. See "Admin REST API" below.
 
 The package is organized around three plugin surfaces:
 
@@ -63,7 +39,7 @@ The package is organized around three plugin surfaces:
 - `muse.core.resolvers.*`: URI-addressable model sources. `muse pull
   hf://Qwen/Qwen3-8B-GGUF@q4_k_m` synthesizes a manifest, persists it
   in `catalog.json`, and routes requests through a generic runtime class
-  (`LlamaCppModel` for GGUF, `SentenceTransformerModel` for ST embedders).
+  (`LlamaServerModel` for GGUF chat, `SentenceTransformerModel` for ST embedders).
   Best for uniform model classes where one runtime serves many models.
   See `docs/RESOLVERS.md` and `docs/CHAT_COMPLETION.md`.
 
@@ -229,21 +205,15 @@ authoritative first:
 4. **`"auto"`** -- the runtime's `select_device` picks cuda if available,
    else mps, else cpu.
 
-**Default is `auto`, not `cpu` (v0.48.0).** Every CUDA-safe bundled model
-declares `device: "auto"` so it lands on the GPU automatically on a GPU
-host and on CPU on a CPU-only host -- generally faster, and safe because
-lazy-load + LRU/idle eviction size the live working set to fit VRAM. Only
-`supertonic-3` (its ONNX runtime ignores a cuda device) and `pixel-tools`
-(CPU-only Pillow/numpy) stay pinned `cpu`. `set-device` is catalog state: it takes effect on the model's
-**next cold load**, so evict or restart an already-resident worker to
-apply it.
+**Automatic placement.** Consult the individual manifest for CPU-only
+models such as `pixel-tools` and `midi-composer`. A `set-device` override
+takes effect on the next cold load. See [device placement](docs/INTERNALS.md#device-placement).
 
 **`auto` resolves to a concrete memory POOL consistently across the
 control plane (v0.48.0).** An `auto` model that loads on the GPU must be
 *sized, admitted, and evicted* against the VRAM pool, not host RAM -- else
 the LoadDirector would think it "fits" against terabytes of host RAM while
-the GPU OOMs. Three sites share one resolution: `LoadDirector._resolve_pool_device` (admission /
-LRU eviction), `supervisor._servability_reason` (boot + request-path
+the GPU OOMs. Three sites share one resolution: `LoadDirector._resolve_pool_device` (admission and pressure eviction), `supervisor._servability_reason` (boot + request-path
 capacity check), and `memory._resolve_auto_side` (the `/v1/admin/memory`
 per-model breakdown, which also honors the supervisor `--device` flag
 first). The sizing ladder reads an `auto` model's (and an `auto` LoRA's
@@ -260,7 +230,11 @@ measurements bucket in `LoadDirector.observed_peak`, matching what
 `muse models probe` persists. (CI cannot catch a regression here: a
 CPU-only host degrades `auto` to cpu.)
 
-GGUF extras (details in `docs/INTERNALS.md`): `muse models set-gpu-layers <id> <N|--all|--clear>`
+New GGUF chat pulls use the managed `llama-server` binary. Python-binding
+wheels still apply to GGUF decision models and older manifests.
+See [GGUF placement](docs/INTERNALS.md#device-placement).
+
+`muse models set-gpu-layers <id> <N|--all|--clear>`
 pins llama.cpp `n_gpu_layers` (pin > `capabilities.n_gpu_layers` > -1; refused for non-GGUF);
 `install.llama_cpp_wheel: cu130` installs CUDA llama-cpp-python wheels binary-only, and
 `llama_cuda.prepare_llama_cpp()` must run before `import llama_cpp`; the chat resolver caps
@@ -282,7 +256,7 @@ would be a leaky abstraction. Instead, `ModalityRegistry` treats models as
 `muse serve` is a **supervisor**, not a single process. As of v0.40.0 it
 is **lazy by default**: the gateway is healthy as soon as the supervisor
 boots, and per-model workers spawn on the first request that names them
-(see "Lazy load + LRU eviction" below for the full state machine):
+(see "Lazy loading and eviction" below for the full state machine):
 
 ```
 User request
@@ -305,12 +279,12 @@ with exactly the pip_extras it declares. Workers run the existing
 (hidden subcommand). The supervisor brings the gateway up immediately,
 runs catalog boot validation (stamps an advisory `unservable_reason` on
 models that are not sizable at all or whose estimate exceeds device
-capacity; the stamp is re-checked live on first request, see "Lazy load
-+ LRU eviction" below), then waits. Workers spawn on demand through
+capacity; the stamp is re-checked live on first request, see "Lazy loading
+and eviction" below), then waits. Workers spawn on demand through
 `LoadDirector.acquire`; the historical
 "poll FIRST worker then promote others" boot dance is gone. Operators
 who want eager loading run `muse models warmup <id>` for each model in
-their startup script (see "Lazy load + LRU eviction" below).
+their startup script (see "Lazy loading and eviction" below).
 
 The gateway extracts `model` from the request body (POST) or query
 (GET), calls `director.acquire(model_id)` to ensure the worker is
@@ -347,20 +321,25 @@ Use `muse models disable <id>` to mark a pulled model as inactive in
 the catalog (the supervisor refuses to lazy-load it on request).
 `muse models enable <id>` re-enables it. These flip the catalog
 `enabled` bit; whether a model is *actually* in memory is a separate
-runtime question handled by the LoadDirector (see "Lazy load + LRU
-eviction" below). When the supervisor is running and `MUSE_ADMIN_TOKEN`
+runtime question handled by the LoadDirector (see "Lazy loading
+and eviction" below). When the supervisor is running and `MUSE_ADMIN_TOKEN`
 is set, the same CLI commands route through the admin API; otherwise
 they edit the catalog only and take effect on the next request.
 
-## Lazy load + LRU eviction (v0.40.0+)
+## Lazy loading and eviction
 
-Full design, sizing ladder and lock discipline: `docs/INTERNALS.md`. The invariants:
+The [runtime guide](docs/INTERNALS.md#lazy-loading-and-memory-pressure)
+describes sizing, admission, sharing and locking.
 
-- `enabled` is catalog state; `loaded` is runtime state. Workers spawn on first request through
-  `LoadDirector.acquire` (`muse.cli_impl.load_director`) and are evicted by LRU under memory
-  pressure or by the idle sweeper (`server.idle_timeout_seconds`, default 600; per-model
-  `capabilities.idle_timeout_seconds` wins; `<= 0` disables). Lazy-load/eviction use
-  `load_model_into_worker` / `unload_model_from_worker`, which never flip `enabled`.
+- `enabled` is catalog state. `loaded` reports residency. Loading and
+  unloading through `LoadDirector` preserve the enabled flag.
+- Pressure eviction uses `server.eviction_policy`. The default `lru`
+  selects the least recently used eligible model. `fewest` prefers a
+  single idle model that frees enough space. Active workers and their
+  colocated models are protected. A hard budget can rule out a fit before eviction.
+- The idle sweeper uses `server.idle_timeout_seconds` (default 600) unless
+  `capabilities.idle_timeout_seconds` overrides it. Nonpositive values
+  disable idle eviction. Warmup does not reserve memory against eviction.
 - The gateway runs `acquire` off the event loop (`asyncio.to_thread` under `shield`), coalesces
   same-model cold loads on one per-model future (`_acquire_coalesced`), and reserves in-flight
   memory per pool so concurrent cold loads of different models cannot over-commit. A cancelled
@@ -368,7 +347,7 @@ Full design, sizing ladder and lock discipline: `docs/INTERNALS.md`. The invaria
 - Memory is live (pynvml / psutil minus `server.*_headroom_gb`, capped by `server.*_budget_gb`).
   A model's size comes from the four-step ladder in `supervisor._has_memory_data`:
   (1) `capabilities.memory_gb` or a probe measurement for the resolved pool, (2) for a LoRA, its
-  base's estimate (never the base's weights on disk), (3) weights on disk (one GGUF file; one
+  base's estimate (never the base's weights on disk), (3) weights on disk (one GGUF variant and its shards, one
   variant per diffusers component), (4) unservable. Boot validation, the request-path re-check
   (`_servability_reason`) and `backfill_manifest_memory` share it; `auto` resolves to a pool
   through `memory_probe.auto_uses_cuda` everywhere. Observed peaks self-heal upward after solo
@@ -428,11 +407,12 @@ per-model override (idle-timeout is the canonical example: global
 
 ## Admin REST API
 
-`muse.admin/` provides twelve endpoints under `/v1/admin/*` for runtime
-model control. Admin is closed-by-default: every request returns 503
-`admin_disabled` until `MUSE_ADMIN_TOKEN` is set in the supervisor's
-environment, after which `Authorization: Bearer <token>` is required (scheme
-case-insensitive). `muse.admin.auth.check_bearer` is the one fastapi-free
+`muse.admin` provides runtime model control under `/v1/admin/*`.
+By default requests return 503 `admin_disabled` until `admin.token`
+(`MUSE_ADMIN_TOKEN`) is set. Use `Authorization: Bearer <token>`.
+Direct peers in explicitly trusted networks can bypass authentication.
+See [access settings](docs/CONFIG.md#access-to-the-gateway).
+`muse.admin.auth.check_bearer` is the one fastapi-free
 bearer check; the dashboard uses it too. Bad bodies or path params are 400
 `invalid_parameter` envelopes, never a 202 job that fails later (pull with
 `{"identifier": ""}` is now a 400; omit it to use the path id).
@@ -441,7 +421,7 @@ Endpoints:
 
 | Endpoint | Sync/async | Effect |
 |---|---|---|
-| `POST /v1/admin/models/{id}/enable` | async (202+job_id) | spawn or restart-in-place |
+| `POST /v1/admin/models/{id}/enable` | async (202+job_id) | enable and load, or join an existing load |
 | `POST /v1/admin/models/{id}/disable` | sync | unload + catalog flip |
 | `POST /v1/admin/models/{id}/warmup` | sync (blocks on the load) | load via the director without a refcount |
 | `POST /v1/admin/models/{id}/probe` | async | run `muse models probe` in venv |
@@ -496,44 +476,39 @@ to the legacy catalog-only mutation with a warning.
 
 ## Observability
 
-`muse.observability` (details in `docs/INTERNALS.md`): a sparse single-table SQLite event store,
-a fire-and-forget `record(...)` that never blocks or raises (bounded queue; drops are counted),
-per-worker log ring buffers, a sampler, and `GET /dashboard` plus gated `/v1/telemetry/*`
-endpoints. Its `__init__` imports the dashboard (fastapi) lazily: hot-path modules import
-`muse.observability.recorder`, and `tests/observability/test_public_api.py` guards that
-fastapi stays out of `muse --help`. Gated endpoints use the admin token, header-only, compared
-with `secrets.compare_digest`; the SSE log tail authenticates with a short-lived ticket from
-`POST /v1/telemetry/logs-ticket` instead (EventSource cannot set headers). `model_evict` is
-emitted only after a successful teardown. Settings: `telemetry.*` (docs/CONFIG.md).
+The [telemetry API](docs/TELEMETRY.md#http-endpoints) exposes the read-only
+`/dashboard`, live `/status`, offline `/snapshot.sqlite` and detailed
+`/v1/telemetry/*` routes when enabled. The page polls status and fetches
+buffered logs on demand. SSE log clients use a bearer header or a short-lived
+ticket. Check `auth.telemetry` at `GET /` for the caller's access mode.
+
+`muse.observability` records events in SQLite through a bounded queue.
+Keep FastAPI imports lazy. `tests/observability/test_public_api.py` guards
+this boundary. See [internals](docs/INTERNALS.md#logs-and-dashboard-access).
 
 ## Agent discovery
 
-A muse server describes itself from only its URL (full guide: `docs/AGENT_DISCOVERY.md`,
-design: `docs/superpowers/specs/2026-10-21-agent-discovery-design.md`). Public,
-read-only, never triggers a model load, computed off the event loop:
+Read the [agent guide](docs/AGENT_DISCOVERY.md) for a working request.
+The public discovery endpoints do not start inference workers.
 
-- `GET /` and `/.well-known/muse.json`: pointer document (the gateway no
-  longer proxies `GET /`).
-- `GET /v1/capabilities[?modality=|?model=]`: server info, modalities (summary,
-  use_for/not_for, routes, examples, MCP tool names), enabled models (revision,
-  components, notes: summary/strengths/limits/quality_tier, capability flags,
-  live state). Built by `muse.core.capabilities` from per-modality `DISCOVERY`
-  declarations (AST-read) and model notes.
-- `GET /openapi.json` is the complete OpenAPI for every inference route;
-  `GET /llms.txt` is rendered from the capabilities document.
-- Every inference response carries `X-Muse-Model`, `X-Muse-Model-Revision`
-  (40-hex HF commit, omitted if unknown) and `X-Muse-Model-Artifacts`
-  (multi-component digest); chat sets `system_fingerprint` to
-  `<id>@<revision[:12]>`. `/v1/models` gains `revision`. See
-  `muse.core.provenance`.
-- Light routes (`muse.core.light`): a package may export
-  `build_light_router(catalog)` beside `build_router` for model-free routes
-  (DISCOVERY `light: true`). Workers mount it over `RegistryLightCatalog`;
-  the gateway mounts it ahead of its proxy over `GatewayLightCatalog`
-  (`cli_impl/light_catalog.py`, same model errors as the proxy), so those
-  routes never acquire or cold-load. The voice catalog is the first user.
-- `model_optional` route flags, the `/llms.txt` shape and the
-  `server.mcp.install` pin: docs/AGENT_DISCOVERY.md.
+- `GET /.well-known/muse.json` provides links. `GET /` negotiates JSON,
+  inline Markdown or a redirect to the dashboard when available.
+- `GET /llms.txt` summarizes supported operations and live memory.
+  `GET /llms-full.txt` adds examples and tool names. Both guides and
+  `GET /v1/capabilities` accept `?modality=` and `?model=`.
+- `muse.core.capabilities` combines each package's AST-read `DISCOVERY`
+  declaration with model facts and live state. `model_optional` is per
+  route. `requires_any` describes model capability requirements used by
+  the guides, MCP and `GET /openapi.json`. Handlers
+  enforce their own checks. Keep these in sync.
+- For provenance, record `X-Muse-Model` and, when present,
+  `X-Muse-Model-Revision` and `X-Muse-Model-Artifacts`. Chat may also
+  return `system_fingerprint`. See `muse.core.provenance`.
+- A package can export `build_light_router(catalog)` beside `build_router`
+  and declare `light: True`. Workers use `RegistryLightCatalog`. The
+  gateway mounts `GatewayLightCatalog` ahead of the proxy. Saved-voice
+  reads and metadata edits run from disk. Listing preset voices can
+  forward to a worker.
 
 ## MCP server (Using muse from Claude Desktop / Claude Code)
 
@@ -546,7 +521,7 @@ same `mcp`):
 It lists `muse_describe` (the server's capabilities document), the inference
 tools generated from the server's `/openapi.json` and `/v1/capabilities`
 (`muse.mcp.generated`; cached 30 s), and the 11 unchanged admin tools
-(`muse.mcp.tools.admin`, wrapping `/v1/admin/*`, gated by `MUSE_ADMIN_TOKEN`).
+(`muse.mcp.tools.admin`, wrapping `/v1/admin/*`, gated by `MUSE_ADMIN_TOKEN` for protected operations).
 If the server is unreachable, only `muse_describe` and the admin tools are
 listed, never stale generated tools. Tool counts are deliberately not
 documented; they follow the server. The server advertises `tools.listChanged`
@@ -554,7 +529,7 @@ and sends `notifications/tools/list_changed` once per change (a model or
 route added or removed, or the server coming up) to a session that has listed
 tools: checked after each tool call / resource read, and every 30 s by a
 stdio background watcher. HTTP mode is stateless, so it gets no push.
-`model` is a plain string whose description lists the serving models, never
+`model` is a plain string whose description lists compatible models, never
 an `enum` (clients validate against their cached schema, so an enum would
 reject a model enabled mid-session).
 
@@ -570,7 +545,10 @@ src/muse/cli_impl/mcp_server.py  CLI entry (stdio or Streamable HTTP transport)
 
 Transports: stdio (default) and `muse mcp --http --port 8088` (Starlette,
 `/mcp` mount via `StreamableHTTPSessionManager`). `--filter all|admin|inference`
-pins the surface. `--admin-token` / `$MUSE_ADMIN_TOKEN` is the admin bearer.
+pins the surface. `--admin-token` / `$MUSE_ADMIN_TOKEN` supplies the admin bearer.
+The HTTP transport requires this token. The bridge does not send it for
+inference. A gateway requiring a distinct inference credential can be
+used through the [authenticated HTTP example](docs/AGENT_DISCOVERY.md#try-a-complete-request).
 Long-running ops (pull, probe, enable) return a `job_id`; poll `muse_get_jobs`.
 
 The server sends `instructions` at initialize (`muse.mcp.server.INSTRUCTIONS`:
@@ -644,6 +622,9 @@ output dir is always readable and writable, so outputs can be fed back in).
 
 ## Development commands
 
+Choose the commands needed for the task. Set `MODEL_ID` to a model you
+manage before running the commands that change catalog state.
+
 ```bash
 # Install (dev)
 pip install -e ".[dev,server,audio,images]"
@@ -658,13 +639,13 @@ python scripts/preflight.py
 # Fast lane: unit tests only (excludes slow e2e + integration)
 pytest tests/ -q -m "not slow"
 
-# Full lane: fast + slow e2e supervisor test (in-process)
+# Full lane including supervisor subprocess tests
 pytest tests/ -q
 
 # Integration tests (opt-in, hit a real muse server)
-MUSE_REMOTE_SERVER=http://192.168.0.225:8000 pytest tests/integration/
+MUSE_REMOTE_SERVER=http://127.0.0.1:8000 pytest tests/integration/
 # Override which chat model the integration suite targets:
-MUSE_REMOTE_SERVER=http://192.168.0.225:8000 \
+MUSE_REMOTE_SERVER=http://127.0.0.1:8000 \
     MUSE_CHAT_MODEL_ID=qwen3.5-9b-q4 pytest tests/integration/
 
 # One modality contract, or one bundled model
@@ -693,19 +674,20 @@ muse search qwen3 --modality chat/completion --max-size-gb 10
 muse pull qwen3.5-4b-q4                        # curated alias
 muse pull hf://unsloth/Qwen3.5-9B-GGUF@q4_k_m  # resolver URI
 muse pull kokoro-82m                           # bundled bare id
-muse models info <id>
-muse models enable <id> / disable <id>
-muse models set-device <id> cuda               # operator device pin (overrides manifest device)
-muse models set-device <id> --clear            # remove the pin
-muse models remove <id>
-muse models refresh <id>                       # re-install museq[server] + pip_extras (what pull installs)
+muse models info "$MODEL_ID"
+muse models enable "$MODEL_ID"
+muse models disable "$MODEL_ID"
+muse models set-device "$MODEL_ID" cuda               # operator device pin (overrides manifest device)
+muse models set-device "$MODEL_ID" --clear            # remove the pin
+muse models remove "$MODEL_ID"
+muse models refresh "$MODEL_ID"                       # re-install museq[server] + pip_extras (what pull installs)
 muse models refresh --all                      # all pulled venvs, alphabetical
 muse models refresh --enabled                  # only enabled venvs
-muse models refresh <id> --no-extras           # skip the model's pip_extras (only refresh muse[server])
+muse models refresh "$MODEL_ID" --no-extras           # skip the model's pip_extras (only refresh museq[server])
 muse models refresh --all --json               # machine-readable output
-muse serve --device cuda
+muse serve --host 127.0.0.1 --port 8000
 muse mcp                                       # MCP server for LLM clients (stdio mode)
-muse mcp --http --port 8088                    # MCP server in Streamable HTTP mode
+muse mcp --http --port 8088                    # Streamable HTTP requires MUSE_ADMIN_TOKEN
 muse mcp --filter admin                        # only the admin tools
 muse mcp --filter inference                    # only muse_describe + generated tools
 
@@ -715,9 +697,9 @@ from muse.modalities.audio_speech import SpeechClient
 from muse.modalities.image_generation import GenerationsClient
 from muse.modalities.embedding_text import EmbeddingsClient
 from muse.modalities.chat_completion import ChatClient
-SpeechClient().infer("hello")                         # WAV bytes; MUSE_SERVER env sets base URL
-GenerationsClient().generate("a cat")                 # list[bytes] of PNGs
-EmbeddingsClient().embed(["alpha", "beta"])           # list[list[float]]
+SpeechClient(model="kokoro-82m").infer("hello")                         # WAV bytes; MUSE_SERVER env sets base URL
+GenerationsClient().generate("a cat", model="sd-turbo")                 # list[bytes] of PNGs
+EmbeddingsClient().embed(["alpha", "beta"], model="all-minilm-l6-v2")           # list[list[float]]
 ChatClient().chat(model="qwen3.5-4b-q4", messages=[{"role": "user", "content": "hi"}])
 # or via OpenAI SDK (muse is wire-compatible):
 #   OpenAI(base_url="http://localhost:8000/v1", api_key="not-used")
@@ -918,15 +900,16 @@ resource lease.
 Modalities define wire contracts; most users should NOT need to add one.
 If you do:
 
-1. Create `src/muse/modalities/<mime_name>/` (e.g. `audio_transcriptions/`
+1. Create `src/muse/modalities/<mime_name>/` (e.g. `audio_transcription/`
    for MODALITY `"audio/transcription"`). Use underscores in the dir
    name; the MIME tag has the slash.
 2. Write `protocol.py` (Protocol + Result dataclass), `routes.py`
    (with `build_router(registry) -> APIRouter`), `client.py` (HTTP
    client), and `codec.py` (encoding for this modality's output).
-3. Export from `__init__.py`: `MODALITY = "audio/transcription"` (the
-   MIME string) and `build_router` (the router factory). Also re-export
-   the Protocol + Result for user imports.
+3. Export `MODALITY = "audio/transcription"` and `build_router` from
+   `__init__.py`. Re-export the protocol and result for user imports.
+   Declare `DISCOVERY` and update the README route index. See
+   [adding a modality](docs/MODALITIES.md#adding-a-modality).
 4. (HF support) write `hf.py` exporting `HF_PLUGIN: dict` (sniff/
    resolve/search + metadata). See `docs/HF_PLUGINS.md` for the
    contract and authoring rules. Loaded via single-file import,

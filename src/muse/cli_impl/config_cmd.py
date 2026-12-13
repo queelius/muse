@@ -96,12 +96,12 @@ def run_show(as_json: bool) -> int:
 def _redacted_value(key: str, value):
     """Redact every setting marked sensitive in the registry."""
     if cfg.SETTINGS_BY_KEY[key].sensitive:
-        return "set" if value else "unset"
+        return "set" if (str(value).strip() if value else "") else "unset"
     return value
 
 
 def _display_value(key: str, value) -> str:
-    """String form suitable for config get and set."""
+    """String form suitable for config get and set, redacting credentials."""
     return str(_redacted_value(key, value))
 
 

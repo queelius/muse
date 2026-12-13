@@ -347,3 +347,15 @@ def test_store_migration_assigns_column_affinities_and_context_manager(tmp_path)
         exported = migrated.export_events(since_ts=0.0)
         assert [r["type"] for r in exported] == ["request", "sample"]
     assert migrated._closed is True
+
+
+def test_historical_costs_require_matching_pool_and_success(store):
+    store.insert_many([
+        event_to_row("model_load", 1, model_id="m", pool="cuda", cold_load_seconds=3.0),
+        event_to_row("request", 2, model_id="m", pool="cuda", forward_ms=15, status=200),
+        event_to_row("request", 3, model_id="m", pool="cpu", forward_ms=51, status=200),
+        event_to_row("request", 4, model_id="m", pool="cuda", forward_ms=0, status=503),
+        event_to_row("request", 5, model_id="m", forward_ms=3, status=200),
+    ])
+    assert store.last_costs("m", "cuda") == {"last_cold_load_seconds": 3, "last_forward_ms": 15}
+    assert store.last_costs("m", "cpu") == {"last_cold_load_seconds": None, "last_forward_ms": 51}

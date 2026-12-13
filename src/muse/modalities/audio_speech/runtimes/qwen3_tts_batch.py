@@ -535,7 +535,7 @@ class BatchedTalker:
 
     # -- capacity --------------------------------------------------------------------
 
-    def _ready(self, like: Any, need: int) -> _State:
+    def _ready(self, like: Any, need: int, *, initial_rows: int = 1) -> _State:
         st = self.st
         if st is None or not st.matches(like):
             if self.rows:
@@ -545,7 +545,7 @@ class BatchedTalker:
                 capacity *= 2
             self._drop_graphs()
             try:
-                self.st = _State(self.ft, like, 1, capacity)
+                self.st = _State(self.ft, like, initial_rows, capacity)
             except Exception as exc:
                 if not _is_oom(exc):
                     raise
@@ -604,7 +604,17 @@ class BatchedTalker:
         if self.rows:
             raise RuntimeError("warm() needs an idle talker")
         with self.torch.no_grad():
-            for _ in range(min(rows, self.max_rows)):
+            count = min(rows, self.max_rows)
+            if count > 0:
+                # Growing row storage discards every captured graph. Allocate
+                # the final bucket before capturing any of its smaller shapes.
+                target = bucket_for(count)
+                need = max(req.inputs_embeds.shape[1] + 2, req.trailing_text_hidden.shape[1] + 1,
+                           max(prefill_lengths, default=0) if self.padded_prefill else 0)
+                st = self._ready(req.inputs_embeds, need, initial_rows=target)
+                if st.rows < target:
+                    self._rebuild(target, st.capacity)
+            for _ in range(count):
                 self.join(req)
                 self.frame()
                 self.frame()
@@ -772,6 +782,9 @@ class Engine:
     def close(self) -> None:
         with self._cv:
             self._closed = True
+            for _, done in self._jobs:
+                done.put((False, EngineUnavailable("the batched engine closed")))
+            self._jobs.clear()
             self._cv.notify()
         self._thread.join(timeout=30)
 

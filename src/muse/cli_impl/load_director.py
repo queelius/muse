@@ -124,6 +124,16 @@ _DEFAULT_GPU_HEADROOM_GB = 1.0
 _DEFAULT_CPU_HEADROOM_GB = 2.0
 
 
+@dataclass(frozen=True)
+class PoolSnapshot:
+    """One memory pool's admission accounting before sampling live free space."""
+
+    budget_gb: float | None
+    headroom_gb: float
+    remaining_gb: float | None
+    reserved_gb: float
+
+
 @dataclass
 class LoadEntry:
     """One currently-loaded model.
@@ -134,8 +144,8 @@ class LoadEntry:
     reality as cold loads happen.
 
     `last_touched_at` is monotonic seconds, updated on each acquire and
-    release. Eviction sorts evictable candidates (refcount == 0) by this
-    field ascending (LRU first).
+    release. Eviction uses this to pick the oldest eligible model by
+    default, or to break size ties under the fewest-unloads policy.
     """
     model_id: str
     worker_port: int
@@ -147,9 +157,6 @@ class LoadEntry:
     # callers that construct LoadEntry directly; director-created entries
     # always stamp the resolved pool explicitly.
     pool: str = "cpu"
-    # Pinned models stay resident across LRU pressure, OOM-recovery sibling
-    # eviction, and idle-timeout sweeps until explicitly unpinned or disabled.
-    pinned: bool = False
 
 
 @dataclass
@@ -238,7 +245,7 @@ class ModelEviction:
 
 
 class LoadDirector:
-    """Coordinates lazy loads + LRU eviction for the supervisor.
+    """Coordinates lazy loads and memory pressure eviction for the supervisor.
 
     Constructor injection:
       - enable_fn(model_id) -> worker_port: the long-running call to
@@ -246,7 +253,7 @@ class LoadDirector:
         thin wrapper around `muse.admin.operations.enable_model`; in
         tests it's a MagicMock returning a fixed port.
       - disable_fn(model_id) -> None: complement to enable_fn. Called
-        by the eviction loop on each LRU victim. The OS reclaims the
+        by the eviction loop on each victim. The OS reclaims the
         worker's memory after SIGTERM; the director polls free memory
         with a 2s budget per victim before retrying the fit check.
       - memory_probe: any object with .gpu_free_gb() and .cpu_free_gb()
@@ -280,10 +287,14 @@ class LoadDirector:
         cpu_headroom_gb: float = _DEFAULT_CPU_HEADROOM_GB,
         cuda_available_fn: Callable[[], bool] | None = None,
         inflight_wait_timeout_seconds: float | None = None,
+        eviction_policy: Literal["lru", "fewest"] = "lru",
     ):
         self.enable_fn = enable_fn
         self.disable_fn = disable_fn
         self.memory_probe = memory_probe
+        if eviction_policy not in ("lru", "fewest"):
+            raise ValueError("eviction_policy must be 'lru' or 'fewest'")
+        self.eviction_policy = eviction_policy
 
         self.gpu_budget_gb = self._validate_capacity_knob(
             "gpu_budget_gb", gpu_budget_gb, optional=True,
@@ -319,7 +330,7 @@ class LoadDirector:
         self._evicting: dict[str, EvictingReservation] = {}
         # Explicit admin disable is persistent: once claimed, new acquires
         # remain blocked until the matching enable path calls allow_model().
-        # Idle/LRU eviction uses the transient `evicting` marker instead.
+        # Idle and pressure eviction uses the transient `evicting` marker instead.
         self._blocked_models: set[str] = set()
         # A worker that started but could not be rolled back is conservatively
         # represented in ``loaded`` and kept blocked until explicit teardown
@@ -336,7 +347,7 @@ class LoadDirector:
         self.lock = threading.RLock()
         # Monotonic counter bumped under the lock on every memory-mutating
         # event: a cold load claimed (_decide) OR an eviction claim popping a
-        # loaded entry (_begin_eviction_locked: LRU, idle, or admin
+        # loaded entry (_begin_eviction_locked: pressure, idle, or admin
         # teardown). _load_and_commit snapshots it around a
         # load's free_before .. free_after window to detect whether ANOTHER
         # load or an eviction happened during that window (either pollutes the
@@ -434,7 +445,7 @@ class LoadDirector:
 
         Raises:
           OperationError("model_too_large_for_device", status=503): when
-            memory doesn't fit and on-demand LRU eviction can't free
+            memory doesn't fit and on-demand eviction can't free
             enough (no evictable candidates, or sum of evictable memory
             < shortfall).
           Exception: re-raises any exception from enable_fn after
@@ -451,23 +462,22 @@ class LoadDirector:
         Like `acquire` but does NOT increment refcount on either the hot
         or cold path. The semantic is "load this model now so subsequent
         requests are hot." The loaded entry's initial refcount is 0,
-        making it immediately eligible for LRU eviction if pressure
+        making it immediately eligible for eviction if pressure
         arises before any request lands.
 
         Hot path (model already loaded): returns the existing port
-        without touching refcount or last_touched_at. The intent is
-        idempotency: repeated warmup calls must not skew LRU ordering
-        or pin the model artificially.
+        without touching refcount or last_touched_at. Repeated warmup
+        calls preserve LRU order and idle deadlines.
 
         Cold path: runs the full decide / load / commit cycle including
-        on-demand LRU eviction. The committed LoadEntry has refcount=0,
+        on-demand eviction. The committed LoadEntry has refcount=0,
         which is the only behavioral difference from acquire.
 
         Returns the worker_port hosting `model_id` after the warmup.
 
         Raises:
           OperationError("model_too_large_for_device", status=503): when
-            memory doesn't fit and on-demand LRU eviction can't free
+            memory doesn't fit and on-demand eviction can't free
             enough (same as acquire).
           Exception: re-raises any exception from enable_fn after
             cleaning up the in-flight Event so concurrent waiters wake
@@ -724,6 +734,18 @@ class LoadDirector:
                 was_blocked=was_blocked,
             )
 
+    def _busy_worker_ports_locked(self) -> set[int]:
+        """Unloading a colocated model can restart the entire worker."""
+        busy_ports = {
+            entry.worker_port for entry in self.loaded.values()
+            if entry.refcount or entry.model_id in self._worker_transitions
+        }
+        busy_ports.update(
+            claim.entry.worker_port for claim in self._eviction_claims.values()
+            if claim.entry is not None
+        )
+        return busy_ports
+
     def begin_idle_eviction(
         self,
         model_id: str,
@@ -747,8 +769,8 @@ class LoadDirector:
             entry = self.loaded.get(model_id)
             if (
                 entry is not expected_entry
-                or entry.refcount > 0
-                or entry.pinned
+                or entry is None
+                or entry.worker_port in self._busy_worker_ports_locked()
                 or entry.last_touched_at > idle_before
             ):
                 return None
@@ -777,21 +799,18 @@ class LoadDirector:
         """
         claim: ModelEviction | None = None
         with self.lock:
-            candidates = [
-                (entry.last_touched_at, mid, entry)
-                for mid, entry in self.loaded.items()
+            busy_ports = self._busy_worker_ports_locked()
+            victim_entry = min((
+                entry for mid, entry in self.loaded.items()
                 if mid != exclude_model_id
                 and entry.pool == pool
-                and entry.refcount == 0
-                and not entry.pinned
+                and entry.worker_port not in busy_ports
                 and mid not in self._blocked_models
                 and mid not in self._evicting
-                and mid not in self._worker_transitions
-            ]
-            if not candidates:
+            ), key=lambda entry: entry.last_touched_at, default=None)
+            if victim_entry is None:
                 return None
-            candidates.sort(key=lambda item: item[0])
-            _, victim_id, victim_entry = candidates[0]
+            victim_id = victim_entry.model_id
             claim = self._begin_eviction_locked(
                 victim_id,
                 entry=victim_entry,
@@ -831,10 +850,10 @@ class LoadDirector:
     ) -> ModelEviction:
         """Publish one exact eviction claim. Caller holds ``self.lock``.
 
-        Every director-owned teardown (admin disable, idle sweep, LRU
+        Every director-owned teardown (admin disable, idle sweep, memory
         pressure) goes through this claim and its matching
         ``finish_eviction``. ``free_before_gb`` lets a caller that already
-        measured the pool (LRU eviction, which needs the reading as its
+        measured the pool (pressure eviction, which needs the reading as its
         release-poll baseline) skip the best-effort measurement here.
         """
         if model_id in self._eviction_claims:
@@ -897,7 +916,7 @@ class LoadDirector:
         The ``evicting`` marker itself stays until ``finish_eviction`` so
         concurrent capacity failures remain retryable while a live driver
         counter catches up; only the configured-budget reservation is
-        dropped. LRU eviction calls this right after disable_fn succeeds and
+        dropped. Pressure eviction calls this right after disable_fn succeeds and
         before its release poll: a budget-only pool never observes memory
         freeing otherwise, and the loop would over-evict.
         """
@@ -928,7 +947,7 @@ class LoadDirector:
 
         A successful eviction of a loaded entry emits one ``model_evict``
         telemetry event (never allowed to raise). ``notify=False`` skips the
-        capacity-listener fire for a caller (LRU eviction) that fires at its
+        capacity-listener fire for a caller (pressure eviction) that fires at its
         own exit points.
         """
         evicted_entry: LoadEntry | None = None
@@ -1136,34 +1155,15 @@ class LoadDirector:
                 last_touched_at=now,
                 loaded_at=now,
                 pool=pool,
-                pinned=self._catalog_pinned(model_id),
             )
             self._inflight_epoch += 1
             return True
-
-    def set_pinned(self, model_id: str, pinned: bool) -> bool:
-        """Update the live pin state of a loaded model. Returns True if loaded."""
-        with self.lock:
-            entry = self.loaded.get(model_id)
-            if entry is None:
-                return False
-            entry.pinned = bool(pinned)
-            return True
-
-    @staticmethod
-    def _catalog_pinned(model_id: str) -> bool:
-        """Whether the catalog pins ``model_id`` against eviction (False on error)."""
-        try:
-            entry = _read_catalog().get(model_id)
-        except Exception:  # noqa: BLE001
-            return False
-        return isinstance(entry, dict) and bool(entry.get("pinned", False))
 
     @staticmethod
     def _catalog_enabled(model_id: str) -> bool:
         """Whether the catalog leaves ``model_id`` enabled (False on error)."""
         try:
-            entry = _read_catalog().get(model_id)
+            entry = _read_catalog(only=model_id).get(model_id)
         except Exception:  # noqa: BLE001
             return False
         return not isinstance(entry, dict) or bool(entry.get("enabled", True))
@@ -1383,7 +1383,7 @@ class LoadDirector:
 
         from muse.core.placement import resolve_model_placement
         snapshot = decision[1]
-        entry = deepcopy(_read_catalog().get(model_id, {}))
+        entry = _read_catalog(only=model_id).get(model_id, {})
         device = None
         failure = None
         try:
@@ -1494,7 +1494,10 @@ class LoadDirector:
             from muse.core.placement import is_native_gguf
             if prepared is not None:
                 saved_manifest, saved_entry = prepared
-                if manifest != saved_manifest or _read_catalog().get(model_id, {}) != saved_entry:
+                if (
+                    manifest != saved_manifest
+                    or _read_catalog(only=model_id).get(model_id, {}) != saved_entry
+                ):
                     from muse.admin.operations import OperationError
                     raise OperationError(
                         "model_placement_changed",
@@ -1737,7 +1740,6 @@ class LoadDirector:
                     last_touched_at=now,
                     loaded_at=now,
                     pool=claim.pool,
-                    pinned=self._catalog_pinned(model_id),
                 )
                 self.loaded[model_id] = entry
 
@@ -1918,6 +1920,109 @@ class LoadDirector:
     # Eviction
     # ------------------------------------------------------------------
 
+    def _choose_victim(self, candidates: list[LoadEntry], shortfall_gb: float) -> LoadEntry:
+        """Rank eligible models. Size estimates only affect eviction order."""
+        if self.eviction_policy == "lru":
+            return min(candidates, key=lambda entry: entry.last_touched_at)
+
+        # Prefer the smallest single model that closes the gap. Otherwise
+        # take the largest step toward it, then re-evaluate after shutdown.
+        def rank(entry: LoadEntry) -> tuple[bool, float, float, str]:
+            too_small = entry.memory_gb < shortfall_gb
+            size = -entry.memory_gb if too_small else entry.memory_gb
+            return too_small, size, entry.last_touched_at, entry.model_id
+
+        return min(candidates, key=rank)
+
+    def _pressure_victim_locked(
+        self, *, model_id: str, pool: str, device: str, required_gb: float,
+        failed_victims: set[str], deferred_ports: set[int],
+    ) -> LoadEntry | None:
+        """Pick one idle model, return None to re-decide, or raise a capacity error.
+
+        The pool lock serializes pressure evictions. This check and the
+        subsequent claim also share the director lock with hot acquires,
+        releases and other kinds of teardown.
+        """
+        from muse.admin.operations import OperationError
+
+        # While waiting on a previous shutdown or the pool lock, another
+        # caller may have loaded or disabled this target. Re-decide before
+        # sacrificing any more idle models, even if the last slot is taken.
+        if (
+            model_id in self.loaded or model_id in self.in_flight_loads
+            or model_id in self._blocked_models or model_id in self._evicting
+            or model_id in self._worker_transitions
+        ):
+            return None
+
+        free, available = self._available_for_device(device)
+        reserved = self._reserved_for_pool(pool, exclude=model_id)
+        if available - reserved >= required_gb:
+            return None
+
+        # A worker transition needs every sibling idle, even a sibling
+        # charged to the other pool. Count only the target pool's memory.
+        busy_ports = self._busy_worker_ports_locked()
+        busy_ports.update(deferred_ports)
+        candidates = []
+        failed = busy = 0.0
+        transient = False
+        for entry in self.loaded.values():
+            if entry.pool != pool:
+                continue
+            in_use = entry.worker_port in busy_ports
+            transient = transient or in_use
+            if entry.model_id in failed_victims:
+                failed += entry.memory_gb
+            elif in_use:
+                busy += entry.memory_gb
+            else:
+                candidates.append(entry)
+
+        budget, headroom = self._pool_limits(pool)
+        needed = required_gb + reserved + headroom
+        shortfall = needed - free
+        if budget is not None:
+            # Only a hard cap proves that evicting every candidate is
+            # futile. Actual release can exceed an estimate on a live probe.
+            evicting = sum(r.memory_gb for r in self._evicting.values() if r.pool == pool)
+            protected = failed + busy + evicting
+            if max(0.0, budget - protected - headroom) - reserved < required_gb:
+                permanent = required_gb > max(0.0, budget - failed - headroom)
+                if required_gb > max(0.0, budget - headroom):
+                    reason = "the request alone exceeds usable capacity"
+                elif permanent:
+                    reason = "failed unloads still occupy capacity"
+                else:
+                    reason = "active work or pending reservations prevent a fit"
+                raise OperationError(
+                    "model_too_large_for_device",
+                    f"cannot fit {model_id!r} in the {budget:.2f} GB {pool} budget: {reason}",
+                    status=503, retryable=not permanent,
+                )
+            shortfall = max(shortfall, needed + self._resident_for_pool(pool) - budget)
+
+        if candidates:
+            return self._choose_victim(candidates, shortfall)
+
+        # External memory can change during the scan. Check once more
+        # before rejecting, still debiting other same-pool reservations.
+        _, available = self._available_for_device(device)
+        if available - reserved >= required_gb:
+            return None
+        transient = (
+            transient
+            or any(mid != model_id and r.pool == pool for mid, r in self.in_flight_loads.items())
+            or any(r.pool in (None, pool) for r in self._evicting.values())
+        )
+        raise OperationError(
+            "model_too_large_for_device",
+            f"cannot fit {model_id!r} on {device}: shortfall {shortfall:.2f} GB; "
+            f"no evictable {pool} candidates remain",
+            status=503, retryable=transient,
+        )
+
     def _evict_lru_until_fits(
         self,
         *,
@@ -1944,7 +2049,7 @@ class LoadDirector:
         device: str,
         required_gb: float = 0.0,
     ) -> None:
-        """Evict refcount==0 models in LRU order until shortfall is met.
+        """Evict idle models in the configured order, rechecking after each.
 
         `required_gb` is the incoming model's memory_gb. When no evictable
         candidates remain, we re-check live availability against it before
@@ -1963,7 +2068,7 @@ class LoadDirector:
 
         Lock discipline (the critical detail of eviction):
           1. Acquire the lock briefly to snapshot evictable candidates
-             and claim the LRU victim (pops it from self.loaded and
+             and claim the selected victim (pops it from self.loaded and
              publishes its evicting reservation).
           2. RELEASE the lock for the slow steps (disable_fn invocation
              + memory release polling). Other threads can hot-acquire
@@ -1983,134 +2088,28 @@ class LoadDirector:
         cumulative_freed_gb = 0.0
         # Track victims whose disable_fn raised so we don't re-pick them
         # on the next iteration. A re-inserted victim retains its
-        # last_touched_at and would otherwise sort back to LRU position
+        # priority and could otherwise be chosen again
         # and loop forever. The set is local to this call: a future
         # acquire is welcome to retry the failed victim, since the
         # worker may have died on its own by then.
         failed_victims: set[str] = set()
+        deferred_ports: set[int] = set()
         target_pool = self._resolve_pool_device(device)
 
+        evicted_any = False
         while cumulative_freed_gb < shortfall_gb:
-            # Capacity may have changed since _decide computed the original
-            # shortfall (another eviction completed, an external allocation
-            # ended, or a previous victim in this loop freed a budget slot).
-            # Re-check before selecting another victim so we never evict a
-            # healthy idle worker after the incoming model already fits.
-            with self.lock:
-                _, current_available_gb = self._available_for_device(device)
-                current_reserved_gb = self._reserved_for_pool(
-                    target_pool, exclude=model_id,
-                )
-                fits_before_victim = (
-                    current_available_gb - current_reserved_gb >= required_gb
-                )
-            if fits_before_victim:
-                self._fire_capacity_listener()
-                return
-
-            # fits_now is set inside the lock below only on the "the model
-            # fits again without evicting anything further" path; checked
-            # right after the lock releases so the capacity_listener fire
-            # (which must never run under self.lock) happens outside it.
-            fits_now = False
-            capacity_failure: BaseException | None = None
-            # ---- under-lock: pick + claim a victim ----
-            with self.lock:
-                # Re-snapshot every iteration: another thread may have
-                # released a model since the last pass, making it newly
-                # evictable.
-                candidates = [
-                    e for e in self.loaded.values()
-                    if (
-                        e.pool == target_pool
-                        and e.refcount == 0
-                        and not e.pinned
-                        and e.model_id not in failed_victims
-                        and e.model_id not in self._worker_transitions
-                        and e.model_id not in self._eviction_claims
+            try:
+                with self.lock:
+                    victim = self._pressure_victim_locked(
+                        model_id=model_id, pool=target_pool, device=device,
+                        required_gb=required_gb, failed_victims=failed_victims,
+                        deferred_ports=deferred_ports,
                     )
-                ]
-                if not candidates:
-                    # Re-check live fit before giving up: a concurrent
-                    # acquire's eviction (or external memory release) may
-                    # have freed enough since our shortfall was computed.
-                    # If the model now fits, return so acquire() re-decides
-                    # (-> load) instead of 503'ing spuriously. Only raise
-                    # when it genuinely still cannot fit an evicted-empty
-                    # device (else acquire would spin re-deciding forever).
-                    # Net out other same-pool in-flight reservations: without
-                    # this, a concurrent pending load (which the live probe
-                    # doesn't see yet) would let this path conclude "fits",
-                    # acquire re-decides -> evict_and_retry -> no candidates ->
-                    # "fits" ... an infinite spin. With it, the model that
-                    # can't fit gets the clean 503.
-                    _, available_gb = self._available_for_device(device)
-                    reserved_gb = self._reserved_for_pool(
-                        target_pool, exclude=model_id,
-                    )
-                    if (available_gb - reserved_gb) >= required_gb:
-                        fits_now = True
-                    else:
-                        # The capacity 503 is retryable (the gateway parks
-                        # and retries instead of surfacing it) when it is
-                        # TRANSIENT in this pool:
-                        #   - a loaded model is in use (refcount > 0) and
-                        #     frees once its request finishes;
-                        #   - OTHER cold loads are in flight: their
-                        #     reservations made the fit fail, and each will
-                        #     commit (evictable residency) or abort (freed).
-                        #     Without this a cold-start burst of distinct
-                        #     models on an empty card mass-503s instead of
-                        #     queueing behind the first load;
-                        #   - an eviction is mid-flight (self._evicting): its
-                        #     VRAM frees when disable_fn completes;
-                        #   - a loaded worker is mid-transition.
-                        evicting_in_pool = any(
-                            rec.pool in (None, target_pool)
-                            for rec in self._evicting.values()
-                        )
-                        any_inuse = (
-                            any(
-                                e.pool == target_pool and e.refcount > 0
-                                for e in self.loaded.values()
-                            )
-                            or any(
-                                k != model_id and rec.pool == target_pool
-                                for k, rec in self.in_flight_loads.items()
-                            )
-                            or evicting_in_pool
-                            or any(
-                                mid in self._worker_transitions
-                                and e.pool == target_pool
-                                for mid, e in self.loaded.items()
-                            )
-                        )
-                        # Lazy import to avoid a cycle: load_director ->
-                        # admin.operations -> supervisor -> load_director.
-                        from muse.admin.operations import OperationError
-                        capacity_failure = OperationError(
-                            "model_too_large_for_device",
-                            (
-                                f"cannot fit {model_id!r} on {device}: "
-                                f"shortfall {shortfall_gb:.2f} GB; "
-                                f"no evictable {target_pool} candidates remain"
-                            ),
-                            status=503,
-                            retryable=any_inuse,
-                        )
-                else:
-                    # LRU first.
-                    victim = min(candidates, key=lambda e: e.last_touched_at)
-                    # Measured strictly (a probe failure propagates with no
-                    # state changed): it is the release-poll baseline.
-                    # Captured before the claim pops the accounting entry, so
-                    # a static budget observes the victim's declared memory
-                    # becoming available only once its reservation drops.
+                    if victim is None:
+                        break
+                    # Measure before popping the entry. A static budget
+                    # credits the slot only once its reservation drops.
                     free_before_gb = self._free_for_device(device)
-                    # LRU never changes an explicit admin block: a blocked
-                    # entry (e.g. a restored failed disable) stays blocked.
-                    # Only a failed-rollback block lifts once this teardown
-                    # succeeds (finish_eviction).
                     claim = self._begin_eviction_locked(
                         victim.model_id,
                         entry=victim,
@@ -2119,19 +2118,12 @@ class LoadDirector:
                         was_blocked=victim.model_id in self._blocked_models,
                         free_before_gb=free_before_gb,
                     )
-
-            # ---- lock released ----
-            if capacity_failure is not None:
-                # Earlier victims in THIS call may have freed memory; notify
-                # other parked requests before this request surfaces its own
-                # capacity error. Foreign callbacks must never run under the
-                # director lock.
-                if cumulative_freed_gb > 0.0:
+            except BaseException:
+                # A prior shutdown may have released a budget slot even
+                # when the live probe stayed flat. Never notify under lock.
+                if evicted_any:
                     self._fire_capacity_listener()
-                raise capacity_failure
-            if fits_now:
-                self._fire_capacity_listener()
-                return
+                raise
 
             # ---- slow steps ----
             # The claim must settle on EVERY exit of this out-of-lock
@@ -2159,16 +2151,20 @@ class LoadDirector:
                     # Exception, not BaseException) so the user can still
                     # Ctrl-C out of a stuck eviction; the finally below
                     # restores the entry for those too.
-                    logger.error(
-                        "disable_fn failed for evicted victim %r; re-inserted into loaded set",
-                        victim_id,
-                        exc_info=True,
-                    )
+                    from muse.admin.operations import OperationError
+
+                    # A sibling can turn hot between our claim and the
+                    # supervisor taking exclusive ownership. Its release
+                    # is a real wakeup, unlike a broken shutdown.
+                    if isinstance(exc, OperationError) and exc.code == "model_in_use":
+                        deferred_ports.add(victim.worker_port)
+                    else:
+                        failed_victims.add(victim_id)
+                        logger.error("disable_fn failed for %r", victim_id, exc_info=True)
                     self.finish_eviction(
                         claim, success=False, error=exc, notify=False,
                     )
                     settled = True
-                    failed_victims.add(victim_id)
                     continue
                 disabled = True
 
@@ -2176,6 +2172,7 @@ class LoadDirector:
                 # bookkeeping may now release the victim (the evicting
                 # marker itself stays until finish_eviction).
                 self.release_eviction_reservation(claim)
+                evicted_any = True
                 # If the model already fits (notably because a configured
                 # working-set budget was the binding limit), do not spend two
                 # seconds waiting for a noisy physical free-memory counter to
@@ -2191,8 +2188,18 @@ class LoadDirector:
                         available_after_shutdown - reserved_after_shutdown
                         >= required_gb
                     )
+                    budget, headroom = self._pool_limits(target_pool)
+                    needs_budget_slot = (
+                        budget is not None
+                        and budget - self._resident_for_pool(target_pool) - headroom
+                        < required_gb + reserved_after_shutdown
+                    )
                 if fits_after_shutdown:
                     freed_this_round = shortfall_gb - cumulative_freed_gb
+                elif needs_budget_slot:
+                    # Polling the OS cannot free another budget slot. Take
+                    # a fresh snapshot before choosing the next victim.
+                    continue
                 else:
                     freed_this_round = self._wait_for_memory_release(
                         min_freed_gb=victim.memory_gb,
@@ -2216,9 +2223,7 @@ class LoadDirector:
                     # Normal success.
                     self.finish_eviction(claim, success=disabled, notify=False)
 
-        # Loop exited normally: cumulative_freed_gb >= shortfall_gb, i.e.
-        # eviction freed enough. Outside the lock (the last statement above
-        # released it), so this fire is safe.
+        # Re-decide from live capacity before admission. Notify unlocked.
         self._fire_capacity_listener()
         return
 
@@ -2357,6 +2362,25 @@ class LoadDirector:
             )
         return float(self.memory_probe.cpu_free_gb())
 
+    def _pool_limits(self, pool: str) -> tuple[float | None, float]:
+        """The configured working-set cap and reserved headroom for a pool."""
+        if pool == "cuda":
+            return self.gpu_budget_gb, self.gpu_headroom_gb
+        return self.cpu_budget_gb, self.cpu_headroom_gb
+
+    def _remaining_budget(self, pool: str, budget: float | None) -> float | None:
+        return None if budget is None else max(0.0, budget - self._resident_for_pool(pool))
+
+    def pool_snapshot(self, pool: str) -> PoolSnapshot:
+        """Snapshot admission accounting without probing hardware under the lock."""
+        with self.lock:
+            budget, headroom = self._pool_limits(pool)
+            return PoolSnapshot(
+                budget_gb=budget, headroom_gb=headroom,
+                remaining_gb=self._remaining_budget(pool, budget),
+                reserved_gb=self._reserved_for_pool(pool),
+            )
+
     def _available_for_device(self, device: str) -> tuple[float, float]:
         """Return (free_before_gb, available_gb).
 
@@ -2367,22 +2391,10 @@ class LoadDirector:
         """
         free = self._free_for_device(device)
         pool = self._resolve_pool_device(device)
-        if pool == "cuda":
-            budget = self.gpu_budget_gb
-            headroom = self.gpu_headroom_gb
-        else:
-            budget = self.cpu_budget_gb
-            headroom = self.cpu_headroom_gb
-
-        remaining_budget = None
-        if budget is not None:
-            remaining_budget = max(
-                0.0, float(budget) - self._resident_for_pool(pool),
-            )
-
+        budget, headroom = self._pool_limits(pool)
         available = available_capacity_gb(
             live_free_gb=free,
-            budget_gb=remaining_budget,
+            budget_gb=self._remaining_budget(pool, budget),
             headroom_gb=headroom,
         )
         # `_free_for_device` always returns a numeric conservative fallback,

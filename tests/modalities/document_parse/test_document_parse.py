@@ -159,6 +159,28 @@ def test_route_rejects_bad_pdf_and_invalid_params():
     assert r3.json()["error"]["code"] == "invalid_document"
 
 
+def test_document_limit_uses_registry_and_env_precedence(tmp_path, monkeypatch):
+    from muse.core import config
+    from muse.modalities.document_parse.codec import max_document_bytes
+
+    path = tmp_path / "config.yaml"
+    path.write_text("limits:\n  document_input_max_bytes: 4096\n")
+    monkeypatch.setenv("MUSE_CONFIG", str(path))
+    monkeypatch.delenv("MUSE_DOCUMENT_INPUT_MAX_BYTES", raising=False)
+    config.reset_config()
+    assert max_document_bytes() == 4096
+    monkeypatch.setenv("MUSE_DOCUMENT_INPUT_MAX_BYTES", "512")
+    assert max_document_bytes() == 512
+
+
+@pytest.mark.parametrize("invalid", ["0", "-10", "not-bytes"])
+def test_invalid_document_limit_keeps_safe_default(monkeypatch, invalid):
+    from muse.modalities.document_parse.codec import max_document_bytes
+
+    monkeypatch.setenv("MUSE_DOCUMENT_INPUT_MAX_BYTES", invalid)
+    assert max_document_bytes() == 50 * 1024**2
+
+
 def test_route_payload_too_large(monkeypatch):
     monkeypatch.setenv("MUSE_DOCUMENT_INPUT_MAX_BYTES", "64")
     client, _ = _client_with_fake()

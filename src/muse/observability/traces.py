@@ -24,6 +24,7 @@ class RequestTrace:
     modality: str
     started_at: float = field(default_factory=time.monotonic)
     cold: bool = False
+    pool: str | None = None
     load_ms: float = 0.0
     queued_ms: float = 0.0
     forward_ms: float = 0.0
@@ -103,6 +104,7 @@ class RequestTrace:
                 "evicted_models": json.dumps(
                     self.evicted_models, separators=(",", ":"),
                 ),
+                "pool": self.pool,
                 "status": status,
                 "stream": stream,
             }

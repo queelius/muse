@@ -1,10 +1,10 @@
 # Decisions (`decision/evaluation`)
 
-`POST /v1/systemone` answers typed questions about one shared `state` with
-local decision models. Instead of generating prose, each answer comes from
-a complete probability distribution over the options you list. The wire
-shape is a text-only subset of TypeSafe's System One API (Choice, Score,
-Noul), with one difference: you must always name a Muse catalog `model`.
+Use `POST /v1/systemone` for typed questions about one state and
+`POST /v1/systemone/batch` for multiple independent states on one model.
+Both routes require an explicit catalog `model`. The text-only request
+supports Choice, Score and Noul questions. The server computes distributions
+over the options for each question.
 
 ```bash
 muse pull decima-base            # CPU, ~0.37 GB
@@ -77,7 +77,7 @@ Muse rejects the following rather than ignoring them:
 
 | Limit | Value | Error |
 |---|---|---|
-| Body | 128 KiB, enforced as the body streams in at both the gateway and the worker | 413 `body_too_large` |
+| Single request body | 128 KiB | 413 `body_too_large` |
 | State | 64 KiB, measured as UTF-8 bytes of the string or of compact JSON | 413 `state_too_large` |
 | State nesting | 8 levels | 400 `state_too_deep` |
 | Questions | 1–16 | 400 `invalid_questions` |
@@ -92,6 +92,40 @@ Every question is rendered and checked before any is evaluated. If one
 question is too long, the whole batch is rejected; nothing is truncated
 or shortened. Decima puts the question text into each option, so a long
 question can exceed its 64-token option budget.
+
+## Multiple states
+
+Send a single JSON body to `POST /v1/systemone/batch`. Each item has its own
+`state` and `questions`. A non-null `id` must be unique within the batch.
+
+```json
+{
+  "model": "decima-base",
+  "items": [
+    {
+      "id": "order-1",
+      "state": "The customer reports a duplicate charge.",
+      "questions": {
+        "refund": {"type": "noul", "instructions": "The customer needs a refund."}
+      }
+    },
+    {
+      "id": "order-2",
+      "state": "The package arrived.",
+      "questions": {
+        "delivered": {"type": "noul", "instructions": "Delivery is complete."}
+      }
+    }
+  ]
+}
+```
+
+The batch limit is 512 KiB and 1–64 items. The 64 KiB state and 1–16
+question limits apply separately to each item. The response has
+`object: "decision.batch"` and a `results` array in request order. Each
+result has a zero-based `index`, `id`, `answers` and `usage`. The top-level
+`usage` reports `items`, `questions` and `elapsed_ms`. The server rejects
+an invalid batch as a unit.
 
 ## Answers
 
@@ -170,7 +204,7 @@ The gateway parses the body strictly before choosing a model, so a
 malformed request never triggers a cold load.
 
 **A client that gives up stops its batch.** The modality lists
-`/v1/systemone` in `CANCEL_ON_DISCONNECT_PATHS`, so when a client
+both routes in `CANCEL_ON_DISCONNECT_PATHS`, so when a client
 disconnects, the gateway closes its worker connection at once. The
 worker sees the disconnect and stops the batch before its next question.
 The question already running always finishes, and the model takes no
@@ -184,7 +218,7 @@ questions or answers.
 ## Clients
 
 ```bash
-curl -s localhost:8000/v1/systemone -H 'content-type: application/json' -d '{
+curl -fsS http://127.0.0.1:8000/v1/systemone -H 'content-type: application/json' -d '{
   "model": "decima-base", "state": "Our checkout is down",
   "questions": {"urgent": {"type": "noul", "instructions": "This needs action now."}}}'
 ```
@@ -198,9 +232,10 @@ out = DecisionClient().decide(model="decima-base", state="Our checkout is down",
 print(out["answers"]["urgent"]["noul"])
 ```
 
-Both clients check the request with the server's parser before sending it.
-MCP's `muse_decide` tool requires `model`, `state` and `questions`, and
-returns the full envelope. See also `examples/decisions.py`.
+The Python client uses the same parser as the server before sending
+a request. For a batch use `DecisionClient().evaluate_batch(model=..., items=...)`.
+The corresponding MCP tools are `muse_decide` and `muse_decide_batch`.
+See [the example client](../examples/decisions.py).
 
 ## Compatibility
 

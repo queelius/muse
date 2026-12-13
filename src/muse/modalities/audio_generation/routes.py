@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.inference import run_locked
 from muse.modalities.audio_generation.codec import (
     UnsupportedFormatError,
@@ -112,11 +113,16 @@ def _apply_mastering(
 def build_router(registry: ModalityRegistry) -> APIRouter:
     router = APIRouter(prefix="/v1/audio", tags=["audio/generation"])
 
-    @router.post("/music")
+    responses = media_responses(
+        "Encoded audio in the requested response_format.",
+        binary=tuple(content_type_for(fmt) for fmt in ("wav", "opus", "mp3", "flac")),
+    )
+
+    @router.post("/music", response_class=Response, responses=responses)
     async def music(req: AudioGenerationRequest):
         return await _handle(registry, req, kind="music")
 
-    @router.post("/sfx")
+    @router.post("/sfx", response_class=Response, responses=responses)
     async def sfx(req: AudioGenerationRequest):
         return await _handle(registry, req, kind="sfx")
 

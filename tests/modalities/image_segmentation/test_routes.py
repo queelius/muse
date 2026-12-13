@@ -449,11 +449,12 @@ class _RaisingSegmenter:
         raise self._exc
 
 
-@pytest.mark.parametrize(("message", "status", "code"), [
-    ("segmenter failed", 500, "internal_error"),
+@pytest.mark.parametrize("message,status,code", [
+    ("backend failed", 500, "internal_error"),
     ("CUDA out of memory", 503, "cuda_oom"),
 ])
-def test_runtime_error_classification(message, status, code):
+def test_runtime_error_uses_server_error_envelope(message, status, code):
+    """Preserve the server's specific retry signal for memory pressure."""
     model = _RaisingSegmenter(RuntimeError(message))
     client = _build_client(model, raise_server_exceptions=False)
     r = client.post(
@@ -462,7 +463,10 @@ def test_runtime_error_classification(message, status, code):
         data={"model": "raiser-seg", "mode": "auto"},
     )
     assert r.status_code == status, r.text
-    assert r.json()["error"]["code"] == code
+    body = r.json()
+    assert body["error"]["code"] == code
+    assert body["error"]["type"] == "server_error"
+    assert message not in body["error"]["message"]
 
 
 def test_capability_error_is_400():

@@ -232,9 +232,24 @@ class Qwen3TTSRuntime:
             if int(warm_rows) > 0:
                 # Allocate the rows and capture the graphs now: on the first
                 # joins at each new bucket they would stall live lines.
-                self._engine.warm(int(warm_rows),
-                                  prepare=lambda: self._prepare(WARM_TEXT, None, None),
-                                  prefill_lengths=WARM_PREFILL_LENGTHS if graphs else ())
+                # A small engine needs only the reference prompt at startup.
+                # Wide engines pre-capture more shapes to avoid stalling streams.
+                wide_warmup = graphs and int(warm_rows) > qwen3_tts_batch.INT8_MAX_ROWS
+                try:
+                    self._engine.warm(
+                        int(warm_rows), prepare=lambda: self._prepare(WARM_TEXT, None, None),
+                        prefill_lengths=WARM_PREFILL_LENGTHS if wide_warmup else (),
+                    )
+                except Exception:
+                    self.close()
+                    self._inference_lock = threading.Lock()
+                    logger.warning("Batch warmup failed, serving one line at a time", exc_info=True)
+
+    def close(self) -> None:
+        """Stop the thread holding the model and its GPU graphs on unload."""
+        if self._engine is not None:
+            self._engine.close()
+            self._engine = None
 
     # -- protocol ------------------------------------------------------------
 

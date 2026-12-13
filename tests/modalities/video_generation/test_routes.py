@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from tests.modalities._common.fake_imageio import FakeImageIO
 
 from muse.core.registry import ModalityRegistry
 from muse.core.server import create_app
@@ -36,17 +37,6 @@ class RecordingModel:
         )
 
 
-def _fake_imageio_factory(format_marker: bytes):
-    """Build a fake imageio module that writes deterministic bytes."""
-    fake_imageio = type("ii", (), {})()
-
-    def fake_mimwrite(buf, frames, *, fps, codec, format, **_):
-        buf.write(format_marker + f":{codec}:{fps}:{len(frames)}".encode())
-
-    fake_imageio.mimwrite = fake_mimwrite
-    return fake_imageio
-
-
 @pytest.fixture
 def client_default():
     backend = RecordingModel()
@@ -65,7 +55,7 @@ def client_default():
 
 def test_post_returns_mp4_by_default(client_default):
     client, _ = client_default
-    fake = _fake_imageio_factory(b"FAKEMP4")
+    fake = FakeImageIO(b"FAKEMP4")
     with patch(
         "muse.modalities._common.video_codec._try_import_imageio",
         return_value=fake,
@@ -89,7 +79,7 @@ def test_post_returns_mp4_by_default(client_default):
 
 def test_post_response_format_webm(client_default):
     client, _ = client_default
-    fake = _fake_imageio_factory(b"FAKEWEBM")
+    fake = FakeImageIO(b"FAKEWEBM")
     with patch(
         "muse.modalities._common.video_codec._try_import_imageio",
         return_value=fake,
@@ -155,7 +145,7 @@ def test_mp4_not_subject_to_frames_b64_cap(client_default, monkeypatch):
     monkeypatch.setenv("MUSE_VIDEO_MAX_FRAMES_B64", "3")
 
     client, _ = client_default
-    fake = _fake_imageio_factory(b"FAKEMP4")
+    fake = FakeImageIO(b"FAKEMP4")
     with patch(
         "muse.modalities._common.video_codec._try_import_imageio",
         return_value=fake,
@@ -186,7 +176,7 @@ def test_max_frames_b64_reads_config_live(monkeypatch):
 
 def test_post_n_2_returns_two_videos_for_mp4(client_default):
     client, _ = client_default
-    fake = _fake_imageio_factory(b"FAKEMP4")
+    fake = FakeImageIO(b"FAKEMP4")
     with patch(
         "muse.modalities._common.video_codec._try_import_imageio",
         return_value=fake,
@@ -259,7 +249,7 @@ def test_post_n_too_large_returns_422(client_default):
 def test_post_size_parsed_into_width_and_height(client_default):
     """size='WxH' is split and forwarded as width + height to backend."""
     client, backend = client_default
-    fake = _fake_imageio_factory(b"FAKEMP4")
+    fake = FakeImageIO(b"FAKEMP4")
     with patch(
         "muse.modalities._common.video_codec._try_import_imageio",
         return_value=fake,
@@ -322,7 +312,7 @@ def test_post_seed_offset_per_n(client_default):
         registry=reg, routers={MODALITY: build_router(reg)},
     )
     client = TestClient(app)
-    fake = _fake_imageio_factory(b"FAKEMP4")
+    fake = FakeImageIO(b"FAKEMP4")
     seeds_seen = []
 
     original_generate = backend.generate
@@ -400,7 +390,7 @@ def test_empty_frames_returns_openai_error_envelope():
     app = create_app(registry=reg, routers={MODALITY: build_router(reg)})
     client = TestClient(app, raise_server_exceptions=False)
 
-    fake = _fake_imageio_factory(b"FAKEMP4")
+    fake = FakeImageIO(b"FAKEMP4")
     with patch(
         "muse.modalities._common.video_codec._try_import_imageio",
         return_value=fake,
@@ -456,7 +446,7 @@ def test_encoding_runs_off_the_event_loop(client_default, monkeypatch):
     spy_on(monkeypatch, video_routes, "encode_mp4", seen)
     with patch(
         "muse.modalities._common.video_codec._try_import_imageio",
-        return_value=_fake_imageio_factory(b"MP4"),
+        return_value=FakeImageIO(b"MP4"),
     ):
         r = client.post("/v1/video/generations", json={
             "prompt": "x", "model": "fake-vid", "n": 2,

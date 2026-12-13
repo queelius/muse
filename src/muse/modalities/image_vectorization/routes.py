@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse, Response
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.images import read_and_decode_upload
 from muse.modalities._common.inference import offload_call
 from muse.modalities.image_vectorization.codec import encode_vectorization
@@ -32,7 +33,10 @@ def _max_input_side() -> int:
 def build_router(registry: ModalityRegistry) -> APIRouter:
     router = APIRouter(prefix="/v1/images", tags=[MODALITY])
 
-    @router.post("/vectorize")
+    @router.post("/vectorize", responses=media_responses(
+        "JSON or an SVG file for response_format=svg.",
+        binary=("image/svg+xml",),
+    ))
     async def vectorize(
         image: UploadFile = File(...),
         model: str | None = Form(None),

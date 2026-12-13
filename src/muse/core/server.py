@@ -34,6 +34,18 @@ from muse.core.registry import ModalityRegistry
 logger = logging.getLogger(__name__)
 
 
+def app_base_url(request: Request) -> str:
+    """Include this app's mount path, even inside another ASGI application."""
+    return str(request.base_url.replace(path=request.scope.get("root_path", ""))).rstrip("/")
+
+
+def app_route_path(request: Request) -> str:
+    """Match the original request against route declarations inside this app."""
+    path = request.url.path
+    prefix = request.scope.get("root_path", "").rstrip("/")
+    return path[len(prefix):] if prefix and path.startswith(f"{prefix}/") else path
+
+
 def _is_cuda_oom(exc: BaseException) -> bool:
     """Return True if ``exc`` is a CUDA/ROCm out-of-memory error.
 
@@ -88,7 +100,7 @@ def create_app(
     `routers` maps modality-name → APIRouter. Each router is mounted
     with its own internal paths (e.g. /v1/audio/speech).
     """
-    app = FastAPI(title=title)
+    app = FastAPI(title=title, version=__version__)
 
     @app.exception_handler(ModelNotFoundError)
     async def _model_not_found_handler(request: Request, exc: ModelNotFoundError):
@@ -190,12 +202,19 @@ def create_app(
         discovery = {
             tag: d for tag, d in modality_discovery().items() if tag in routers
         }
+        server = server_block(
+            version=__version__, node=node_name(None), base_url=app_base_url(request),
+        )
+        # Markdown guides are gateway-only. Link only to routes on this worker.
+        prefix = request.scope.get("root_path", "").rstrip("/")
+        server["links"] = {
+            key: prefix + app.url_path_for(name)
+            for key, name in (("openapi", "openapi"), ("health", "health"),
+                              ("models", "list_models"), ("capabilities", "capabilities"))
+        }
         try:
             return build_document(
-                server=server_block(
-                    version=__version__, node=node_name(None),
-                    base_url=str(request.base_url).rstrip("/"),
-                ),
+                server=server,
                 discovery=discovery, models=pairs, modality=modality, model=model,
             )
         except UnknownFilter as exc:

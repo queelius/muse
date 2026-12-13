@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import re
 from types import SimpleNamespace
 
@@ -71,24 +72,53 @@ def client_with_token(tmp_path, monkeypatch):
     state.telemetry_store.close()
 
 
-def test_summary_requires_token(client_no_token):
-    assert client_no_token.get("/v1/telemetry/summary").status_code == 503
+def test_status_requires_token(client_no_token):
+    assert client_no_token.get("/status").status_code == 503
 
 
-def test_summary_ok_with_token(client_with_token):
+def test_status_ok_with_token(client_with_token):
     r = client_with_token.get(
-        "/v1/telemetry/summary", headers={"Authorization": "Bearer t"}
+        "/status", headers={"Authorization": "Bearer t"}
     )
     assert r.status_code == 200
     body = r.json()
-    assert "loaded" in body and "node" in body
+    assert "models" in body and "node" in body
     assert body["node"] == "test-node"
-    assert body["loaded"] == []
-    assert body["in_flight"] == 0
+    assert body["models"] == []
+    assert body["active"] == body["waiting"] == 0
     assert body["dropped_events"] == 0
 
 
-def test_summary_snapshots_director_state_under_its_lock(client_with_token):
+def test_status_unavailable_without_director(client_with_token):
+    client_with_token.state_ref.director = None
+    response = client_with_token.get("/status", headers={"Authorization": "Bearer t"})
+    assert response.status_code == 503
+
+
+def test_recent_activity_is_bounded_and_ignores_samples(client_with_token):
+    client = client_with_token
+    headers = {"Authorization": "Bearer t"}
+    path = "/status"
+    assert client.get(path + "?recent=5").status_code == 401
+    assert client.get(path + "?recent=5", headers=headers).json()["recent"] == []
+    client.state_ref.telemetry_store.insert_many([
+        event_to_row("request", 1, model_id="old", status=200),
+        event_to_row("model_evict", 2, model_id="a", reason="idle"),
+        event_to_row("model_load", 3, model_id="b", cold_load_seconds=0.3),
+        event_to_row("request", 3, model_id="b", status=503, request_id="r"),
+        event_to_row("sample", 4, free_ram_gb=7.5),
+    ])
+    assert client.get(path + "?recent=0", headers=headers).json()["recent"] == []
+    rows = client.get(path + "?recent=3", headers=headers).json()["recent"]
+    assert [r["type"] for r in rows] == ["request", "model_load", "model_evict"]
+    assert rows[0]["status"] == 503 and rows[0]["request_id"] == "r"
+    assert rows[1]["cold_load_seconds"] == 0.3
+    assert rows[2]["reason"] == "idle"
+    for invalid in (-1, 51):
+        assert client.get(path, headers=headers, params={"recent": invalid}).status_code == 422
+
+
+def test_status_snapshots_director_state_under_its_lock(client_with_token):
     state = client_with_token.state_ref
 
     class TrackingLock:
@@ -113,12 +143,12 @@ def test_summary_snapshots_director_state_under_its_lock(client_with_token):
     state.director.in_flight_loads = LockedMapping()
 
     r = client_with_token.get(
-        "/v1/telemetry/summary", headers={"Authorization": "Bearer t"}
+        "/status", headers={"Authorization": "Bearer t"}
     )
     assert r.status_code == 200
 
 
-def test_summary_projects_mutable_entry_fields_while_director_is_locked(
+def test_status_projects_mutable_entry_fields_while_director_is_locked(
     client_with_token,
 ):
     state = client_with_token.state_ref
@@ -155,24 +185,22 @@ def test_summary_projects_mutable_entry_fields_while_director_is_locked(
     state.director.loaded = {"m": LockCheckedEntry()}
 
     response = client_with_token.get(
-        "/v1/telemetry/summary", headers={"Authorization": "Bearer t"}
+        "/status", headers={"Authorization": "Bearer t"}
     )
 
     assert response.status_code == 200
-    assert response.json()["loaded"] == [{
-        "model_id": "m",
-        "pool": "cpu",
-        "gb": 1.25,
-        "last_used": 12.0,
+    assert response.json()["models"] == [{
+        "id": "m", "loaded": True, "worker_busy": False,
+        "pool": "cpu", "memory_gb": 1.25,
+        "idle_seconds": pytest.approx(time.monotonic() - 12, abs=1), "idle_remaining_seconds": None,
+        "last_cold_load_seconds": None, "last_forward_ms": None,
+        "active": 0,
         "queue_depth": 0,
     }]
 
 
-def test_summary_includes_queue_depth(client_with_token):
-    """loaded[] entries carry the live per-model queue_depth from the
-    gateway's ConcurrencyGate, mirroring /v1/admin/memory's discipline:
-    present (0 or more) when a gate is bound, so an operator can see
-    parked waiters from the dashboard summary too."""
+def test_status_includes_queue_depth(client_with_token):
+    """Resident model entries include the current concurrency gate depth."""
     from muse.cli_impl.queueing import ConcurrencyGate
 
     state = client_with_token.state_ref
@@ -188,18 +216,15 @@ def test_summary_includes_queue_depth(client_with_token):
     state.concurrency_gate = gate
 
     r = client_with_token.get(
-        "/v1/telemetry/summary", headers={"Authorization": "Bearer t"}
+        "/status", headers={"Authorization": "Bearer t"}
     )
     assert r.status_code == 200
-    entry = [e for e in r.json()["loaded"] if e["model_id"] == "m"][0]
+    entry = [e for e in r.json()["models"] if e["id"] == "m"][0]
     assert entry["queue_depth"] == 2
 
 
-def test_summary_queue_depth_zero_when_no_gate_bound(client_with_token):
-    """Bare test state has no concurrency_gate attribute at all (unlike
-    production SupervisorState's default field), so summary() must guard
-    with getattr and fall back to an empty depths mapping -> queue_depth 0
-    for a loaded model, rather than raising AttributeError."""
+def test_status_queue_depth_zero_when_no_gate_bound(client_with_token):
+    """Without a gate there are no requests waiting at one."""
     state = client_with_token.state_ref
     assert not hasattr(state, "concurrency_gate")
     state.director.loaded["m"] = SimpleNamespace(
@@ -207,17 +232,15 @@ def test_summary_queue_depth_zero_when_no_gate_bound(client_with_token):
     )
 
     r = client_with_token.get(
-        "/v1/telemetry/summary", headers={"Authorization": "Bearer t"}
+        "/status", headers={"Authorization": "Bearer t"}
     )
     assert r.status_code == 200
-    entry = [e for e in r.json()["loaded"] if e["model_id"] == "m"][0]
+    entry = [e for e in r.json()["models"] if e["id"] == "m"][0]
     assert entry["queue_depth"] == 0
 
 
-def test_summary_lists_cold_start_queuers(client_with_token):
-    """#331: waiters parked on a model during its own cold start (not yet in
-    director.loaded) must be visible via a `queued` list -- the loaded[]
-    projection alone hides queue pressure exactly when it is deepest."""
+def test_status_lists_cold_start_queuers(client_with_token):
+    """Waiters appear in the inventory even before a model becomes resident."""
     from muse.cli_impl.queueing import ConcurrencyGate
 
     state = client_with_token.state_ref
@@ -229,20 +252,26 @@ def test_summary_lists_cold_start_queuers(client_with_token):
     state.concurrency_gate = gate
 
     r = client_with_token.get(
-        "/v1/telemetry/summary", headers={"Authorization": "Bearer t"}
+        "/status", headers={"Authorization": "Bearer t"}
     )
     assert r.status_code == 200
-    assert r.json()["queued"] == [{"model_id": "coldy", "queue_depth": 2}]
+    assert r.json()["models"] == [{"id": "coldy", "loaded": False, "queue_depth": 2}]
 
 
-def test_summary_queued_empty_when_no_gate(client_with_token):
-    """Shape stability: `queued` is always present (empty without a gate or
-    with no cold-start waiters), so consumers need no key-existence checks."""
-    r = client_with_token.get(
-        "/v1/telemetry/summary", headers={"Authorization": "Bearer t"}
-    )
-    assert r.status_code == 200
-    assert r.json()["queued"] == []
+def test_status_scopes_rows_and_events_but_preserves_global_context(client_with_token):
+    state = client_with_token.state_ref
+    state.director.in_flight_loads = {"a": object(), "b": object()}
+    state.unservable_reasons = {"a": "missing model files"}
+    state.telemetry_store.insert_many([
+        event_to_row("request", 1, model_id="a"), event_to_row("request", 2, model_id="b"),
+    ])
+    response = client_with_token.get("/status?model=a", headers={"Authorization": "Bearer t"})
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert body["loading"] == ["a", "b"]
+    row, = body["models"]
+    assert row["id"] == "a" and row["unservable_reason"] == "missing model files"
+    assert [r["model_id"] for r in body["recent"]] == ["a"]
 
 
 def test_series_ok(client_with_token):
@@ -289,14 +318,28 @@ def test_dashboard_html_is_self_contained(client_with_token):
     # no external resource loads (works internet-exposed / strict CSP)
     assert not re.search(r'(src|href)\s*=\s*["\']https?://', body)
     assert body.isascii()
-    assert "VRAM over time" in body
-    assert "Cold vs hot evidence" in body
-    assert "Recent request traces" in body
-    assert '"legacy"' in body
-    assert "circle" in body
-    assert "d.queued" in body
-    assert "MAX_LOG_LINES" in body
-    assert "reqSeq" in body
+    assert 'id="resident"' in body
+    assert 'dialog.showModal()' in body
+    assert 'logs.textContent' in body
+    assert 'innerHTML' not in body
+    assert 'read("status")' in body
+    assert 'id="recent"' in body
+    assert 'read("v1/telemetry/logs?"' in body
+    assert 'EventSource' not in body
+    assert '/v1/admin/' not in body
+    assert 'method:' not in body
+    assert 'data.models' in body
+    assert 'data.loading' in body
+
+
+def test_dashboard_links_resolve_inside_a_mount(client_with_token):
+    from urllib.parse import urljoin
+
+    page = client_with_token.get("/dashboard").text
+    base = "http://testserver/tools/muse/dashboard"
+    links = {urljoin(base, url) for url in re.findall(r'<a href="([^"]+)"', page)}
+    for path in ("llms.txt", "v1/capabilities", "docs"):
+        assert f"http://testserver/tools/muse/{path}" in links
 
 
 def test_report_and_traces_endpoints(client_with_token):
@@ -372,9 +415,9 @@ def test_dashboard_data_can_be_opened_explicitly(tmp_path, monkeypatch):
     app, state = _make_app(tmp_path)
     try:
         client = TestClient(app)
-        response = client.get("/v1/telemetry/summary")
+        response = client.get("/status")
         assert response.status_code == 200
-        assert response.json()["auth_required"] is False
+        assert response.json()["models"] == []
     finally:
         state.telemetry_store.close()
 
@@ -548,10 +591,7 @@ async def test_stream_model_logs_streams_live_lines_and_unsubscribes_on_close():
     assert not hub._subscribers.get("m")
 
 
-def test_summary_in_flight_counts_requests_not_cold_loads(client_with_token):
-    """`in_flight` is in-flight REQUESTS (requests holding a director
-    refcount plus requests parked on a concurrency gate). Cold loads in
-    progress are a separate key."""
+def test_status_separates_active_requests_gate_waiters_and_loads(client_with_token):
     from muse.cli_impl.queueing import ConcurrencyGate
 
     state = client_with_token.state_ref
@@ -567,34 +607,53 @@ def test_summary_in_flight_counts_requests_not_cold_loads(client_with_token):
     state.concurrency_gate = gate
 
     body = client_with_token.get(
-        "/v1/telemetry/summary", headers={"Authorization": "Bearer t"}
+        "/status", headers={"Authorization": "Bearer t"}
     ).json()
-    assert body["in_flight"] == 5
-    assert body["in_flight_loads"] == 1
+    assert body["active"] == 2
+    assert body["waiting"] == 3
+    assert body["loading"] == ["c"]
+    assert body["models"][0]["active"] == 2
 
 
-def test_log_tail_remints_a_ticket_when_the_stream_closes():
-    """After the ticket TTL a reconnect 401s and the browser closes the
-    EventSource for good; the page must mint a fresh ticket and reopen."""
-    from muse.observability.dashboard import DASHBOARD_HTML
+def test_log_snapshot_follows_shared_worker_and_limits_history(client_with_token):
+    state = client_with_token.state_ref
+    state.workers = [SimpleNamespace(models=["b", "c"], log_key="a")]
+    for line in ("first", "second", "<script>"):
+        state.log_hub.append("a", line)
+    headers = {"Authorization": "Bearer t"}
+    path = "/v1/telemetry/logs?model_id=c"
+    assert client_with_token.get(path).status_code == 401
+    response = client_with_token.get(path + "&limit=2", headers=headers)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {
+        "model_id": "c", "log_key": "a", "lines": ["second", "<script>"], "truncated": True,
+    }
+    assert client_with_token.get(path, headers=headers).json()["truncated"] is False
+    for limit in (0, 501):
+        assert client_with_token.get(path + f"&limit={limit}", headers=headers).status_code == 422
+    assert client_with_token.get("/v1/telemetry/logs?model_id=x", headers=headers).json()["lines"] == []
 
-    assert "EventSource.CLOSED" in DASHBOARD_HTML
-    assert "scheduleLogReconnect" in DASHBOARD_HTML
 
+def test_trace_filters_select_before_limiting(client_with_token):
+    import time
 
-def test_dashboard_includes_operator_console_and_playground_tabs(client_with_token):
-    r = client_with_token.get("/dashboard")
-    assert r.status_code == 200
-    body = r.text
-    assert 'id="tab-operator"' in body
-    assert 'id="tab-playground"' in body
-    assert "/v1/admin/workers" in body
-    assert "/v1/admin/jobs" in body
-    assert "/v1/capabilities" in body
-    assert "runPlayground" in body
-    assert "renderPlaygroundJson" in body
-    assert "modalitiesByTag" in body
-    assert "hydrateExample" in body
-    assert "makeSampleFile" in body
-    assert "modelSupportsRoute" in body
+    now = time.time()
+    client_with_token.state_ref.telemetry_store.insert_many([
+        event_to_row("request", now - age, request_id=rid, model_id="m",
+                     modality="audio/speech", cold=False, latency_ms=5.0, status=status)
+        for age, rid, status in [(3, "r10", 503), (2, "r1", 400), (1, "ok", 200)]
+    ])
 
+    def ids(**params):
+        response = client_with_token.get(
+            "/v1/telemetry/traces", params=params, headers={"Authorization": "Bearer t"},
+        )
+        assert response.status_code == 200
+        return [row["request_id"] for row in response.json()["rows"]]
+
+    assert ids(errors_only=True, limit=1) == ["r1"]
+    assert ids(errors_only=True) == ["r1", "r10"]
+    assert ids(request_id="r1") == ["r1"]
+    assert ids(request_id="ok", errors_only=True) == []
+    assert ids(request_id="r%") == []

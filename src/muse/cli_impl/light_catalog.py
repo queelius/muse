@@ -18,6 +18,7 @@ from muse.core import catalog as _catalog
 from muse.core.catalog import CatalogError
 from muse.core.catalog_store import read_catalog_snapshot
 from muse.core.light import LightModel, LightRequestError
+from muse.core.server import app_route_path
 
 
 class GatewayLightCatalog:
@@ -66,7 +67,9 @@ class GatewayLightCatalog:
     async def forward(self, request: Request, model_id: str) -> Response:
         from muse.cli_impl import gateway as gw
 
+        # Worker routers are always mounted at their own root.
+        path = app_route_path(request)
         return await gw._route_via_director(
-            request, request.url.path.lstrip("/"), model_id, self._state,
+            request, path.lstrip("/"), model_id, self._state,
             self._timeout, cancellable_paths=self._cancellable,
         )

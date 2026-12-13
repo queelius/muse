@@ -1723,6 +1723,37 @@ def test_get_manifest_copy_is_deep_for_resolver_models(tmp_catalog):
 # go through `_write_catalog`'s atomic rename, which updates mtime).
 
 
+def test_scoped_catalog_read_copies_only_one_entry_and_protects_cache(tmp_catalog):
+    from unittest.mock import patch
+    from muse.core import catalog_store as store
+
+    store._write_catalog({"alpha": {"tags": ["one"]}, "beta": {}})
+    with patch.object(store, "_deep_copy_catalog", wraps=store._deep_copy_catalog) as copy:
+        first = store._read_catalog(only="alpha")
+        assert set(first) == {"alpha"}
+        assert set(copy.call_args.args[0]) == {"alpha"}
+    first["alpha"]["tags"].append("edited")
+    assert store._read_catalog(only="alpha")["alpha"]["tags"] == ["one"]
+    assert store._read_catalog(only="missing") == {}
+    assert set(store._read_catalog()) == {"alpha", "beta"}
+
+
+def test_scoped_catalog_read_tracks_replacement_and_last_good_parse(tmp_catalog):
+    from muse.core import catalog_store as store
+
+    store._write_catalog({"alpha": {"enabled": True}, "beta": {}})
+    assert store._read_catalog(only="alpha")["alpha"]["enabled"] is True
+    path = store._catalog_path()
+    replacement = path.with_suffix(".tmp")
+    replacement.write_text('{"alpha":{"enabled":false},"gamma":{}}')
+    replacement.replace(path)
+    assert store._read_catalog(only="alpha")["alpha"]["enabled"] is False
+    path.write_text("{")
+    store._read_catalog(only="alpha")["alpha"]["enabled"] = True
+    assert store._read_catalog(only="alpha")["alpha"]["enabled"] is False
+    assert set(store._read_catalog()) == {"alpha", "gamma"}
+
+
 def test_read_catalog_caches_consecutive_reads(tmp_catalog):
     """Two consecutive _read_catalog() calls hit disk only once.
 

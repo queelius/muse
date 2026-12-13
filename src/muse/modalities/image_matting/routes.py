@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse, Response
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.fields import (
     FieldError,
     check_choice,
@@ -35,7 +36,10 @@ MODALITY = "image/matting"
 def build_router(registry: ModalityRegistry) -> APIRouter:
     router = APIRouter(prefix="/v1/images", tags=[MODALITY])
 
-    @router.post("/matting")
+    @router.post("/matting", responses=media_responses(
+        "JSON or a PNG file for response_format=png.",
+        binary=("image/png",),
+    ))
     async def matte(
         image: UploadFile = File(...),
         model: str | None = Form(None),

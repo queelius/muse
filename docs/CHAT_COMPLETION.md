@@ -1,18 +1,26 @@
 # Chat Completion modality
 
-Modality tag: `chat/completion`. HTTP path: `POST /v1/chat/completions`.
-OpenAI-shape request and response. v0.10.0 ships one runtime,
-`LlamaCppModel`, which serves any GGUF model in-process via
-`llama-cpp-python`.
+Use `GET /v1/capabilities?modality=chat/completion` to choose an enabled
+model. The text examples use `muse pull qwen3-8b-q4`.
 
-## Endpoint
+| Route | Input and result |
+|---|---|
+| `POST /v1/chat/completions` | `model` and `messages`. Returns assistant messages or streamed chat chunks. |
+| `POST /v1/completions` | `model` and a raw `prompt`. Returns OpenAI-style text choices. |
+| `POST /completion` | Native llama-server shape, including `n_predict`. Omitting `model` selects the first enabled chat model. |
+
+The gateway accepts explicit model IDs on all three. For raw prompts,
+choose a backend that implements text completions. Unsupported backends
+return `400 completions_not_supported`.
+
+## Chat request
 
 ```
 POST /v1/chat/completions
 Content-Type: application/json
 
 {
-  "model": "qwen3-8b-gguf-q4-k-m",
+  "model": "qwen3-8b-q4",
   "messages": [
     {"role": "system", "content": "You are a helpful assistant."},
     {"role": "user", "content": "Capital of France?"}
@@ -30,7 +38,7 @@ Response (non-streaming):
   "id": "chatcmpl-...",
   "object": "chat.completion",
   "created": 1742000000,
-  "model": "qwen3-8b-gguf-q4-k-m",
+  "model": "qwen3-8b-q4",
   "choices": [
     {
       "index": 0,
@@ -69,7 +77,7 @@ Pass `tools` and optionally `tool_choice` per OpenAI's spec:
 
 ```json
 {
-  "model": "qwen3-8b-gguf-q4-k-m",
+  "model": "qwen3-8b-q4",
   "messages": [{"role": "user", "content": "What's the weather in Paris?"}],
   "tools": [
     {
@@ -106,86 +114,78 @@ decides to call a function:
 }
 ```
 
-Tool-call quality is the **model's** responsibility, not muse's. muse
-passes `tools` through verbatim to llama-cpp-python's
-`create_chat_completion`, which in turn relies on the model's chat
-template for tool formatting.
+Muse forwards tool definitions and tool choices to the selected backend.
+Check the model's `supports_tools` hint and test a complete exchange,
+including a tool result, against the deployed model and chat template.
 
-### Tool-use behavior matrix
+### Earlier llama-cpp-python observations
 
-This is what we've actually observed end-to-end against muse, not
-guesses. The two halves of the round-trip (call out, result back) are
-asymmetric in current llama-cpp-python:
+The following results came from the in-process `llama-cpp-python` runtime.
+The managed `llama-server` backend can use a different chat template.
 
-| Capability | What works | What's spotty |
+| Capability | Worked in those tests | Less reliable |
 |---|---|---|
-| Model emits `tool_calls` | Qwen3.5 (all sizes), Hermes-3, Functionary, Llama-3.1+ | base Llama-2, fine-tunes without tool-aware templates |
-| Tool result is incorporated into next response | Qwen3.5-9B and larger, Hermes-3, Functionary | Qwen3.5-4B and smaller (often ignores the result) |
-
-**Why the asymmetry:** llama-cpp-python's `chatml-function-calling`
-chat handler parses tool calls *out* of model responses correctly, but
-formats tool result messages going *into* the model in a way some
-chat templates (notably Qwen's) don't always recognize. Larger models
-tolerate the format mismatch via in-context inference; smaller ones
-don't. Upstream tracking:
-[abetlen/llama-cpp-python#2063](https://github.com/abetlen/llama-cpp-python/issues/2063).
-
-**Recommendation for tool-use today:** use models 9B+ for any agent
-loop that depends on tool-result interpretation. The bundled curated
-list (`muse models list --modality chat/completion`) includes
-`qwen3.5-9b-q4` and `qwen3.5-27b-q4` for this reason.
+| Emitting `tool_calls` | Qwen3.5, Hermes-3, Functionary, Llama-3.1+ | Base Llama-2, fine-tunes without tool-aware templates |
+| Using the result in the next response | Qwen3.5-9B and larger, Hermes-3, Functionary | Qwen3.5-4B and smaller sometimes ignored the result |
 
 ### supports_tools sniffing
 
-When pulling a GGUF, the resolver sniffs `tokenizer_config.json` for
-`{% if tools %}` markers and writes `capabilities.supports_tools` into
-the manifest. Surfaced as `supports_tools` in `/v1/models`. This is a
-hint, not a gate; muse never refuses tool requests.
+The Hugging Face GGUF resolver looks for tool formatting in the tokenizer
+template and records `capabilities.supports_tools` when known. Check the
+live entry before relying on tools. The vision runtime reports
+`supports_tools: false`.
 
 ## Structured output
 
-Pass `response_format` per OpenAI's spec:
+To request a JSON object, set `response_format.type` to `json_object`.
 
 ```json
 {
-  "messages": [{"role": "user", "content": "List 3 colors as JSON."}],
+  "model": "qwen3-8b-q4",
+  "messages": [{"role": "user", "content": "List three colors as a JSON object with a colors array."}],
   "response_format": {"type": "json_object"}
 }
 ```
 
-Or with a JSON schema:
+For more control over the response, supply a JSON schema.
 
 ```json
 {
+  "model": "qwen3-8b-q4",
+  "messages": [{"role": "user", "content": "List three colors."}],
   "response_format": {
     "type": "json_schema",
-    "json_schema": {"schema": {"type": "object", "properties": {...}}}
+    "json_schema": {
+      "name": "palette",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "colors": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3}
+        },
+        "required": ["colors"],
+        "additionalProperties": false
+      }
+    }
   }
 }
 ```
 
-llama-cpp-python implements both via its grammar engine. Quality
-depends on the model's instruction following.
+Structured output depends on the backend and the model. Validate the
+returned JSON against your schema before using it.
 
 ## Sampling parameters
 
-All optional, all forwarded to the backend:
+| Field | Accepted values |
+|---|---|
+| `temperature`, `top_p` | 0–2 and 0–1 respectively |
+| `max_tokens` | 1–32,768, subject to the model's context limit |
+| `stop`, `seed` | A string or list of stop strings, and an integer seed |
+| `logprobs`, `top_logprobs` | Boolean and 0–20 for chat. Raw completions take an integer `logprobs` from 0 to 20. |
+| `grammar`, `cache_prompt` | A grammar string and a boolean cache hint on backends that support them |
 
-| Field | Type | Default | Notes |
-|---|---|---|---|
-| `temperature` | float | model default | 0 = greedy |
-| `top_p` | float | model default | nucleus sampling |
-| `max_tokens` | int | model default (often unlimited) | hard cap |
-| `stop` | str or list | none | strings to stop at |
-| `seed` | int | random | for reproducibility |
-| `logprobs` | bool | false | include token logprobs |
-| `top_logprobs` | int | none | top-k alternatives per position |
-| `frequency_penalty` | float | 0 | per OpenAI spec |
-| `presence_penalty` | float | 0 | per OpenAI spec |
-| `repeat_penalty` | float | 1.0 | llama.cpp specific (not in OpenAI) |
-
-`extra_body` (dict) lets you pass any other backend-specific kwarg
-through unmodified.
+For backend-specific options, use the HTTP body's `extra_body` object.
+It cannot override validated top-level fields or supply alternate token
+limits such as `max_new_tokens`. Omitted sampling values use backend defaults.
 
 ## Python client
 
@@ -196,14 +196,14 @@ c = ChatClient()  # MUSE_SERVER env or http://localhost:8000
 
 # Non-streaming
 r = c.chat(
-    model="qwen3-8b-gguf-q4-k-m",
+    model="qwen3-8b-q4",
     messages=[{"role": "user", "content": "Capital of France?"}],
 )
 print(r["choices"][0]["message"]["content"])
 
 # Streaming
 for chunk in c.chat_stream(
-    model="qwen3-8b-gguf-q4-k-m",
+    model="qwen3-8b-q4",
     messages=[{"role": "user", "content": "Tell me a story"}],
 ):
     delta = chunk["choices"][0]["delta"].get("content", "")
@@ -221,64 +221,80 @@ from openai import OpenAI
 client = OpenAI(base_url="http://localhost:8000/v1", api_key="not-used")
 
 resp = client.chat.completions.create(
-    model="qwen3-8b-gguf-q4-k-m",
+    model="qwen3-8b-q4",
     messages=[{"role": "user", "content": "hello"}],
 )
 print(resp.choices[0].message.content)
 ```
 
-Same for streaming, tool calls, structured output. Most clients
-written against OpenAI's API (Cline, Aider, Continue, LibreChat) work
-out of the box by pointing them at muse's URL.
+For a gateway requiring an inference bearer, pass that credential as
+`api_key`. Choose a model whose capabilities support the features you use.
 
-## What's NOT supported in v0.10.0
+## Vision and raw prompts
 
-- **Vision input** (image content blocks in user messages). GGUF vision
-  models work via llama.cpp's mmproj feature, but the route doesn't
-  yet wire that up. Coming in a future release.
-- **Reasoning content blocks** (o1-style). Open models like DeepSeek-R1
-  emit `<think>...</think>` in plain text, which passes through
-  unchanged but isn't surfaced as a separate content block.
-- **`n > 1`** (multiple choices per request). Routes accept it but
-  the backend ignores; you always get one choice.
-- **Anthropic-dialect `/v1/messages` endpoint.** Anthropic SDK v0.40+
-  can be pointed at OpenAI-compatible endpoints, so most users don't
-  need this. A future release may add a translation adapter.
+For image input, select a model with `supports_vision: true`. A second
+image requires `supports_multi_image: true`. The route accepts at most
+16 images and applies the [image limits](CONFIG.md#limits-per-modality-request-caps)
+and URL fetch policy. For example, after `muse pull smolvlm-instruct`,
+send a request with a local image encoded as a data URL.
+
+```python
+import base64
+from pathlib import Path
+from muse.modalities.chat_completion import ChatClient
+
+data = base64.b64encode(Path("cat.png").read_bytes()).decode("ascii")
+result = ChatClient().chat(model="smolvlm-instruct", messages=[{
+    "role": "user",
+    "content": [
+        {"type": "text", "text": "What is in the image?"},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}},
+    ],
+}])
+print(result["choices"][0]["message"]["content"])
+```
+
+For a raw continuation, choose a managed `llama-server` model and send
+the following JSON to `POST /v1/completions`. Check `supports_completions`
+in `/v1/capabilities?model=<id>`. Muse's Transformers vision and legacy
+Python chat backends return 400 `completions_not_supported` for raw prompts.
+
+```json
+{"model":"qwen3-8b-q4","prompt":"Once upon a time,","max_tokens":32}
+```
+
+`ChatClient.complete` and `complete_stream` target that route. Supply a
+single prompt or a one-element list. When both token limits are present,
+`max_tokens` takes precedence over `n_predict`. The native `/completion`
+alias is HTTP-only. The generated MCP tool is `muse_complete`.
 
 ## Pulling a chat model
 
-Two ways:
-
-```bash
-# Resolver path (recommended for GGUFs)
-muse pull hf://Qwen/Qwen3-8B-GGUF@q4_k_m
-
-# Then start the server
-muse serve
-```
-
-For GGUF variants, `@variant` is required. List options with `muse search`:
-
 ```bash
 muse search qwen3 --modality chat/completion --max-size-gb 10
+muse pull qwen3-8b-q4
+# Alternatively, import your own GGUF.
+muse pull file:///absolute/path/to/model.gguf
 ```
 
-The resolver synthesizes a MANIFEST referencing `LlamaCppModel`,
-creates a per-model venv with `llama-cpp-python` installed, downloads
-just the chosen GGUF file (skipping other quants in the same repo to
-save bandwidth), and persists the manifest in `~/.muse/catalog.json`.
+New GGUF pulls from these resolvers use `LlamaServerModel`. It supervises
+a local `llama-server` executable. Set `llama_server.binary_path` for an
+existing binary, or configure the [managed build](CONFIG.md#managed-llama-server).
+The Hugging Face URI requires a quantization variant. A split model needs
+all shards for the chosen variant. Supported Hugging Face vision models
+use `HFVisionLanguageModel` with Transformers.
 
 ## GPU builds of llama-cpp-python
 
-By default pip builds llama-cpp-python from source. Without the CUDA
-toolkit (`nvcc`) that build is CPU-only, so every GGUF model, chat and
-decision alike, runs on the CPU even on a GPU host.
-
-To use prebuilt CUDA wheels instead:
+This setting applies to models whose dependencies include
+`llama-cpp-python`, including in-process GGUF entries and decision models.
+The managed `llama-server` executable has its own build selection.
+For Python bindings the default is a source build. To request the
+prebuilt CUDA wheel, configure the installer and refresh the affected model.
 
 ```bash
 muse config set install.llama_cpp_wheel cu130   # or MUSE_LLAMA_CPP_WHEEL=cu130
-muse models refresh <id>                       # existing GGUF venvs; new pulls use it too
+muse models refresh decision-0.8b-q8           # for a previously pulled model
 ```
 
 - **What gets installed.** llama-cpp-python comes binary-only from
@@ -309,17 +325,11 @@ back to source builds on the next pull or refresh.
 
 ## Implementation notes
 
-- `LlamaCppModel` runs in-process inside the per-model venv. This
-  matches the rest of muse's worker-per-venv shape. There is no Ollama
-  proxy mode; if you want to federate to Ollama instead, write an
-  `ollama://` resolver that returns a different runtime class.
-- `n_gpu_layers=-1` by default (offload everything that fits on GPU).
-  Override per-pull by editing the persisted manifest's
-  `capabilities.n_gpu_layers`, or by passing as a kwarg in the
-  loader's call to `load_backend`.
-- Default `context_length` is 8192 if the manifest doesn't override
-  it. The GGUF header carries its own context length and llama-cpp
-  respects it; the manifest value just sets the active KV-cache size.
+- Existing manifests can still use the in-process `LlamaCppModel`.
+  Inspect an installation with `muse models info <id>`.
+- To set the GPU layer split, use `muse models set-gpu-layers <id> <n>`.
+  Zero selects CPU. `--all` requests all layers on GPU and `--clear`
+  restores the manifest or runtime default. Reload the model to apply it.
 - The HF resolver records a repo's trained maximum (`config.json`
   `max_position_embeddings`) as `capabilities.max_context_length` and
   sets the active `context_length` to at most 8192. Before 0.63.0 it used

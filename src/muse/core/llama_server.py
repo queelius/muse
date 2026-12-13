@@ -60,6 +60,9 @@ _BINARY_NAME = "llama-server.exe" if os.name == "nt" else "llama-server"
 _STDERR_TAIL_BYTES = 64 * 1024
 _STDERR_READ_BYTES = 8 * 1024
 _PROBE_TIMEOUT_SECONDS = 5.0
+_PROBE_TTL_SECONDS = 30.0
+_probe_lock = threading.Lock()
+_probe_results: dict[Path, tuple[tuple, float, str]] = {}
 _DOWNLOAD_TIMEOUT_SECONDS = 300.0
 _GITHUB_RELEASE_BASE = "https://github.com/ggml-org/llama.cpp/releases/download"
 
@@ -385,13 +388,40 @@ def probe_llama_server(binary: Path | None = None) -> tuple[bool, str | None]:
     """Probe ``llama-server --list-devices`` for GPU offload support.
 
     Returns ``(gpu_offload, gpu_backend)`` where ``gpu_backend`` is
-    ``"cuda"``, ``"metal"``, or ``None``.
+    ``"cuda"``, ``"metal"``, ``"vulkan"``, or ``None``. Models often share
+    an executable. Reuse a successful backend detection briefly, never
+    a failure or a reading of free memory.
     """
     exe = binary if binary is not None else find_llama_server_binary()
     if exe is None or not _is_executable_file(exe):
         return (False, None)
 
     env = _child_env_for_binary(exe)
+    try:
+        path = exe.resolve(strict=True)
+        st = path.stat()
+    except OSError:
+        return False, None
+    identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                *(env.get(key) for key in (
+                    "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
+                    "GGML_VK_VISIBLE_DEVICES", "VK_ICD_FILENAMES", "VK_DRIVER_FILES",
+                    "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "GGML_BACKEND_PATH",
+                )))
+    with _probe_lock:
+        cached = _probe_results.get(path)
+        if cached and cached[0] == identity and time.monotonic() < cached[1]:
+            return True, cached[2]
+    result = _probe_devices(exe, env)
+    if result is not None:
+        with _probe_lock:
+            if len(_probe_results) >= 32:
+                _probe_results.clear()
+            _probe_results[path] = identity, time.monotonic() + _PROBE_TTL_SECONDS, result
+    return result is not None, result
+
+
+def _probe_devices(exe: Path, env: dict[str, str]) -> str | None:
     try:
         result = subprocess.run(
             [str(exe), "--list-devices"],
@@ -403,22 +433,22 @@ def probe_llama_server(binary: Path | None = None) -> tuple[bool, str | None]:
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("llama-server --list-devices failed for %s: %s", exe, exc)
-        return (False, None)
+        return None
 
     if result.returncode != 0:
         logger.warning(
             "llama-server --list-devices exited %d for %s", result.returncode, exe,
         )
-        return (False, None)
+        return None
 
     output = f"{result.stdout}\n{result.stderr}"
     if _CUDA_DEVICE_RE.search(output):
-        return (True, "cuda")
+        return "cuda"
     if _METAL_DEVICE_RE.search(output):
-        return (True, "metal")
+        return "metal"
     if _VULKAN_DEVICE_RE.search(output):
-        return (True, "vulkan")
-    return (False, None)
+        return "vulkan"
+    return None
 
 
 def _child_env_for_binary(binary: Path) -> dict[str, str]:

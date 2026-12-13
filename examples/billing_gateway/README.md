@@ -45,8 +45,8 @@ curl -s -X POST http://127.0.0.1:8080/gateway/admin/keys/<key_id>/revoke
 ```
 
 ## Locking Down Muse Behind This Gateway
-1. Pin flagship production models in Muse so they stay warm:
-   `muse models pin gliner-multi-pii --warmup`
+1. To reduce first-request latency, run `muse models warmup gliner-multi-pii`
+   against the Muse server. Idle timeouts and memory pressure can still unload it.
 2. Optionally set `muse config set server.inference_token "<shared-secret>"` and pass `MUSE_UPSTREAM_INFERENCE_TOKEN="<shared-secret>"` to this gateway so only the gateway (and your `admin.trusted_cidrs` LAN) can call Muse directly.
 3. Set `GATEWAY_ADMIN_TOKEN` before exposing the gateway beyond localhost.
 

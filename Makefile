@@ -1,53 +1,76 @@
 # Muse operator & developer Makefile
 SHELL := /bin/bash
-PYTHON ?= /home/spinoza/miniforge3/bin/python
+PYTHON ?= python3
+MUSE = "$(PYTHON)" -m muse.cli
 SERVICE ?= muse-local.service
-HOST ?= 0.0.0.0
-PORT ?= 8000
-URL ?= http://127.0.0.1:$(PORT)
+SERVICE_TOOL = "$(PYTHON)" scripts/muse_service.py "$(SERVICE)"
+# Only explicit make arguments may change the saved configuration.
+BIND_ARGS = $(foreach v,HOST PORT,$(if $(filter command,$(origin $(v))),$(v)))
+URL ?= $$($(SERVICE_TOOL) url)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help start stop restart status logs health models llms gpu \
+.PHONY: help start-dev config start stop restart status logs health models llms gpu \
         gpu-stability gpu-stability-undo \
         doctor storage dedupe telemetry test test-all preflight \
-        service-install update
+        service-install service-remove check-service update
 
 help: ## Show available targets
-	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n\nTargets:\n"} /^[a-zA-Z0-9_-]+:.*?##/ { printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2 } END { print "" }' $(MAKEFILE_LIST)
+	@echo 'make <target>'
+	@awk -F ':.*## ' '/^[a-zA-Z0-9_-]+:.*## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-start: ## Start the user systemd service
-	systemctl --user start $(SERVICE)
+start-dev: HOST ?= 127.0.0.1
+start-dev: ## Run locally with debug logs in this terminal (Ctrl+C to stop)
+	$(MUSE) --log-level DEBUG serve --host "$(HOST)" $(if $(PORT),--port "$(PORT)")
 
-stop: ## Stop the user systemd service
-	systemctl --user stop $(SERVICE)
+config: ## Show the binding or save HOST=... PORT=... to Muse config
+	@$(SERVICE_TOOL) config $(BIND_ARGS)
+
+service-install: ## Install and enable the user service at login
+	@$(SERVICE_TOOL) install $(BIND_ARGS)
+	systemctl --user daemon-reload
+	systemctl --user enable "$(SERVICE)"
+
+service-remove: ## Stop, disable and remove the unit, keeping models and config
+	@$(SERVICE_TOOL) remove
+
+check-service:
+	@$(SERVICE_TOOL) check
+
+start stop restart: check-service
+
+start: ## Start the installed service
+	systemctl --user start "$(SERVICE)"
+
+stop: ## Stop the installed service
+	systemctl --user stop "$(SERVICE)"
 
 restart: ## Restart the user systemd service and wait for /health
-	systemctl --user restart $(SERVICE)
-	@for i in $$(seq 1 30); do \
-		if curl -fsS $(URL)/health >/dev/null 2>&1; then \
-			echo "Muse healthy at $(URL)"; exit 0; \
+	systemctl --user restart "$(SERVICE)"
+	@url="$(URL)" || exit 1; for i in $$(seq 1 30); do \
+		if curl -fsS "$$url/health" >/dev/null 2>&1; then \
+			echo "Muse healthy at $$url"; exit 0; \
 		fi; \
 		sleep 0.5; \
 	done; \
-	echo "Timed out waiting for $(URL)/health" >&2; exit 1
+	echo "Timed out waiting for $$url/health" >&2; exit 1
 
-status: ## Show systemd service status and live /health summary
+status: ## Show systemd status and the gateway overview
 	@systemctl --user status $(SERVICE) --no-pager || true
 	@echo "---"
-	@curl -fsS $(URL)/ | $(PYTHON) -m json.tool 2>/dev/null || echo "Server not reachable at $(URL)"
+	@curl -fsS "$(URL)/" | "$(PYTHON)" -m json.tool 2>/dev/null || echo "Server not reachable at $(URL)"
 
 logs: ## Tail recent logs from the systemd service
 	journalctl --user -u $(SERVICE) -n 80 -f
 
-health: ## Query live /health endpoint
-	@curl -fsS $(URL)/health | $(PYTHON) -m json.tool
+health: ## Check gateway and worker health
+	@curl -fsS "$(URL)/health" | "$(PYTHON)" -m json.tool
 
-models: ## List loaded and enabled models
-	@$(PYTHON) -m muse.cli models list
+models: ## List the local model catalog
+	@$(MUSE) models list
 
-llms: ## Print live /llms.txt agent index
-	@curl -fsS $(URL)/llms.txt
+llms: ## Print the live /llms.txt guide
+	@curl -fsS "$(URL)/llms.txt"
 
 gpu: ## Show GPU VRAM usage and active Muse compute processes
 	@nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu --format=csv
@@ -63,35 +86,27 @@ gpu-stability-undo: ## Undo pcie_aspm=off and remove nvidia-stability.service (u
 	bash scripts/setup_nvidia_stability.sh --undo
 
 doctor: ## Run resource and storage health checks
-	$(PYTHON) -m muse.cli doctor resources
-	$(PYTHON) -m muse.cli doctor storage
+	$(MUSE) doctor resources
+	$(MUSE) doctor storage
 
 storage: ## Show owned storage usage
-	$(PYTHON) -m muse.cli doctor storage
+	$(MUSE) doctor storage
 
-dedupe: ## Deduplicate package files across venvs and SHA-256 weight blobs across repos
-	$(PYTHON) -m muse.cli storage dedupe
+dedupe: ## Deduplicate installed packages and model weights
+	$(MUSE) storage dedupe
 
 telemetry: ## Show telemetry status and 24h request summary
-	$(PYTHON) -m muse.cli telemetry status
-	$(PYTHON) -m muse.cli telemetry summary --since 24h
+	$(MUSE) telemetry status
+	$(MUSE) telemetry summary --since 24h
 
-test: ## Run fast pytest lane (excludes @pytest.mark.slow)
-	$(PYTHON) -m pytest -m "not slow" -q
+test: ## Run fast tests
+	"$(PYTHON)" -m pytest -m "not slow" -q
 
-test-all: ## Run full pytest suite including slow subprocess tests
-	$(PYTHON) -m pytest tests/ -q
+test-all: ## Run all tests
+	"$(PYTHON)" -m pytest tests/ -q
 
 preflight: ## Run dependency check and release gate
-	$(PYTHON) scripts/preflight.py
-
-service-install: ## Install/update persistent user systemd service
-	mkdir -p ~/.config/systemd/user
-	@printf '[Unit]\nDescription=Muse local multi-modality AI server\nAfter=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory=%s\nExecStart=%s -m muse.cli serve --host %s --port %s\nRestart=on-failure\nRestartSec=3s\nTimeoutStopSec=45s\nKillMode=control-group\n\n[Install]\nWantedBy=default.target\n' \
-		"$$(pwd)" "$(PYTHON)" "$(HOST)" "$(PORT)" > ~/.config/systemd/user/$(SERVICE)
-	systemctl --user daemon-reload
-	systemctl --user enable $(SERVICE)
-	@echo "Installed ~/.config/systemd/user/$(SERVICE)"
+	"$(PYTHON)" scripts/preflight.py
 
 update: ## Fast-forward pull origin/main and restart Muse
 	git pull --ff-only origin main

@@ -5,116 +5,103 @@
 [![PyPI Downloads](https://img.shields.io/pypi/dm/museq)](https://pypi.org/project/museq/)
 ![fresh-venv-smoke](https://github.com/queelius/muse/actions/workflows/fresh-venv-smoke.yml/badge.svg)
 
-Model-agnostic multi-modality generation server. OpenAI-compatible HTTP is the canonical interface:
-- text-to-speech on `/v1/audio/speech`
-- speech-to-text on `/v1/audio/transcriptions` and `/v1/audio/translations`
-- audio event / emotion / language classification on `/v1/audio/classifications`
-- speech naturalness and production-quality scoring on `/v1/audio/quality`
-- reference-transcript word alignment on `/v1/audio/alignments`
-- text-to-music on `/v1/audio/music` and text-to-sound-effects on `/v1/audio/sfx`
-- pixel-art cleanup (grid snap, palettes, hard alpha) on `/v1/images/pixelize` and RPG Maker / Godot / Tiled autotiles on `/v1/images/autotile` (recipe: `docs/PIXELART.md`)
-- text-to-image on `/v1/images/generations`, multi-reference edits (consistent characters) and inpainting on `/v1/images/edits`, image variations on `/v1/images/variations`
-- image-to-image super-resolution on `/v1/images/upscale`
-- raster-to-editable-SVG vectorization on `/v1/images/vectorize`
-- image depth, keypoints, and object detection on `/v1/images/depth`, `/v1/images/keypoints`, and `/v1/images/detect`
-- image OCR on `/v1/images/ocr`
-- promptable segmentation on `/v1/images/segment`
-- text-to-animation on `/v1/images/animations`
-- text-to-video on `/v1/video/generations`
-- image-to-vector on `/v1/images/embeddings`
-- audio-to-vector on `/v1/audio/embeddings`
-- text-to-vector on `/v1/embeddings`
-- text-to-text (LLM, tool calls, streaming) on `/v1/chat/completions`
-- text moderation/classification on `/v1/moderations`
-- text rerank (Cohere-compat) on `/v1/rerank`
-- text summarization (Cohere-compat) on `/v1/summarize`
-- text translation (LibreTranslate-compat) on `/v1/translate` (+ bare `/translate` alias, `GET /languages`)
-- typed decisions (Choice / Score / Noul, a text subset of TypeSafe's System One) on `/v1/systemone`; see [docs/DECISIONS.md](docs/DECISIONS.md)
-- image-to-3D and text-to-3D on `/v1/3d/from-image` and `/v1/3d/generations`
+Muse serves speech, images, video, text, 3D and other modalities through one
+HTTP gateway. It starts workers on demand, so one machine can offer a larger
+catalog than fits in RAM or VRAM. OpenAI-compatible routes share the gateway
+with specialized endpoints for tasks such as alignment, PDF parsing, stem
+separation and sprite sheets.
 
-Modality tags are MIME-style (`3d/generation`, `audio/alignment`, `audio/classification`, `audio/embedding`, `audio/generation`, `audio/quality`, `audio/speech`, `audio/transcription`, `chat/completion`, `decision/evaluation`, `embedding/text`, `image/animation`, `image/cv`, `image/embedding`, `image/generation`, `image/ocr`, `image/pixelart`, `image/segmentation`, `image/upscale`, `image/vectorization`, `text/classification`, `text/rerank`, `text/summarization`, `text/translation`, `video/generation`).
+**Already have a server?** Start with `GET /llms.txt` for a short guide or
+`GET /v1/capabilities` for JSON. Both show which models are ready now.
+See the [endpoint index](#http-endpoints) for the bundled routes and
+[agent discovery](docs/AGENT_DISCOVERY.md) for examples and model provenance.
 
-Three ways to add a model, in order of how often you'll reach for them:
+## Add a model or modality
 
-1. **Pull a GGUF or sentence-transformers model from HuggingFace by URI.** No script, no edits:
-   ```bash
-   muse search qwen3 --modality chat/completion --max-size-gb 10
-   muse pull hf://Qwen/Qwen3-8B-GGUF@q4_k_m
-   ```
-2. **Drop a `.py` script into `~/.muse/models/`** for a one-off model with custom code (see `docs/MODEL_SCRIPTS.md`).
-3. **Add a whole new modality** (rare) by dropping a subpackage into
-   `src/muse/modalities/` or `$MUSE_MODALITIES_DIR`. The subpackage
-   exports `MODALITY` + `build_router` and discovery picks it up.
-   Optional: drop a `hf.py` next to `__init__.py` exporting an
-   `HF_PLUGIN` dict; muse's HF resolver picks it up the same way and
-   `muse search`/`muse pull hf://...` work for the new modality.
+- **Use an existing backend.** Pick a curated ID with `muse models list`,
+  then run `muse pull qwen3-8b-q4`, for example. To search the Hub, try
+  `muse search qwen3 --modality chat/completion --max-size-gb 10`.
+  [Resolvers](docs/RESOLVERS.md) also accept Hugging Face URIs and local GGUF files.
+- **Bring your own model.** Add a trusted [model script](docs/MODEL_SCRIPTS.md)
+  under `~/.muse/models/`.
+- **Add a new task.** Put a [modality package](docs/MODALITIES.md) in
+  `src/muse/modalities/` or `$MUSE_MODALITIES_DIR`. An optional
+  [Hugging Face plugin](docs/HF_PLUGINS.md) adds search and pull support.
 
-All three surfaces are discovered at runtime; there is no hardcoded catalog, no allowlist, and no registration calls.
-
-The CLI is deliberately admin-only (`serve`, `pull`, `search`, `models`). Generation is reached via the HTTP API, consumed by Python clients, `curl`, or future wrappers like `muse mcp`.
+Use the CLI for installation, serving, configuration, diagnostics and the MCP
+bridge. Send inference requests over HTTP or use the generated MCP tools.
 
 ## Install
 
+Use Python 3.10 or newer. From the repository root, install the gateway
+and CLI in a virtual environment.
+
 ```bash
-pip install -e ".[server,audio,images]"
+python -m pip install -e ".[server]"
 ```
 
-Optional extras:
-- `audio`: PyTorch + transformers for TTS backends
-- `audio-kokoro`: Kokoro TTS (needs system `espeak-ng`)
-- `images`: diffusers + Pillow for SD-Turbo and future image backends
-- `server`: FastAPI + uvicorn + sse-starlette (only needed on the serving host)
-- `dev`: pytest + coverage tools
+`muse pull` creates a separate environment for each model and installs
+its dependencies there. The gateway can serve the catalog and publish
+all route schemas without its own copy of PyTorch or Diffusers.
+See [storage](docs/STORAGE.md) for how Muse shares identical files.
+
+Choose additional extras when you need them in your current environment.
+
+- `mcp` runs the client bridge with local media previews.
+- `audio`, `audio-kokoro`, `images` and `embeddings` support direct backend
+  development and tests. Kokoro also needs the system package `espeak-ng`.
+- `dev` adds pytest and coverage tools.
 
 ## Quick start
 
+Install the system dependency `espeak-ng` for Kokoro, then pull the
+model and start a local server. For a CPU example without model weights,
+see [the MIDI walkthrough](docs/AGENT_DISCOVERY.md#try-a-complete-request).
+
 ```bash
-# Pull bundled models by id (creates a dedicated venv + installs deps + downloads weights)
 muse pull kokoro-82m
-muse pull sd-turbo
-
-# Or pull anything resolvable from HuggingFace by URI
-muse pull hf://Qwen/Qwen3-8B-GGUF@q4_k_m
-muse pull hf://sentence-transformers/all-MiniLM-L6-v2
-# Two publishers' same-named repos share a synthesized id; the second
-# pull is refused, so give it its own id
-muse pull hf://someone-else/Qwen3-8B-GGUF@q4_k_m --id qwen3-8b-alt-q4
-
-# Admin: list what's in the catalog
-muse models list
-
-# Start the server (instant boot; serves OpenAI-compatible endpoints).
-# As of v0.40.0 muse is lazy-load: enabled models stay on disk until
-# the first request that names them, then spawn a worker on demand.
-muse serve --host 0.0.0.0 --port 8000
-
-# Optional: pre-warm a model so the first real request is hot
-muse models warmup kokoro-82m
+muse serve --host 127.0.0.1 --port 8000
 ```
 
-From any client, generation is an HTTP call:
+From this checkout, `make start-dev` runs Muse on loopback with debug
+logs in your terminal. Press Ctrl+C to stop. If a service already uses
+port 8000, try `make start-dev PORT=8001` and `make health PORT=8001`.
+Run `make` to list shortcuts.
+
+In a second terminal, check the gateway with `make health` and `make llms`
+or use curl. Discovery does not start a worker. The first inference
+request loads the selected model.
 
 ```bash
-# Text-to-speech
-curl -X POST http://localhost:8000/v1/audio/speech \
-  -H "Content-Type: application/json" \
-  -d '{"input":"Hello world","model":"kokoro-82m"}' \
+curl -fsS http://127.0.0.1:8000/llms.txt
+curl -fsS 'http://127.0.0.1:8000/v1/capabilities?modality=audio/speech'
+curl -fsS http://127.0.0.1:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"Hello world","model":"kokoro-82m","voice":"af_heart"}' \
   --output hello.wav
+```
 
+### More requests
+
+Pull the model named in each example first. Use `muse models list` to check
+the catalog. For a server with inference authentication, add
+`-H "Authorization: Bearer $MUSE_INFERENCE_TOKEN"` to proxied requests.
+
+```bash
 # Embeddings (accepts single string or list)
-curl -X POST http://localhost:8000/v1/embeddings \
+curl -fsS -X POST http://localhost:8000/v1/embeddings \
   -H "Content-Type: application/json" \
   -d '{"input":"hello world","model":"all-minilm-l6-v2"}'
 
 # Image embeddings (input is data: URL or http(s):// URL; mirrors /v1/embeddings)
 IMG_B64=$(base64 -w0 cat.png)
-curl -X POST http://localhost:8000/v1/images/embeddings \
+curl -fsS -X POST http://localhost:8000/v1/images/embeddings \
   -H "Content-Type: application/json" \
   -d "{\"input\":\"data:image/png;base64,${IMG_B64}\",\"model\":\"dinov2-small\"}"
 
 # Audio embeddings (multipart upload; one or more `file` parts; mirrors /v1/embeddings envelope)
 # The bundled MERT default is CC-BY-NC-4.0 and restricted to non-commercial use.
-curl -X POST http://localhost:8000/v1/audio/embeddings \
+curl -fsS -X POST http://localhost:8000/v1/audio/embeddings \
   -F "file=@clip.wav" \
   -F "model=mert-v1-95m"
 
@@ -125,26 +112,26 @@ curl -X POST http://localhost:8000/v1/audio/embeddings \
 # The decoded-duration cap defaults to 600 seconds
 # (MUSE_AUDIO_QUALITY_MAX_DURATION_SECONDS).
 muse pull utmos
-curl -X POST http://localhost:8000/v1/audio/quality \
+curl -fsS -X POST http://localhost:8000/v1/audio/quality \
   -F "file=@narration.wav" \
   -F "model=utmos"
 
 # Forced alignment: timestamp a trusted transcript without running ASR.
 # `language` accepts a supported name or common code and may be omitted.
 muse pull qwen3-forced-aligner-0.6b
-curl -X POST http://localhost:8000/v1/audio/alignments \
+curl -fsS -X POST http://localhost:8000/v1/audio/alignments \
   -F "file=@narration.wav" \
   -F "text=Once upon a time, there was a curious fox." \
   -F "language=en" \
   -F "model=qwen3-forced-aligner-0.6b"
 
 # Chat (OpenAI-compatible incl. tools and streaming)
-curl -X POST http://localhost:8000/v1/chat/completions \
+curl -fsS -X POST http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"qwen3-8b-gguf-q4-k-m","messages":[{"role":"user","content":"Capital of France?"}]}'
+  -d '{"model":"qwen3-8b-q4","messages":[{"role":"user","content":"Capital of France?"}]}'
 
-# Rerank (Cohere-compat); pulls bge-reranker-v2-m3 by default
-curl -X POST http://localhost:8000/v1/rerank \
+# Rerank documents with a Cohere-compatible request
+curl -fsS -X POST http://localhost:8000/v1/rerank \
   -H "Content-Type: application/json" \
   -d '{
     "query": "what is muse?",
@@ -158,8 +145,8 @@ curl -X POST http://localhost:8000/v1/rerank \
     "return_documents": true
   }'
 
-# Summarize (Cohere-compat); pulls bart-large-cnn by default
-curl -X POST http://localhost:8000/v1/summarize \
+# Summarize text with a Cohere-compatible request
+curl -fsS -X POST http://localhost:8000/v1/summarize \
   -H "Content-Type: application/json" \
   -d '{
     "text": "muse is a model-agnostic multi-modality generation server. It hosts text, image, audio, and video models behind a unified HTTP API that mirrors OpenAI where possible.",
@@ -169,27 +156,27 @@ curl -X POST http://localhost:8000/v1/summarize \
   }'
 
 # Music generation (capability-gated; default model: stable-audio-open-1.0)
-curl -X POST http://localhost:8000/v1/audio/music \
+curl -fsS -X POST http://localhost:8000/v1/audio/music \
   -H "Content-Type: application/json" \
   -d '{"prompt":"ambient piano with light rain","model":"stable-audio-open-1.0","duration":10.0}' \
   --output music.wav
 
 # Sound effects generation (same model, different intent)
-curl -X POST http://localhost:8000/v1/audio/sfx \
+curl -fsS -X POST http://localhost:8000/v1/audio/sfx \
   -H "Content-Type: application/json" \
   -d '{"prompt":"footsteps on gravel","model":"stable-audio-open-1.0","duration":3.0}' \
   --output footsteps.wav
 
 # Full song with lyrics (ACE-Step; GPU-required, 48kHz stereo).
 # Omit "lyrics" (or leave it empty) for an instrumental backing track.
-curl -X POST http://localhost:8000/v1/audio/music \
+curl -fsS -X POST http://localhost:8000/v1/audio/music \
   -H "Content-Type: application/json" \
   -d '{"prompt":"dreamy synthpop, female vocal","model":"ace-step-v1-3.5b","duration":120.0,"lyrics":"[verse]\nneon rain on empty streets\n[chorus]\nwe are electric"}' \
   --output song.wav
 
 # Image inpainting (multipart: image + mask + prompt)
 # White mask pixels are regenerated; black pixels are kept.
-curl -X POST http://localhost:8000/v1/images/edits \
+curl -fsS -X POST http://localhost:8000/v1/images/edits \
   -F "image=@scene.png" \
   -F "mask=@mask.png" \
   -F "prompt=add a moon to the sky" \
@@ -199,7 +186,7 @@ curl -X POST http://localhost:8000/v1/images/edits \
 
 # Reference-image edit (multipart: 1-4 image[] parts, no mask; FLUX.2 klein).
 # Same request shape as OpenAI gpt-image edits; size/quality/output_format work too.
-curl -X POST http://localhost:8000/v1/images/edits \
+curl -fsS -X POST http://localhost:8000/v1/images/edits \
   -F "image[]=@character-front.png" \
   -F "image[]=@character-side.png" \
   -F "prompt=the same character, now reading in a library" \
@@ -208,25 +195,25 @@ curl -X POST http://localhost:8000/v1/images/edits \
   -F "quality=medium"
 
 # Image variations (multipart: image only, no prompt)
-curl -X POST http://localhost:8000/v1/images/variations \
+curl -fsS -X POST http://localhost:8000/v1/images/variations \
   -F "image=@scene.png" \
   -F "model=sd-turbo" \
   -F "size=512x512" \
   -F "n=2"
 
 # Image upscale (multipart: 4x super-resolution; SD x4 supports scale=4 only)
-curl -s -X POST http://localhost:8000/v1/images/upscale \
+curl -fsS -X POST http://localhost:8000/v1/images/upscale \
   -F "image=@source.png" \
   -F "model=stable-diffusion-x4-upscaler" \
   -F "scale=4" \
   -F "prompt=high detail" \
-  | jq -r '.data[0].b64_json' \
+  | jq -er '.data[0].b64_json' \
   | base64 -d > upscaled.png
 
 # Raster-to-SVG vectorization. Raw SVG output is convenient for Manim;
 # use response_format=json to also receive dimensions, seed, and usage.
 muse pull starvector-1b-im2svg
-curl -s -X POST http://localhost:8000/v1/images/vectorize \
+curl -fsS -X POST http://localhost:8000/v1/images/vectorize \
   -F "image=@diagram.png" \
   -F "model=starvector-1b-im2svg" \
   -F "response_format=svg" \
@@ -234,30 +221,29 @@ curl -s -X POST http://localhost:8000/v1/images/vectorize \
 
 # Image segmentation (multipart: SAM-2 promptable masks)
 # Mode 1: automatic (sweep grid of point prompts internally)
-curl -s -X POST http://localhost:8000/v1/images/segment \
+curl -fsS -X POST http://localhost:8000/v1/images/segment \
   -F "image=@scene.png" \
   -F "model=sam2-hiera-tiny" \
   -F "mode=auto" \
   -F "max_masks=8"
 
 # Mode 2: foreground click points
-curl -s -X POST http://localhost:8000/v1/images/segment \
+curl -fsS -X POST http://localhost:8000/v1/images/segment \
   -F "image=@scene.png" \
   -F "model=sam2-hiera-tiny" \
   -F "mode=points" \
   -F 'points=[[150, 200]]'
 
 # Mode 3: bounding boxes
-curl -s -X POST http://localhost:8000/v1/images/segment \
+curl -fsS -X POST http://localhost:8000/v1/images/segment \
   -F "image=@scene.png" \
   -F "model=sam2-hiera-tiny" \
   -F "mode=boxes" \
   -F 'boxes=[[50, 60, 250, 240]]' \
   -F "mask_format=rle"
 
-# Video generation (since v0.27.0; GPU-required, 8GB+ VRAM tight)
-# Default response_format=mp4; "webm" and "frames_b64" also supported.
-curl -s -X POST http://localhost:8000/v1/video/generations \
+# Video generation. This example decodes the default MP4 response.
+curl -fsS -X POST http://localhost:8000/v1/video/generations \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "a flag waving in the wind",
@@ -267,9 +253,15 @@ curl -s -X POST http://localhost:8000/v1/video/generations \
     "size": "832x480",
     "steps": 30
   }' \
-  | jq -r '.data[0].b64_json' \
+  | jq -er '.data[0].b64_json' \
   | base64 -d > flag.mp4
 ```
+
+### Python clients
+
+The bundled clients below assume the gateway allows inference from this
+machine. Set `MUSE_SERVER` to change the base URL. Each example uses a
+model ID you can install with `muse pull`.
 
 ```python
 from muse.modalities.audio_speech import SpeechClient
@@ -280,36 +272,35 @@ from muse.modalities.image_generation import (
 from muse.modalities.embedding_text import EmbeddingsClient
 from muse.modalities.chat_completion import ChatClient
 
-# MUSE_SERVER env var sets the base URL for remote use; default http://localhost:8000
-wav_bytes = SpeechClient().infer("Hello world")
+wav_bytes = SpeechClient(model="kokoro-82m").infer("Hello world")
 alignment = AudioAlignmentClient().align(
-    "narration.wav", "Hello world", language="en",
+    wav_bytes, "Hello world", language="en",
     model="qwen3-forced-aligner-0.6b",
 )
-pngs = GenerationsClient().generate("a cat on mars, cinematic", n=1)
+pngs = GenerationsClient().generate("a cat on Mars", model="sd-turbo")
 # LoRA adapters: muse pull hf://nerijs/pixel-art-xl (or curated pixel-art-xl),
 # optional --base <muse-id-or-hf-repo>, per-request lora_scale via extra_body.
 # Pixel-art sprites on FLUX.2 klein: muse pull flux2-klein-4b, then muse pull
 # klein-pixel-art (the LoRA needs its base first), then POST the result to
 # /v1/images/pixelize (see docs/PIXELART.md).
-vectors = EmbeddingsClient().embed(["alpha", "beta"])   # list[list[float]]
+vectors = EmbeddingsClient().embed(["alpha", "beta"], model="all-minilm-l6-v2")
 chat = ChatClient().chat(
-    model="qwen3-8b-gguf-q4-k-m",
+    model="qwen3-8b-q4",
     messages=[{"role": "user", "content": "Capital of France?"}],
 )
 
-# Image inpainting and variations (since v0.21.0)
-src = open("scene.png", "rb").read()
-msk = open("mask.png", "rb").read()
+# Image inpainting and variations
+from pathlib import Path
+src = Path("scene.png").read_bytes()
+msk = Path("mask.png").read_bytes()
 edited = ImageEditsClient().edit(
     "add a moon to the sky", image=src, mask=msk, model="sd-turbo",
 )
 variants = ImageVariationsClient().vary(image=src, model="sd-turbo", n=2)
 
-# Image upscale (since v0.25.0): 4x super-resolution
+# 4x super-resolution
 from muse.modalities.image_upscale import ImageUpscaleClient
 from muse.modalities.image_vectorization import VectorizationClient
-from pathlib import Path
 upscaled = ImageUpscaleClient().upscale(
     image=Path("source.png").read_bytes(),
     model="stable-diffusion-x4-upscaler",
@@ -318,35 +309,32 @@ upscaled = ImageUpscaleClient().upscale(
 )
 Path("upscaled.png").write_bytes(upscaled[0])
 
-# Raster-to-SVG vectorization (v0.59.0)
+# Raster-to-SVG vectorization
 svg = VectorizationClient().vectorize(
     Path("diagram.png"), model="starvector-1b-im2svg",
     response_format="svg", seed=0,
 )
 Path("diagram.svg").write_text(svg)
 
-# Image segmentation (since v0.26.0): SAM-2 promptable masks
+# Promptable segmentation with SAM-2
 from muse.modalities.image_segmentation import ImageSegmentationClient
 seg = ImageSegmentationClient()
-src_bytes = Path("scene.png").read_bytes()
 result_auto = seg.segment(
-    image=src_bytes, model="sam2-hiera-tiny", mode="auto", max_masks=8,
+    image=src, model="sam2-hiera-tiny", mode="auto", max_masks=8,
 )
 result_points = seg.segment(
-    image=src_bytes, model="sam2-hiera-tiny", mode="points",
+    image=src, model="sam2-hiera-tiny", mode="points",
     points=[[150, 200]],
 )
 result_boxes = seg.segment(
-    image=src_bytes, model="sam2-hiera-tiny", mode="boxes",
+    image=src, model="sam2-hiera-tiny", mode="boxes",
     boxes=[[50, 60, 250, 240]], mask_format="rle",
 )
 # Each result is a dict {id, model, mode, image_size, masks: [...]}
 # masks[i]["mask"] is a base64 PNG (mask_format=png_b64) or
 # a {"size": [H, W], "counts": str} dict (mask_format=rle)
 
-# Video generation (since v0.27.0): GPU-required, 8GB+ VRAM tight
-# Wan2.1 T2V 1.3B (~3GB at fp16) is the default low-VRAM bundle;
-# CogVideoX-2b (~9GB) and LTX-Video (~16GB) are curated additions.
+# For video, check the model's size, frame and device limits first.
 from muse.modalities.video_generation import VideoGenerationClient
 vid = VideoGenerationClient()
 mp4_bytes = vid.generate(
@@ -373,7 +361,7 @@ Send `pronunciations` separately from display `input`, using whole-word `term`
 or character `spans` targets with `respell` or supported `ipa` replacements.
 
 ```bash
-curl http://localhost:8000/v1/audio/speech \
+curl -fsS http://localhost:8000/v1/audio/speech \
   -H 'Content-Type: application/json' \
   -d '{"model":"kokoro-82m","voice":"af_heart","input":"Superposition adds waves.","timestamps":true,"pronunciations":[{"term":"superposition","ipa":"ˌsupɚpəzˈɪʃən"}]}'
 ```
@@ -411,29 +399,32 @@ runtime additionally rejects more than 2,048 alignable words or 8,192 prepared
 input tokens before inference. Configure the corresponding
 `MUSE_AUDIO_ALIGNMENT_MAX_*` variables to lower the request-level caps.
 
-VRAM caveats for `video/generation`: even Wan 1.3B at fp16 is tight on 8GB cards; 12GB+ recommended for headroom. CogVideoX-2b realistically wants 16GB. LTX-Video needs 16GB+. Mochi-1 (24GB+) and HunyuanVideo (60GB+) are documented but not curated; their dedicated runtimes ship in v1.next.
+### Chat and vision with the OpenAI SDK
 
-The OpenAI Python SDK works against muse with no modifications:
-
-```python
-from openai import OpenAI
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="not-used")
-client.chat.completions.create(model="qwen3-8b-gguf-q4-k-m", messages=[...])
-```
-
-**Vision (v0.42.0+):**
+Install the `openai` Python package and point the client at Muse's `/v1`.
+For a protected gateway, set `MUSE_INFERENCE_TOKEN` in the client environment.
+These examples use `muse pull qwen3-8b-q4` and `muse pull smolvlm-instruct`.
 
 ```python
+import base64
+import os
 from openai import OpenAI
 
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="not-used")
+client = OpenAI(
+    base_url="http://127.0.0.1:8000/v1",
+    api_key=os.getenv("MUSE_INFERENCE_TOKEN") or "not-used",
+)
+answer = client.chat.completions.create(
+    model="qwen3-8b-q4",
+    messages=[{"role": "user", "content": "What is the capital of France?"}],
+)
+print(answer.choices[0].message.content)
 
 with open("photo.png", "rb") as f:
-    import base64
     data_url = "data:image/png;base64," + base64.b64encode(f.read()).decode()
 
 r = client.chat.completions.create(
-    model="smolvlm-256m-instruct",
+    model="smolvlm-instruct",
     messages=[{
         "role": "user",
         "content": [
@@ -445,26 +436,30 @@ r = client.chat.completions.create(
 print(r.choices[0].message.content)
 ```
 
+## How Muse shares memory
+
 `muse serve` auto-restarts crashed worker processes with exponential backoff.
 Individual model failures don't take down the server or other modalities.
 
-As of v0.40.0 muse is **lazy-load by default**. `muse serve` brings
-the gateway up instantly with zero workers running. The first request
-to each model triggers a cold load (worker spawn + weights), so
-expect 5-30s of latency on that first hit; subsequent requests are
-hot. Memory pressure is handled by on-demand LRU eviction backed by
-live `pynvml` + `psutil` measurements: a 12GB GPU can have 30 models
-catalog-enabled and serve them all, just not simultaneously. Operators
-who want eager-boot semantics put a warmup loop in their startup
-script:
+Muse **loads models on demand**. You can enable more models than fit on
+one machine. The first request starts a worker and loads the weights.
+Subsequent requests reuse the model while it stays resident.
 
-```bash
-muse serve &
-sleep 1
-for m in $(muse models list --json | jq -r '.[].id'); do
-    muse models warmup "$m"
-done
-```
+Under memory pressure, Muse unloads the least recently used idle model
+first. If an occasional large job displaces several small models you
+often reuse, try `MUSE_EVICTION_POLICY=fewest`. This may cost more when
+you alternate between large models. See the
+[workload comparison](docs/benchmarks/2026-12-12-residency.md).
+
+`muse models warmup kokoro-82m` loads a model ahead of traffic. The
+default idle timeout is ten minutes. Inference resets the timer when the
+request ends. Warmup of a resident model leaves it unchanged. A load
+that needs space can evict idle models earlier.
+
+`GET /status` shows each resident's remaining idle time, active requests,
+queue depth and pool, plus the space available for another load. The
+[agent benchmark](docs/benchmarks/2026-12-12-agent-residency.md)
+compares clients making the same requests with different information.
 
 `muse models list` shows a five-state status indicator: `enabled_loaded`
 (filled circle) for resident workers, `enabled_unloaded` (half circle)
@@ -490,28 +485,33 @@ Admin model status exposes the same `unservable_reason`; `loaded` requires
 a ready, verified-live worker, while retained worker fields remain available
 for diagnosis. A null reason is not a dependency or inference smoke test.
 
-## CLI (admin-only)
+## CLI
 
 | Command | Description |
 |---|---|
-| `muse serve` | start the HTTP server (instant boot; lazy-load on first request) |
+| `muse serve` | start the HTTP gateway and load models on demand |
 | `muse pull <model-id-or-uri>` | download weights + install deps + run probe (accepts bundled id OR resolver URI like `hf://org/repo@variant`; a failed probe exits 1 and leaves the model disabled; `--no-probe` opts out; `--id` names the catalog entry for a URI) |
-| `muse search <query> [--modality M]` | search HuggingFace for pullable GGUF / sentence-transformers models |
+| `muse search <query> [--modality M]` | search Hugging Face via the available modality plugins |
 | `muse models list [--modality X]` | list known/pulled models with five-state status (enabled_loaded / enabled_unloaded / disabled / recommended / available) |
 | `muse models info <model-id>` | show catalog entry |
 | `muse models remove <model-id> [--purge]` | unregister; optionally delete its unshared Muse-owned venv and weights |
 | `muse models enable <model-id>` | mark a pulled model active in the catalog (allowed to lazy-load) |
 | `muse models disable <model-id>` | mark a pulled model inactive in the catalog (refuses to lazy-load) |
-| `muse models warmup <model-id>` | pre-load a model into a worker without serving traffic; first real request is hot |
+| `muse models warmup <model-id>` | load a model ahead of traffic without reserving it against eviction |
+| `muse models probe <id>` | measure resource use with a test inference |
+| `muse models set-device <id> <device>` | override device placement for one model |
+| `muse models set-gpu-layers <id> <n>` | set the GGUF layer split, with `--all` and `--clear` alternatives |
 | `muse models refresh <id> \| --all \| --enabled` | re-install exactly what `muse pull` installs (museq[server] plus the model's pip_extras) into per-model venv(s) (after `pip install -U museq`) |
 | `muse config generate \| show \| path \| get \| set \| unset` | manage `~/.muse/config.yaml` (see Configuration below) |
 | `muse doctor resources [--repair]` | inspect Muse's owned-resource registry; optionally clean verified stale/orphan records after an unclean exit |
 | `muse doctor storage [--json]` | report Muse-owned storage, shared caches, broken references, and reclaimable space without changing files |
 | `muse storage prune [--dry-run] [--include-unreferenced]` | reclaim old partial/staging data; optionally include unregistered retained model files |
+| `muse storage dedupe [--dry-run]` | find or hardlink duplicate packages and weight blobs |
 | `muse telemetry status \| summary \| traces \| vram \| export \| prune` | inspect, graph, export, and prune local request traces and VRAM telemetry |
 | `muse mcp [--http]` | run an MCP server bridging muse to LLM clients |
 
-No per-modality subcommands (`muse speak`, `muse audio ...`). Those would be hardcoded modality-to-verb mappings that grow with every new modality. Keeping the CLI modality-agnostic means embeddings, transcriptions, and video land without CLI churn.
+Use `muse --help` or `muse models --help` for the full command list.
+Send inference requests via HTTP or MCP.
 
 `muse doctor resources` is read-only by default and does not scan unrelated
 host processes. Use `--repair` after a crash or forced shutdown to remove stale
@@ -529,11 +529,29 @@ report-only. Pulls automatically run this narrow safe cleanup when disk
 headroom falls below the configured limits. See
 [Storage lifecycle](docs/STORAGE.md) for ownership and safety details.
 
+## Running as a user service
+
+On Linux with systemd, choose the address and port, install once, then start.
+
+```bash
+make config HOST=127.0.0.1 PORT=8000
+make service-install
+make start
+make status
+```
+
+`make config` shows the config path and binding. Use `make restart` after
+changes, `make logs` to follow the journal and `make stop` to stop until
+the next start or login. `make service-remove` stops and disables the
+service and removes its unit. It keeps your models and configuration.
+See [service settings](docs/CONFIG.md#running-muse-with-systemd) for
+network access and upgrades.
+
 ## Configuration
 
 Every muse server setting lives in one registry and resolves by precedence
-**CLI flag > `MUSE_*` env var > `~/.muse/config.yaml` > built-in default**. Any
-`MUSE_*` env var can equivalently be set in the config file.
+**CLI flag > `MUSE_*` env var > `~/.muse/config.yaml` > built-in default**. The bootstrap paths `MUSE_CONFIG` and `MUSE_CATALOG_DIR` are resolved
+before reading the file.
 
 ```bash
 muse config generate            # write a commented ~/.muse/config.yaml
@@ -549,89 +567,130 @@ settings inventory and precedence rules.
 
 ## HTTP endpoints
 
-| Endpoint | Purpose |
-|---|---|
-| `GET /health` | liveness + enabled modalities |
-| `GET /v1/models` | all registered models, aggregated |
-| `POST /v1/audio/speech` | synthesize speech (OpenAI-compatible) |
-| `GET /v1/audio/speech/voices` | list voices for a model |
-| `POST /v1/audio/transcriptions` | transcribe audio to text (OpenAI-compatible) |
-| `POST /v1/audio/translations` | transcribe + translate audio to English (OpenAI-compatible) |
-| `POST /v1/audio/alignments` | align trusted reference text to audio as word timestamps (muse-native multipart) |
-| `POST /v1/images/generations` | generate images (OpenAI-compatible; supports img2img via `image` + `strength`) |
-| `POST /v1/images/edits` | multi-reference edits (`image[]`, no mask) or inpainting (image+mask); OpenAI-compatible multipart |
-| `POST /v1/images/variations` | generate alternates of one image (OpenAI-compatible; multipart, no prompt) |
-| `POST /v1/images/pixelize` | snap an image onto its pixel grid with a retro palette and hard alpha (multipart; JSON or image/png) |
-| `POST /v1/images/autotile` | RPG Maker A2 + blob-47 autotiles with Godot 4 / Tiled tilesets (multipart; JSON or zip) |
-| `POST /v1/images/vectorize` | convert a raster icon/diagram to validated static SVG (multipart; JSON or image/svg+xml) |
-| `POST /v1/embeddings` | text embeddings (OpenAI-compatible) |
-| `POST /v1/images/embeddings` | image embeddings (OpenAI-shape envelope mirroring /v1/embeddings) |
-| `POST /v1/audio/embeddings` | audio embeddings (multipart upload + OpenAI-shape envelope mirroring /v1/embeddings) |
-| `POST /v1/chat/completions` | chat (OpenAI-compatible incl. tools, structured output, streaming) |
-| `POST /v1/moderations` | text moderation/classification (OpenAI-compatible) |
-| `POST /v1/rerank` | text rerank (Cohere-compat) |
-| `POST /v1/summarize` | text summarization (Cohere-compat) |
-| `POST /v1/translate` (+ bare `/translate` alias) | text translation (LibreTranslate-compat) |
-| `GET /languages` | supported translation languages (LibreTranslate-compat) |
-| `POST /v1/systemone` | typed Choice / Score / Noul decisions with complete probability distributions (explicit `model` required) |
-| `POST /v1/audio/music` | music generation (capability-gated; muse-native shape) |
-| `POST /v1/audio/sfx` | sound-effect generation (capability-gated; muse-native shape) |
-| `POST /v1/video/generations` | text-to-video generation (mp4/webm/frames_b64; GPU-required) |
-
-Error shape is uniform: `{"error": {"code", "message", "type"}}` across 404 (model not found) and 422 (validation). Matches OpenAI's envelope so clients written against their API work against muse.
-
-### Admin endpoints (v0.28.0+)
-
-Eleven endpoints under `/v1/admin/*` let you enable, disable, probe, pull, and remove models on a running supervisor without restarting it. The admin surface is closed-by-default: set `MUSE_ADMIN_TOKEN` to any non-empty value to enable it, then send `Authorization: Bearer <token>` on every request.
+### Discovery
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /v1/admin/models/{id}/enable` | spawn a worker (or restart-in-place) hosting `id`; returns 202 + job_id |
-| `POST /v1/admin/models/{id}/disable` | unload `id` from its worker; sync |
-| `POST /v1/admin/models/{id}/probe` | run `muse models probe` in the model's venv; returns 202 + job_id |
-| `POST /v1/admin/models/_/pull` | pull from a curated alias or resolver URI in the body; returns 202 + job_id |
-| `DELETE /v1/admin/models/{id}?purge=bool` | remove from catalog (refuses 409 if loaded) |
-| `GET /v1/admin/models/{id}/status` | merged catalog + live worker view |
+| `GET /` | Live JSON overview by default. Request Markdown with `Accept: text/markdown`. Browsers go to the dashboard when enabled. |
+| `GET /.well-known/muse.json` | Small JSON map of discovery URLs. |
+| `GET /llms.txt` | Compact Markdown guide with live model state, routing and scheduling. |
+| `GET /llms-full.txt` | Detailed Markdown guide with request examples and tool names. |
+| `GET /v1/capabilities` | JSON route declarations, server limits, model options, readiness and revisions. |
+| `GET /openapi.json` | Gateway and modality schemas, examples and response formats. |
+| `GET /docs`, `GET /redoc` | Interactive Swagger UI and the ReDoc reference. |
+| `GET /v1/models` | OpenAI-style list of enabled and resident models. |
+| `GET /health` | Gateway and worker health, plus model and modality IDs. |
+
+Both Markdown guides and the capabilities document accept `?modality=audio/speech`
+or `?model=kokoro-82m`. Unknown and mismatched filters return 404. Discovery is
+public and does not load models. Check `auth` on `GET /` for the access mode
+that applies to your connection. In Swagger, [choose the matching bearer credential](docs/AGENT_DISCOVERY.md#try-a-protected-request-in-swagger).
+
+A route in OpenAPI describes what Muse implements. Check `/v1/capabilities`
+for enabled models and match each route's `requires_any` against the model's
+capabilities. A model may support only some operations in its modality.
+For live capacity and recent requests, see [diagnostics](#live-status-and-diagnostics).
+
+### Inference and voice management
+
+These routes ship with Muse. Check the live capabilities for available models,
+optional `model` fields and supported inputs. See [chat](docs/CHAT_COMPLETION.md),
+[decisions](docs/DECISIONS.md) and [pixel art](docs/PIXELART.md) for worked examples.
+
+| Modality | Routes | Purpose |
+|---|---|---|
+| `3d/generation` | `POST /v1/3d/generations`<br>`POST /v1/3d/from-image` | Generate a GLB mesh from text or an image. |
+| `audio/alignment` | `POST /v1/audio/alignments` | Align a known transcript to audio. |
+| `audio/classification` | `POST /v1/audio/classifications` | Classify sounds, emotions or languages. |
+| `audio/diarization` | `POST /v1/audio/diarize` | Identify speaker turns and time ranges. |
+| `audio/embedding` | `POST /v1/audio/embeddings` | Embed one or more recordings. |
+| `audio/generation` | `POST /v1/audio/music`<br>`POST /v1/audio/sfx` | Generate music or sound effects. |
+| `audio/process` | `POST /v1/audio/process` | Trim, normalize or otherwise process a recording. |
+| `audio/quality` | `POST /v1/audio/quality` | Score speech naturalness or production quality. |
+| `audio/separation` | `POST /v1/audio/separate` | Separate vocals and instrumental stems. |
+| `audio/speech` | `POST /v1/audio/speech`<br>`GET /v1/audio/speech/voices`<br>`GET /v1/audio/speech/voices/{name}`<br>`GET /v1/audio/speech/voices/{name}/audio`<br>`PATCH /v1/audio/speech/voices/{name}`<br>`POST /v1/audio/speech/voices`<br>`DELETE /v1/audio/speech/voices/{name}` | Synthesize speech, browse voices or manage saved references. |
+| `audio/transcription` | `POST /v1/audio/transcriptions`<br>`POST /v1/audio/translations` | Transcribe audio or translate speech into English. |
+| `chat/completion` | `POST /v1/chat/completions`<br>`POST /v1/completions`<br>`POST /completion` | Chat or complete a raw prompt. The bare alias accepts llama-server requests. |
+| `decision/evaluation` | `POST /v1/systemone`<br>`POST /v1/systemone/batch` | Answer Choice, Score and Noul questions for one state or a batch. |
+| `document/parse` | `POST /v1/documents/parse` | Extract text or Markdown from a PDF. |
+| `embedding/text` | `POST /v1/embeddings` | Embed a string or a batch of strings. |
+| `image/animation` | `POST /v1/images/animations` | Animate an image or generate frames from a prompt. |
+| `image/cv` | `POST /v1/images/depth`<br>`POST /v1/images/keypoints`<br>`POST /v1/images/detect` | Estimate depth, locate keypoints or detect objects. |
+| `image/embedding` | `POST /v1/images/embeddings` | Embed images supplied as data or HTTP URLs. |
+| `image/generation` | `POST /v1/images/generations`<br>`POST /v1/images/edits`<br>`POST /v1/images/variations` | Generate, edit or vary an image. |
+| `image/inpaint` | `POST /v1/images/inpaint` | Fill a masked area without a text prompt. |
+| `image/matting` | `POST /v1/images/matting` | Extract a foreground with an alpha channel. |
+| `image/ocr` | `POST /v1/images/ocr` | Read text from an image. |
+| `image/pixelart` | `POST /v1/images/pixelize`<br>`POST /v1/images/autotile`<br>`POST /v1/images/spritesheet` | Quantize pixel art, build autotiles or bake a sprite sheet. |
+| `image/segmentation` | `POST /v1/images/segment` | Produce automatic or prompted masks. |
+| `image/upscale` | `POST /v1/images/upscale` | Increase image resolution. |
+| `image/vectorization` | `POST /v1/images/vectorize` | Convert raster artwork to SVG. |
+| `music/midi` | `POST /v1/music/midi` | Compose a MIDI sequence. |
+| `text/classification` | `POST /v1/moderations`<br>`POST /v1/text/classifications` | Moderate content or classify text. |
+| `text/extract` | `POST /v1/text/extract`<br>`POST /v1/text/redact` | Find named entities or redact sensitive text. |
+| `text/rerank` | `POST /v1/rerank` | Rank documents against a query. |
+| `text/summarization` | `POST /v1/summarize` | Condense a passage. |
+| `text/translation` | `POST /v1/translate`<br>`POST /translate`<br>`GET /languages` | Translate text or list supported language pairs. |
+| `video/generation` | `POST /v1/video/generations` | Generate a video clip. |
+
+Most request errors use `{"error":{"code":"...","message":"...","type":"..."}}`.
+Check the HTTP status before saving media. Some compatibility routes, including
+translation, return a `detail` field for malformed input.
+
+### Admin endpoints
+
+By default, configure `MUSE_ADMIN_TOKEN` and send `Authorization: Bearer <token>`.
+A direct client in a configured trusted network can also use the admin API.
+See [access settings](docs/CONFIG.md#access-to-the-gateway).
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/admin/models/{model_id}/enable` | enable the model and load it or join a pending load, returning 202 with a job ID |
+| `POST /v1/admin/models/{model_id}/disable` | disable the model and unload it synchronously |
+| `POST /v1/admin/models/{model_id}/warmup` | load the model and return its worker port synchronously |
+| `POST /v1/admin/models/{model_id}/probe` | run `muse models probe` in the model's venv; returns 202 + job_id |
+| `POST /v1/admin/models/{model_id}/pull` | pull by ID, or use `_` with a body containing `identifier` for a URI. Returns 202 with a job ID |
+| `DELETE /v1/admin/models/{model_id}` | remove from the catalog (409 if loaded). Add `?purge=true` to remove unshared Muse-owned files |
+| `GET /v1/admin/models/{model_id}/status` | merged catalog + live worker view |
 | `GET /v1/admin/workers` | spawned workers + pid/uptime/restart-count |
 | `POST /v1/admin/workers/{port}/restart` | SIGTERM by port; auto-restart monitor handles bringup |
 | `GET /v1/admin/memory` | per-device aggregate + per-model breakdown |
 | `GET /v1/admin/jobs/{job_id}` | one async-job record (404 if reaped) |
 | `GET /v1/admin/jobs` | recent jobs newest-first |
 
-Auth setup:
+Use `warmup` for a cold model. It does not prevent eviction or reset the
+idle timer of an already loaded model. This gateway has no `pin` or
+`unpin` operation. Check `/status` for current residency.
+
+Configure the admin token before starting the server.
 
 ```bash
 export MUSE_ADMIN_TOKEN="$(openssl rand -hex 32)"  # or any non-empty value
 muse serve  # admin endpoints now active under the same port
 ```
 
-Five auth scenarios:
-- env var unset, any header: `503 admin_disabled`
-- env var set, no header: `401 missing_token`
-- env var set, malformed header: `401 missing_token`
-- env var set, wrong bearer: `403 invalid_token`
-- env var set, correct bearer: route runs
-
-curl examples:
+For callers outside trusted networks, an unconfigured admin API returns
+`503 admin_disabled`. With a token configured, missing or malformed credentials
+return `401 missing_token` and a wrong bearer token returns `403 invalid_token`.
 
 ```bash
 TOKEN="$MUSE_ADMIN_TOKEN"
 H="Authorization: Bearer $TOKEN"
 
 # enable a pulled model (worker spawns or joins existing venv-group)
-curl -s -X POST -H "$H" http://localhost:8000/v1/admin/models/kokoro-82m/enable
+curl -fsS -X POST -H "$H" http://localhost:8000/v1/admin/models/kokoro-82m/enable
 
-# poll the returned job
-curl -s -H "$H" http://localhost:8000/v1/admin/jobs/<job_id>
+# Set JOB_ID to the job_id from the response before polling
+curl -fsS -H "$H" "http://localhost:8000/v1/admin/jobs/$JOB_ID"
 
 # disable a loaded model (sync)
-curl -s -X POST -H "$H" http://localhost:8000/v1/admin/models/kokoro-82m/disable
+curl -fsS -X POST -H "$H" http://localhost:8000/v1/admin/models/kokoro-82m/disable
 
 # merged status
-curl -s -H "$H" http://localhost:8000/v1/admin/models/kokoro-82m/status
+curl -fsS -H "$H" http://localhost:8000/v1/admin/models/kokoro-82m/status
 
 # memory aggregate (psutil + pynvml)
-curl -s -H "$H" http://localhost:8000/v1/admin/memory
+curl -fsS -H "$H" http://localhost:8000/v1/admin/memory
 ```
 
 Python (use the AdminClient):
@@ -659,9 +718,30 @@ sibling request makes the operation fail with `503 model_in_use`; retry after
 that request finishes. An incompletely cleaned-up startup remains accounted
 and blocked until an explicit disable successfully releases it.
 
-### Observability dashboard
+### Live status and diagnostics
 
-`muse serve` also ships a self-contained `/dashboard` operator view. It shows the resident model working set, device-wide VRAM over time, cold-vs-hot latency, request-linked evictions, recent request traces, traffic, queue depth, and live per-model logs. It is on by default (`telemetry.enabled` / `MUSE_TELEMETRY_ENABLED`, default `true`); set it to `false` to turn recording off entirely. The dashboard's data endpoints are closed-by-default and reuse the same `MUSE_ADMIN_TOKEN` as the admin API above; the page itself always loads and prompts for a token.
+When telemetry is enabled, `/.well-known/muse.json` advertises `status`
+and `snapshot`. Use the returned URLs to discover support on a given server.
+Check `auth.telemetry` at `/` for the access mode on your connection.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /status` | Live models, memory pools and five recent events. Use `?model=whisper-base` or `?recent=0`. |
+| `GET /snapshot.sqlite` | [Download a cached SQLite file](docs/TELEMETRY.md#offline-analysis) for offline queries. |
+| `GET /dashboard` | Read-only status page with on-demand worker logs. |
+| `GET /v1/telemetry/report` | Compare cold and warm requests by model and modality. |
+| `GET /v1/telemetry/series` | Read a time series, for example `?metric=ram`. |
+| `GET /v1/telemetry/traces` | Find individual requests by ID, model, modality or error status. |
+| `GET /v1/telemetry/logs` | Read buffered worker output with `?model_id=<id>`. |
+| `POST /v1/telemetry/logs-ticket` | Issue a short-lived ticket for a browser log stream. |
+| `GET /v1/telemetry/logs/{model_id}` | Stream worker logs as server-sent events. |
+
+See the [telemetry API](docs/TELEMETRY.md#http-endpoints) for filters and retention.
+
+The HTML shell is public. Data access follows `telemetry.require_auth`,
+the admin token and trusted networks. Set `MUSE_TELEMETRY_ENABLED=false`
+to disable recording and remove the dashboard and telemetry routes. See
+[dashboard authentication](docs/TELEMETRY.md#dashboard-authentication).
 
 ```bash
 export MUSE_ADMIN_TOKEN="$(openssl rand -hex 32)"
@@ -682,13 +762,17 @@ muse telemetry vram --since 1h
 See [request telemetry and GPU working-set traces](docs/TELEMETRY.md) for
 measurement semantics, export/prune commands, and historical recovery limits.
 
-## MCP server (since v0.29.0)
+## MCP server
 
-`muse mcp` runs a Model Context Protocol server that exposes muse to LLM clients (Claude Desktop, Cursor, etc.) as structured tools: `muse_describe`, inference tools generated from the server's own OpenAPI and capabilities document, and 11 admin tools (gated by `MUSE_ADMIN_TOKEN`). Install with `claude mcp add muse -e MUSE_SERVER=http://host:8000 -- uvx --from "museq[mcp]>=0.70" muse mcp` (the server's `/llms.txt` prints this line for itself). On connect it sends instructions describing the workflow; every tool carries a title and read-only / destructive hints. See `docs/AGENT_DISCOVERY.md`. Stdio mode is the default (for desktop apps); Streamable HTTP mode (`--http --port 8088`) is available for remote / web embedders.
+`muse mcp` connects a client to Muse over stdio or local Streamable HTTP.
+Use `muse_describe` to pick a model, then call a tool generated from the live
+capabilities and OpenAPI documents. The [discovery guide](docs/AGENT_DISCOVERY.md)
+covers installation, file handling and access. `/llms.txt` includes a setup
+command for the current server.
 
 ```bash
 muse mcp                                  # stdio mode
-muse mcp --http --port 8088               # Streamable HTTP
+muse mcp --http --port 8088               # Streamable HTTP, requires an admin token
 muse mcp --filter inference               # only inference tools (no admin)
 muse mcp --filter admin                   # only admin tools (control panel)
 muse mcp --server http://other:8000       # connect to a remote muse server
@@ -721,61 +805,26 @@ the output dir; to pass local files, set `MUSE_MCP_ALLOWED_PATH_PREFIXES` to
 a colon-separated list of directories (it replaces the cwd default; the
 output dir is always readable and writable, so outputs can be fed back in).
 
-Tools split into two groups:
-
-**Admin (11):** `muse_list_models`, `muse_get_model_info`, `muse_search_models`, `muse_pull_model`, `muse_remove_model`, `muse_enable_model`, `muse_disable_model`, `muse_probe_model`, `muse_get_memory_status`, `muse_get_workers`, `muse_get_jobs`. Long-running ops (pull, probe, enable) return a `job_id` and the LLM polls `muse_get_jobs` to track progress.
-
-**Inference:** generated from the server at start, one per route (for example `muse_chat`, `muse_speak`, `muse_transcribe`, `muse_generate_image`, `muse_align`, `muse_moderate`). Media outputs are written to files (`out_path`, else `mcp.output_dir`) and returned as path, sha256, model and revision. Path inputs are limited to the working directory (never `/`) and `mcp.output_dir`, or, when `fetch.mcp_allowed_path_prefixes` is set, to its directories instead (the output dir stays writable). Multipart `*_url` inputs are fetched by the MCP process through the SSRF guard; JSON `*_url` inputs are fetched by the server. An unfiltered `muse_describe` on a full server writes the document to a file and returns an index; with `modality` or `model` it returns the document inline.
+Use `--filter inference` to omit admin tools. For administration, listing
+models and searching the Hub work without admin credentials. Pull, enable
+and probe return a `job_id` to poll with `muse_get_jobs`.
 
 ## Architecture
 
-- `muse.core`: modality-agnostic discovery, registry, catalog, venv management, HF downloader, pip auto-install, FastAPI app factory.
-- `muse.cli_impl`: `serve` (supervisor), `worker` (single-venv process), `gateway` (HTTP proxy routing by request's `model` field).
-- `muse.modalities/`: one subpackage per modality (wire contract: protocol + routes + codec + client).
-  - `audio_alignment/` (MODALITY `"audio/alignment"`; Qwen3 ForcedAligner reference text to word timestamps)
-  - `audio_classification/` (MODALITY `"audio/classification"`; multipart event/emotion/language classification)
-  - `audio_embedding/` (MODALITY `"audio/embedding"`; multipart upload + OpenAI-shape envelope; includes `runtimes/transformers_audio.py`)
-  - `audio_generation/` (MODALITY `"audio/generation"`; mounts both `/v1/audio/music` and `/v1/audio/sfx` on one MIME tag with per-route capability gates)
-  - `audio_quality/` (MODALITY `"audio/quality"`; bounded windowed UTMOS naturalness MOS + Audiobox Aesthetics quality axes)
-  - `audio_speech/` (MODALITY `"audio/speech"`)
-  - `audio_transcription/` (MODALITY `"audio/transcription"`; multipart/form-data upload, OpenAI Whisper wire shape)
-  - `chat_completion/` (MODALITY `"chat/completion"`; includes `runtimes/llama_cpp.py`)
-  - `decision_evaluation/` (MODALITY `"decision/evaluation"`; `/v1/systemone`; `runtimes/llama_cpp.py` Decision GGUF scorer and `runtimes/decima_onnx.py`)
-  - `embedding_text/` (MODALITY `"embedding/text"`; includes `runtimes/sentence_transformers.py`)
-  - `image_embedding/` (MODALITY `"image/embedding"`; includes `runtimes/transformers_image.py`)
-  - `image_generation/` (MODALITY `"image/generation"`)
-  - `image_pixelart/` (MODALITY `"image/pixelart"`; pixelize + autotile on the weightless CPU `pixel-tools`)
-  - `text_classification/` (MODALITY `"text/classification"`; OpenAI `/v1/moderations` wire shape)
-  - `text_rerank/` (MODALITY `"text/rerank"`; Cohere `/v1/rerank` wire shape)
-  - `text_summarization/` (MODALITY `"text/summarization"`; Cohere `/v1/summarize` wire shape)
-  - `text_translation/` (MODALITY `"text/translation"`; LibreTranslate `/v1/translate` + `/translate` alias + `/languages` wire shape)
-  - `video_generation/` (MODALITY `"video/generation"`; includes `runtimes/wan_runtime.py` and `runtimes/cogvideox_runtime.py`)
-- `muse.models/`: flat directory of drop-in model scripts, one file per model (MANIFEST + Model class).
-  - `soprano_80m.py`, `kokoro_82m.py`, `bark_small.py`, `supertonic_3.py` (audio/speech; `supertonic_3` is ONNX on-device CPU, 31 languages)
-  - `nv_embed_v2.py` (embedding/text; MiniLM and Qwen3-Embedding are now resolver-pulled via the generic runtime, see `curated.yaml`)
-  - `sd_turbo.py` (image/generation)
-  - `bge_reranker_v2_m3.py` (text/rerank)
-  - `stable_audio_open_1_0.py` (audio/generation; Stable Audio Open 1.0, Stability AI Community License)
-  - `ace_step_v1_3_5b.py` (audio/generation; ACE-Step v1 3.5B full songs + lyrics, Apache 2.0, GPU-required)
-  - `bart_large_cnn.py` (text/summarization; facebook/bart-large-cnn, Apache 2.0, ~400MB CPU-friendly)
-  - `m2m100_418m.py` (text/translation; facebook/m2m100_418M, MIT, ~2GB, all-pairs across 100 languages)
-  - `dinov2_small.py` (image/embedding; facebook/dinov2-small, Apache 2.0, 88MB, 384-dim CPU-friendly)
-  - `mert_v1_95m.py` (audio/embedding; m-a-p/MERT-v1-95M, CC-BY-NC-4.0 non-commercial, 95M parameters, 768-dim music understanding via mean-pool over time)
-  - `wan2_1_t2v_1_3b.py` (video/generation; Wan-AI/Wan2.1-T2V-1.3B, Apache 2.0, ~3GB at fp16, 5s clips at 832x480, GPU-required)
-- `muse.core.resolvers`: URI -> ResolvedModel dispatch for `muse pull hf://...`.
-  - `resolvers_hf` registers the `hf://` resolver for HuggingFace GGUF + sentence-transformers repos.
+- [Core](src/muse/core/) discovers modality packages and model scripts, owns
+  the catalog and assembles model facts for clients.
+- [Gateway and supervisor](src/muse/cli_impl/) route requests, manage worker
+  lifetimes and schedule loads against separate RAM and VRAM budgets.
+- [Modalities](src/muse/modalities/) own request formats, inference and
+  response encoding. Their `DISCOVERY` declarations drive the public guides
+  and MCP tools.
+- [Model scripts](src/muse/models/) bind a backend, its dependencies and
+  capabilities to a model ID. [Resolvers](docs/RESOLVERS.md) can create
+  entries from a URI.
 
-`muse serve` is a supervisor process. It spawns one worker subprocess per venv (each pulled model has its own venv with its own deps) and runs a gateway that proxies by the `model` field. Dep conflicts between models are structurally impossible.
-
-Three ways to extend muse:
-1. **Resolver URI**: `muse pull hf://Qwen/Qwen3-8B-GGUF@q4_k_m` for any GGUF or sentence-transformers HF repo. See `docs/RESOLVERS.md`.
-2. **Model script**: drop a `.py` into `~/.muse/models/` for one-off models with custom code. See `docs/MODEL_SCRIPTS.md`.
-3. **Modality subpackage**: drop into `src/muse/modalities/` or `$MUSE_MODALITIES_DIR` for a whole new modality.
-
-See `CLAUDE.md` for implementation details and contribution guide,
-`docs/MODEL_SCRIPTS.md` for writing your own model scripts,
-`docs/RESOLVERS.md` for adding a new URI scheme, and
-`docs/CHAT_COMPLETION.md` for the chat endpoint specification.
+See [internals](docs/INTERNALS.md), [modality notes](docs/MODALITIES.md),
+[writing a model script](docs/MODEL_SCRIPTS.md) and the
+[contributor guide](AGENTS.md).
 
 ## License
 

@@ -103,6 +103,21 @@ def test_model_ids_are_described_not_enumerated(caps_doc, openapi_doc):
     assert "model" in schema["required"]
 
 
+def test_route_specific_models_in_tool_descriptions(caps_doc, openapi_doc):
+    # A model can synthesize speech without supporting saved voice operations.
+    for model in caps_doc["models"]:
+        if model["id"] == "soprano-80m":
+            model["capabilities"]["supports_saved_voices"] = True
+    tools = {g.name: g.tool for g in generate_tools(caps_doc, openapi_doc)}
+    for name in ("muse_save_voice", "muse_get_voice", "muse_delete_voice", "muse_list_voices"):
+        tool = tools[name]
+        field = tool.inputSchema["properties"]["model"]
+        for description in (tool.description, field["description"]):
+            assert "soprano-80m" in description
+            assert ("kokoro-82m" in description) == (name == "muse_list_voices")
+        assert "enum" not in field
+
+
 def test_description_has_summary_compat_and_model_lines(caps_doc, openapi_doc):
     desc = _gen(caps_doc, openapi_doc, "muse_speak").tool.description
     summary = modality_discovery()["audio/speech"]["summary"]
@@ -143,6 +158,9 @@ def test_input_schemas_are_self_contained(caps_doc, openapi_doc):
 
 
 def test_route_without_request_body_falls_back_to_example(caps_doc, openapi_doc):
+    # Simulate older servers that only exposed examples for raw-body routes.
+    for path in ("/v1/translate", "/v1/systemone"):
+        openapi_doc["paths"][path]["post"].pop("requestBody", None)
     gen = _gen(caps_doc, openapi_doc, "muse_translate")
     schema = gen.tool.inputSchema
     assert {"q", "source", "target", "model"} <= set(schema["properties"])
@@ -152,6 +170,24 @@ def test_route_without_request_body_falls_back_to_example(caps_doc, openapi_doc)
     assert {"state", "questions"} <= set(decide["required"])
     # Untyped: a Score/Choice state may be a string or an object.
     assert "type" not in decide["properties"]["state"]
+
+
+def test_tools_for_raw_body_routes_use_real_schemas(caps_doc, openapi_doc):
+    translate = _gen(caps_doc, openapi_doc, "muse_translate").tool.inputSchema
+    assert set(translate["required"]) == {"q", "source", "target"}
+    assert "format" in translate["properties"]
+    for name in ("muse_decide", "muse_decide_batch"):
+        tool = _gen(caps_doc, openapi_doc, name)
+        payload = {**tool.route["example"], "model": "local-model"}
+        validator = jsonschema.Draft202012Validator(tool.tool.inputSchema)
+        validator.validate(payload)
+        item = payload["items"][0] if "items" in payload else payload
+        item["questions"] = {"question": {"type": "noul", "instructions": "Is it urgent?"}}
+        validator.validate(payload)
+        item["questions"]["question"]["type"] = "score"
+        assert not validator.is_valid(payload)
+        item["questions"]["question"]["criteria"] = ["unlikely", "likely"]
+        validator.validate(payload)
 
 
 def test_get_route_sends_query_params(caps_doc, openapi_doc, fake_http, media_env):

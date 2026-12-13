@@ -5,14 +5,9 @@ into a `ResolvedModel` (synthesized MANIFEST + backend class path +
 downloader function) so muse can pull the model without a hand-written
 `.py` script. Resolvers also expose `search()` for discovering models.
 
-This is the second extension surface in muse, alongside model scripts
-(`docs/MODEL_SCRIPTS.md`):
-
-- **Model scripts** are best when a model needs custom code (NV-Embed's
-  custom encode method, Soprano's Narro engine).
-- **Resolvers** are best when a class of models shares a uniform runtime
-  (every GGUF file works with `LlamaCppModel`; every
-  sentence-transformers repo works with `SentenceTransformerModel`).
+Use a [model script](MODEL_SCRIPTS.md) when a backend needs custom code.
+Use a resolver for a family of models sharing a runtime. Muse ships
+resolvers for Hugging Face and local GGUF files.
 
 ## URI format
 
@@ -31,7 +26,21 @@ Examples:
 hf://Qwen/Qwen3-8B-GGUF@q4_k_m         # GGUF chat model
 hf://Qwen/Qwen3-Embedding-0.6B          # sentence-transformers embedder
 hf://sentence-transformers/all-MiniLM-L6-v2
+file:///absolute/path/to/model.gguf
 ```
+
+## Local GGUF files
+
+```bash
+muse search qwen --backend file
+muse pull 'file://~/models/chat.gguf'
+```
+
+Local search scans `paths.gguf_dir` (default `~/.muse/gguf`). For a pull,
+use an absolute path or `~/...`. A directory can contain one model or
+one complete split-shard set. The resolver stages the selected files under
+the Muse weights directory and records their provenance. The resulting
+`chat/completion` entry uses the [managed llama-server runtime](CHAT_COMPLETION.md#pulling-a-chat-model).
 
 ## How HF resolution works
 
@@ -39,21 +48,19 @@ The HF resolver discovers per-modality plugins at startup. Each
 modality contributes a `hf.py` file next to its `__init__.py`
 exporting an `HF_PLUGIN: dict` (sniff/resolve/search + metadata).
 
-On `muse pull hf://Org/Repo[@variant]`:
-1. The resolver's `repo_info(repo_id)` fetches HuggingFace metadata.
-2. Plugins are iterated in (priority asc, modality asc) order.
-3. The first plugin whose `sniff(info)` returns True wins; its
-   `resolve(repo_id, variant, info)` synthesizes the manifest.
+When you run `muse pull hf://Org/Repo[@variant]`, Muse reads Hub metadata
+and resolves a full commit ID. It asks plugins in ascending order by
+priority and modality. The first matching `sniff(info)` wins. A curated
+entry can request a specific modality directly, skipping the sniff step.
+The plugin returns a manifest and downloader pinned to that commit.
+Muse verifies the repository and revision before downloading.
 
-On `muse search foo --modality M`: only plugins with `modality == M`
-are consulted. With no modality filter: all plugins run.
+`muse search foo --modality M` consults plugins for that modality.
+Without the filter all search plugins participate. See
+[authoring HF plugins](HF_PLUGINS.md) for a tested example.
 
-See `docs/HF_PLUGINS.md` for how to author a plugin.
-
-For GGUF, `@variant` is **required**. There is no magic default
-because picking one quantization for the user is rude (Q8_0 vs Q4_K_M
-trades 4x VRAM against quality). Pulling without a variant raises with
-the available list:
+GGUF repositories require a variant so you can choose the memory and
+quality tradeoff. Omitting it lists the available quantizations.
 
 ```
 $ muse pull hf://Qwen/Qwen3-8B-GGUF
@@ -74,19 +81,16 @@ manifest. Surfaced via `/v1/models`:
   "id": "qwen3-8b-gguf-q4-k-m",
   "modality": "chat/completion",
   "supports_tools": true,
-  "gguf_file": "qwen3-8b-q4_k_m.gguf",
-  ...
+  "gguf_file": "qwen3-8b-q4_k_m.gguf"
 }
 ```
 
-This is a hint, not a gate: tool requests still flow to the model
-regardless of the flag, because llama-cpp-python may handle some
-tool-template variants the resolver's regex misses.
+Treat this flag as a hint and test a full tool exchange with your model.
 
 ## Searching
 
 ```
-muse search <query> [--modality {chat/completion, embedding/text}]
+muse search <query> [--modality <tag>]
                     [--limit N] [--sort {downloads, lastModified, likes}]
                     [--max-size-gb F] [--backend B]
 ```
@@ -111,21 +115,18 @@ row per repo (no variants).
 muse pull <uri>
 ```
 
-Routes the URI through the matching resolver:
+The resolver builds a manifest, selects a backend and stages the chosen
+artifacts. Muse installs the model environment and persists the manifest
+and source in the catalog. For Hugging Face GGUF models, the selected
+variant can include multiple shards. The pull runs a probe by default.
+A failed probe leaves the model disabled.
 
-1. `resolve(uri)` returns a `ResolvedModel` with the synthesized MANIFEST.
-2. Per-model venv created at `~/.muse/venvs/<model_id>/`.
-3. `pip install museq[server]` (editable) + `pip install <manifest.pip_extras>`.
-4. `resolved.download(weights_cache)` fetches the weights (snapshot_download
-   with appropriate `allow_patterns` for GGUF; full repo for sentence-transformers).
-5. Synthesized MANIFEST + `source: <uri>` persisted in `~/.muse/catalog.json`.
-6. The `known_models` cache is invalidated so the new entry is visible
-   on the next call (no restart needed for that part; `muse serve`
-   still needs a restart to load the new model into a worker).
-
+A running gateway can discover the enabled entry on the next listing or
+inference request. Use `muse models warmup <id>` to load it ahead of time.
 Bundled scripts and curated entries own their model IDs. A resolver URI
 for another source needs a different ID, which you can select with
-`muse pull <uri> --id <new-id>`.
+`muse pull <uri> --id <new-id>`. A resolver cannot replace a bundled model
+script.
 
 Models that require publisher Python need a reviewed manifest authorizing
 the exact repository and immutable commit. Curated entries pin a separate
@@ -141,57 +142,34 @@ the required snapshots before loading them.
 
 ## Writing a new resolver
 
-A resolver is a class subclassing `muse.core.resolvers.Resolver`:
+If the weights live on the Hub, start with an [HF plugin](HF_PLUGINS.md).
+For another source, follow `src/muse/core/resolvers_file.py`.
+
+1. Subclass `muse.core.resolvers.Resolver` and choose a unique `scheme`.
+   `parse_uri(uri)` returns the scheme, reference and optional variant.
+   It splits at the last `@`.
+2. Implement `resolve(self, uri, **options)`. Return a `ResolvedModel`
+   with a manifest, a `module:Class` backend path and a downloader that
+   accepts a cache directory and returns the weights path. Honor explicit
+   `modality`, `base_override` and `revision` options or reject unsupported
+   ones. Record the provenance of every downloaded artifact.
+3. Implement `search(self, query, **filters)`. Yield a `SearchResult` per
+   pullable URI with its `model_id` and `modality`. Supply `size_gb` when
+   known so `--max-size-gb` can filter it.
+4. Call `register_resolver(YourResolver())` in the new module. Import
+   it alongside the built-ins in `run_pull` in `src/muse/cli_impl/pull_cmd.py`
+   and `search` in `src/muse/cli.py`. A later registration for the same
+   scheme replaces the previous one.
+
+Check registration without downloading weights, then test that
+`muse search <query> --backend <scheme>` produces a URI that `muse pull`
+can resolve.
 
 ```python
-# muse/core/resolvers_civitai.py (example, not real)
-from muse.core.resolvers import (
-    Resolver, ResolvedModel, SearchResult, register_resolver,
-)
+from muse.core import resolvers_file
+from muse.core.resolvers import get_resolver, parse_uri
 
-
-class CivitaiResolver(Resolver):
-    scheme = "civitai"
-
-    def resolve(self, uri, **options):
-        # parse uri, hit civitai API, synthesize MANIFEST. `options` carries
-        # only what the caller set: modality, base_override, revision.
-        return ResolvedModel(
-            manifest={...},
-            backend_path="muse.modalities.image_generation.runtimes.diffusers:DiffusersModel",
-            download=lambda cache: snapshot_download_civitai(...),
-        )
-
-    def search(self, query, **filters):
-        for hit in civitai_api.search(query):
-            yield SearchResult(
-                uri=f"civitai://{hit.id}",
-                model_id=...,
-                modality="image/generation",
-                size_gb=hit.size_gb,
-                downloads=hit.downloads,
-                license=hit.license,
-                description=hit.name,
-            )
-
-
-register_resolver(CivitaiResolver())
+uri = "file:///tmp/model.gguf"
+assert parse_uri(uri) == ("file", "/tmp/model.gguf", None)
+assert isinstance(get_resolver(uri), resolvers_file.FileResolver)
 ```
-
-Wire it into the CLI by adding a one-line import in `muse/cli.py`'s
-`_cmd_pull` (for the URI dispatch) and `_cmd_search` (for the search
-backend choice). Future work may auto-discover resolvers via a
-`$MUSE_RESOLVERS_DIR` env var or an entry-point.
-
-## Implementation notes
-
-- Resolvers are instantiated and registered eagerly at import time.
-  `from muse.core import resolvers_hf` is enough to wire `hf://`.
-- The CLI lazy-imports each resolver only when needed so `muse --help`
-  stays fast.
-- `register_resolver()` overwrites the prior registration for the same
-  scheme. Useful for tests; in production the import order determines
-  which resolver wins (last import for a given scheme is used).
-- `parse_uri()` handles the `@variant` split using `rsplit`, so URIs
-  with `@` in the path (rare) are tolerated as long as the variant is
-  the final `@`-segment.

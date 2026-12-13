@@ -284,7 +284,9 @@ class SharedPipelineEntry:
     adapters: dict[str, str] = field(default_factory=dict)  # adapter_name -> src
     active_adapter: str | None = None
     active_weight: float | None = None
-    lora_disabled: bool = False
+    # None means a pipeline mutation may have changed layer activation.
+    # The next generation must explicitly choose base or adapter state.
+    lora_disabled: bool | None = False
 
 
 class SharedPipelinePool:
@@ -351,11 +353,32 @@ class SharedPipelinePool:
         with entry.lock:
             if adapter_name in entry.adapters:
                 return
-            entry.pipe.load_lora_weights(adapter_src, adapter_name=adapter_name)
-            entry.adapters[adapter_name] = adapter_src
-            # Force the next call to explicitly activate its adapter/weight.
+            # A partial load can already have changed the active adapter
+            # or installed some layers. Re-select the next caller's adapter
+            # on both success and failure.
             entry.active_adapter = None
             entry.active_weight = None
+            try:
+                entry.pipe.load_lora_weights(adapter_src, adapter_name=adapter_name)
+            except BaseException:
+                self._delete_adapter_weights(entry, adapter_name)
+                entry.lora_disabled = None
+                raise
+            if entry.lora_disabled:
+                entry.lora_disabled = None
+            entry.adapters[adapter_name] = adapter_src
+
+    @staticmethod
+    def _delete_adapter_weights(entry: SharedPipelineEntry, name: str) -> bool:
+        """Best-effort removal under the pipeline lock, including partial loads."""
+        delete_fn = getattr(entry.pipe, "delete_adapters", None)
+        if callable(delete_fn):
+            try:
+                delete_fn(name)
+                return True
+            except Exception:  # noqa: BLE001
+                logger.debug("delete_adapters(%r) failed", name, exc_info=True)
+        return False
 
     def activate_adapter(
         self,
@@ -368,7 +391,9 @@ class SharedPipelinePool:
         Caller MUST hold ``entry.lock``.
         """
         if adapter_name is None:
-            if not entry.adapters or entry.lora_disabled:
+            if entry.lora_disabled is True:
+                return
+            if not entry.adapters and entry.lora_disabled is False:
                 return
             disable_fn = getattr(entry.pipe, "disable_lora", None)
             if callable(disable_fn):
@@ -383,7 +408,7 @@ class SharedPipelinePool:
             entry.active_weight = None
             return
 
-        if entry.lora_disabled:
+        if entry.lora_disabled is not False:
             enable_fn = getattr(entry.pipe, "enable_lora", None)
             if callable(enable_fn):
                 enable_fn()
@@ -408,19 +433,12 @@ class SharedPipelinePool:
             if adapter_name is not None:
                 with entry.lock:
                     if adapter_name in entry.adapters:
-                        delete_fn = getattr(entry.pipe, "delete_adapters", None)
-                        if callable(delete_fn):
-                            try:
-                                delete_fn(adapter_name)
-                            except Exception:  # noqa: BLE001
-                                logger.debug(
-                                    "delete_adapters(%r) failed during release",
-                                    adapter_name, exc_info=True,
-                                )
+                        removed = self._delete_adapter_weights(entry, adapter_name)
                         entry.adapters.pop(adapter_name, None)
-                        if entry.active_adapter == adapter_name:
-                            entry.active_adapter = None
-                            entry.active_weight = None
+                        # Deletion may select a remaining adapter implicitly.
+                        entry.active_adapter = None
+                        entry.active_weight = None
+                        entry.lora_disabled = False if removed and not entry.adapters else None
             entry.refcount -= 1
             if entry.refcount <= 0:
                 self._entries.pop(entry.key, None)

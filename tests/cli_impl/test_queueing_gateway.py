@@ -53,6 +53,127 @@ class TestCapacityWaitRetry:
     the gateway to keep queued_ms precise (excluding the time spent
     inside a successful acquire_once(), e.g. a cold load)."""
 
+    @pytest.mark.parametrize("policy", ["lru", "fewest"])
+    async def test_active_request_blocks_budget_until_release(self, policy):
+        from types import SimpleNamespace
+        from muse.cli_impl.gateway import _acquire_with_capacity_wait
+        from muse.cli_impl.load_director import LoadDirector, LoadEntry
+
+        disabled = []
+        notifier = CapacityNotifier()
+        director = LoadDirector(
+            enable_fn=lambda mid: 9003, disable_fn=disabled.append,
+            memory_probe=SimpleNamespace(cpu_free_gb=lambda: 32),
+            cpu_budget_gb=10, cpu_headroom_gb=1, eviction_policy=policy,
+        )
+        director.capacity_listener = notifier.notify
+        director.loaded["speech"] = LoadEntry("speech", 9001, 2, 0, 1, 1)
+        director.loaded["text"] = LoadEntry("text", 9002, 7, 1, 0, 0)
+        parked = asyncio.Event()
+
+        async def acquire():
+            try:
+                return await asyncio.to_thread(
+                    director.acquire, "image",
+                    manifest={"capabilities": {"device": "cpu", "memory_gb": 4}},
+                )
+            except OperationError:
+                parked.set()
+                raise
+
+        task = asyncio.create_task(_acquire_with_capacity_wait(
+            acquire, notifier, deadline=time.monotonic() + 10, model_id="image",
+        ))
+        try:
+            await asyncio.wait_for(parked.wait(), 5)
+            assert not disabled and not task.done()
+            # The idle worker can still serve another request while we wait.
+            assert director.try_acquire_loaded("speech") == 9001
+            director.release("text")
+            port, _ = await task
+            assert port == 9003
+            assert disabled == ["text"]
+            director.release("speech")
+            director.release("image")
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.parametrize("policy", ["lru", "fewest"])
+    @pytest.mark.parametrize("race", [False, True])
+    async def test_busy_shared_worker_waits_without_losing_idle_models(
+        self, policy, race, monkeypatch,
+    ):
+        from types import SimpleNamespace
+        from muse.admin import operations
+        from muse.cli_impl.gateway import _acquire_with_capacity_wait
+        from muse.cli_impl.load_director import LoadDirector, LoadEntry
+        from muse.cli_impl.supervisor import SupervisorState, WorkerSpec
+
+        shared = WorkerSpec(
+            models=["speech", "text"], python_path="/shared/bin/python",
+            port=9001, device="cpu", status="running",
+        )
+        state = SupervisorState(workers=[shared], device="cpu")
+        monkeypatch.setattr(operations, "_try_worker_internal_unload", lambda *_: True)
+        attempts = []
+
+        def unload(mid):
+            if race and not attempts:
+                # A sibling can turn hot after victim selection and before
+                # the supervisor claims the shared worker transition.
+                assert director.try_acquire_loaded("text") == shared.port
+            attempts.append(mid)
+            operations.unload_model_from_worker(mid, state=state)
+
+        director = state.director = LoadDirector(
+            enable_fn=lambda mid: 9003, disable_fn=unload,
+            memory_probe=SimpleNamespace(cpu_free_gb=lambda: 32),
+            cpu_budget_gb=10 if race else 12, cpu_headroom_gb=0, eviction_policy=policy,
+        )
+        notifier = CapacityNotifier()
+        director.capacity_listener = notifier.notify
+        director.loaded["speech"] = LoadEntry("speech", 9001, 6, 0, 1, 1)
+        director.loaded["text"] = LoadEntry("text", 9001, 4, int(not race), 2, 2)
+        if not race:
+            director.loaded["embed"] = LoadEntry("embed", 9002, 2, 0, 0, 0)
+        residents = set(director.loaded)
+        parked = asyncio.Event()
+
+        async def acquire():
+            try:
+                return await asyncio.to_thread(
+                    director.acquire, "image",
+                    manifest={"capabilities": {"device": "cpu", "memory_gb": 5}},
+                )
+            except OperationError:
+                parked.set()
+                raise
+
+        task = asyncio.create_task(_acquire_with_capacity_wait(
+            acquire, notifier, deadline=time.monotonic() + 10, model_id="image",
+        ))
+        try:
+            await asyncio.wait_for(parked.wait(), 5)
+            if task.done():
+                await task
+            assert attempts == (["speech"] if race else [])
+            assert set(director.loaded) == residents
+            if not race:
+                assert director.try_acquire_loaded("embed") == 9002
+            director.release("text")
+            assert (await task)[0] == 9003
+            assert set(director.loaded) == (residents - {"speech"}) | {"image"}
+            assert shared.models == ["text"]
+            if not race:
+                director.release("embed")
+            director.release("image")
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     async def test_retryable_then_success_after_notify(self):
         from muse.cli_impl.gateway import _acquire_with_capacity_wait
         notifier = CapacityNotifier()

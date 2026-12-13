@@ -21,9 +21,11 @@ second Ctrl-C remains an immediate force-quit, unchanged.
 from __future__ import annotations
 
 import signal
+import ssl
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import cache
 
 import uvicorn
 
@@ -35,6 +37,16 @@ from muse.core import config
 # (e.g. "1" for near-instant dev restarts, or a larger value to let a
 # genuine in-flight generation finish during a rolling restart).
 _DEFAULT_GRACE_SECONDS = 10.0
+
+
+@cache
+def worker_ssl_context() -> ssl.SSLContext:
+    """Reuse trust setup across HTTPX calls to loopback workers.
+
+    HTTPX constructs an SSL context even for plain HTTP. Sharing just
+    this context keeps cookies and connections local to each client.
+    """
+    return ssl.create_default_context()
 
 
 class _ShutdownAwareServer(uvicorn.Server):

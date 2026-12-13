@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, Response
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.audio_decode import AudioDecodeError
 from muse.modalities._common.inference import offload_call
 from muse.modalities._common.uploads import read_upload
@@ -75,7 +76,10 @@ def _validate_params(
 def build_router(registry: ModalityRegistry) -> APIRouter:
     router = APIRouter(prefix="/v1/audio", tags=[MODALITY])
 
-    @router.post("/process")
+    @router.post("/process", responses=media_responses(
+        "JSON or encoded audio for response_format=audio. Select the codec with output_format.",
+        binary=("audio/wav", "audio/flac", "audio/ogg"),
+    ))
     async def process_audio_route(
         file: UploadFile = File(...),
         model: str | None = Form(None),

@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.streaming import threaded_sse_response
 from muse.modalities._native_offload import run_native_offload
 from muse.modalities.chat_completion.codec import (
@@ -489,8 +490,12 @@ def _decoded_message_images(messages: list[dict]) -> list[Any]:
 
 def build_router(registry: ModalityRegistry) -> APIRouter:
     router = APIRouter(tags=["chat/completion"])
+    responses = media_responses(
+        "JSON completion or server-sent events when stream is true.",
+        text=("text/event-stream",),
+    )
 
-    @router.post("/v1/chat/completions")
+    @router.post("/v1/chat/completions", responses=responses)
     async def chat_completions(req: ChatCompletionRequest):
         model = registry.get_or_404(MODALITY, req.model)
 
@@ -697,11 +702,11 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             poll_seconds=_STREAM_POLL_SECONDS,
         )
 
-    @router.post("/v1/completions")
+    @router.post("/v1/completions", responses=responses)
     async def text_completions(req: TextCompletionRequest):
         return await _handle_completion(req, llama_native=False)
 
-    @router.post("/completion")
+    @router.post("/completion", responses=responses)
     async def llama_completion(req: TextCompletionRequest):
         return await _handle_completion(req, llama_native=True)
 

@@ -57,6 +57,7 @@ DISCOVERY = {
             "response_content_type": "application/json",
             "compat": "openai:images.edits",
             "mcp_tool": "muse_edit_image",
+            "requires_any": ["supports_inpainting", "supports_reference_images"],
             "file_fields": ["image[]", "mask"],
             "media_fields": ["data[].b64_json"],
             "example": {
@@ -72,6 +73,7 @@ DISCOVERY = {
             "response_content_type": "application/json",
             "compat": "openai:images.variations",
             "mcp_tool": "muse_vary_image",
+            "requires_any": ["supports_variations"],
             "file_fields": ["image"],
             "media_fields": ["data[].b64_json"],
             "example": {"model": "<model>"},

@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse, Response
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.audio_decode import AudioDecodeError
 from muse.modalities._common.inference import offload_call
 from muse.modalities._common.uploads import read_upload
@@ -43,7 +44,10 @@ def _parse_stems_param(raw: str | None) -> tuple[str, ...] | None:
 def build_router(registry: ModalityRegistry) -> APIRouter:
     router = APIRouter(prefix="/v1/audio", tags=[MODALITY])
 
-    @router.post("/separate")
+    @router.post("/separate", responses=media_responses(
+        "JSON or one stem in the selected output_format for response_format=audio.",
+        binary=("audio/wav", "audio/flac"),
+    ))
     async def separate_audio_route(
         file: UploadFile = File(...),
         model: str | None = Form(None),

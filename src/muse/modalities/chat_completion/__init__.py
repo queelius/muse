@@ -32,8 +32,8 @@ DISCOVERY = {
     "summary": (
         "Chat and vision-language completion. Answers messages with a "
         "language model, with optional tool calls, structured output, "
-        "streaming and image inputs for vision models, plus raw text "
-        "completions."
+        "streaming and image inputs for vision models. Use a managed "
+        "llama-server model for raw prompt completions."
     ),
     "use_for": [
         "writing, summarizing, reasoning and drafting text",
@@ -73,6 +73,8 @@ DISCOVERY = {
             "response_content_type": "application/json",
             "compat": "openai:completions",
             "mcp_tool": "muse_complete",
+            "requires_any": ["supports_completions"],
+            "supported_by_default": True,
             "file_fields": [],
             "media_fields": [],
             "example": {
@@ -89,6 +91,8 @@ DISCOVERY = {
             "response_content_type": "application/json",
             "compat": "llama_server:completion",
             "mcp_tool": None,
+            "requires_any": ["supports_completions"],
+            "supported_by_default": True,
             "file_fields": [],
             "media_fields": [],
             "example": {

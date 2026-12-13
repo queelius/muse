@@ -15,7 +15,7 @@ VALID_OUTPUT_FORMATS = frozenset({"markdown", "text", "json"})
 
 def max_document_bytes() -> int:
     """Upper bound on uploaded document size (env ``MUSE_DOCUMENT_INPUT_MAX_BYTES``)."""
-    return config.get_positive("limits.document_input_max_bytes")
+    return int(config.get_positive("limits.document_input_max_bytes"))
 
 
 def validate_pdf_bytes(data: bytes) -> None:

@@ -29,10 +29,10 @@ from fastapi.responses import JSONResponse, Response
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.uploads import (
     looks_like_audio_decode_error,
-    read_upload,
-    run_on_spooled_upload,
+    run_on_file_upload,
     upload_suffix,
 )
 from muse.modalities.audio_transcription.codec import encode_transcription
@@ -57,6 +57,10 @@ def _max_upload_bytes() -> int:
 
 def build_router(registry: ModalityRegistry) -> APIRouter:
     router = APIRouter()
+    responses = media_responses(
+        "JSON by default. Set response_format to text, srt or vtt for text or subtitles.",
+        text=("text/plain", "application/x-subrip", "text/vtt"),
+    )
 
     async def _handle(
         *,
@@ -100,12 +104,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             )
 
         max_bytes = _max_upload_bytes()
-        data = await read_upload(
-            file, max_bytes=max_bytes, label="file",
-            limit=f"MUSE_ASR_MAX_MB={max_bytes // (1024 * 1024)}",
-        )
-        if isinstance(data, JSONResponse):
-            return data
 
         # Model inference is sync and CPU/GPU-bound; run it off-loop so a
         # long transcription doesn't block /health, the gateway's
@@ -123,9 +121,13 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 )
 
         try:
-            result = await run_on_spooled_upload(
-                data, _transcribe, suffix=upload_suffix(file.filename, default=""),
+            result = await run_on_file_upload(
+                file, _transcribe, suffix=upload_suffix(file.filename, default=""),
+                max_bytes=max_bytes, label="file",
+                limit=f"MUSE_ASR_MAX_MB={max_bytes // (1024 * 1024)}",
             )
+            if isinstance(result, JSONResponse):
+                return result
         except InvalidLanguageError as e:
             return error_response(400, "invalid_language", str(e))
         except AudioDurationExceededError as e:
@@ -160,7 +162,7 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         )
         return Response(content=body, media_type=content_type)
 
-    @router.post("/v1/audio/transcriptions")
+    @router.post("/v1/audio/transcriptions", responses=responses)
     async def transcriptions(
         file: UploadFile = File(...),
         model: str = Form(...),
@@ -181,7 +183,7 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             vad_filter=vad_filter,
         )
 
-    @router.post("/v1/audio/translations")
+    @router.post("/v1/audio/translations", responses=responses)
     async def translations(
         file: UploadFile = File(...),
         model: str = Form(...),

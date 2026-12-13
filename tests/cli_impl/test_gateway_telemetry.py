@@ -133,9 +133,10 @@ class TestRequestTelemetry:
 
         assert r.status_code == 200
 
-    def test_cold_annotation_crosses_asyncio_to_thread_context(self, monkeypatch):
+    def test_cold_annotation_crosses_asyncio_to_thread_context(self, monkeypatch, caplog):
         from muse.observability.traces import note_model_eviction, note_model_load
 
+        caplog.set_level("DEBUG", logger="muse.cli_impl.gateway")
         captured = _capture_records(monkeypatch)
         state = _make_state_with_director(acquire_port=9001)
 
@@ -154,7 +155,7 @@ class TestRequestTelemetry:
             _wire_async_client_json(mock_cls, response_status=200)
             response = client.post(
                 "/v1/audio/speech",
-                json={"input": "hi", "model": "fake-model"},
+                json={"input": "private speech content", "model": "fake-model"},
             )
 
         assert response.status_code == 200
@@ -162,6 +163,10 @@ class TestRequestTelemetry:
         assert fields["cold"] is True
         assert fields["load_ms"] == 500.0
         assert fields["evicted_models"] == '["old-model"]'
+        assert "model=fake-model" in caplog.text
+        assert "load=500.0ms" in caplog.text
+        assert fields["request_id"] in caplog.text
+        assert "private speech content" not in caplog.text
 
     def test_stream_trace_finishes_after_the_response_body(self, monkeypatch):
         captured = _capture_records(monkeypatch)
@@ -334,15 +339,21 @@ class TestDashboardMount:
         assert r.status_code == 200
 
     def test_dashboard_absent_when_telemetry_disabled(self, monkeypatch):
-        # With no dashboard router mounted, GET /dashboard falls through to
-        # the catch-all proxy, which 400s "model_required" (no `model`
-        # field) rather than FastAPI's native 404 -- that 400 IS the
-        # "not mounted" signal here.
         monkeypatch.setenv("MUSE_TELEMETRY_ENABLED", "false")
         config.reset_config()
         state = _make_state_with_director(acquire_port=9001)
         client = TestClient(build_gateway(state=state), raise_server_exceptions=False)
 
         r = client.get("/dashboard")
-        assert r.status_code == 400
-        assert r.json()["error"]["code"] == "model_required"
+        assert r.status_code == 404
+        assert r.json()["error"]["code"] == "not_found"
+
+
+def test_disabled_status_and_snapshot_never_trigger_a_model_load(monkeypatch):
+    monkeypatch.setenv("MUSE_TELEMETRY_ENABLED", "false")
+    config.reset_config()
+    state = _make_state_with_director(acquire_port=9001)
+    client = TestClient(build_gateway(state=state))
+    for path in ("/status", "/snapshot.sqlite", "/dashboard", "/v1/telemetry/traces"):
+        assert client.get(path, params={"model": "fake-model"}).status_code == 404
+    state.director.acquire.assert_not_called()

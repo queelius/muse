@@ -2,10 +2,12 @@
 
 Wire surface:
   GET /dashboard                         -- HTMLResponse, UN-GATED shell.
-  GET /v1/telemetry/summary              -- gated JSON snapshot.
+  GET /status                            -- gated JSON snapshot.
+  GET /snapshot.sqlite                   -- gated recent SQLite export.
   GET /v1/telemetry/series               -- gated JSON time series.
   GET /v1/telemetry/report               -- gated cold/hot request summary.
   GET /v1/telemetry/traces               -- gated recent request traces.
+  GET /v1/telemetry/logs                 -- bounded JSON worker log snapshot.
   POST /v1/telemetry/logs-ticket         -- gated (header) ticket mint.
   GET /v1/telemetry/logs/{model_id}      -- gated (ticket OR header) SSE log tail.
 
@@ -15,23 +17,15 @@ any of the gated data endpoints. Gating those endpoints (not the shell)
 means the page always loads, even with no token configured yet, so the
 operator can see the prompt instead of a blank 503.
 
-The SSE logs endpoint is a special case: `EventSource` cannot set a
-custom Authorization header, so it cannot use `require_dashboard_auth`
-as a dependency. Instead the dashboard JS first mints a short-lived
-ticket via the header-gated `POST /v1/telemetry/logs-ticket`, then opens
-the `EventSource` with that ticket in the query string (and mints a new
-one when the browser closes the stream, e.g. a reconnect after the
-ticket's TTL). The logs route
-itself checks the ticket (or, for curl-style clients, an Authorization
-header) inline before opening the stream. The admin token itself never
-rides a URL.
+The page reads bounded log snapshots. Streaming clients can authenticate
+with a bearer header or a short-lived ticket from POST /v1/telemetry/logs-ticket.
 
 `state` is a duck-typed namespace (see muse.cli_impl.supervisor's
 SupervisorState in production, or a SimpleNamespace in tests) exposing:
   state.telemetry_store  -- a TelemetryStore
   state.log_hub          -- a LogHub
   state.director.loaded  -- dict[str, LoadEntry-like] (refcount summed
-                            into the summary's in-flight request count,
+                            into the status response's active request count,
                             which excludes requests waiting on a cold
                             load or a capacity wait)
   state.director.in_flight_loads -- cold loads in progress
@@ -44,34 +38,24 @@ import asyncio
 import contextlib
 import math
 import queue
-import socket
 import time
 
-from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.responses import HTMLResponse
 from sse_starlette.sse import EventSourceResponse
 
-from muse.admin.auth import _err, is_trusted_lan_request
+from muse.admin.auth import _err
 from muse.core import config
 from muse.observability.dashboard_auth import check_dashboard_token, require_dashboard_auth
 from muse.observability.dashboard_html import DASHBOARD_HTML
 from muse.observability.events import decode_evicted_models
 from muse.observability.log_tickets import LogTicketStore
-from muse.observability.recorder import get_recorder
+from muse.observability.snapshot import MEDIA, SnapshotCache, export
+from muse.observability.status import Inventory, capture
 
 # Roughly 60 buckets across any requested window.
 _TARGET_BUCKET_COUNT = 60
 _SSE_POLL_INTERVAL_SECONDS = 0.25
-
-
-def _node_id(state) -> str:
-    node = getattr(state, "node_url", None)
-    if node:
-        return node
-    node = getattr(state, "node_id", None)
-    if node:
-        return node
-    return socket.gethostname()
 
 
 async def _stream_model_logs(hub, model_id: str, request: Request):
@@ -111,32 +95,6 @@ async def _stream_model_logs(hub, model_id: str, request: Request):
         hub.unsubscribe(model_id, q)
 
 
-def _refcount(entry) -> int:
-    """A LoadEntry's live refcount, 0 when absent or malformed."""
-    value = getattr(entry, "refcount", 0)
-    return value if type(value) is int and value > 0 else 0
-
-
-def _loaded_entry_dict(model_id: str, entry, queue_depth: int | None = None) -> dict:
-    """Project a LoadEntry into the wire shape.
-
-    `queue_depth` (spec 2026-07-08 Task 4) is passed in by the caller
-    (already resolved from the gateway's ConcurrencyGate, or 0 when no
-    gate is bound) rather than read off `entry`, since queue depth is a
-    property of the model's concurrency gate, not of the LoadEntry.
-    """
-    out = {
-        "model_id": model_id,
-        "pool": entry.pool,
-        "gb": entry.memory_gb,
-        "last_used": entry.last_touched_at,
-        "queue_depth": queue_depth,
-    }
-    if getattr(entry, "pinned", False):
-        out["pinned"] = True
-    return out
-
-
 def _since_ts_for_window(window: float) -> float:
     if not math.isfinite(window) or window <= 0:
         raise _err(
@@ -147,7 +105,21 @@ def _since_ts_for_window(window: float) -> float:
     return time.time() - window
 
 
-def build_dashboard_router(state, *, tickets: LogTicketStore | None = None) -> APIRouter:
+def _worker_log_key(state, model_id: str) -> str:
+    """Resolve colocated models to the single stdout stream for their process."""
+    with getattr(state, "lock", contextlib.nullcontext()):
+        for worker in getattr(state, "workers", ()):
+            if model_id in worker.models:
+                return getattr(worker, "log_key", None) or worker.models[0]
+    return model_id
+
+
+def build_dashboard_router(
+    state,
+    *,
+    inventory: Inventory = dict,
+    tickets: LogTicketStore | None = None,
+) -> APIRouter:
     router = APIRouter()
     if tickets is None:
         tickets = LogTicketStore(config.get("telemetry.log_ticket_ttl_seconds"))
@@ -156,64 +128,37 @@ def build_dashboard_router(state, *, tickets: LogTicketStore | None = None) -> A
     def dashboard() -> HTMLResponse:
         return HTMLResponse(DASHBOARD_HTML)
 
+    def build_snapshot() -> bytes:
+        return export(state.telemetry_store.path, capture(state, inventory, recent=0))
+
+    cache = SnapshotCache(build_snapshot)
+
     @router.get(
-        "/v1/telemetry/summary",
-        dependencies=[Depends(require_dashboard_auth)],
+        "/snapshot.sqlite", dependencies=[Depends(require_dashboard_auth)],
+        response_class=Response,
+        responses={200: {"content": {MEDIA: {"schema": {"type": "string", "format": "binary"}}}},
+                   304: {"description": "Snapshot unchanged"}},
     )
-    def summary(request: Request) -> dict:
-        director = state.director
-        gate = getattr(state, "concurrency_gate", None)
-        depths = gate.depths() if gate is not None else {}
-        director_lock = getattr(director, "lock", None)
-        lock_context = (
-            director_lock
-            if hasattr(director_lock, "__enter__")
-            else contextlib.nullcontext()
-        )
-        with lock_context:
-            loaded = [
-                _loaded_entry_dict(
-                    model_id,
-                    entry,
-                    queue_depth=depths.get(model_id, 0),
-                )
-                for model_id, entry in director.loaded.items()
-            ]
-            # Requests between director.acquire and release each hold one
-            # refcount on a loaded model (warmup holds none).
-            holding = sum(
-                _refcount(entry) for entry in director.loaded.values()
-            )
-            in_flight_loads = len(getattr(director, "in_flight_loads", {}) or {})
-        loaded_ids = {entry["model_id"] for entry in loaded}
-        # #331: waiters parked on a model during its own cold start are in
-        # the gate but NOT in director.loaded -- exactly when the queue is
-        # deepest. Surface them separately so the pressure is visible.
-        queued = [
-            {"model_id": model_id, "queue_depth": depth}
-            for model_id, depth in sorted(depths.items())
-            if depth > 0 and model_id not in loaded_ids
-        ]
-        # `in_flight` is in-flight REQUESTS at this gateway: requests holding
-        # a model (refcounts) plus requests parked on a concurrency gate
-        # (which take their refcount only after the gate admits them). It
-        # excludes requests waiting on a cold load or a capacity wait.
-        # `in_flight_loads` counts cold loads.
-        samples = state.telemetry_store.samples(since_ts=0, limit=1)
-        latest_sample = samples[-1] if samples else None
-        store_status = state.telemetry_store.status()
-        return {
-            "node": _node_id(state),
-            "loaded": loaded,
-            "queued": queued,
-            "in_flight": holding + sum(depths.values()),
-            "in_flight_loads": in_flight_loads,
-            "dropped_events": get_recorder().dropped,
-            "resources": latest_sample,
-            "event_counts": store_status["counts"],
-            "auth_required": bool(config.get("telemetry.require_auth"))
-            and not is_trusted_lan_request(request),
-        }
+    def snapshot(request: Request) -> Response:
+        """Cached SQLite file with model state, 24h of events and 1h of samples. Query locally."""
+        if request.query_params:
+            raise _err(400, "invalid_request", "Snapshot has a fixed window")
+        return cache.download(request.headers.get("if-none-match"))
+
+    @router.get("/status", dependencies=[Depends(require_dashboard_auth)])
+    def status(
+        response: Response,
+        recent: int = Query(5, ge=0, le=50, description="Latest events excluding resource samples"),
+        model: str | None = Query(None, description="Scope models and events. Pool and activity totals remain global."),
+    ) -> dict:
+        """Live model and pool inventory. Memory in GiB. Capacity waits are excluded."""
+        response.headers["Cache-Control"] = "no-store"
+        if state is None or state.telemetry_store is None or state.director is None:
+            raise _err(503, "telemetry_unavailable", "The supervisor has no telemetry store")
+        result = capture(state, inventory, recent=recent, model=model)
+        if model is not None and not result["models"]:
+            raise _err(404, "not_found", "Unknown model")
+        return result
 
     @router.get(
         "/v1/telemetry/series",
@@ -244,22 +189,46 @@ def build_dashboard_router(state, *, tickets: LogTicketStore | None = None) -> A
         dependencies=[Depends(require_dashboard_auth)],
     )
     def traces(
+        response: Response,
         window: float = Query(86400),
         limit: int = Query(100, ge=1, le=1000),
         model_id: str | None = Query(default=None),
         modality: str | None = Query(default=None),
+        request_id: str | None = Query(default=None),
+        errors_only: bool = Query(False, description="Only recorded HTTP statuses of 400 or above"),
     ) -> dict:
+        """Filter completed traces before limiting. Match X-Muse-Request-Id exactly."""
+        response.headers["Cache-Control"] = "no-store"
         rows = state.telemetry_store.recent_requests(
             since_ts=_since_ts_for_window(window),
             limit=limit,
             model_id=model_id,
             modality=modality,
+            request_id=request_id,
+            errors_only=errors_only,
         )
         for row in rows:
             row["evicted_models"] = decode_evicted_models(row.get("evicted_models"))
             if row.get("cold") is not None:
                 row["cold"] = bool(row["cold"])
         return {"window": window, "rows": rows}
+
+    @router.get("/v1/telemetry/logs", dependencies=[Depends(require_dashboard_auth)])
+    def log_snapshot(
+        response: Response,
+        model_id: str = Query(min_length=1),
+        limit: int = Query(50, ge=1, le=500),
+    ) -> dict:
+        """Read the newest buffered worker lines, oldest first. Colocated models share output."""
+        key = _worker_log_key(state, model_id)
+        lines = state.log_hub.snapshot(key)
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "model_id": model_id,
+            "log_key": key,
+            "lines": lines[-limit:],
+            "truncated": len(lines) > limit,
+        }
 
     @router.post(
         "/v1/telemetry/logs-ticket",
@@ -284,7 +253,8 @@ def build_dashboard_router(state, *, tickets: LogTicketStore | None = None) -> A
         # ?access_token=<admin-token> is intentionally NOT accepted here.
         if not (ticket and tickets.validate(ticket)):
             check_dashboard_token(authorization, request=request)
-        return EventSourceResponse(_stream_model_logs(state.log_hub, model_id, request))
+        key = _worker_log_key(state, model_id)
+        return EventSourceResponse(_stream_model_logs(state.log_hub, key, request))
 
     return router
 

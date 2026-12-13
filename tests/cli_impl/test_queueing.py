@@ -493,7 +493,7 @@ class TestLiveCapDecrease:
 class TestConcurrencyGateCrossThreadReads:
     """Regression coverage for the depths()/depth() cross-thread race.
 
-    /v1/admin/memory and /v1/telemetry/summary are SYNC route handlers;
+    /v1/admin/memory and /status are SYNC route handlers;
     Starlette dispatches sync handlers via run_in_threadpool, a DIFFERENT
     OS thread than the gateway's single event-loop thread. That loop thread
     mutates gate._entered on every acquire_slot/release_slot (key adds when

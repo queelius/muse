@@ -1,8 +1,8 @@
 # Authoring HF resolver plugins
 
 A plugin teaches muse's HF resolver how to recognize, resolve, and
-search a particular model shape on HuggingFace. Each modality
-contributes one plugin file; the resolver discovers them at startup.
+search a particular model shape on Hugging Face. A modality can contribute
+one `hf.py` module. Muse discovers these files when building the resolver.
 
 ## File location
 
@@ -25,23 +25,23 @@ Top-level `HF_PLUGIN: dict` with these keys:
 
 ## Authoring rules
 
-`hf.py` is loaded as a single-file module via `spec_from_file_location`,
-bypassing the modality package's `__init__.py`. This keeps `muse pull`
-working on a bare install (no fastapi). The cost: relative imports
-(`from .protocol import ...`) and absolute sibling imports
-(`from muse.modalities.X.codec import ...`) both fail because the
-parent package is not initialized.
+Muse loads `hf.py` directly with `spec_from_file_location`. The modality
+package's `__init__.py` does not run first. Use absolute imports from the
+standard library, `huggingface_hub` and lightweight helpers such as
+`muse.core.resolvers` or `muse.core.hf_plugin_helpers`. A relative import
+has no package context. Importing a sibling by its full path can pull in
+FastAPI or model dependencies that a CLI-only installation lacks.
 
-What you may import:
-- stdlib
-- `huggingface_hub` (base dep)
-- `muse.core.*` (lightweight: resolvers, chat_formats, errors, and
-  `hf_plugin_helpers` for the repeated id/license/search/allow-list code)
+### Preserve the resolved commit
 
-What you may NOT import:
-- relative siblings (`.protocol`, `.codec`, `.routes`)
-- absolute siblings (`muse.modalities.X.protocol`)
-- heavy deps (torch, transformers, fastapi, llama_cpp)
+Read `hf_commit_revision(info)` and set `manifest["revision"]` to that
+exact commit. Supply the same revision to the download call. The resolver
+checks the repository ID and revision before the pull can proceed. For
+one repository it supplies the primary artifact receipt automatically.
+For multiple sources, return `artifact_provenance` with the repository,
+immutable revision and destination subdirectory for every artifact.
+Keep `allow_patterns` in sync with the download so cache seeding can
+skip unrelated files.
 
 ## Priority conventions
 
@@ -51,11 +51,14 @@ What you may NOT import:
 | 110 | Tag OR config-file (medium-specific). Example: sentence-transformers |
 | 200 | Tag-only (broad catch-all). Example: text-classification |
 
-If two plugins ever sniff True on the same repo, lower priority wins.
-Same priority resolves alphabetically by modality tag. The intent: the
-narrower shape always wins.
+When several plugins match a repo, the lowest numeric priority wins.
+Modality tag breaks ties alphabetically. An explicit modality from a
+curated entry selects the matching plugin directly and skips `sniff`.
 
 ## Example skeleton
+
+Replace the task tag, modality, dependencies and runtime path with the
+ones for your model family. The example handles a single repository.
 
 ```python
 """HF resolver plugin for <my modality>."""
@@ -69,7 +72,7 @@ from huggingface_hub import HfApi, snapshot_download
 from muse.core.hf_plugin_helpers import (
     hf_model_id, hf_repo_license, hf_tag_search, transformers_allow_patterns,
 )
-from muse.core.resolvers import ResolvedModel, SearchResult
+from muse.core.resolvers import ResolvedModel, ResolverError, SearchResult, hf_commit_revision
 
 
 _RUNTIME_PATH = "muse.modalities.my_modality.runtimes.my_runtime:MyModel"
@@ -82,10 +85,14 @@ def _sniff(info) -> bool:
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
+    revision = hf_commit_revision(info)
+    if revision is None:
+        raise ResolverError(f"Missing commit for {repo_id}")
     manifest = {
         "model_id": hf_model_id(repo_id),
         "modality": "my/modality",
         "hf_repo": repo_id,
+        "revision": revision,
         "description": f"My modality: {repo_id}",
         "license": hf_repo_license(info),
         "pip_extras": list(_PIP_EXTRAS),
@@ -98,7 +105,7 @@ def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
 
     def _download(cache_root: Path) -> Path:
         return Path(snapshot_download(
-            repo_id=repo_id, allow_patterns=allow_patterns,
+            repo_id=repo_id, revision=revision, allow_patterns=allow_patterns,
             cache_dir=str(cache_root) if cache_root else None,
         ))
     return ResolvedModel(
@@ -134,7 +141,7 @@ covering:
   `muse.core.discovery`)
 - metadata correctness (modality, runtime_path, priority)
 - `sniff` returns True on a positive synthetic info; False on a negative
-- `resolve` returns a `ResolvedModel` with the right manifest shape
+- `resolve` returns a `ResolvedModel` whose manifest and downloader share the commit in `info.sha`
 - `search` yields `SearchResult` instances with the right modality tag
 
 Use `unittest.mock.MagicMock` for `info` and `api`; no real network

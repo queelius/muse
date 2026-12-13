@@ -55,6 +55,7 @@ from typing import Any
 
 import mcp.types as types
 
+from muse.core.capabilities import model_supports_route
 from muse.mcp import files
 
 logger = logging.getLogger(__name__)
@@ -231,7 +232,7 @@ def _description(mod: dict, route: dict, models: list[dict], from_openapi: bool,
         lines += [f"- {m['id']} — {m.get('quality_tier') or 'untiered'} — "
                   f"{m.get('summary') or ''}".rstrip(" —") for m in models]
     else:
-        lines.append("No enabled model serves this modality right now.")
+        lines.append("No enabled model serves this route right now.")
     if not from_openapi:
         lines.append("The server publishes no request schema for this route; the "
                      "fields come from its example and extra fields pass through.")
@@ -295,7 +296,7 @@ def _build(mod: dict, route: dict, openapi: dict, models: list[dict]) -> Generat
         props.pop("stream")
         required = [r for r in required if r != "stream"]
         fixed["stream"] = False
-    ids = list(mod.get("models") or [])
+    ids = [m["id"] for m in models]
     # Ids go in the description, never an `enum`: MCP SDKs validate calls
     # against the client's cached schema, so an enum would reject a model
     # enabled mid-session. The server is the authority on unknown ids.
@@ -308,7 +309,7 @@ def _build(mod: dict, route: dict, openapi: dict, models: list[dict]) -> Generat
         description = ("Optional: omit it and muse uses the first enabled model "
                        "of this modality. " + description)
     required = [r for r in required if r != "model"]
-    if ids and not optional_model:
+    if mod.get("models") and not optional_model:
         required.append("model")
     props["model"] = {"type": "string", "minLength": 1, "description": description}
     has_media = _has_media(route)
@@ -369,13 +370,14 @@ def generate_tools(capabilities: dict, openapi: dict) -> list[GeneratedTool]:
     out: list[GeneratedTool] = []
     seen = {DESCRIBE}
     for mod in capabilities.get("modalities") or []:
-        models = [by_id[i] for i in mod.get("models") or [] if i in by_id]
+        models = [by_id.get(i, {"id": i}) for i in mod.get("models") or []]
         for route in mod.get("routes") or []:
             name = route.get("mcp_tool")
             if not name or name in seen or not route.get("path"):
                 continue
             seen.add(name)
-            out.append(_build(mod, route, openapi, models))
+            supported = [m for m in models if model_supports_route(m, route)]
+            out.append(_build(mod, route, openapi, supported))
     return out
 
 

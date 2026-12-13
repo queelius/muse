@@ -36,12 +36,13 @@ from muse.modalities.audio_speech.protocol import (
 from muse.modalities.audio_speech.word_timing import TimedSpan, assemble_words
 from muse.core import config
 from muse.core.errors import error_response
+from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.audio_decode import (
     AudioDecodeError, AudioDecoderUnavailableError, AudioDurationExceededError,
     decode_audio,
 )
 from muse.modalities._common.uploads import (
-    read_upload, run_on_spooled_upload, upload_suffix,
+    run_on_file_upload, upload_suffix,
 )
 from muse.modalities.audio_speech.voice_catalog import METADATA_KEYS, normalize_metadata
 from muse.modalities.audio_speech.voices import MAX_SECONDS, VOICE_SAMPLE_RATE
@@ -137,13 +138,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         if not _supports_saved_voices(registry, backend):
             return _saving_not_supported()
         cap = int(config.get_positive("limits.voice_reference_max_bytes"))
-        raw = await read_upload(
-            audio, max_bytes=cap,
-            limit=f"MUSE_VOICE_REFERENCE_MAX_BYTES={cap}",
-            label="reference audio",
-        )
-        if isinstance(raw, JSONResponse):
-            return raw
         metadata: dict = {
             k: v for k, v in {
                 "category": category, "tags": tags,
@@ -170,9 +164,14 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             return stored, _saved_metadata(backend, stored.name, metadata)
 
         try:
-            stored, saved_meta = await run_on_spooled_upload(
-                raw, _call, suffix=upload_suffix(audio.filename),
+            result = await run_on_file_upload(
+                audio, _call, suffix=upload_suffix(audio.filename),
+                max_bytes=cap, label="reference audio",
+                limit=f"MUSE_VOICE_REFERENCE_MAX_BYTES={cap}",
             )
+            if isinstance(result, JSONResponse):
+                return result
+            stored, saved_meta = result
         except AudioDurationExceededError as exc:
             return error_response(400, "invalid_reference_audio", str(exc))
         except AudioDecodeError:
@@ -207,7 +206,11 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             **saved_meta,
         }
 
-    @router.post("/speech")
+    @router.post("/speech", responses=media_responses(
+        "WAV or Ogg/Opus audio, JSON with word timestamps, or streamed PCM events.",
+        binary=("audio/wav", "audio/ogg"),
+        text=("text/event-stream",),
+    ))
     async def speech(req: SpeechRequest):
         model = registry.get_or_404(MODALITY, req.model)
 
@@ -469,7 +472,7 @@ async def _stream(
         ),
         # Look float_to_pcm16 up at call time so tests can patch it.
         encode=lambda chunk: {
-            "data": base64.b64encode(float_to_pcm16(chunk.audio).tobytes()).decode(),
+            "data": base64.b64encode(float_to_pcm16(chunk.audio)).decode(),
         },
         done_events=({"event": "done", "data": ""},),
         error_event=_stream_error_event,

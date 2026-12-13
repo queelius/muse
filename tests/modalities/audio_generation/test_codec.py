@@ -54,9 +54,40 @@ def test_encode_wav_stereo_round_trips():
         assert r.getnframes() == 4410
 
 
-def test_encode_wav_clipping_does_not_overflow():
+def test_long_wav_uses_bounded_blocks_and_preserves_interleaving(monkeypatch):
+    from muse.modalities._common import audio_codec
+
+    samples = 256 * 1024 + 31
+    audio = np.linspace(-1.25, 1.25, 2 * samples, dtype=np.float32).reshape(2, -1).T[::-1]
+    audio.setflags(write=False)
+    blocks = []
+    convert = audio_codec.float_to_pcm16
+
+    def observe(block):
+        blocks.append(len(block))
+        return convert(block)
+
+    monkeypatch.setattr(audio_codec, "float_to_pcm16", observe)
+    out = encode_wav(audio, 48000, channels=2)
+    with wave.open(io.BytesIO(out), "rb") as reader:
+        assert reader.getnframes() == samples
+        expected = np.clip(audio * 32768.0, -32768, 32767).astype("<i2")
+        assert reader.readframes(samples) == expected.tobytes()
+    assert sum(blocks) == samples
+    assert max(blocks) <= 64 * 1024
+
+
+def test_empty_wav_keeps_a_valid_header():
+    out = encode_wav(np.empty(0, dtype=np.float32), 16000)
+    with wave.open(io.BytesIO(out), "rb") as reader:
+        assert reader.getnframes() == 0
+        assert reader.getframerate() == 16000
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+def test_encode_wav_clipping_does_not_overflow(dtype):
     """Out-of-range samples are clipped, not wrapped."""
-    audio = np.array([3.0, -3.0, 0.0, 0.5], dtype=np.float32)
+    audio = np.array([3.0, -3.0, 0.0, 0.5], dtype=dtype)
     out = encode_wav(audio, 8000, channels=1)
     with wave.open(io.BytesIO(out), "rb") as r:
         frames = r.readframes(r.getnframes())
