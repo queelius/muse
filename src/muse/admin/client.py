@@ -182,16 +182,13 @@ class AdminClient:
             params={"purge": "true" if purge else "false"},
         )
 
-    def status(self, model_id: str) -> dict:
-        return self._request("GET", f"/v1/admin/models/{_seg(model_id)}/status")
+    # Unified live status (pools, workers, models, recent events)
 
-    # Cluster-wide views
-
-    def memory(self) -> dict:
-        return self._request("GET", "/v1/admin/memory")
-
-    def workers(self) -> dict:
-        return self._request("GET", "/v1/admin/workers")
+    def status(self, model: str | None = None, *, recent: int = 5) -> dict:
+        params: dict[str, Any] = {"recent": recent}
+        if model is not None:
+            params["model"] = model
+        return self._request("GET", "/status", params=params)
 
     def restart_worker(self, port: int) -> dict:
         return self._request("POST", f"/v1/admin/workers/{_seg(port)}/restart")

@@ -72,10 +72,18 @@ def probe_online_worker_status(model_id: str) -> dict | None:
 
 
 def probe_admin_worker_status(model_id: str) -> dict | None:
-    """Admin-API worker status, or None without a token / on any failure."""
+    """Live worker status from `GET /status?model=<id>`, or None if unavailable."""
     try:
         client = admin_client(timeout=2.0)
-        return client.status(model_id) if client is not None else None
+        if client is None:
+            return None
+        payload = client.status(model_id, recent=0)
+        models = payload.get("models") if isinstance(payload, dict) else None
+        if isinstance(models, list) and models:
+            row = dict(models[0])
+            row.setdefault("restart_count", row.get("worker_restart_count", 0))
+            return row
+        return None
     except Exception:  # noqa: BLE001
         return None
 

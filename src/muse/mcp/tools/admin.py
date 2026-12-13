@@ -1,17 +1,15 @@
-"""Admin tools wrapping muse.admin.client.AdminClient.
+"""Admin & observability tools wrapping muse.admin.client.AdminClient.
 
-Eleven tools cover the admin surface (`/v1/admin/*`):
+Nine tools cover the admin + live status surface (`/status`, `/v1/admin/*`):
 
-  - muse_list_models           catalog overview
-  - muse_get_model_info        per-model status (live worker fields)
+  - muse_list_models           public catalog overview (/v1/models)
+  - muse_get_status            live pools, workers, queues, and models (/status)
   - muse_search_models         resolver-search for pullable HF repos
   - muse_pull_model            download weights + install deps
   - muse_remove_model          drop from catalog
   - muse_enable_model          load into a worker
   - muse_disable_model         unload from a worker
   - muse_probe_model           measure VRAM / RAM
-  - muse_get_memory_status     aggregate memory
-  - muse_get_workers           per-worker status + uptime
   - muse_get_jobs              poll a single job or list recent jobs
 
 Long-running ops (pull, probe, enable) return a job_id to the LLM and
@@ -60,8 +58,11 @@ def _handle_list_models(client: MuseClient, args: dict) -> list[dict]:
     return [json_block({"data": rows, "count": len(rows)})]
 
 
-def _handle_get_model_info(client: MuseClient, args: dict) -> list[dict]:
-    return [json_block(client.admin.status(args["model_id"]))]
+def _handle_get_status(client: MuseClient, args: dict) -> list[dict]:
+    return [json_block(client.admin.status(
+        model=args.get("model"),
+        recent=int(args.get("recent", 5)),
+    ))]
 
 
 def _handle_search_models(client: MuseClient, args: dict) -> list[dict]:
@@ -110,14 +111,6 @@ def _handle_probe_model(client: MuseClient, args: dict) -> list[dict]:
         ),
         "10 seconds to 5 minutes per model",
     )
-
-
-def _handle_get_memory_status(client: MuseClient, args: dict) -> list[dict]:  # noqa: ARG001
-    return [json_block(client.admin.memory())]
-
-
-def _handle_get_workers(client: MuseClient, args: dict) -> list[dict]:  # noqa: ARG001
-    return [json_block(client.admin.workers())]
 
 
 def _handle_get_jobs(client: MuseClient, args: dict) -> list[dict]:
@@ -186,27 +179,34 @@ ADMIN_TOOLS.extend([
     ),
     ToolEntry(
         tool=Tool(
-            name="muse_get_model_info",
-            title="Get model status",
+            name="muse_get_status",
+            title="Get live server status",
             annotations=_READ,
             description=(
-                "Get detailed live status for one model: catalog "
-                "metadata, capabilities, measured memory, plus worker "
-                "status (pid, port, uptime, restart count) when loaded. "
-                "Requires admin token."
+                "Live server inventory from GET /status: GPU/CPU memory pools, "
+                "loadable headroom, running workers (pid, port, uptime, restarts), "
+                "resident and queued models, idle timers, and recent events. "
+                "Pass `model` to scope models, workers, and events to one model ID. "
+                "Requires telemetry/admin access."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "model_id": {
+                    "model": {
                         "type": "string",
-                        "description": "Catalog id, e.g. 'kokoro-82m', 'sd-turbo'.",
+                        "description": "Optional model ID to scope models, workers, and recent events.",
+                    },
+                    "recent": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 50,
+                        "default": 5,
+                        "description": "Number of recent lifecycle/request events to include (0..50).",
                     },
                 },
-                "required": ["model_id"],
             },
         ),
-        handler=_handle_get_model_info,
+        handler=_handle_get_status,
     ),
     ToolEntry(
         tool=Tool(
@@ -377,35 +377,6 @@ ADMIN_TOOLS.extend([
             },
         ),
         handler=_handle_probe_model,
-    ),
-    ToolEntry(
-        tool=Tool(
-            name="muse_get_memory_status",
-            title="Get memory status",
-            annotations=_READ,
-            description=(
-                "Aggregate memory across all loaded models, by device "
-                "(GPU/CPU). Includes per-model breakdowns. Useful "
-                "before enabling a heavy model to check headroom. "
-                "Requires admin token."
-            ),
-            inputSchema={"type": "object", "properties": {}},
-        ),
-        handler=_handle_get_memory_status,
-    ),
-    ToolEntry(
-        tool=Tool(
-            name="muse_get_workers",
-            title="List workers",
-            annotations=_READ,
-            description=(
-                "List all workers, the models each hosts, plus pid, "
-                "port, uptime, and restart count. Useful for live "
-                "ops visibility. Requires admin token."
-            ),
-            inputSchema={"type": "object", "properties": {}},
-        ),
-        handler=_handle_get_workers,
     ),
     ToolEntry(
         tool=Tool(

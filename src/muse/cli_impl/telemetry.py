@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from muse.observability.events import EVENT_COLUMNS, decode_evicted_models
+from muse.observability.spec import parse_duration
 from muse.observability.store import TelemetryStore, default_telemetry_db_path
 
 
-_DURATION_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0}
 _REQUEST_NAMES = {
     "audio/speech": "Generate speech",
     "audio/transcriptions": "Transcribe audio",
@@ -30,23 +30,6 @@ _REQUEST_NAMES = {
     "chat/completions": "Chat completion",
     "embeddings": "Create embedding",
 }
-
-
-def parse_duration(value: str) -> float:
-    """Parse compact durations such as 90s, 6h, 7d, or raw seconds."""
-    raw = str(value).strip().lower()
-    if not raw:
-        raise ValueError("duration must not be empty")
-    unit = raw[-1]
-    multiplier = _DURATION_UNITS.get(unit, 1.0)
-    number = raw[:-1] if unit in _DURATION_UNITS else raw
-    try:
-        result = float(number) * multiplier
-    except ValueError as exc:
-        raise ValueError(f"invalid duration {value!r}; use forms like 1h or 7d") from exc
-    if not math.isfinite(result) or result <= 0:
-        raise ValueError("duration must be positive and finite")
-    return result
 
 
 def telemetry_path() -> Path:

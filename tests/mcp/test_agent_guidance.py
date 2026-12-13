@@ -161,8 +161,7 @@ def test_describe_is_read_only():
 
 def test_admin_annotations_match_their_effect():
     ann = {e.tool.name: e.tool.annotations for e in ADMIN_TOOLS}
-    for name in ("muse_list_models", "muse_get_model_info", "muse_get_memory_status",
-                 "muse_get_workers", "muse_get_jobs", "muse_search_models"):
+    for name in ("muse_list_models", "muse_get_status", "muse_get_jobs", "muse_search_models"):
         assert ann[name].readOnlyHint is True, name
     # A re-pull replaces weights and a failed probe disables the model.
     for name in ("muse_remove_model", "muse_disable_model", "muse_pull_model"):

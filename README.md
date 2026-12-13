@@ -572,10 +572,10 @@ settings inventory and precedence rules.
 | Endpoint | Purpose |
 |---|---|
 | `GET /` | Live JSON overview by default. Request Markdown with `Accept: text/markdown`. Browsers go to the dashboard when enabled. |
-| `GET /.well-known/muse.json` | Small JSON map of discovery URLs. |
-| `GET /llms.txt` | Compact Markdown guide with live model state, routing and scheduling. |
-| `GET /llms-full.txt` | Detailed Markdown guide with request examples and tool names. |
-| `GET /v1/capabilities` | JSON route declarations, server limits, model options, readiness and revisions. |
+| `GET /.well-known/muse.json` | Small JSON map of discovery URLs and caller auth modes. |
+| `GET /llms.txt` | Queryable Markdown agent guide (`?modality=`, `?model=`, `?q=`, `?loaded=true`, `?full=true`). Narrow queries expand full examples inline. |
+| `GET /llms-full.txt` | Unfiltered full Markdown guide (alias for `/llms.txt?full=true`). |
+| `GET /v1/capabilities` | JSON route declarations, server limits, model options, readiness and revisions (`?modality=`, `?model=`, `?q=`, `?loaded=true`). |
 | `GET /openapi.json` | Gateway and modality schemas, examples and response formats. |
 | `GET /docs`, `GET /redoc` | Interactive Swagger UI and the ReDoc reference. |
 | `GET /v1/models` | OpenAI-style list of enabled and resident models. |
@@ -651,10 +651,7 @@ See [access settings](docs/CONFIG.md#access-to-the-gateway).
 | `POST /v1/admin/models/{model_id}/probe` | run `muse models probe` in the model's venv; returns 202 + job_id |
 | `POST /v1/admin/models/{model_id}/pull` | pull by ID, or use `_` with a body containing `identifier` for a URI. Returns 202 with a job ID |
 | `DELETE /v1/admin/models/{model_id}` | remove from the catalog (409 if loaded). Add `?purge=true` to remove unshared Muse-owned files |
-| `GET /v1/admin/models/{model_id}/status` | merged catalog + live worker view |
-| `GET /v1/admin/workers` | spawned workers + pid/uptime/restart-count |
 | `POST /v1/admin/workers/{port}/restart` | SIGTERM by port; auto-restart monitor handles bringup |
-| `GET /v1/admin/memory` | per-device aggregate + per-model breakdown |
 | `GET /v1/admin/jobs/{job_id}` | one async-job record (404 if reaped) |
 | `GET /v1/admin/jobs` | recent jobs newest-first |
 
@@ -686,11 +683,11 @@ curl -fsS -H "$H" "http://localhost:8000/v1/admin/jobs/$JOB_ID"
 # disable a loaded model (sync)
 curl -fsS -X POST -H "$H" http://localhost:8000/v1/admin/models/kokoro-82m/disable
 
-# merged status
-curl -fsS -H "$H" http://localhost:8000/v1/admin/models/kokoro-82m/status
+# live status (models, workers, pools, recent events)
+curl -fsS -H "$H" "http://localhost:8000/status?model=kokoro-82m"
 
-# memory aggregate (psutil + pynvml)
-curl -fsS -H "$H" http://localhost:8000/v1/admin/memory
+# full node status
+curl -fsS -H "$H" http://localhost:8000/status
 ```
 
 Python (use the AdminClient):
@@ -706,8 +703,7 @@ final = admin.wait(job["job_id"])
 print(final["state"], final.get("result"))
 
 print(admin.status("kokoro-82m"))
-print(admin.workers())
-print(admin.memory())
+print(admin.status())
 ```
 
 The `muse models enable/disable` CLI commands route through this admin API automatically when `MUSE_ADMIN_TOKEN` is set and the supervisor is reachable, falling back to a catalog-only mutation (effective on next `muse serve`) otherwise.
@@ -726,15 +722,14 @@ Check `auth.telemetry` at `/` for the access mode on your connection.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /status` | Live models, memory pools and five recent events. Use `?model=whisper-base` or `?recent=0`. |
+| `GET /status` | Live models, workers, memory pools and recent events. Use `?model=whisper-base` or `?recent=0`. |
 | `GET /snapshot.sqlite` | [Download a cached SQLite file](docs/TELEMETRY.md#offline-analysis) for offline queries. |
 | `GET /dashboard` | Read-only status page with on-demand worker logs. |
-| `GET /v1/telemetry/report` | Compare cold and warm requests by model and modality. |
-| `GET /v1/telemetry/series` | Read a time series, for example `?metric=ram`. |
-| `GET /v1/telemetry/traces` | Find individual requests by ID, model, modality or error status. |
-| `GET /v1/telemetry/logs` | Read buffered worker output with `?model_id=<id>`. |
+| `GET /v1/telemetry/report` | Compare cold and warm requests by model and modality (`?window=24h`). |
+| `GET /v1/telemetry/series` | Read a time series (`?metric=vram&window=1h`). |
+| `GET /v1/telemetry/traces` | Find individual requests by `request_id`, `model`, `modality` or `errors_only`. |
 | `POST /v1/telemetry/logs-ticket` | Issue a short-lived ticket for a browser log stream. |
-| `GET /v1/telemetry/logs/{model_id}` | Stream worker logs as server-sent events. |
+| `GET /v1/telemetry/logs/{model}` | Read buffered worker output as JSON (`?limit=50`) or stream SSE (`?follow=true`). |
 
 See the [telemetry API](docs/TELEMETRY.md#http-endpoints) for filters and retention.
 
@@ -751,12 +746,15 @@ muse serve
 
 For a trusted development or loopback-only server, the dashboard gate can be
 disabled independently with `MUSE_TELEMETRY_REQUIRE_AUTH=false` (the secure
-default remains `true`). The same evidence is available from the terminal:
+default remains `true`). The same endpoints project 1-to-1 to the terminal:
 
 ```bash
-muse telemetry summary --since 24h
-muse telemetry traces --since 6h
-muse telemetry vram --since 1h
+muse status
+muse telemetry report --window 24h
+muse telemetry traces --window 6h --errors-only
+muse telemetry series --metric vram --window 1h
+muse telemetry logs kokoro-82m --limit 50
+muse telemetry snapshot ./snapshot.sqlite
 ```
 
 See [request telemetry and GPU working-set traces](docs/TELEMETRY.md) for

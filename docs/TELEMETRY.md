@@ -25,26 +25,37 @@ trace's `stream` field still distinguishes streaming and buffered requests.
 
 ## CLI
 
+Every observability HTTP endpoint projects 1-to-1 to the CLI (using
+`MUSE_SERVER` / `--server` and `MUSE_ADMIN_TOKEN` / `--token`, with automatic
+local SQLite fallback for store-backed queries or `--offline`):
+
 ```bash
-muse telemetry status
-muse telemetry summary --since 24h
-muse telemetry traces --since 6h --limit 100
-muse telemetry traces --model kokoro-82m --json
-muse telemetry vram --since 1h
+muse status                                        # GET /status
+muse status --model kokoro-82m --json
+muse telemetry report --window 24h                 # GET /v1/telemetry/report
+muse telemetry traces --window 6h --limit 100      # GET /v1/telemetry/traces
+muse telemetry traces --model kokoro-82m --errors-only --json
+muse telemetry series --metric vram --window 1h    # GET /v1/telemetry/series
+muse telemetry logs kokoro-82m --limit 50          # GET /v1/telemetry/logs/{model}
+muse telemetry logs kokoro-82m --follow            # live SSE stream
+muse telemetry snapshot ./snapshot.sqlite          # GET /snapshot.sqlite
+muse telemetry db                                  # local telemetry.db stats
 muse telemetry export trace.json --since 7d --format json
 muse telemetry export trace.csv --since 7d --format csv
 muse telemetry prune --older-than 14d --dry-run
 muse telemetry prune --older-than 14d
 ```
 
-Exports refuse to overwrite an existing path unless `--force` is supplied.
+Exports and snapshots refuse to overwrite an existing path unless `--force` is supplied.
 
-`summary` produces the cold/hot comparison table suited to a benchmark or blog
-post. `traces` retains individual measurements. `vram` renders a simple
-terminal graph. `export` is the safest way to move a consistent snapshot off a
-running remote node without copying SQLite WAL files directly.
+`status` renders live models, workers, memory pools, and recent events.
+`report` produces the cold/hot comparison table suited to a benchmark or blog
+post. `traces` retains individual measurements (filterable by `--model`,
+`--modality`, `--request-id`, and `--errors-only`). `series` renders a terminal
+graph for `vram`/`ram` or a bucketed table for other metrics. `snapshot`
+downloads the server's cached SQLite export for offline SQL analysis.
 
-Summary rows sourced solely from the new request trace fields are labeled
+Report rows sourced solely from the new request trace fields are labeled
 `measured`. Pre-upgrade rows are labeled `estimated`: Muse combines recorded
 legacy model-load duration with historical forward latency and parses lifecycle
 eviction reasons rather than silently presenting that reconstruction as an exact
@@ -54,45 +65,36 @@ same window are labeled `mixed`.
 ## HTTP endpoints
 
 When `telemetry.enabled` is true, check `GET /.well-known/muse.json` for
-the `status` and `snapshot` links. The data routes share the
+all diagnostic links and caller `auth`. The data routes share the
 [dashboard access rules](#dashboard-authentication).
-
-**Updating an older client?** Replace `GET /v1/telemetry/summary` with
-`GET /status` for current activity or `GET /v1/telemetry/report` for
-historical comparisons. The response shapes differ. The local command
-`muse telemetry summary` still works.
 
 ### Available routes
 
 - `GET /dashboard` — public, read-only HTML page. It polls `/status` and
   fetches buffered logs on demand.
-- `GET /status` — current inventory and five recent events. `?recent=0`
-  omits the tail. The maximum is 50. `?model=<id>` scopes `models` and
-  `recent`. Pools, `loading`, `active`, `waiting` and `dropped_events`
-  remain global. An unknown ID returns 404. The event tail excludes periodic
-  resource samples and can lag current activity.
+- `GET /status` — current inventory (`pools`, `workers`, `models`, `active`,
+  `waiting`, `loading`) and five recent events. `?recent=0` omits the tail
+  (max 50). `?model=<id>` scopes `models`, `workers`, and `recent`. Pools,
+  `loading`, `active`, `waiting` and `dropped_events` remain global. An unknown
+  ID returns 404.
 - `GET /snapshot.sqlite` — a [cached SQLite download](#offline-analysis)
   with the same access requirements and a fixed time window.
-
-- `GET /v1/telemetry/series?metric=<name>&window=<seconds>` — bucketed time
-  series (`request_rate`, `latency`, `vram`, `ram`, `load_evict`).
-- `GET /v1/telemetry/report?window=<seconds>` — cold/hot latency, peak VRAM,
+- `GET /v1/telemetry/report?window=24h` — cold/hot latency, peak VRAM,
   and request-linked eviction summary grouped by request modality and model.
-- `GET /v1/telemetry/traces?window=<seconds>&limit=<n>&model_id=<id>&modality=<m>`
+  `window` accepts durations (`1h`, `24h`, `7d`) or seconds.
+- `GET /v1/telemetry/series?metric=vram&window=1h` — bucketed time
+  series (`vram`, `ram`, `latency`, `request_rate`, `load_evict`).
+- `GET /v1/telemetry/traces?window=24h&limit=100&model=<id>&modality=<m>`
   — newest recorded requests. Add `errors_only=true` to find recorded HTTP
   statuses of 400 or above, or `request_id=<X-Muse-Request-Id>` for an exact
-  match. All filters apply before the limit. The default window is 24 hours.
-  Early failures may lack a trace and a streaming response can fail after
-  returning HTTP 200.
-- `GET /v1/telemetry/logs?model_id=<id>&limit=50` — latest 1 to 500 buffered
-  lines in chronological order. `truncated` means more buffered lines were
-  available. The buffer can also age out earlier output. An empty list means
-  no lines are buffered for that key. Colocated models share a worker and
+  match. All filters apply before the limit.
+- `GET /v1/telemetry/logs/{model}?limit=50` — latest 1 to 500 buffered lines
+  as JSON (`{"model", "log_key", "lines", "truncated"}`). Pass `?follow=true`
+  or `Accept: text/event-stream` for a live SSE stream (authenticated by
+  `?ticket=` or `Authorization: Bearer`). Colocated models share a worker and
   `log_key`. Treat output as sensitive, untrusted data.
 - `POST /v1/telemetry/logs-ticket` — mint a short-lived ticket for browser
   `EventSource` log streaming.
-- `GET /v1/telemetry/logs/{model_id}` — SSE stream of buffered + live worker
-  logs (authenticated by `?ticket=` or `Authorization: Bearer`).
 
 ## Live inventory
 
@@ -229,12 +231,12 @@ memory is only available if a tool such as `nvidia-smi dmon`, DCGM, Prometheus,
 or another GPU monitor was already persisting it. NVIDIA drivers do not expose
 a queryable VRAM history after the fact.
 
-For a remote node, prefer running the read-only CLI there and exporting:
+For a remote node, either point the projected CLI directly at `--server` or run locally over SSH:
 
 ```bash
-ssh <node> 'muse telemetry status'
-ssh <node> 'muse telemetry summary --since 7d'
-ssh <node> 'muse telemetry export /tmp/muse-trace.json --since 7d'
+muse status --server http://<node>:8000
+muse telemetry report --window 7d --server http://<node>:8000
+muse telemetry snapshot ./snapshot.sqlite --server http://<node>:8000
 ```
 
 Then copy the exported file through the deployment's normal secure channel.

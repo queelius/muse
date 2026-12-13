@@ -11,7 +11,8 @@ Endpoints (all under /v1/admin):
                                  because resolver URIs do not survive
                                  path encoding well; identifier is in body)
   DELETE /models/{id}            sync; catalog removal (?purge=bool)
-  GET   /models/{id}/status      sync; merged catalog + worker view
+
+Read-only per-model live status lives on `GET /status?model={id}`.
 
 Bodies are validated before any job starts (400 invalid_parameter).
 All routes return JSON with the OpenAI envelope on errors: an
@@ -21,7 +22,6 @@ return 202 + {job_id, status}; clients poll /v1/admin/jobs/{job_id}.
 """
 from __future__ import annotations
 
-import time
 from typing import Any
 
 from fastapi import APIRouter, Body, Query
@@ -31,19 +31,14 @@ from muse.admin.jobs import Job, get_default_store
 from muse.admin.operations import (
     disable_model,
     enable_model,
-    find_worker_for_model,
     launch_async,
     probe_model,
     pull_model,
     remove_model,
     warmup_model,
 )
-from muse.cli_impl.supervisor import (
-    _worker_process_state_locked,
-    get_supervisor_state,
-    revalidate_servability,
-)
-from muse.core.catalog import _read_catalog, known_models
+from muse.cli_impl.supervisor import get_supervisor_state
+from muse.core.catalog import known_models
 from muse.core.errors import error_response
 
 
@@ -175,59 +170,4 @@ def build_models_router() -> APIRouter:
         state = get_supervisor_state()
         return remove_model(model_id, state=state, purge=purge)
 
-    @router.get("/models/{model_id}/status")
-    def status(model_id: str):
-        state = get_supervisor_state()
-        catalog_known = known_models()
-        catalog = _read_catalog()
-
-        if model_id not in catalog_known and model_id not in catalog:
-            return error_response(
-                404, "model_not_found", f"unknown model {model_id!r}",
-            )
-
-        entry = catalog.get(model_id, {})
-        modality = (
-            catalog_known[model_id].modality if model_id in catalog_known else None
-        )
-        reason = revalidate_servability(state, model_id)
-        # A retained spec is ownership/diagnostic state, not proof that a
-        # ready worker still exists. Observe without reaping a POSIX leader,
-        # preserving the process-group identity held by shutdown.
-        with state.lock:
-            spec = find_worker_for_model(state, model_id)
-            loaded = False
-            if spec is not None:
-                with spec.process_lock:
-                    if spec.status == "running" and spec.process is not None:
-                        loaded = _worker_process_state_locked(spec, spec.process) is True
-
-        out: dict[str, Any] = {
-            "model_id": model_id,
-            "modality": modality,
-            "enabled": entry.get("enabled", True) if entry else False,
-            "loaded": loaded,
-            "worker_port": spec.port if spec is not None else None,
-            "worker_pid": _get_pid(spec),
-            "worker_uptime_seconds": _get_uptime(spec),
-            "worker_status": spec.status if spec is not None else None,
-            "restart_count": spec.restart_count if spec is not None else 0,
-            "unservable_reason": reason,
-            "measurements": entry.get("measurements") or {},
-        }
-        return out
-
     return router
-
-
-def _get_pid(spec) -> int | None:
-    if spec is None or spec.process is None:
-        return None
-    pid = getattr(spec.process, "pid", None)
-    return pid if isinstance(pid, int) else None
-
-
-def _get_uptime(spec) -> float | None:
-    if spec is None or not spec.last_spawn_at:
-        return None
-    return max(0.0, time.monotonic() - spec.last_spawn_at)

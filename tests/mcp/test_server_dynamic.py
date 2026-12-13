@@ -19,10 +19,9 @@ from muse.mcp.server import MCPServer
 from muse.mcp.tools import ADMIN_TOOLS
 
 ADMIN_NAMES = {
-    "muse_list_models", "muse_get_model_info", "muse_search_models",
+    "muse_list_models", "muse_get_status", "muse_search_models",
     "muse_pull_model", "muse_remove_model", "muse_enable_model",
-    "muse_disable_model", "muse_probe_model", "muse_get_memory_status",
-    "muse_get_workers", "muse_get_jobs",
+    "muse_disable_model", "muse_probe_model", "muse_get_jobs",
 }
 
 

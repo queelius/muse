@@ -95,9 +95,9 @@ storage: ## Show owned storage usage
 dedupe: ## Deduplicate installed packages and model weights
 	$(MUSE) storage dedupe
 
-telemetry: ## Show telemetry status and 24h request summary
-	$(MUSE) telemetry status
-	$(MUSE) telemetry summary --since 24h
+telemetry: ## Show live status and 24h telemetry report
+	$(MUSE) status
+	$(MUSE) telemetry report --window 24h
 
 test: ## Run fast tests
 	"$(PYTHON)" -m pytest -m "not slow" -q

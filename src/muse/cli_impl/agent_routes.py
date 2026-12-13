@@ -42,20 +42,25 @@ _DIAGNOSTICS = {
     "dashboard": "/dashboard",
     "status": "/status",
     "snapshot": "/snapshot.sqlite",
+    "telemetry_report": "/v1/telemetry/report",
     "telemetry_traces": "/v1/telemetry/traces",
-    "telemetry_logs": "/v1/telemetry/logs",
+    "telemetry_series": "/v1/telemetry/series",
+    "telemetry_logs": "/v1/telemetry/logs/{model}",
 }
 
 GATEWAY_PATHS = {
     "/.well-known/muse.json", "/v1/admin", "/v1/telemetry",
     *(path for path in POINTER.values() if path.startswith("/")),
-    *_DIAGNOSTICS.values(),
+    *(path for path in _DIAGNOSTICS.values() if "{" not in path),
 }
 
 _METHODS = ("get", "post", "put", "delete", "patch")
 
 _Modality = Annotated[str | None, Query(description="Modality tag, e.g. audio/speech")]
 _Model = Annotated[str | None, Query(description="Enabled catalog model ID")]
+_Search = Annotated[str | None, Query(description="Case-insensitive keyword search across modalities, routes, and models")]
+_Loaded = Annotated[bool | None, Query(description="Filter models by live residency (true = warm now)")]
+_Full = Annotated[bool, Query(description="Expand full routes, examples, and models")]
 _FILTER_ERRORS = {
     404: {
         "description": "Unknown modality, unknown model or incompatible filters.",
@@ -356,9 +361,10 @@ def _build_agent_root(doc: dict) -> dict:
         },
         "modalities": modality_routes,
         "quickstart": (
-            f"Read {links['llms_txt']} to choose a model. "
-            f"Use {links['llms_full_txt']}?modality=<tag> for examples or "
-            f"{links['capabilities']}?model=<id> for model options and limits."
+            f"Read {links['llms_txt']} to browse modalities. "
+            f"Query {links['llms_txt']}?modality=<tag>, {links['llms_txt']}?q=<keyword>, "
+            f"or {links['llms_txt']}?loaded=true for full examples, or "
+            f"{links['capabilities']}?model=<id> for JSON options and limits."
         ),
     }
 
@@ -371,9 +377,13 @@ def install_agent_routes(
     """Mount the discovery entry points; call BEFORE the catch-all proxy."""
 
     @app.get("/.well-known/muse.json", tags=["Discovery"], summary="Find Muse endpoints")
-    async def well_known(request: Request) -> dict[str, str]:
-        """Return stable discovery links without reading the model catalog."""
-        return {"object": POINTER["object"], **gateway_links(request)}
+    async def well_known(request: Request) -> dict:
+        """Return stable discovery links and caller auth modes without reading the model catalog."""
+        return {
+            "object": POINTER["object"],
+            **gateway_links(request),
+            "auth": gateway_auth(request),
+        }
 
     @app.get("/", tags=["Discovery"], summary="Inspect this gateway", responses={
         200: {"content": {
@@ -397,40 +407,76 @@ def install_agent_routes(
 
     @app.get("/v1/capabilities", name="capabilities", tags=["Discovery"], responses=_FILTER_ERRORS,
              summary="Inspect routes, enabled models and live capacity")
-    async def capabilities_json(request: Request, modality: _Modality = None, model: _Model = None):
-        """Filter by modality or model for complete option lists, including voices.
+    async def capabilities_json(
+        request: Request,
+        modality: _Modality = None,
+        model: _Model = None,
+        q: _Search = None,
+        loaded: _Loaded = None,
+    ):
+        """Filter by modality, model, search keyword (`q`), or live residency (`loaded`).
 
         The unfiltered index samples large option lists. Discovery never loads a model.
         """
         try:
-            doc = await capabilities(request, modality=modality, model=model)
+            doc = await capabilities(
+                request, modality=modality, model=model, q=q, loaded=loaded,
+            )
         except UnknownFilter as exc:
             return error_response(404, "not_found", str(exc))
         return JSONResponse(content=doc, headers={"Cache-Control": "no-store"})
 
-    async def guide(request: Request, modality: str | None, model: str | None, *, full: bool):
+    async def guide(
+        request: Request,
+        modality: str | None,
+        model: str | None,
+        q: str | None,
+        loaded: bool | None,
+        *,
+        full: bool,
+    ):
         try:
             doc = await capabilities(
-                request, modality=modality, model=model, include_options=False,
+                request,
+                modality=modality,
+                model=model,
+                q=q,
+                loaded=loaded,
+                include_options=False,
             )
         except UnknownFilter as exc:
             return error_response(404, "not_found", str(exc))
         return _MarkdownResponse(
-            render_llms_txt(doc, full=full, modality=modality, model=model),
+            render_llms_txt(
+                doc, full=full, modality=modality, model=model, q=q, loaded=loaded,
+            ),
             headers={"Cache-Control": "no-store"},
         )
 
     @app.get("/llms.txt", tags=["Discovery"], responses=_FILTER_ERRORS,
-             response_class=_MarkdownResponse, summary="Read the short Markdown guide")
-    async def llms_txt(request: Request, modality: _Modality = None, model: _Model = None):
-        """List live capacity, access rules and links to examples. Filter for routes and model details."""
-        return await guide(request, modality, model, full=False)
+             response_class=_MarkdownResponse, summary="Read the queryable Markdown agent guide")
+    async def llms_txt(
+        request: Request,
+        modality: _Modality = None,
+        model: _Model = None,
+        q: _Search = None,
+        loaded: _Loaded = None,
+        full: _Full = False,
+    ):
+        """List live capacity, access rules and modalities. Narrow queries expand full examples inline."""
+        return await guide(request, modality, model, q, loaded, full=full)
 
     @app.get("/llms-full.txt", tags=["Discovery"], responses=_FILTER_ERRORS,
              response_class=_MarkdownResponse, summary="Read the full Markdown guide")
-    async def llms_full_txt(request: Request, modality: _Modality = None, model: _Model = None):
-        """Include all matching models, usage guidance, request examples and MCP tool names."""
-        return await guide(request, modality, model, full=True)
+    async def llms_full_txt(
+        request: Request,
+        modality: _Modality = None,
+        model: _Model = None,
+        q: _Search = None,
+        loaded: _Loaded = None,
+    ):
+        """Alias for /llms.txt?full=true (llmstxt.org convention)."""
+        return await guide(request, modality, model, q, loaded, full=True)
 
     gateway_openapi = app.openapi
 

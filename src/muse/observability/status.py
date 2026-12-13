@@ -36,6 +36,33 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
     notes = operator_notes()
     with getattr(state, "lock", contextlib.nullcontext()):
         reasons = dict(getattr(state, "unservable_reasons", {}))
+        now_mono = time.monotonic()
+        workers = []
+        worker_by_model: dict[str, dict[str, Any]] = {}
+        for spec in getattr(state, "workers", ()):
+            spec_models = list(getattr(spec, "models", ()))
+            proc_lock = getattr(spec, "process_lock", None)
+            with (proc_lock if proc_lock is not None else contextlib.nullcontext()):
+                process = getattr(spec, "process", None)
+                pid = getattr(process, "pid", None) if process is not None else None
+            last_spawn = getattr(spec, "last_spawn_at", None)
+            uptime = (
+                round(max(0.0, now_mono - last_spawn), 3)
+                if isinstance(last_spawn, (int, float)) and last_spawn
+                else None
+            )
+            worker_row = {
+                "port": getattr(spec, "port", None),
+                "models": spec_models,
+                "pid": pid if isinstance(pid, int) else None,
+                "uptime_seconds": uptime,
+                "restart_count": getattr(spec, "restart_count", 0),
+                "status": getattr(spec, "status", None),
+            }
+            if model is None or model in spec_models:
+                workers.append(worker_row)
+            for mid in spec_models:
+                worker_by_model[mid] = worker_row
 
     pools = {}
     busy = set()
@@ -97,6 +124,13 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
             )
         elif mid in reasons:
             row["unservable_reason"] = reasons[mid]
+        if mid in worker_by_model:
+            w = worker_by_model[mid]
+            row["worker_port"] = w["port"]
+            row["worker_pid"] = w["pid"]
+            row["worker_status"] = w["status"]
+            row["worker_uptime_seconds"] = w["uptime_seconds"]
+            row["worker_restart_count"] = w["restart_count"]
         if mid in notes:
             row["operator_note"] = notes[mid]
         if row.get("pool"):
@@ -114,6 +148,7 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
         "waiting": sum(depths.values()),
         "loading": loading,
         "pools": capacity,
+        "workers": workers,
         "models": rows,
         "dropped_events": get_recorder().dropped,
         "recent": store.recent_events(limit=recent, model=model) if recent else [],

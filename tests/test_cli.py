@@ -124,8 +124,10 @@ def test_telemetry_commands_expose_view_export_and_management_surface():
 
     from muse.cli import app
 
-    telemetry = typer.main.get_command(app).commands["telemetry"]
-    for command in ("status", "summary", "traces", "vram", "export", "prune"):
+    root = typer.main.get_command(app)
+    assert "status" in root.commands
+    telemetry = root.commands["telemetry"]
+    for command in ("db", "report", "traces", "series", "logs", "snapshot", "export", "prune"):
         assert command in telemetry.commands
 
 
@@ -154,13 +156,13 @@ def test_telemetry_summary_and_vram_render_recorded_data(tmp_path):
             ),
         ])
 
-    summary = _run("telemetry", "summary", "--since", "1h")
-    graph = _run("telemetry", "vram", "--since", "1h", "--width", "20")
+    report = _run("telemetry", "report", "--window", "1h", "--offline")
+    graph = _run("telemetry", "series", "--metric", "vram", "--window", "1h", "--width", "20", "--offline")
 
-    assert summary.returncode == 0, summary.stdout + summary.stderr
-    assert "Generate speech" in summary.stdout
-    assert "whisper" in summary.stdout
-    assert "ancient" not in summary.stdout
+    assert report.returncode == 0, report.stdout + report.stderr
+    assert "Generate speech" in report.stdout
+    assert "whisper" in report.stdout
+    assert "ancient" not in report.stdout
     assert graph.returncode == 0, graph.stdout + graph.stderr
     assert "GPU working set" in graph.stdout
     assert "4.50 GB" in graph.stdout

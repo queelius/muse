@@ -823,7 +823,12 @@ def build_gateway(
     from muse.cli_impl.agent_routes import GATEWAY_PATHS, gateway_auth, gateway_links, install_agent_routes
 
     async def capabilities_document(
-        request: Request, *, modality: str | None = None, model: str | None = None,
+        request: Request,
+        *,
+        modality: str | None = None,
+        model: str | None = None,
+        q: str | None = None,
+        loaded: bool | None = None,
         include_options: bool = True,
     ) -> dict:
         """The capabilities document for this request's base URL.
@@ -836,6 +841,8 @@ def build_gateway(
             _capabilities_document,
             app.state.routes_state, app.state.routes_now,
             app_base_url(request), modality, model,
+            q=q,
+            loaded=loaded,
             include_options=include_options and _inference_denial(request) is None,
         )
         doc["server"]["links"] = gateway_links(request)
@@ -895,7 +902,13 @@ def build_gateway(
                     request.url.path in {"/status", "/snapshot.sqlite"}
                     or request.url.path.startswith("/v1/telemetry/")
                 ):
-                    log_stream = request.method == "GET" and request.url.path.startswith("/v1/telemetry/logs/")
+                    follow_q = (request.query_params.get("follow") or "").lower() in {"1", "true", "yes"}
+                    accept_sse = "text/event-stream" in (request.headers.get("accept") or "").lower()
+                    log_stream = (
+                        request.method == "GET"
+                        and request.url.path.startswith("/v1/telemetry/logs/")
+                        and (follow_q or accept_sse)
+                    )
                     if not (log_stream and tickets and tickets.validate(request.query_params.get("ticket"))):
                         check_dashboard_token(request.headers.get("authorization"), request)
             except HTTPException as exc:
@@ -1200,6 +1213,8 @@ def _capabilities_document(
     modality: str | None,
     model: str | None,
     *,
+    q: str | None = None,
+    loaded: bool | None = None,
     include_options: bool = True,
 ) -> dict:
     """Gather facts and live state, then build the document (blocking).
@@ -1342,6 +1357,8 @@ def _capabilities_document(
         models=pairs,
         modality=modality,
         model=model,
+        q=q,
+        loaded=loaded,
         options=_model_options([facts for facts, _ in pairs]) if include_options else {},
     )
 

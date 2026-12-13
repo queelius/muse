@@ -1,26 +1,18 @@
-"""Worker introspection and control routes.
+"""Worker control routes.
 
 Endpoints (under /v1/admin):
 
-  GET  /workers                  list all workers + their state
   POST /workers/{port}/restart   SIGTERM by port; monitor handles bringup.
                                  Also revives a dead or process-less
-                                 worker through
-                                 `supervisor.revive_worker` (status back
-                                 to unhealthy, restart budget reset) so
-                                 the monitor respawns it; a spec that
-                                 helper refuses is 409
-                                 worker_not_revivable.
+                                 worker through `supervisor.revive_worker`
+                                 so the monitor respawns it; a spec that
+                                 helper refuses is 409 worker_not_revivable.
 
-Worker fields surfaced: port, models, pid, uptime_seconds, restart_count,
-status. PID is read from spec.process.pid; uptime from monotonic delta
-since last_spawn_at. Both are `null` when the process hasn't been spawned
-yet (rare; the restart path may briefly pass through a process=None state).
+Read-only worker listing lives on `GET /status` (`workers`).
 """
 from __future__ import annotations
 
 import signal
-import time
 
 from fastapi import APIRouter
 
@@ -56,30 +48,6 @@ def _restart_response(
 
 def build_workers_router() -> APIRouter:
     router = APIRouter()
-
-    @router.get("/workers")
-    def list_workers():
-        state = get_supervisor_state()
-        with state.lock:
-            now = time.monotonic()
-            workers = []
-            for spec in state.workers:
-                with spec.process_lock:
-                    process = spec.process
-                    pid = getattr(process, "pid", None) if process else None
-                uptime = (
-                    max(0.0, now - spec.last_spawn_at)
-                    if spec.last_spawn_at else None
-                )
-                workers.append({
-                    "port": spec.port,
-                    "models": list(spec.models),
-                    "pid": pid if isinstance(pid, int) else None,
-                    "uptime_seconds": uptime,
-                    "restart_count": spec.restart_count,
-                    "status": spec.status,
-                })
-        return {"workers": workers}
 
     @router.post("/workers/{port}/restart")
     def restart_worker(port: int):

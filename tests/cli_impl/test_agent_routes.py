@@ -53,7 +53,10 @@ def test_openapi_describes_the_discovery_entry_points(gateway_client):
     assert "307" in root
     for path in ("/llms.txt", "/llms-full.txt", "/v1/capabilities"):
         op = paths[path]["get"]
-        assert {p["name"] for p in op["parameters"] if p["in"] == "query"} == {"modality", "model"}
+        expected = {"modality", "model", "q", "loaded"}
+        if path == "/llms.txt":
+            expected.add("full")
+        assert {p["name"] for p in op["parameters"] if p["in"] == "query"} == expected
         assert "404" in op["responses"]
         media = gateway_client.get(path).headers["content-type"].split(";")[0]
         assert set(op["responses"]["200"]["content"]) == {media}
@@ -76,10 +79,13 @@ def test_openapi_separates_inference_and_admin_credentials(gateway_client, monke
         assert not paths[path]["get"].get("security")
     for path in ("/v1/audio/speech", "/v1/audio/speech/voices", "/completion"):
         assert paths[path]["post"]["security"] == [{"MuseInference": []}, {}]
-    for path in ("/v1/admin/memory", "/status", "/snapshot.sqlite"):
+    for path in ("/v1/admin/jobs", "/status", "/snapshot.sqlite"):
         op = paths[path]["get"]
         assert op["security"] == [{"MuseAdmin": []}, {}]
         assert all(p["name"].lower() != "authorization" for p in op.get("parameters", []))
+    assert "/v1/admin/memory" not in paths
+    assert "/v1/admin/workers" not in paths
+    assert "/v1/admin/models/{model_id}/status" not in paths
 
 
 def test_openapi_uses_gateway_model_rules_and_examples(gateway_client):
@@ -303,7 +309,8 @@ def test_discovery_without_dashboard(state, manifest_calls, revalidate_calls, mo
     assert "telemetry_logs" not in root
     assert "/v1/telemetry/" not in client.get("/llms.txt").text
     assert root["auth"]["telemetry"] == "disabled"
-    assert client.get("/.well-known/muse.json").json() == agent_routes.POINTER
+    wk = client.get("/.well-known/muse.json").json()
+    assert wk == {**agent_routes.POINTER, "auth": root["auth"]}
     for path in ("/llms.txt", "/llms-full.txt", "/.well-known/muse.json", "/v1/capabilities"):
         assert "/dashboard" not in client.get(path).text
 
@@ -322,14 +329,16 @@ def test_markdown_and_root_links_under_mount(gateway_client):
     assert links["snapshot"] == "/tools/muse/snapshot.sqlite"
     assert links["snapshot"] in guide
     assert links["status"] in guide
-    for name in ("traces", "logs"):
+    for name in ("report", "traces", "series"):
         path = "/tools/muse/v1/telemetry/" + name
         assert links["telemetry_" + name] == path
         assert path in guide
+    assert links["telemetry_logs"] == "/tools/muse/v1/telemetry/logs/{model}"
+    assert links["telemetry_logs"] in guide
     assert "errors_only=true" in guide
     md = client.get("/", headers={"Accept": "text/plain"})
     assert md.headers["content-type"].startswith("text/plain")
-    assert "](/tools/muse/llms-full.txt?modality=audio/speech)" in md.text
+    assert "](/tools/muse/llms.txt?modality=audio/speech)" in md.text
     assert "MUSE_SERVER=http://testserver/tools/muse" in md.text
     html = client.get("/", headers={"Accept": "text/html"}, follow_redirects=False)
     assert html.headers["location"] == "/tools/muse/dashboard"
@@ -358,23 +367,49 @@ def test_markdown_filters_and_examples(path, gateway_client, director_spy):
         assert "POST /v1/audio/transcriptions" not in r.text
         assert "GET /v1/audio/speech/voices" in r.text
         assert "query" in r.text and "light" in r.text
-        assert ("Hello from muse." in r.text) == (path == "/llms-full.txt")
-        other = "/llms.txt" if path == "/llms-full.txt" else "/llms-full.txt"
+        # Narrow filters auto-expand full examples inline on /llms.txt too.
+        assert "Hello from muse." in r.text
         query = "?model=fake-tts" if "model" in params else "?modality=audio/speech"
-        assert f"]({other}{query})" in r.text
+        assert "](/llms.txt)" in r.text
         assert f"](/v1/capabilities{query})" in r.text
-        if path == "/llms-full.txt":
-            assert "audio/wav" in r.text and "muse_speak" in r.text
-            assert "model" in r.text and "voice" in r.text
-            if "model" in params:
-                assert '"model": "fake-tts"' in r.text
-                assert '"model": "<model>"' not in r.text
+        assert "audio/wav" in r.text and "muse_speak" in r.text
+        assert "model" in r.text and "voice" in r.text
+        if "model" in params:
+            assert '"model": "fake-tts"' in r.text
+            assert '"model": "<model>"' not in r.text
     for params in ({"modality": "nope"}, {"model": "unknown"},
                    {"modality": "audio/speech", "model": "fake-asr"}):
         resp = gateway_client.get(path, params=params)
         assert resp.status_code == 404
         assert resp.json()["error"]["code"] == "not_found"
     assert director_spy.acquire_calls == 0
+
+
+def test_llms_txt_and_capabilities_support_search_and_loaded_filter(gateway_client, director_spy):
+    # Keyword search finds matching modalities/models and auto-expands examples.
+    r = gateway_client.get("/llms.txt", params={"q": "text-to-speech"})
+    assert r.status_code == 200
+    assert "fake-tts" in r.text and "fake-asr" not in r.text
+    assert "Hello from muse." in r.text
+
+    # Broad keyword matches both speech synthesis and speech recognition.
+    broad = gateway_client.get("/llms.txt", params={"q": "speech"})
+    assert broad.status_code == 200
+    assert "fake-tts" in broad.text and "fake-asr" in broad.text
+
+    caps_q = gateway_client.get("/v1/capabilities", params={"q": "fake-asr"}).json()
+    assert [m["id"] for m in caps_q["models"]] == ["fake-asr"]
+    assert [m["modality"] for m in caps_q["modalities"]] == ["audio/transcription"]
+
+    # Residency filter (?loaded=true) returns only currently loaded models.
+    caps_none = gateway_client.get("/v1/capabilities", params={"loaded": "true"}).json()
+    assert caps_none["models"] == []
+
+    director_spy.loaded["fake-tts"] = SimpleNamespace(pool="cpu", memory_gb=0.5, last_touched_at=0.0)
+    caps_warm = gateway_client.get("/v1/capabilities", params={"loaded": "true"}).json()
+    assert [m["id"] for m in caps_warm["models"]] == ["fake-tts"]
+    guide_warm = gateway_client.get("/llms.txt", params={"loaded": "true"}).text
+    assert "fake-tts" in guide_warm and "fake-asr" not in guide_warm
 
 
 def test_filter_on_supported_but_inactive_modality(gateway_client, director_spy):
@@ -385,7 +420,7 @@ def test_filter_on_supported_but_inactive_modality(gateway_client, director_spy)
         assert response.status_code == 200
         assert "No model is enabled" in response.text
         assert "POST /v1/music/midi" in response.text
-        assert ("muse_generate_midi" in response.text) == (path == "/llms-full.txt")
+        assert "muse_generate_midi" in response.text
         assert "fake-tts" not in response.text
     assert director_spy.acquire_calls == 0
 
@@ -482,7 +517,7 @@ def test_index_links_to_scoped_examples_under_mount(gateway_client):
     parent.mount("/tools/muse", gateway_client.app)
     client = TestClient(parent)
     index = client.get("/tools/muse/llms.txt").text
-    path = "/tools/muse/llms-full.txt?modality=audio/speech"
+    path = "/tools/muse/llms.txt?modality=audio/speech"
     assert f"[audio/speech]({path})" in index
     assert "POST /v1/audio/speech" not in index
     guide = client.get(path)

@@ -1,33 +1,25 @@
-"""Dashboard router: telemetry JSON endpoints + SSE log stream + HTML shell.
+"""Dashboard router: unified observability JSON/SSE endpoints + HTML shell.
 
-Wire surface:
-  GET /dashboard                         -- HTMLResponse, UN-GATED shell.
-  GET /status                            -- gated JSON snapshot.
-  GET /snapshot.sqlite                   -- gated recent SQLite export.
-  GET /v1/telemetry/series               -- gated JSON time series.
-  GET /v1/telemetry/report               -- gated cold/hot request summary.
-  GET /v1/telemetry/traces               -- gated recent request traces.
-  GET /v1/telemetry/logs                 -- bounded JSON worker log snapshot.
-  POST /v1/telemetry/logs-ticket         -- gated (header) ticket mint.
-  GET /v1/telemetry/logs/{model_id}      -- gated (ticket OR header) SSE log tail.
+Wire surface (projected 1-to-1 with `muse status` and `muse telemetry *` via
+`muse.observability.spec`):
+  GET  /dashboard                       -- HTMLResponse, UN-GATED shell.
+  GET  /status                          -- gated live inventory (pools, workers, models, recent).
+  GET  /snapshot.sqlite                 -- gated recent SQLite export.
+  GET  /v1/telemetry/report             -- gated cold/hot request report.
+  GET  /v1/telemetry/traces             -- gated recent request traces.
+  GET  /v1/telemetry/series             -- gated bucketed time series.
+  GET  /v1/telemetry/logs/{model}       -- gated JSON log snapshot or SSE tail (`?follow=true`).
+  POST /v1/telemetry/logs-ticket        -- gated (header) short-lived ticket for browser EventSource.
 
 `/dashboard` is intentionally un-gated: it is a static shell that prompts
 the browser for a token and stores it in sessionStorage before hitting
-any of the gated data endpoints. Gating those endpoints (not the shell)
-means the page always loads, even with no token configured yet, so the
-operator can see the prompt instead of a blank 503.
-
-The page reads bounded log snapshots. Streaming clients can authenticate
-with a bearer header or a short-lived ticket from POST /v1/telemetry/logs-ticket.
+any of the gated data endpoints.
 
 `state` is a duck-typed namespace (see muse.cli_impl.supervisor's
 SupervisorState in production, or a SimpleNamespace in tests) exposing:
   state.telemetry_store  -- a TelemetryStore
   state.log_hub          -- a LogHub
-  state.director.loaded  -- dict[str, LoadEntry-like] (refcount summed
-                            into the status response's active request count,
-                            which excludes requests waiting on a cold
-                            load or a capacity wait)
+  state.director.loaded  -- dict[str, LoadEntry-like]
   state.director.in_flight_loads -- cold loads in progress
   state.concurrency_gate (optional) -- a ConcurrencyGate (queue depths)
   state.node_url / state.node_id (optional) -- a stable node identifier
@@ -36,12 +28,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import math
 import queue
 import time
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
 from muse.admin.auth import _err
@@ -51,6 +42,15 @@ from muse.observability.dashboard_html import DASHBOARD_HTML
 from muse.observability.events import decode_evicted_models
 from muse.observability.log_tickets import LogTicketStore
 from muse.observability.snapshot import MEDIA, SnapshotCache, export
+from muse.observability.spec import (
+    STATUS_OP,
+    TELEMETRY_LOGS_OP,
+    TELEMETRY_REPORT_OP,
+    TELEMETRY_SERIES_OP,
+    TELEMETRY_SNAPSHOT_OP,
+    TELEMETRY_TRACES_OP,
+    parse_duration,
+)
 from muse.observability.status import Inventory, capture
 
 # Roughly 60 buckets across any requested window.
@@ -59,24 +59,7 @@ _SSE_POLL_INTERVAL_SECONDS = 0.25
 
 
 async def _stream_model_logs(hub, model_id: str, request: Request):
-    """Yield past + live log lines for one model as SSE-shaped dicts.
-
-    `hub.subscribe_with_snapshot` subscribes and snapshots the buffered
-    history under one lock, so no line falls between the history and the
-    live queue (nor appears in both). The history is drained first, then
-    the queue is polled for new lines until the client disconnects.
-    Polling (rather than a blocking `queue.Queue.get`) keeps this on the
-    event loop with no extra thread; the `asyncio.sleep` between drains
-    is the only per-iteration cost. `hub.unsubscribe` runs in a `finally`
-    so a disconnect, a cancellation, or an exception in the loop body all
-    still release the subscription -- no subscriber leak.
-
-    Extracted to module scope (rather than nested in the route) so it is
-    directly unit-testable with a fake `request.is_disconnected()`,
-    without going through the ASGI transport (which fully drains an
-    unbounded async generator before returning, i.e. would hang forever
-    on a stream with no natural end).
-    """
+    """Yield past + live log lines for one model as SSE-shaped dicts."""
     history, q = hub.subscribe_with_snapshot(model_id)
     try:
         for line in history:
@@ -95,14 +78,11 @@ async def _stream_model_logs(hub, model_id: str, request: Request):
         hub.unsubscribe(model_id, q)
 
 
-def _since_ts_for_window(window: float) -> float:
-    if not math.isfinite(window) or window <= 0:
-        raise _err(
-            400,
-            "invalid_window",
-            "Telemetry window must be a positive finite number of seconds",
-        )
-    return time.time() - window
+def _window_seconds(window: str | float) -> float:
+    try:
+        return parse_duration(window)
+    except ValueError as exc:
+        raise _err(400, "invalid_window", str(exc)) from exc
 
 
 def _worker_log_key(state, model_id: str) -> str:
@@ -112,6 +92,13 @@ def _worker_log_key(state, model_id: str) -> str:
             if model_id in worker.models:
                 return getattr(worker, "log_key", None) or worker.models[0]
     return model_id
+
+
+def _wants_sse(request: Request, follow: bool) -> bool:
+    if follow:
+        return True
+    accept = (request.headers.get("accept") or "").lower()
+    return "text/event-stream" in accept
 
 
 def build_dashboard_router(
@@ -124,7 +111,7 @@ def build_dashboard_router(
     if tickets is None:
         tickets = LogTicketStore(config.get("telemetry.log_ticket_ttl_seconds"))
 
-    @router.get("/dashboard", response_class=HTMLResponse)
+    @router.get("/dashboard", response_class=HTMLResponse, tags=["Observability"])
     def dashboard() -> HTMLResponse:
         return HTMLResponse(DASHBOARD_HTML)
 
@@ -134,10 +121,16 @@ def build_dashboard_router(
     cache = SnapshotCache(build_snapshot)
 
     @router.get(
-        "/snapshot.sqlite", dependencies=[Depends(require_dashboard_auth)],
+        TELEMETRY_SNAPSHOT_OP.path,
+        operation_id=TELEMETRY_SNAPSHOT_OP.operation_id,
+        tags=["Observability"],
+        summary=TELEMETRY_SNAPSHOT_OP.summary,
+        dependencies=[Depends(require_dashboard_auth)],
         response_class=Response,
-        responses={200: {"content": {MEDIA: {"schema": {"type": "string", "format": "binary"}}}},
-                   304: {"description": "Snapshot unchanged"}},
+        responses={
+            200: {"content": {MEDIA: {"schema": {"type": "string", "format": "binary"}}}},
+            304: {"description": "Snapshot unchanged"},
+        },
     )
     def snapshot(request: Request) -> Response:
         """Cached SQLite file with model state, 24h of events and 1h of samples. Query locally."""
@@ -145,13 +138,27 @@ def build_dashboard_router(
             raise _err(400, "invalid_request", "Snapshot has a fixed window")
         return cache.download(request.headers.get("if-none-match"))
 
-    @router.get("/status", dependencies=[Depends(require_dashboard_auth)])
+    @router.get(
+        STATUS_OP.path,
+        operation_id=STATUS_OP.operation_id,
+        tags=["Observability"],
+        summary=STATUS_OP.summary,
+        dependencies=[Depends(require_dashboard_auth)],
+    )
     def status(
         response: Response,
-        recent: int = Query(5, ge=0, le=50, description="Latest events excluding resource samples"),
-        model: str | None = Query(None, description="Scope models and events. Pool and activity totals remain global."),
+        recent: int = Query(
+            STATUS_OP.param("recent").default,
+            ge=STATUS_OP.param("recent").minimum,
+            le=STATUS_OP.param("recent").maximum,
+            description=STATUS_OP.param("recent").description,
+        ),
+        model: str | None = Query(
+            STATUS_OP.param("model").default,
+            description=STATUS_OP.param("model").description,
+        ),
     ) -> dict:
-        """Live model and pool inventory. Memory in GiB. Capacity waits are excluded."""
+        """Live model, worker, and pool inventory. Memory in GiB. Capacity waits are excluded."""
         response.headers["Cache-Control"] = "no-store"
         if state is None or state.telemetry_store is None or state.director is None:
             raise _err(503, "telemetry_unavailable", "The supervisor has no telemetry store")
@@ -161,48 +168,93 @@ def build_dashboard_router(
         return result
 
     @router.get(
-        "/v1/telemetry/series",
+        TELEMETRY_SERIES_OP.path,
+        operation_id=TELEMETRY_SERIES_OP.operation_id,
+        tags=["Observability"],
+        summary=TELEMETRY_SERIES_OP.summary,
         dependencies=[Depends(require_dashboard_auth)],
     )
-    def series(metric: str = Query(...), window: float = Query(3600)) -> dict:
-        since_ts = _since_ts_for_window(window)
-        bucket_seconds = max(window / _TARGET_BUCKET_COUNT, 1)
+    def series(
+        metric: str = Query(
+            TELEMETRY_SERIES_OP.param("metric").default,
+            description=TELEMETRY_SERIES_OP.param("metric").description,
+        ),
+        window: str = Query(
+            TELEMETRY_SERIES_OP.param("window").default,
+            description=TELEMETRY_SERIES_OP.param("window").description,
+        ),
+    ) -> dict:
+        seconds = _window_seconds(window)
+        since_ts = time.time() - seconds
+        bucket_seconds = max(seconds / _TARGET_BUCKET_COUNT, 1.0)
         try:
-            return state.telemetry_store.series(metric, since_ts, bucket_seconds)
+            data = state.telemetry_store.series(metric, since_ts, bucket_seconds)
         except ValueError:
             raise _err(400, "invalid_metric", "Unknown telemetry metric")
+        return {"window_seconds": seconds, **data}
 
     @router.get(
-        "/v1/telemetry/report",
+        TELEMETRY_REPORT_OP.path,
+        operation_id=TELEMETRY_REPORT_OP.operation_id,
+        tags=["Observability"],
+        summary=TELEMETRY_REPORT_OP.summary,
         dependencies=[Depends(require_dashboard_auth)],
     )
-    def report(window: float = Query(86400)) -> dict:
-        rows = state.telemetry_store.request_report(
-            since_ts=_since_ts_for_window(window),
-        )
+    def report(
+        window: str = Query(
+            TELEMETRY_REPORT_OP.param("window").default,
+            description=TELEMETRY_REPORT_OP.param("window").description,
+        ),
+    ) -> dict:
+        seconds = _window_seconds(window)
+        rows = state.telemetry_store.request_report(since_ts=time.time() - seconds)
         for row in rows:
             row["evicted_models"] = decode_evicted_models(row.get("evicted_models"))
-        return {"window": window, "rows": rows}
+        return {"window_seconds": seconds, "rows": rows}
 
     @router.get(
-        "/v1/telemetry/traces",
+        TELEMETRY_TRACES_OP.path,
+        operation_id=TELEMETRY_TRACES_OP.operation_id,
+        tags=["Observability"],
+        summary=TELEMETRY_TRACES_OP.summary,
         dependencies=[Depends(require_dashboard_auth)],
     )
     def traces(
         response: Response,
-        window: float = Query(86400),
-        limit: int = Query(100, ge=1, le=1000),
-        model_id: str | None = Query(default=None),
-        modality: str | None = Query(default=None),
-        request_id: str | None = Query(default=None),
-        errors_only: bool = Query(False, description="Only recorded HTTP statuses of 400 or above"),
+        window: str = Query(
+            TELEMETRY_TRACES_OP.param("window").default,
+            description=TELEMETRY_TRACES_OP.param("window").description,
+        ),
+        limit: int = Query(
+            TELEMETRY_TRACES_OP.param("limit").default,
+            ge=TELEMETRY_TRACES_OP.param("limit").minimum,
+            le=TELEMETRY_TRACES_OP.param("limit").maximum,
+            description=TELEMETRY_TRACES_OP.param("limit").description,
+        ),
+        model: str | None = Query(
+            TELEMETRY_TRACES_OP.param("model").default,
+            description=TELEMETRY_TRACES_OP.param("model").description,
+        ),
+        modality: str | None = Query(
+            TELEMETRY_TRACES_OP.param("modality").default,
+            description=TELEMETRY_TRACES_OP.param("modality").description,
+        ),
+        request_id: str | None = Query(
+            TELEMETRY_TRACES_OP.param("request_id").default,
+            description=TELEMETRY_TRACES_OP.param("request_id").description,
+        ),
+        errors_only: bool = Query(
+            TELEMETRY_TRACES_OP.param("errors_only").default,
+            description=TELEMETRY_TRACES_OP.param("errors_only").description,
+        ),
     ) -> dict:
         """Filter completed traces before limiting. Match X-Muse-Request-Id exactly."""
         response.headers["Cache-Control"] = "no-store"
+        seconds = _window_seconds(window)
         rows = state.telemetry_store.recent_requests(
-            since_ts=_since_ts_for_window(window),
+            since_ts=time.time() - seconds,
             limit=limit,
-            model_id=model_id,
+            model_id=model,
             modality=modality,
             request_id=request_id,
             errors_only=errors_only,
@@ -211,50 +263,63 @@ def build_dashboard_router(
             row["evicted_models"] = decode_evicted_models(row.get("evicted_models"))
             if row.get("cold") is not None:
                 row["cold"] = bool(row["cold"])
-        return {"window": window, "rows": rows}
-
-    @router.get("/v1/telemetry/logs", dependencies=[Depends(require_dashboard_auth)])
-    def log_snapshot(
-        response: Response,
-        model_id: str = Query(min_length=1),
-        limit: int = Query(50, ge=1, le=500),
-    ) -> dict:
-        """Read the newest buffered worker lines, oldest first. Colocated models share output."""
-        key = _worker_log_key(state, model_id)
-        lines = state.log_hub.snapshot(key)
-        response.headers["Cache-Control"] = "no-store"
-        return {
-            "model_id": model_id,
-            "log_key": key,
-            "lines": lines[-limit:],
-            "truncated": len(lines) > limit,
-        }
+        return {"window_seconds": seconds, "rows": rows}
 
     @router.post(
         "/v1/telemetry/logs-ticket",
+        operation_id="telemetry_logs_ticket",
+        tags=["Observability"],
+        summary="Mint a short-lived ticket for browser EventSource log streaming",
         dependencies=[Depends(require_dashboard_auth)],
     )
     def mint_logs_ticket() -> dict:
         ticket, expires_in = tickets.mint()
         return {"ticket": ticket, "expires_in": expires_in}
 
-    @router.get("/v1/telemetry/logs/{model_id}")
+    @router.get(
+        TELEMETRY_LOGS_OP.path,
+        operation_id=TELEMETRY_LOGS_OP.operation_id,
+        tags=["Observability"],
+        summary=TELEMETRY_LOGS_OP.summary,
+    )
     async def logs(
-        model_id: str,
+        model: str,
         request: Request,
+        limit: int = Query(
+            TELEMETRY_LOGS_OP.param("limit").default,
+            ge=TELEMETRY_LOGS_OP.param("limit").minimum,
+            le=TELEMETRY_LOGS_OP.param("limit").maximum,
+            description=TELEMETRY_LOGS_OP.param("limit").description,
+        ),
+        follow: bool = Query(
+            TELEMETRY_LOGS_OP.param("follow").default,
+            description=TELEMETRY_LOGS_OP.param("follow").description,
+        ),
         ticket: str | None = Query(default=None),
         authorization: str | None = Header(default=None),
-    ) -> EventSourceResponse:
-        # This route cannot use require_dashboard_auth as a dependency:
-        # EventSource clients cannot set an Authorization header, so they
-        # authenticate via a short-lived ticket instead. A valid ticket is
-        # accepted outright; otherwise fall back to the header check (for
-        # curl-style clients), which raises the usual 503/401/403.
-        # ?access_token=<admin-token> is intentionally NOT accepted here.
-        if not (ticket and tickets.validate(ticket)):
-            check_dashboard_token(authorization, request=request)
-        key = _worker_log_key(state, model_id)
-        return EventSourceResponse(_stream_model_logs(state.log_hub, key, request))
+    ):
+        """Read buffered worker log lines (JSON) or stream live lines (SSE with follow=true)."""
+        streaming = _wants_sse(request, follow)
+        if streaming:
+            # EventSource cannot send Authorization headers, so SSE accepts a
+            # short-lived ticket OR Bearer auth. Never ?access_token=.
+            if not (ticket and tickets.validate(ticket)):
+                check_dashboard_token(authorization, request=request)
+            key = _worker_log_key(state, model)
+            return EventSourceResponse(_stream_model_logs(state.log_hub, key, request))
+
+        check_dashboard_token(authorization, request=request)
+        key = _worker_log_key(state, model)
+        lines = state.log_hub.snapshot(key)
+        return JSONResponse(
+            content={
+                "model": model,
+                "log_key": key,
+                "lines": lines[-limit:],
+                "truncated": len(lines) > limit,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     return router
 

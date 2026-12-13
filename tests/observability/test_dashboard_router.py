@@ -324,7 +324,7 @@ def test_dashboard_html_is_self_contained(client_with_token):
     assert 'innerHTML' not in body
     assert 'read("status")' in body
     assert 'id="recent"' in body
-    assert 'read("v1/telemetry/logs?"' in body
+    assert 'read("v1/telemetry/logs/"' in body
     assert 'EventSource' not in body
     assert '/v1/admin/' not in body
     assert 'method:' not in body
@@ -485,13 +485,15 @@ def test_logs_endpoint_opens_stream_with_valid_ticket(tmp_path, monkeypatch):
     state = _make_state(tmp_path)
     router = build_dashboard_router(state)
     route = next(
-        r for r in router.routes if getattr(r, "path", None) == "/v1/telemetry/logs/{model_id}"
+        r for r in router.routes if getattr(r, "path", None) == "/v1/telemetry/logs/{model}"
     )
     mint_route = next(
         r for r in router.routes if getattr(r, "path", None) == "/v1/telemetry/logs-ticket"
     )
 
     class _UnusedRequest:
+        headers = {}
+
         async def is_disconnected(self):
             raise AssertionError("must not be invoked without ASGI dispatch")
 
@@ -500,8 +502,9 @@ def test_logs_endpoint_opens_stream_with_valid_ticket(tmp_path, monkeypatch):
 
     response = asyncio.run(
         route.endpoint(
-            model_id="m",
+            model="m",
             request=_UnusedRequest(),
+            follow=True,
             ticket=ticket,
             authorization=None,
         )
@@ -526,17 +529,20 @@ def test_logs_endpoint_returns_event_source_response_with_token(tmp_path, monkey
     state = _make_state(tmp_path)
     router = build_dashboard_router(state)
     route = next(
-        r for r in router.routes if getattr(r, "path", None) == "/v1/telemetry/logs/{model_id}"
+        r for r in router.routes if getattr(r, "path", None) == "/v1/telemetry/logs/{model}"
     )
 
     class _UnusedRequest:
+        headers = {}
+
         async def is_disconnected(self):
             raise AssertionError("must not be invoked without ASGI dispatch")
 
     response = asyncio.run(
         route.endpoint(
-            model_id="m",
+            model="m",
             request=_UnusedRequest(),
+            follow=True,
             ticket=None,
             authorization="Bearer t",
         )
@@ -621,18 +627,18 @@ def test_log_snapshot_follows_shared_worker_and_limits_history(client_with_token
     for line in ("first", "second", "<script>"):
         state.log_hub.append("a", line)
     headers = {"Authorization": "Bearer t"}
-    path = "/v1/telemetry/logs?model_id=c"
+    path = "/v1/telemetry/logs/c"
     assert client_with_token.get(path).status_code == 401
-    response = client_with_token.get(path + "&limit=2", headers=headers)
+    response = client_with_token.get(path + "?limit=2", headers=headers)
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     assert response.json() == {
-        "model_id": "c", "log_key": "a", "lines": ["second", "<script>"], "truncated": True,
+        "model": "c", "log_key": "a", "lines": ["second", "<script>"], "truncated": True,
     }
     assert client_with_token.get(path, headers=headers).json()["truncated"] is False
     for limit in (0, 501):
-        assert client_with_token.get(path + f"&limit={limit}", headers=headers).status_code == 422
-    assert client_with_token.get("/v1/telemetry/logs?model_id=x", headers=headers).json()["lines"] == []
+        assert client_with_token.get(path + f"?limit={limit}", headers=headers).status_code == 422
+    assert client_with_token.get("/v1/telemetry/logs/x", headers=headers).json()["lines"] == []
 
 
 def test_trace_filters_select_before_limiting(client_with_token):

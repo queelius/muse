@@ -35,23 +35,21 @@ def _parse(blocks):
 
 
 class TestRegistry:
-    def test_eleven_admin_tools(self, server):
+    def test_nine_admin_tools(self, server):
         names = {t.name for t in server.tools}
         expected = {
             "muse_list_models",
-            "muse_get_model_info",
+            "muse_get_status",
             "muse_search_models",
             "muse_pull_model",
             "muse_remove_model",
             "muse_enable_model",
             "muse_disable_model",
             "muse_probe_model",
-            "muse_get_memory_status",
-            "muse_get_workers",
             "muse_get_jobs",
         }
         assert names == expected
-        assert len(server.tools) == 11
+        assert len(server.tools) == 9
 
     def test_each_tool_has_description(self, server):
         for t in server.tools:
@@ -110,24 +108,27 @@ class TestListModels:
         assert [r["id"] for r in unloaded["data"]] == ["y"]
 
 
-class TestGetModelInfo:
+class TestGetStatus:
     def test_returns_status_record(self, server):
         server.client.admin.status.return_value = {
-            "model_id": "x", "loaded": True, "worker_port": 9001,
+            "pools": {"cuda": {"free_gb": 10.0}},
+            "workers": [{"port": 9001, "models": ["x"]}],
+            "models": [{"id": "x", "loaded": True, "worker_port": 9001}],
         }
         out = _parse(server.call_handler(
-            "muse_get_model_info", {"model_id": "x"},
+            "muse_get_status", {"model": "x", "recent": 3},
         ))
-        assert out["worker_port"] == 9001
+        assert out["models"][0]["worker_port"] == 9001
+        server.client.admin.status.assert_called_once_with(model="x", recent=3)
 
     def test_admin_error_translated(self, server):
         server.client.admin.status.side_effect = AdminClientError(
-            404, "model_not_found", "no such model", {},
+            404, "not_found", "Unknown model", {},
         )
         out = _parse(server.call_handler(
-            "muse_get_model_info", {"model_id": "x"},
+            "muse_get_status", {"model": "x"},
         ))
-        assert out["error"]["code"] == "model_not_found"
+        assert out["error"]["code"] == "not_found"
         assert out["error"]["status"] == 404
 
 
@@ -235,23 +236,6 @@ class TestProbeModel:
         server.client.admin.probe.return_value = {"job_id": "j", "status": "pending"}
         out = _parse(server.call_handler("muse_probe_model", {"model_id": "x"}))
         assert "muse_get_jobs" in out["poll_with"]
-
-
-class TestMemoryAndWorkers:
-    def test_memory(self, server):
-        server.client.admin.memory.return_value = {
-            "gpu": {"used_gb": 12.4, "total_gb": 24.0},
-            "cpu": {"used_gb": 6.1, "total_gb": 64.0},
-        }
-        out = _parse(server.call_handler("muse_get_memory_status", {}))
-        assert out["gpu"]["used_gb"] == 12.4
-
-    def test_workers(self, server):
-        server.client.admin.workers.return_value = {
-            "workers": [{"port": 9001, "models": ["x"]}],
-        }
-        out = _parse(server.call_handler("muse_get_workers", {}))
-        assert out["workers"][0]["port"] == 9001
 
 
 class TestGetJobs:

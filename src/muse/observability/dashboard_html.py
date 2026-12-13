@@ -202,7 +202,7 @@ async function showLogs(id) {
   logs.textContent = "";
   if (!dialog.open) dialog.showModal();
   try {
-    const data = await read("v1/telemetry/logs?" + new URLSearchParams({model_id:id,limit:100}));
+    const data = await read("v1/telemetry/logs/" + encodeURIComponent(id) + "?limit=100");
     if (request !== logRequest) return;
     el("note").textContent = "Worker snapshot \u00b7 " + data.lines.length + " lines" +
       (data.truncated ? " (latest)" : "") + " \u00b7 May include other models";

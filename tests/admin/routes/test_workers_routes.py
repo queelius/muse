@@ -46,32 +46,6 @@ def _state_reset():
     clear_supervisor_state()
 
 
-class TestListWorkers:
-    def test_empty_state_returns_empty_list(self, client, headers):
-        set_supervisor_state(SupervisorState(workers=[], device="cpu"))
-        r = client.get("/v1/admin/workers", headers=headers)
-        assert r.status_code == 200
-        assert r.json() == {"workers": []}
-
-    def test_lists_one_worker(self, client, headers):
-        spec = WorkerSpec(
-            models=["kokoro-82m"], python_path="/v/bin/python", port=9001,
-        )
-        spec.status = "running"
-        spec.last_spawn_at = 0.0
-        spec.process = MagicMock(pid=999)
-        set_supervisor_state(SupervisorState(workers=[spec], device="cpu"))
-        r = client.get("/v1/admin/workers", headers=headers)
-        assert r.status_code == 200
-        body = r.json()
-        assert len(body["workers"]) == 1
-        w = body["workers"][0]
-        assert w["port"] == 9001
-        assert w["models"] == ["kokoro-82m"]
-        assert w["pid"] == 999
-        assert w["status"] == "running"
-
-
 class TestRestartWorker:
     def test_unknown_port_returns_404(self, client, headers):
         set_supervisor_state(SupervisorState(workers=[], device="cpu"))

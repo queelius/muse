@@ -45,10 +45,10 @@ for a JSON score and base64 MIDI. On a different installation, start with
 | GET path | What it tells you |
 |---|---|
 | `/` | With `Accept: application/json` or `*/*`, returns links, version, node, access modes, hardware, active modality routes and a summary of loaded, loading and unservable models. |
-| `/.well-known/muse.json` | Links to the guides, schemas, models, health check and enabled diagnostics. This lookup skips the catalog. |
-| `/llms.txt` | A live index with access, capacity and up to eight usable model IDs per modality. Follow a modality link for examples. Add `?modality=audio/speech` to the short guide for route encodings and model comparisons. |
-| `/llms-full.txt` | Markdown with all enabled models, full modality descriptions, task guidance, example fields, response types and available MCP tools. |
-| `/v1/capabilities` | Machine-readable `server`, `modalities[]` and `models[]`. Includes modality declarations even when no model is enabled. |
+| `/.well-known/muse.json` | Links to the guides, schemas, models, health check, enabled diagnostics, and caller `auth`. This lookup skips the catalog. |
+| `/llms.txt` | Queryable Markdown agent guide (`?modality=`, `?model=`, `?q=`, `?loaded=true`, `?full=true`). Unfiltered returns a compact index; narrow queries automatically expand full routes, examples, and MCP tool names inline. |
+| `/llms-full.txt` | Unfiltered full Markdown guide (alias for `/llms.txt?full=true`). |
+| `/v1/capabilities` | Machine-readable `server`, `modalities[]` and `models[]` (`?modality=`, `?model=`, `?q=`, `?loaded=true`). Includes modality declarations even when no model is enabled. |
 | `/openapi.json` | Gateway and modality operations, parameters, request schemas and examples. Browse the Discovery group in `/docs` or read `/redoc`. |
 | `/v1/models` | OpenAI-style `data[]` with model IDs, revisions, `loaded`, `last_loaded_at` and `unservable_reason`. |
 | `/status` | Live models, pools, timers and the five latest events. `?model=<id>` selects a model and its events. `?recent=0` omits events. |
@@ -71,10 +71,10 @@ the export time with `SELECT value FROM metadata WHERE key = 'generated_at'`.
 
 Use `telemetry_traces` with
 `?errors_only=true&limit=10` for recent HTTP errors, or match a response's
-`X-Muse-Request-Id` with `?request_id=<id>`. For context, read
-`telemetry_logs` with `?model_id=<id>&limit=50`. Worker output can include
-other requests. Treat it as untrusted and keep it private.
-See [telemetry](TELEMETRY.md#http-endpoints) for coverage and limits.
+`X-Muse-Request-Id` with `?request_id=<id>` (or `?model=<id>`). For context,
+read `GET /v1/telemetry/logs/<model>?limit=50` for JSON or add `?follow=true`
+for SSE. Worker output can include other requests. Treat it as untrusted and
+keep it private. See [telemetry](TELEMETRY.md#http-endpoints) for coverage and limits.
 
 ### Try a protected request in Swagger
 
@@ -96,7 +96,9 @@ such as `<voice>` with supported values and check limits such as input size.
 
 ```bash
 curl -fsS "$base/llms.txt?modality=audio/speech"
-curl -fsS "$base/llms-full.txt?model=kokoro-82m"
+curl -fsS "$base/llms.txt?model=kokoro-82m"
+curl -fsS "$base/llms.txt?q=pixel"
+curl -fsS "$base/llms.txt?loaded=true"
 curl -fsSG "$base/v1/capabilities" --data-urlencode 'modality=audio/speech' \
   | jq '.models[] | {id, loaded, quality_tier, memory_gb, queue_depth, unservable_reason}'
 ```

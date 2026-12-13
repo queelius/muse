@@ -86,7 +86,7 @@ class TestGatewayAdminErrorEnvelope:
         monkeypatch.delenv(ADMIN_TOKEN_ENV, raising=False)
         app = build_gateway(state=SupervisorState(workers=[], device="cpu"))
         c = TestClient(app, raise_server_exceptions=False)
-        r = c.get("/v1/admin/workers")
+        r = c.get("/v1/admin/jobs")
         assert r.status_code == 503
         body = r.json()
         assert body["error"]["code"] == "admin_disabled"
@@ -102,24 +102,23 @@ class TestAuthEnvelope:
         monkeypatch.delenv(ADMIN_TOKEN_ENV, raising=False)
         c = TestClient(app, raise_server_exceptions=False)
         # Try every endpoint family; all should 503.
-        for path in [
-            "/v1/admin/workers",
-            "/v1/admin/memory",
-            "/v1/admin/jobs",
-            "/v1/admin/models/x/status",
+        for method, path in [
+            ("GET", "/v1/admin/jobs"),
+            ("POST", "/v1/admin/workers/9001/restart"),
+            ("POST", "/v1/admin/models/x/disable"),
         ]:
-            r = c.get(path)
+            r = c.request(method, path)
             assert r.status_code == 503, path
             assert r.json()["error"]["code"] == "admin_disabled"
 
     def test_no_header_returns_401(self, client, monkeypatch):
         monkeypatch.setenv(ADMIN_TOKEN_ENV, "secret-test-token")
-        r = client.get("/v1/admin/workers")
+        r = client.get("/v1/admin/jobs")
         assert r.status_code == 401
 
     def test_wrong_bearer_returns_403(self, client, headers):
         r = client.get(
-            "/v1/admin/workers",
+            "/v1/admin/jobs",
             headers={"Authorization": "Bearer wrong"},
         )
         assert r.status_code == 403
@@ -127,7 +126,7 @@ class TestAuthEnvelope:
     def test_token_never_appears_in_error_body(self, client):
         # Force a 403 and assert the secret never bleeds into the body
         r = client.get(
-            "/v1/admin/workers",
+            "/v1/admin/jobs",
             headers={"Authorization": "Bearer not-the-token"},
         )
         assert r.status_code == 403
@@ -180,12 +179,9 @@ class TestEnableDisableLifecycle:
 
         mock_spawn.assert_called_once()
 
-        # Status now reports loaded
-        r = client.get("/v1/admin/models/kokoro-82m/status", headers=headers)
-        assert r.status_code == 200
-        body = r.json()
-        assert body["loaded"] is True
-        assert body["worker_port"] == 9123
+        # Worker is now tracked on state
+        assert len(state.workers) == 1
+        assert state.workers[0].port == 9123
 
         # Disable -> sync; worker terminated since it was the only model
         with patch("muse.admin.operations._shutdown_workers"):

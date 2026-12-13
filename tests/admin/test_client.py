@@ -84,16 +84,19 @@ class TestPullProbe:
 class TestStatusAndViews:
     def test_status_returns_record(self, client, mock_httpx_client):
         mock_httpx_client.request.return_value = _ok(200, {
-            "model_id": "kokoro-82m", "enabled": True, "loaded": True,
-            "worker_port": 9001,
+            "models": [{"id": "kokoro-82m", "loaded": True, "worker_port": 9001}],
+            "workers": [{"port": 9001}],
         })
         out = client.status("kokoro-82m")
-        assert out["worker_port"] == 9001
+        assert out["models"][0]["worker_port"] == 9001
+        assert mock_httpx_client.request.call_args.args == ("GET", "http://test.example.com/status")
+        assert mock_httpx_client.request.call_args.kwargs["params"] == {"recent": 5, "model": "kokoro-82m"}
 
-    def test_workers_aggregates_view(self, client, mock_httpx_client):
+    def test_status_unfiltered(self, client, mock_httpx_client):
         mock_httpx_client.request.return_value = _ok(200, {"workers": [{"port": 9001}]})
-        out = client.workers()
+        out = client.status()
         assert len(out["workers"]) == 1
+        assert mock_httpx_client.request.call_args.kwargs["params"] == {"recent": 5}
 
 
 class TestErrorEnvelope:
@@ -107,7 +110,7 @@ class TestErrorEnvelope:
     def test_503_admin_disabled_propagates(self, client, mock_httpx_client):
         mock_httpx_client.request.return_value = _err(503, "admin_disabled", "no token")
         with pytest.raises(AdminClientError) as exc:
-            client.workers()
+            client.jobs()
         assert exc.value.status == 503
 
     def test_unwraps_detail_envelope(self, client, mock_httpx_client):
@@ -124,7 +127,7 @@ class TestErrorEnvelope:
         r.text = "err"
         mock_httpx_client.request.return_value = r
         with pytest.raises(AdminClientError) as exc:
-            client.workers()
+            client.jobs()
         assert exc.value.code == "missing_token"
 
     def test_string_detail_raises_AdminClientError_not_AttributeError(
@@ -140,7 +143,7 @@ class TestErrorEnvelope:
         r.text = "Not Found"
         mock_httpx_client.request.return_value = r
         with pytest.raises(AdminClientError) as exc:
-            client.workers()
+            client.jobs()
         assert exc.value.status == 404
 
     def test_list_detail_raises_AdminClientError_not_AttributeError(
@@ -170,7 +173,7 @@ class TestErrorEnvelope:
         r.text = "oops"
         mock_httpx_client.request.return_value = r
         with pytest.raises(AdminClientError) as exc:
-            client.workers()
+            client.jobs()
         assert exc.value.status == 500
 
 
@@ -232,11 +235,11 @@ class TestTokenAndPathHygiene:
         from urllib.parse import quote
 
         mock_httpx_client.request.return_value = _ok(200, {})
-        client.status(model_id)
+        client.enable(model_id)
         url = mock_httpx_client.request.call_args.args[1]
         assert url == (
             "http://test.example.com/v1/admin/models/"
-            f"{quote(model_id, safe='')}/status"
+            f"{quote(model_id, safe='')}/enable"
         )
 
     def test_job_ids_are_url_encoded(self, client, mock_httpx_client):

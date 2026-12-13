@@ -259,57 +259,13 @@ def _run_telemetry(fn, /, *, param_hint: str | None = None, **kwargs) -> None:
     raise typer.Exit(code)
 
 
-@telemetry_app.command("status")
-def telemetry_status(
+@telemetry_app.command("db")
+def telemetry_db(
     as_json: Annotated[bool, typer.Option("--json", help="machine-readable output")] = False,
 ) -> None:
-    """Show the local telemetry database location, bounds, and event counts."""
+    """Show the local telemetry SQLite database location, bounds, and event counts."""
     from muse.cli_impl.telemetry import run_status
     raise typer.Exit(run_status(as_json=as_json))
-
-
-@telemetry_app.command("summary")
-def telemetry_summary(
-    since: Annotated[str, typer.Option(help="lookback duration, e.g. 6h or 7d")] = "24h",
-    as_json: Annotated[bool, typer.Option("--json", help="machine-readable output")] = False,
-) -> None:
-    """Compare cold and hot latency, peak VRAM, and request-linked evictions."""
-    from muse.cli_impl.telemetry import run_summary
-    _run_telemetry(run_summary, param_hint="--since", since=since, as_json=as_json)
-
-
-@telemetry_app.command("traces")
-def telemetry_traces(
-    since: Annotated[str, typer.Option(help="lookback duration, e.g. 1h or 2d")] = "24h",
-    limit: Annotated[int, typer.Option(min=1, max=1000, help="maximum traces")] = 50,
-    model_id: Annotated[Optional[str], typer.Option("--model", help="exact model id filter")] = None,
-    modality: Annotated[Optional[str], typer.Option(help="exact modality filter")] = None,
-    as_json: Annotated[bool, typer.Option("--json", help="machine-readable output")] = False,
-) -> None:
-    """List individual end-to-end request traces."""
-    from muse.cli_impl.telemetry import run_traces
-    _run_telemetry(
-        run_traces,
-        param_hint="--since",
-        since=since,
-        limit=limit,
-        model_id=model_id,
-        modality=modality,
-        as_json=as_json,
-    )
-
-
-@telemetry_app.command("vram")
-def telemetry_vram(
-    since: Annotated[str, typer.Option(help="lookback duration, e.g. 1h or 24h")] = "1h",
-    width: Annotated[int, typer.Option(min=10, max=200, help="terminal graph width")] = 72,
-    as_json: Annotated[bool, typer.Option("--json", help="return bucketed VRAM series as JSON")] = False,
-) -> None:
-    """Render a terminal graph of the device-wide GPU working set."""
-    from muse.cli_impl.telemetry import run_vram
-    _run_telemetry(
-        run_vram, param_hint="--since", since=since, width=width, as_json=as_json,
-    )
 
 
 @telemetry_app.command("export")
@@ -319,7 +275,7 @@ def telemetry_export(
     format: Annotated[TelemetryFormat, typer.Option(help="export encoding")] = TelemetryFormat.json,
     force: Annotated[bool, typer.Option("--force", help="overwrite an existing file")] = False,
 ) -> None:
-    """Export raw telemetry events for notebooks or a blog artifact."""
+    """Export raw telemetry events from the local SQLite store for notebooks or analysis."""
     from muse.cli_impl.telemetry import run_export
     _run_telemetry(
         run_export, since=since, output=output, format=format.value, force=force,
@@ -336,6 +292,11 @@ def telemetry_prune(
     _run_telemetry(
         run_prune, param_hint="--older-than", older_than=older_than, dry_run=dry_run,
     )
+
+
+from muse.cli_impl.http_projection import install_projected_cli as _install_projected_cli
+
+_install_projected_cli(app, telemetry_app)
 
 
 def _resolve_serve_device(cli_device: "Device | None") -> str:

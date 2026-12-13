@@ -61,8 +61,8 @@ class TestNoTokenLeakage:
         # text into a structured error block. Asserting the token isn't
         # echoed there protects against bug patterns where a stack
         # trace happens to include env-var contents.
-        server.client.admin.workers.side_effect = RuntimeError(f"boom; token={SECRET}")
-        blocks = server.call_handler("muse_get_workers", {})
+        server.client.admin.status.side_effect = RuntimeError(f"boom; token={SECRET}")
+        blocks = server.call_handler("muse_get_status", {})
         for b in blocks:
             text = b.get("text", "")
             # The handler captured the exception with str(e); but our

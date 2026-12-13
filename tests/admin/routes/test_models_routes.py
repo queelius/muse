@@ -327,60 +327,6 @@ class TestDeleteRoute:
         assert not weights_path.exists()
 
 
-class TestStatusRoute:
-    def test_unknown_returns_404(self, client, headers, tmp_catalog):
-        _seed_catalog({})
-        r = client.get("/v1/admin/models/ghost/status", headers=headers)
-        assert r.status_code == 404
-
-    def test_known_unloaded_returns_record(self, client, headers, tmp_catalog):
-        _seed_catalog({
-            "kokoro-82m": {
-                "pulled_at": "...", "hf_repo": "k", "local_dir": "/k",
-                "venv_path": "/v", "python_path": "/v/bin/python",
-                "enabled": True,
-                "measurements": {"cpu": {"weights_bytes": 100}},
-            },
-        })
-        state = SupervisorState(workers=[], device="cpu")
-        set_supervisor_state(state)
-        r = client.get("/v1/admin/models/kokoro-82m/status", headers=headers)
-        assert r.status_code == 200
-        body = r.json()
-        assert body["model_id"] == "kokoro-82m"
-        assert body["enabled"] is True
-        assert body["loaded"] is False
-        assert body["worker_port"] is None
-        assert body["measurements"] == {"cpu": {"weights_bytes": 100}}
-
-    def test_known_loaded_returns_worker_fields(self, client, headers, tmp_catalog):
-        _seed_catalog({
-            "kokoro-82m": {
-                "pulled_at": "...", "hf_repo": "k", "local_dir": "/k",
-                "venv_path": "/v", "python_path": "/v/bin/python",
-                "enabled": True,
-            },
-        })
-        spec = WorkerSpec(
-            models=["kokoro-82m"], python_path="/v/bin/python", port=9001,
-        )
-        spec.status = "running"
-        spec.last_spawn_at = 0.0  # uptime is None when unset
-        # Simulate a process with a pid
-        from unittest.mock import MagicMock
-        spec.process = MagicMock(pid=4711, returncode=None)
-        spec.process.poll.return_value = None
-        state = SupervisorState(workers=[spec], device="cpu")
-        set_supervisor_state(state)
-        r = client.get("/v1/admin/models/kokoro-82m/status", headers=headers)
-        assert r.status_code == 200
-        body = r.json()
-        assert body["loaded"] is True
-        assert body["worker_port"] == 9001
-        assert body["worker_pid"] == 4711
-        assert body["worker_status"] == "running"
-
-
 class TestAuthRequired:
     def test_no_token_returns_503(self, client, monkeypatch, tmp_path):
         monkeypatch.delenv(ADMIN_TOKEN_ENV, raising=False)
@@ -389,7 +335,7 @@ class TestAuthRequired:
 
         config.reset_config()
         try:
-            r = client.get("/v1/admin/models/kokoro-82m/status")
+            r = client.post("/v1/admin/models/kokoro-82m/disable")
             assert r.status_code == 503
         finally:
             config.reset_config()
