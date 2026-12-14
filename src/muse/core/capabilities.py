@@ -540,6 +540,17 @@ def _logistics_lines(doc: dict) -> list[str]:
                 hw_bits.append(name + " " + ", ".join(parts))
         if hw_bits:
             out.append("- Capacity: " + "; ".join(hw_bits))
+        for card in log.get("gpus") or []:
+            if not isinstance(card, Mapping):
+                continue
+            facts = [f"{card.get('total_gb', 0):g} GiB total"]
+            if card.get("free_gb") is not None:
+                facts.append(f"{card['free_gb']:g} GiB free")
+            facts.append("models: " + (", ".join(card.get("models") or []) or "none"))
+            out.append(
+                f"- GPU {card.get('index')} ({card.get('name')}, {card.get('uuid')}, "
+                f"pool {card.get('pool')}): " + ", ".join(facts)
+            )
         in_flight = log.get("in_flight_loads") or []
         if in_flight:
             out.append("- Loading right now: " + ", ".join(sorted(map(str, in_flight))))

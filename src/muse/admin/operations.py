@@ -201,6 +201,53 @@ def _try_worker_internal_unload(spec: WorkerSpec, model_id: str) -> bool:
     return _try_worker_internal_change(spec, model_id, "unload")
 
 
+def _placed_gpu_pool(state: SupervisorState, model_id: str) -> str | None:
+    """The GPU pool the director placed ``model_id`` on, else None (CPU)."""
+    from muse.core.memory_probe import is_gpu_pool  # noqa: PLC0415
+
+    placed = getattr(getattr(state, "director", None), "placed_pool", None)
+    pool = placed(model_id) if callable(placed) else None
+    return pool if isinstance(pool, str) and is_gpu_pool(pool) else None
+
+
+def _same_card(state: SupervisorState, spec: WorkerSpec, placed: str | None) -> bool:
+    """Whether a model placed on ``placed`` may join ``spec``'s process.
+
+    A CPU model may join any worker. A GPU model joins only a worker on its
+    own card; with a single card an unpinned (CPU) worker also qualifies,
+    since that worker can see no other card.
+    """
+    if placed is None or spec.gpu_pool == placed:
+        return True
+    pools = getattr(getattr(state, "director", None), "gpu_pools", None) or ["cuda"]
+    return spec.gpu_pool is None and len(pools) == 1
+
+
+def shared_worker_gpu_pool(state: SupervisorState, model_id: str) -> str | None:
+    """The card of an existing worker ``model_id`` would share, else None.
+
+    The director's GPU placement asks this before choosing a card, so a
+    model joining a colocated worker (same venv, a LoRA family, the
+    llama-server proxies) is admitted against that worker's card only.
+    """
+    python_path = _catalog_python_path(model_id)
+    with state.lock:
+        running = [
+            (s, tuple(s.models)) for s in state.workers
+            if s.status == "running" and s.gpu_pool is not None
+        ]
+    for spec, _models in running:
+        if python_path is not None and spec.python_path == python_path:
+            return spec.gpu_pool
+    group = _colocation_group(model_id) if running else None
+    if group is None:
+        return None
+    for spec, models in running:
+        if any(_colocation_group(model) == group for model in models):
+            return spec.gpu_pool
+    return None
+
+
 def _load_on_shared_worker(
     state: SupervisorState, model_id: str, operation: WorkerOperation,
 ) -> WorkerSpec | None:
@@ -220,6 +267,8 @@ def _load_on_shared_worker(
         already_hosted = any(model_id in s.models for s in state.workers)
     original_members = None
     if target is None:
+        placed = _placed_gpu_pool(state, model_id)
+        candidates = [(s, m) for s, m in candidates if _same_card(state, s, placed)]
         if already_hosted or not candidates:
             return None
         group = _colocation_group(model_id)
@@ -555,6 +604,23 @@ def _load_model_with_ownership(
             if colocated is not None:
                 return _LoadOutcome(colocated.port, False, coalesced_owner)
 
+            # Read before the routing lock: the director lock is never taken
+            # while state.lock is held.
+            placed_gpu = _placed_gpu_pool(state, model_id)
+            with state.lock:
+                other_card = any(
+                    s.python_path == python_path and s.status == "running"
+                    and model_id not in s.models and not _same_card(state, s, placed_gpu)
+                    for s in state.workers
+                )
+            if other_card:
+                # The director placed this model on another card than its
+                # running same-venv worker (they raced); re-decide.
+                raise OperationError(
+                    "model_placement_changed",
+                    f"model {model_id!r} shares a worker on another GPU; retry",
+                    status=503, retryable=True,
+                )
             transition = _claim_worker_siblings(
                 state, python_path, model_id, loading=True,
             )
@@ -618,6 +684,7 @@ def _load_model_with_ownership(
                             python_path=python_path,
                             port=_pick_free_port(state),
                             device=state.device,
+                            gpu_pool=placed_gpu,
                         )
                         new_spec.status = "pending"
                         new_spec.job_id = operation.token

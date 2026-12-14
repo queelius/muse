@@ -39,6 +39,56 @@ interfaces. Choose `127.0.0.1` for local access only.
   to that run. With telemetry enabled, debug logs include request IDs,
   model IDs, queue time, load time and total latency.
 
+### Choosing GPUs
+
+Muse uses every NVIDIA GPU on the machine, in index order, unless
+`server.gpus` (`MUSE_GPUS`) says otherwise. The setting lists cards as
+`nvidia-smi -L` prints them, by index or UUID, in the order Muse should
+prefer them: `MUSE_GPUS=1,0` or `MUSE_GPUS=GPU-5b1e...`. In
+`config.yaml` a list also works: `gpus: [1, 0]`.
+
+- A listed card that does not exist is a startup error. `muse serve`
+  refuses to start and prints the cards it found: index, name, UUID and
+  total memory. A malformed value is also an error, never a fallback.
+- If you set `CUDA_VISIBLE_DEVICES` for Muse itself, only those cards
+  exist as far as Muse is concerned. `server.gpus` then selects among
+  them. Muse reads its entries as `nvidia-smi` indices or UUIDs; use UUIDs
+  to avoid any numbering doubt. An empty value hides every card.
+- Each card is its own memory pool. A model is loaded on exactly one card;
+  Muse never splits a model across cards.
+- For a GPU model, Muse takes the first listed card where the model fits
+  in free memory without unloading anything. If there is none, it takes
+  the first card where unloading idle models on that card makes it fit.
+  If there is none, the load fails with an error that lists each card's
+  shortfall. Unloading on one card never makes room on another.
+- A loaded model stays on its card. A model that joins an existing shared
+  worker (a LoRA and its base, the llama-server proxies, models sharing
+  a virtual environment) goes to that worker's card.
+- `server.gpu_budget_gb` and `server.gpu_headroom_gb` apply to each card.
+- Each worker is started with `CUDA_VISIBLE_DEVICES` set to its card's
+  UUID, so inside the worker that card is the only `cuda` device.
+  Workers for CPU models keep Muse's environment. Models pinned to the CPU
+  still hide every GPU from llama.cpp, as before.
+- `muse models probe` runs outside the server and measures on the first
+  listed card. Run it as `MUSE_GPUS=<card> muse models probe <id>` to
+  measure on another. Sizes are stored under `measurements.cuda` whatever
+  the card.
+- Commands that read GPU memory (`muse models probe`, and `muse models
+  list` or `info` for models on `auto` or `cuda`) stop with the same error
+  when `server.gpus` names a missing card. Commands that do not (`pull`
+  without a probe, `search`, `config`) are unaffected; `muse config show`
+  prints the cards the setting resolves to, or the error.
+- With one card the pool is named `cuda`, as before. With several they are
+  `cuda:0`, `cuda:1` and so on, numbered by position in this order.
+  `GET /status`, `server.logistics.gpus` in `/v1/capabilities` and
+  `/llms.txt` list each card with its index, name, UUID, total and free
+  memory and the models loaded on it.
+- Pinning a model to one card (`cuda:<n>` in `muse models set-device`) is
+  not implemented.
+
+Multi-card operation is tested with simulated cards only, because no
+multi-card machine was available.
+
 ### Sharing the machine with other services
 
 Muse needs no limits set to share a machine. It sizes each load against
@@ -55,8 +105,8 @@ To hold Muse to a fixed share, three limits are available:
   the models Muse keeps loaded. Muse enforces these when it admits a load,
   from each model's estimated or measured size. A model that uses more
   than its estimate can exceed the cap.
-- Muse uses one GPU, the first one visible to it, and does not spread
-  models across several. Choose the card with `CUDA_VISIBLE_DEVICES`.
+- `server.gpus` (`MUSE_GPUS`) chooses the NVIDIA cards Muse may use.
+  See [Choosing GPUs](#choosing-gpus).
 - CPU time and host RAM are limited by the service manager. Muse has no
   settings for them. The limits apply to the supervisor and every worker
   together, and `MemoryMax` is a hard limit: the kernel ends a process in
@@ -164,6 +214,7 @@ A snapshot of the defaults:
 | `server.aggregation_timeout_seconds` | `MUSE_AGGREGATION_TIMEOUT_SECONDS` | 5.0 (per-worker httpx timeout for `/v1/models` + `/health` fan-out) |
 | `server.worker_ready_timeout_seconds` | `MUSE_WORKER_READY_TIMEOUT_SECONDS` | 300.0 (seconds a spawned worker may take to load and pass `/health`: lazy load, admin enable/restart and monitor restart; the director's in-flight wait is this plus 60 s) |
 | `server.device` | `MUSE_DEVICE` | auto (`muse serve --device` overrides) |
+| `server.gpus` | `MUSE_GPUS` | null (every NVIDIA GPU, in index order; see [Choosing GPUs](#choosing-gpus)) |
 | `server.video_cpu_offload` | `MUSE_VIDEO_CPU_OFFLOAD` | null (global override: `model`\|`sequential`\|`off`; unset uses the per-model capability) |
 
 For an editable checkout under a process manager, `server.auto_reload_on_idle`

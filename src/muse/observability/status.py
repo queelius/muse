@@ -9,7 +9,9 @@ from typing import Any, Callable
 from muse.cli_impl.load_director import LoadDirector
 from muse.core import config
 from muse.core.capabilities import node_name
-from muse.core.memory_probe import available_capacity_gb, optional_probe_gb, resolve_memory_pool
+from muse.core.memory_probe import (
+    available_capacity_gb, is_gpu_pool, optional_probe_gb, resolve_memory_pool,
+)
 from muse.core.model_notes import operator_notes
 from muse.observability.profiles import load_profiles, profile_for_model
 from muse.observability.recorder import get_recorder
@@ -70,7 +72,8 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
     busy = set()
     with getattr(director, "lock", contextlib.nullcontext()):
         if isinstance(director, LoadDirector):
-            pools = {name: director.pool_snapshot(name) for name in ("cuda", "cpu")}
+            gpu_pools = list(getattr(director, "gpu_pools", None) or ["cuda"])
+            pools = {name: director.pool_snapshot(name) for name in (*gpu_pools, "cpu")}
             busy = director._busy_worker_ports_locked()
         loading = sorted(director.in_flight_loads)
         loaded = {
@@ -86,19 +89,34 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
     # Read the director's own probe, including in simulations. Estimates are
     # advisory: a different client may consume space before the next POST.
     capacity = {}
+    cards = _cards_by_pool()
     for name, usage in pools.items():
-        device = "gpu" if name == "cuda" else "cpu"
-        free = optional_probe_gb(director.memory_probe, f"{device}_free_gb")
+        device = "gpu" if is_gpu_pool(name) else "cpu"
+        if name.startswith("cuda:"):
+            free = _probe_card(director.memory_probe, "gpu_free_gb", name)
+            total = _probe_card(director.memory_probe, "gpu_total_gb", name)
+        else:
+            free = optional_probe_gb(director.memory_probe, f"{device}_free_gb")
+            total = optional_probe_gb(director.memory_probe, f"{device}_total_gb")
         available = available_capacity_gb(
             live_free_gb=free, budget_gb=usage.remaining_gb, headroom_gb=usage.headroom_gb,
         )
         capacity[name] = {
-            "total_gb": optional_probe_gb(director.memory_probe, f"{device}_total_gb"),
+            "total_gb": total,
             "free_gb": free, "budget_gb": usage.budget_gb,
             "headroom_gb": usage.headroom_gb, "reserved_gb": usage.reserved_gb,
             "loadable_gb": None if available is None else max(0, available - usage.reserved_gb),
         }
-    gpu_free = capacity.get("cuda", {}).get("free_gb")
+        if device == "gpu":
+            # Which physical card this pool is, and what is loaded on it.
+            if name in cards:
+                capacity[name]["gpu"] = cards[name]
+            capacity[name]["models"] = sorted(
+                mid for mid, live in loaded.items() if live["pool"] == name
+            )
+    gpu_free = next(
+        (c.get("free_gb") for n, c in capacity.items() if is_gpu_pool(n)), None,
+    )
     rows = []
     now = time.monotonic()
     for mid in sorted(set(catalog) | set(loaded) | set(loading) | set(depths)):
@@ -117,6 +135,8 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
                        max_concurrency=facts.max_concurrency)
         if live:
             row.update(live)
+            if live["pool"] in cards:
+                row["gpu"] = {k: cards[live["pool"]][k] for k in ("index", "name", "uuid")}
             last_used = row.pop("last_used")
             idle = max(0, now - last_used) if live["active"] == 0 else None
             timeout = row.get("idle_timeout_seconds")
@@ -164,3 +184,24 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
         "dropped_events": get_recorder().dropped,
         "recent": store.recent_events(limit=recent, model=model) if recent else [],
     }
+
+
+def _cards_by_pool() -> dict[str, dict]:
+    """{pool: card facts} for the NVIDIA cards muse uses (empty without NVML)."""
+    from muse.core.memory_probe import configured_gpus
+
+    try:
+        return {card.pool: card.as_dict() for card in configured_gpus()}
+    except Exception:  # noqa: BLE001 - status must render; serve validated this at boot
+        return {}
+
+
+def _probe_card(probe: Any, name: str, pool: str) -> float | None:
+    method = getattr(probe, name, None)
+    if not callable(method):
+        return None
+    try:
+        value = method(pool)
+    except Exception:  # noqa: BLE001
+        return None
+    return None if value is None else float(value)

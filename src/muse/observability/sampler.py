@@ -27,6 +27,26 @@ import time
 from typing import Any, Callable
 
 from muse.core.memory_probe import cpu_free_gb, gpu_free_gb, gpu_total_gb
+from muse.core import memory_probe as _memory_probe
+
+
+def _all_cards_vram() -> tuple[float | None, float | None]:
+    """(free, total) VRAM summed over every card muse uses.
+
+    One card reads exactly as before. With several, the sample describes
+    muse's whole GPU set; per-card figures are in ``/status``.
+    """
+    try:
+        cards = _memory_probe.configured_gpus()
+    except Exception:  # noqa: BLE001 - a sample must never raise
+        cards = []
+    if len(cards) <= 1:
+        return gpu_free_gb(), gpu_total_gb()
+    free = [gpu_free_gb(c.position) for c in cards]
+    total = [gpu_total_gb(c.position) for c in cards]
+    if any(v is None for v in free) or any(v is None for v in total):
+        return None, None
+    return sum(free), sum(total)
 from muse.observability._lifecycle import finite_number, join_bounded
 from muse.observability.recorder import record
 
@@ -121,8 +141,7 @@ class Sampler:
         self._wake.set()
 
     def sample_once(self) -> None:
-        free_vram_gb = gpu_free_gb()
-        total_vram_gb = gpu_total_gb()
+        free_vram_gb, total_vram_gb = _all_cards_vram()
         gpu_used_gb = None
         if free_vram_gb is not None and total_vram_gb is not None:
             gpu_used_gb = max(0.0, total_vram_gb - free_vram_gb)

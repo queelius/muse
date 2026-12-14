@@ -2,8 +2,8 @@
 
 The module exposes capacity and availability probes:
 
-- ``gpu_free_gb(device_id) -> float | None``
-- ``gpu_total_gb(device_id) -> float | None``
+- ``gpu_free_gb(card) -> float | None``
+- ``gpu_total_gb(card) -> float | None``
 - ``cpu_free_gb() -> float``
 - ``cpu_total_gb() -> float``
 - ``init_pynvml() -> bool`` (idempotent)
@@ -187,10 +187,11 @@ def test_gpu_free_gb_returns_float_when_pynvml_available():
     mod._init_attempted = True
     mod._init_ok = True
 
+    fake_pynvml.nvmlDeviceGetCount.return_value = 1
     free = mod.gpu_free_gb(0)
     assert free == pytest.approx(4.0)
-    fake_pynvml.nvmlDeviceGetHandleByIndex.assert_called_once_with(0)
-    fake_pynvml.nvmlDeviceGetMemoryInfo.assert_called_once_with(handle)
+    fake_pynvml.nvmlDeviceGetHandleByIndex.assert_called_with(0)
+    fake_pynvml.nvmlDeviceGetMemoryInfo.assert_called_with(handle)
 
 
 def test_gpu_total_gb_uses_physical_total_not_free():
@@ -207,9 +208,10 @@ def test_gpu_total_gb_uses_physical_total_not_free():
     mod._init_attempted = True
     mod._init_ok = True
 
+    fake_pynvml.nvmlDeviceGetCount.return_value = 1
     assert mod.gpu_total_gb(0) == pytest.approx(12.0)
-    fake_pynvml.nvmlDeviceGetHandleByIndex.assert_called_once_with(0)
-    fake_pynvml.nvmlDeviceGetMemoryInfo.assert_called_once_with(handle)
+    fake_pynvml.nvmlDeviceGetHandleByIndex.assert_called_with(0)
+    fake_pynvml.nvmlDeviceGetMemoryInfo.assert_called_with(handle)
 
 
 def test_gpu_free_gb_returns_none_when_pynvml_missing():
@@ -256,12 +258,12 @@ def test_gpu_free_gb_triggers_lazy_init_on_first_call():
     fake_pynvml.nvmlInit.assert_called_once()
 
 
-def test_gpu_free_gb_default_device_id_is_zero():
-    """Sanity: signature default is 0; matches the spec."""
+def test_gpu_free_gb_default_card_is_first_configured():
+    """The default (None) is muse's first configured card, not a raw index."""
     import inspect
     import muse.core.memory_probe as mod
     sig = inspect.signature(mod.gpu_free_gb)
-    assert sig.parameters["device_id"].default == 0
+    assert sig.parameters["card"].default is None
 
 
 # ---------- shared capacity policy ----------------------------------------
@@ -408,6 +410,7 @@ def test_process_tree_gpu_used_bytes_sums_parent_and_children(monkeypatch):
     monkeypatch.setattr(mod, "init_pynvml", lambda: True)
     monkeypatch.setattr(mod, "pynvml", fake_nvml)
     monkeypatch.setattr(mod, "_process_tree_pids", lambda root: {100, 101})
+    monkeypatch.setattr(mod, "gpu_card", lambda card=None: mod.GpuCard(0, 0, "n", "GPU-a", 8.0, "cuda"))
 
     used = mod.process_tree_gpu_used_bytes(100)
     assert used == 700 * 1024**2

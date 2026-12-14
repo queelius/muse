@@ -204,6 +204,20 @@ authoritative first:
 4. **`"auto"`** -- the runtime's `select_device` picks cuda if available,
    else mps, else cpu.
 
+**Which GPU (`server.gpus`, env `MUSE_GPUS`).** Muse uses every NVIDIA card
+in index order unless `server.gpus` lists cards (index or UUID, preference
+order). An operator-set `CUDA_VISIBLE_DEVICES` limits which cards exist. A
+listed card that is missing is a startup error that lists the cards found.
+Each card is its own pool (`cuda` with one card, `cuda:<position>` with
+several); a model loads on exactly one card. The director places a GPU load
+on the first card that fits without eviction, else the first card where
+evicting idle models on that card makes it fit, else fails with per-card
+shortfalls. Colocated models follow their worker's card. Workers, the probe
+child and `llama-server` get `CUDA_VISIBLE_DEVICES=<card uuid>`. Resolution:
+`memory_probe.configured_gpus`; placement: `LoadDirector._choose_gpu_locked`.
+Multi-card operation is tested with simulated cards only; per-card pinning
+(`cuda:<n>`) is not implemented. See [Choosing GPUs](docs/CONFIG.md#choosing-gpus).
+
 **Automatic placement.** Consult the individual manifest for CPU-only
 models such as `pixel-tools`. A `set-device` override
 takes effect on the next cold load. See [device placement](docs/INTERNALS.md#device-placement).

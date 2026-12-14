@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -44,6 +45,21 @@ def _probe_timeout(modality: str) -> float:
     from muse.core.discovery import probe_timeouts
 
     return max(DEFAULT_PROBE_TIMEOUT_SECONDS, probe_timeouts().get(modality, 0.0))
+
+
+def _probe_child_env(device: str) -> dict[str, str]:
+    """The probe child's environment: a GPU probe measures on one card.
+
+    Outside the server there is no placement decision, so the probe uses
+    the first card muse is configured to use (``server.gpus``, else index
+    0); set ``MUSE_GPUS`` for the probe command to measure on another.
+    CPU and MPS probes keep the environment unchanged.
+    """
+    env = dict(os.environ)
+    if str(device or "auto").lower() in ("auto", "", "cuda", "gpu"):
+        from muse.core.memory_probe import gpu_child_env
+        gpu_child_env(env)
+    return env
 
 
 def run_probe(
@@ -138,9 +154,16 @@ def _run_probe_locked(
         print()
 
     timeout = _probe_timeout(entry.modality)
+    from muse.core.memory_probe import GpuConfigError
+    try:
+        child_env = _probe_child_env(effective_device)
+    except GpuConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     try:
         result = run_owned_command(
             cmd, capture_output=True, timeout=timeout, check=False,
+            env=child_env,
         )
     except subprocess.TimeoutExpired:
         print(f"error: probe timed out (>{timeout / 60:g} min)", file=sys.stderr)

@@ -3,10 +3,14 @@
 Wraps ``pynvml`` (per-device NVIDIA VRAM) and ``psutil`` (system RAM)
 behind import-light functions:
 
-- ``gpu_free_gb(device_id)``: VRAM free in gibibytes, or ``None`` when
+- ``configured_gpus()``: the NVIDIA cards muse uses, in preference order
+  (``server.gpus``, else every visible card). The single resolution rule;
+  ``gpu_pools()``, ``gpu_card()`` and ``gpu_child_env()`` derive from it.
+- ``gpu_free_gb(card)``: VRAM free in gibibytes on one of those cards
+  (default: the first), or ``None`` when
   pynvml is unavailable, the host has no NVIDIA driver, or the per-device
   query fails (rare; e.g. a TCC device toggled off mid-process).
-- ``gpu_total_gb(device_id)``: physical VRAM capacity in gibibytes, with
+- ``gpu_total_gb(card)``: physical VRAM capacity in gibibytes, with
   the same soft-failure contract.  Supervisor servability checks use total
   capacity; free memory is transient and belongs in admission decisions.
 - ``cpu_free_gb()``: RAM available in gibibytes, via
@@ -40,6 +44,7 @@ import os
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
 logger = logging.getLogger(__name__)
@@ -93,35 +98,235 @@ def init_pynvml() -> bool:
         return _init_ok
 
 
-def gpu_free_gb(device_id: int = 0) -> float | None:
-    """Live VRAM free on the given NVIDIA GPU, in gibibytes.
+class GpuConfigError(RuntimeError):
+    """``server.gpus`` names a card muse cannot see, or is malformed."""
 
-    Returns ``None`` when:
-    - pynvml is not installed,
-    - ``nvmlInit`` failed (no driver, AMD GPU, CPU-only host), or
-    - the per-device query raises (rare).
 
-    Triggers a lazy ``init_pynvml`` on first call so callers do not need
-    to wire init explicitly.
+@dataclass(frozen=True)
+class GpuCard:
+    """One NVIDIA card muse may place models on.
+
+    ``position`` is the card's place in muse's preference order (the order
+    of ``server.gpus``, else index order). ``index`` and ``uuid`` are what
+    ``nvidia-smi -L`` prints. ``pool`` is the memory-accounting pool:
+    ``"cuda"`` when muse uses one card (unchanged from single-GPU muse),
+    ``"cuda:<position>"`` when it uses several.
     """
-    if not init_pynvml():
-        return None
-    # init_pynvml() returning True implies the sentinel is populated. Guard
-    # with an explicit None-return (not assert: asserts are stripped under
-    # `python -O`, and None is this function's established failure idiom).
-    if pynvml is None:  # pragma: no cover - invariant backstop
+
+    position: int
+    index: int
+    name: str
+    uuid: str
+    total_gb: float
+    pool: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "position": self.position, "index": self.index, "name": self.name,
+            "uuid": self.uuid, "total_gb": round(self.total_gb, 2), "pool": self.pool,
+        }
+
+
+_gpu_cache_lock = threading.Lock()
+_gpu_cache: tuple[tuple[Any, ...], list[GpuCard]] | None = None
+
+
+def _text(value: Any) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def _nvml_cards() -> list[tuple[int, str, str, float]]:
+    """(index, name, uuid, total GiB) for every card NVML reports; [] without NVML."""
+    if not init_pynvml() or pynvml is None:
+        return []
+    try:
+        count = int(pynvml.nvmlDeviceGetCount())
+    except Exception as e:  # noqa: BLE001
+        logger.debug("pynvml device count failed: %s", e)
+        return []
+    cards = []
+    for index in range(count):
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+            cards.append((
+                index,
+                _text(pynvml.nvmlDeviceGetName(handle)),
+                _text(pynvml.nvmlDeviceGetUUID(handle)),
+                float(pynvml.nvmlDeviceGetMemoryInfo(handle).total) / _BYTES_PER_GB,
+            ))
+        except Exception as e:  # noqa: BLE001
+            logger.debug("pynvml query for device %s failed: %s", index, e)
+    return cards
+
+
+def _matches(entry: str, card: tuple[int, str, str, float]) -> bool:
+    """An index or a (prefix of a) UUID, compared the way CUDA compares them."""
+    if entry.isdigit():
+        return int(entry) == card[0]
+    return card[2].lower().startswith(entry.lower())
+
+
+def describe_gpus(cards: list[tuple[int, str, str, float]]) -> str:
+    if not cards:
+        return "no NVIDIA GPU is visible to muse"
+    return "NVIDIA GPUs visible to muse: " + "; ".join(
+        f"{i} {name} {uuid} {total:.1f} GB" for i, name, uuid, total in cards
+    )
+
+
+def _visible_cards() -> list[tuple[int, str, str, float]]:
+    """NVML cards, restricted by an operator-set CUDA_VISIBLE_DEVICES.
+
+    NVML ignores CUDA_VISIBLE_DEVICES, so muse applies it here: an entry
+    is a GPU index (as nvidia-smi numbers them) or a UUID. An empty value
+    hides every card.
+    """
+    cards = _nvml_cards()
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return cards
+    visible = []
+    for entry in (part.strip() for part in raw.split(",")):
+        if not entry:
+            continue
+        if not (entry.isdigit() or entry.upper().startswith("GPU-")):
+            raise GpuConfigError(
+                f"CUDA_VISIBLE_DEVICES entry {entry!r} is not a GPU index or GPU UUID; "
+                "muse supports only those forms"
+            )
+        match = next((c for c in cards if _matches(entry, c)), None)
+        if match is not None and match not in visible:
+            visible.append(match)
+    # The restriction selects cards; it does not reorder them. Preference
+    # order comes only from server.gpus (else index order).
+    return sorted(visible)
+
+
+def configured_gpus() -> list[GpuCard]:
+    """The NVIDIA cards muse uses, in preference order. The one resolution rule.
+
+    - ``server.gpus`` set: exactly those cards, in that order. A listed card
+      that is not visible raises ``GpuConfigError`` listing the cards found.
+    - unset: every visible NVIDIA card, in index order (possibly none).
+
+    "Visible" means reported by NVML and allowed by an operator-set
+    ``CUDA_VISIBLE_DEVICES``. ``muse serve`` calls this at startup and
+    refuses to start on an error.
+    """
+    global _gpu_cache
+    from muse.core import config  # noqa: PLC0415
+
+    try:
+        wanted = config.get_strict("server.gpus")
+    except config.ConfigError as e:
+        raise GpuConfigError(str(e)) from e
+    key = (wanted, os.environ.get("CUDA_VISIBLE_DEVICES"), pynvml, _init_ok)
+    with _gpu_cache_lock:
+        if _gpu_cache is not None and _gpu_cache[0] == key:
+            return list(_gpu_cache[1])
+    visible = _visible_cards()
+    if wanted is None:
+        chosen = visible
+    else:
+        chosen = []
+        for entry in wanted.split(","):
+            match = next((c for c in visible if _matches(entry, c)), None)
+            if match is None:
+                raise GpuConfigError(
+                    f"server.gpus (MUSE_GPUS) lists {entry!r}, which muse cannot see. "
+                    f"{describe_gpus(visible)}."
+                )
+            if match in chosen:
+                raise GpuConfigError(f"server.gpus (MUSE_GPUS) names GPU {match[0]} twice")
+            chosen.append(match)
+    several = len(chosen) > 1
+    cards = [
+        GpuCard(position, index, name, uuid, total,
+                f"cuda:{position}" if several else "cuda")
+        for position, (index, name, uuid, total) in enumerate(chosen)
+    ]
+    # Only cache a reading taken after NVML initialised (or failed) for good.
+    key = (wanted, os.environ.get("CUDA_VISIBLE_DEVICES"), pynvml, _init_ok)
+    with _gpu_cache_lock:
+        _gpu_cache = (key, cards)
+    return list(cards)
+
+
+def gpu_pools() -> list[str]:
+    """Accounting pools for GPU placement, in preference order.
+
+    ``["cuda"]`` with zero or one card (no NVML, ROCm or budget-only GPU
+    accounting keep the single historical pool); one ``"cuda:<n>"`` per
+    card with several.
+    """
+    cards = configured_gpus()
+    return [card.pool for card in cards] if len(cards) > 1 else ["cuda"]
+
+
+def is_gpu_pool(pool: Any) -> bool:
+    text = str(pool or "")
+    return text == "cuda" or (text.startswith("cuda:") and text[5:].isdigit())
+
+
+def gpu_card(card: int | str | None = None) -> GpuCard | None:
+    """A configured card by position or pool name; ``None`` means the first."""
+    cards = configured_gpus()
+    if card is None or card == "cuda":
+        return cards[0] if cards else None
+    if isinstance(card, str):
+        return next((c for c in cards if c.pool == card), None)
+    return cards[card] if 0 <= card < len(cards) else None
+
+
+def gpu_child_env(env: dict[str, str], pool: str | None = None) -> dict[str, str]:
+    """Pin a child process to one card: ``CUDA_VISIBLE_DEVICES=<uuid>``.
+
+    The UUID form cannot be renumbered. ``MUSE_GPUS`` is pinned to the same
+    UUID so muse code inside the child resolves the same single card.
+    An existing empty ``CUDA_VISIBLE_DEVICES`` (GPUs deliberately hidden)
+    and hosts without an NVIDIA card are left unchanged.
+    """
+    if env.get("CUDA_VISIBLE_DEVICES") == "":
+        return env
+    card = gpu_card(pool)
+    if card is not None:
+        from muse.core.config import SETTINGS_BY_KEY  # noqa: PLC0415
+        env["CUDA_VISIBLE_DEVICES"] = card.uuid
+        env[SETTINGS_BY_KEY["server.gpus"].env] = card.uuid
+    return env
+
+
+def _card_memory(card: int | str | None, field: str) -> float | None:
+    if not init_pynvml() or pynvml is None:
         return None
     try:
-        handle = pynvml.nvmlDeviceGetHandleByIndex(device_id)
+        chosen = gpu_card(card)
+    except GpuConfigError:
+        raise
+    if chosen is None:
+        return None
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByIndex(chosen.index)
         mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
     except Exception as e:  # noqa: BLE001
-        logger.debug("pynvml query for device %s failed: %s", device_id, e)
+        logger.debug("pynvml %s query for device %s failed: %s", field, chosen.index, e)
         return None
-    return float(mem.free) / _BYTES_PER_GB
+    return float(getattr(mem, field)) / _BYTES_PER_GB
 
 
-def gpu_total_gb(device_id: int = 0) -> float | None:
-    """Physical VRAM capacity for an NVIDIA GPU, in gibibytes.
+def gpu_free_gb(card: int | str | None = None) -> float | None:
+    """Live free VRAM on one of muse's cards, in gibibytes.
+
+    ``card`` is a position in :func:`configured_gpus` or a pool name;
+    ``None`` is the first card. Returns ``None`` when pynvml is missing,
+    NVML failed to initialise, there is no such card, or the query raises.
+    Raises ``GpuConfigError`` when ``server.gpus`` names a missing card.
+    """
+    return _card_memory(card, "free")
+
+
+def gpu_total_gb(card: int | str | None = None) -> float | None:
+    """Physical VRAM capacity of one of muse's cards, in gibibytes.
 
     This deliberately does not derive a ceiling from current free VRAM.
     Free memory can increase when Muse evicts one of its workers (or when an
@@ -129,17 +334,34 @@ def gpu_total_gb(device_id: int = 0) -> float | None:
     creates false ``model_unservable`` stamps.  The soft-failure behavior
     mirrors :func:`gpu_free_gb`.
     """
-    if not init_pynvml():
-        return None
-    if pynvml is None:  # pragma: no cover - invariant backstop
-        return None
+    return _card_memory(card, "total")
+
+
+def largest_gpu_total_gb() -> float | None:
+    """The largest card's capacity: a model fits muse only if it fits one card."""
+    totals = [t for c in configured_gpus() if (t := gpu_total_gb(c.position)) is not None]
+    return max(totals) if totals else gpu_total_gb()
+
+
+def gpu_report(pool_of: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Per-card facts with live free memory, for status and discovery.
+
+    ``pool_of`` maps loaded model ids to their pool; each card lists the
+    models on it. Never raises (``muse serve`` validated the cards at boot).
+    """
     try:
-        handle = pynvml.nvmlDeviceGetHandleByIndex(device_id)
-        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
-    except Exception as e:  # noqa: BLE001
-        logger.debug("pynvml total-memory query for device %s failed: %s", device_id, e)
-        return None
-    return float(mem.total) / _BYTES_PER_GB
+        cards = configured_gpus()
+    except GpuConfigError:
+        return []
+    out = []
+    for card in cards:
+        row = card.as_dict()
+        free = gpu_free_gb(card.position)
+        row["free_gb"] = None if free is None else round(free, 2)
+        if pool_of is not None:
+            row["models"] = sorted(m for m, pool in pool_of.items() if pool == card.pool)
+        out.append(row)
+    return out
 
 
 def _process_tree_pids(root_pid: int) -> set[int]:
@@ -155,7 +377,7 @@ def _process_tree_pids(root_pid: int) -> set[int]:
     return pids
 
 
-def process_tree_gpu_used_bytes(root_pid: int, device_id: int = 0) -> int | None:
+def process_tree_gpu_used_bytes(root_pid: int, card: int | str | None = None) -> int | None:
     """Live NVIDIA VRAM (bytes) held by ``root_pid`` and all descendant processes.
 
     Sums NVML per-process GPU memory across ``root_pid`` and its children
@@ -167,6 +389,10 @@ def process_tree_gpu_used_bytes(root_pid: int, device_id: int = 0) -> int | None
         return None
     if pynvml is None:  # pragma: no cover - invariant backstop
         return None
+    chosen = gpu_card(card)
+    if chosen is None:
+        return None
+    device_id = chosen.index
     try:
         handle = pynvml.nvmlDeviceGetHandleByIndex(device_id)
         compute_procs = pynvml.nvmlDeviceGetComputeRunningProcesses(handle) or ()
@@ -198,9 +424,9 @@ def process_tree_gpu_used_bytes(root_pid: int, device_id: int = 0) -> int | None
     return sum(by_pid.values())
 
 
-def process_tree_gpu_used_gb(root_pid: int, device_id: int = 0) -> float | None:
+def process_tree_gpu_used_gb(root_pid: int, card: int | str | None = None) -> float | None:
     """Live NVIDIA VRAM (GiB) held by ``root_pid`` and its descendants."""
-    used = process_tree_gpu_used_bytes(root_pid, device_id=device_id)
+    used = process_tree_gpu_used_bytes(root_pid, card=card)
     if used is None:
         return None
     return float(used) / _BYTES_PER_GB

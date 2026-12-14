@@ -26,6 +26,7 @@ import re
 import secrets
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -110,6 +111,10 @@ class WorkerSpec:
     python_path: str
     port: int
     device: str = "auto"
+    # The GPU accounting pool this worker's models are placed on ("cuda" or
+    # "cuda:<n>", see memory_probe.gpu_pools), or None for a CPU worker. The
+    # child gets CUDA_VISIBLE_DEVICES=<that card's UUID>, kept across restarts.
+    gpu_pool: str | None = None
     process: object = field(default=None)
     restart_count: int = 0
     failure_count: int = 0
@@ -532,6 +537,9 @@ def spawn_worker(spec: WorkerSpec, *, device: str, log_hub: "Any | None" = None)
         child_env[_SUPERVISOR_PID_ENV] = str(os.getpid())
         worker_nonce = secrets.token_urlsafe(32)
         child_env[_WORKER_NONCE_ENV] = worker_nonce
+        if spec.gpu_pool is not None:
+            from muse.core.memory_probe import gpu_child_env
+            gpu_child_env(child_env, spec.gpu_pool)
         popen_kwargs: dict[str, Any] = {
             "env": child_env,
             "start_new_session": os.name == "posix",
@@ -940,7 +948,7 @@ def _adopt_restarted_worker(state: "SupervisorState", spec: WorkerSpec) -> None:
             manifest = backfill_manifest_memory(
                 get_manifest(model_id), model_id, supervisor_device=state.device,
             )
-            adopt(model_id, worker_port=spec.port, manifest=manifest)
+            adopt(model_id, worker_port=spec.port, manifest=manifest, pool=spec.gpu_pool)
         except Exception:  # noqa: BLE001
             logger.warning(
                 "could not account restarted worker %r on port %d",
@@ -1565,17 +1573,25 @@ class _MemoryProbeAdapter:
     free functions; this adapter satisfies the duck-typed composition seam.
     """
 
-    def gpu_free_gb(self, device_id: int = 0) -> float | None:
+    def gpu_free_gb(self, card: "int | str | None" = None) -> float | None:
+        """Free VRAM on one card (a pool name or position); None is the first."""
         from muse.core import memory_probe
-        return memory_probe.gpu_free_gb(device_id)
+        return memory_probe.gpu_free_gb(card)
 
     def cpu_free_gb(self) -> float:
         from muse.core import memory_probe
         return memory_probe.cpu_free_gb()
 
-    def gpu_total_gb(self, device_id: int = 0) -> float | None:
+    def gpu_total_gb(self, card: "int | str | None" = None) -> float | None:
+        """Capacity of one card; with no card, the largest one.
+
+        Servability asks without a card: a model is servable when it fits
+        one card. With a single card both readings are the same.
+        """
         from muse.core import memory_probe
-        return memory_probe.gpu_total_gb(device_id)
+        if card is None:
+            return memory_probe.largest_gpu_total_gb()
+        return memory_probe.gpu_total_gb(card)
 
     def cpu_total_gb(self) -> float:
         from muse.core import memory_probe
@@ -2511,6 +2527,7 @@ def build_load_director(
     enable_fn: Callable[[str], int],
     disable_fn: Callable[[str], None],
     memory_probe: Any,
+    gpu_affinity_fn: "Callable[[str], str | None] | None" = None,
 ) -> "Any":
     """Construct a LoadDirector with config-derived budgets/headroom.
 
@@ -2528,6 +2545,7 @@ def build_load_director(
     simply start working for operators who do set them.
     """
     from muse.cli_impl.load_director import LoadDirector
+    from muse.core.memory_probe import gpu_pools
 
     return LoadDirector(
         enable_fn=enable_fn,
@@ -2539,6 +2557,8 @@ def build_load_director(
         cpu_headroom_gb=config.get("server.cpu_headroom_gb"),
         eviction_policy=config.get("server.eviction_policy"),
         cuda_available_fn=probe_method(memory_probe, "cuda_available"),
+        gpu_pools=gpu_pools(),
+        gpu_affinity_fn=gpu_affinity_fn,
     )
 
 
@@ -2569,10 +2589,15 @@ def _build_load_director(state: SupervisorState) -> "Any":
     def disable_fn(model_id: str) -> None:
         unload_model_from_worker(model_id, state=state)
 
+    def gpu_affinity_fn(model_id: str) -> "str | None":
+        from muse.admin.operations import shared_worker_gpu_pool
+        return shared_worker_gpu_pool(state, model_id)
+
     return build_load_director(
         enable_fn=enable_fn,
         disable_fn=disable_fn,
         memory_probe=_MemoryProbeAdapter(),
+        gpu_affinity_fn=gpu_affinity_fn,
     )
 
 
@@ -2814,6 +2839,20 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
     # Lenient point reads below are therefore operating on an already-proven
     # configuration snapshot for this supervisor boot.
     config.validated_config()
+    # The GPU set is fixed for this boot: a listed card that is missing is a
+    # startup error, never a silent fallback.
+    from muse.core.memory_probe import GpuConfigError, configured_gpus
+    try:
+        gpus = configured_gpus()
+    except GpuConfigError as exc:
+        logger.error("%s", exc)
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    for card in gpus:
+        logger.info(
+            "using GPU %d (%s, %s, %.1f GB) as pool %s",
+            card.index, card.name, card.uuid, card.total_gb, card.pool,
+        )
 
     state = SupervisorState(workers=[], device=device)
     set_supervisor_state(state)
@@ -2845,7 +2884,15 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
                     probe = getattr(director, "memory_probe", None)
                     if probe is not None:
                         gpu_fn = getattr(probe, "gpu_free_gb", None)
-                        free_gb = gpu_fn() if callable(gpu_fn) else None
+                        free_gb = None
+                        if callable(gpu_fn):
+                            # A queued model can use whichever card has room.
+                            pools = getattr(director, "gpu_pools", ["cuda"])
+                            readings = [
+                                gpu_fn() if p == "cuda" else gpu_fn(p) for p in pools
+                            ]
+                            readings = [r for r in readings if r is not None]
+                            free_gb = max(readings) if readings else None
                         if free_gb is None:
                             cpu_fn = getattr(probe, "cpu_free_gb", None)
                             free_gb = cpu_fn() if callable(cpu_fn) else None

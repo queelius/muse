@@ -451,9 +451,17 @@ def _probe_devices(exe: Path, env: dict[str, str]) -> str | None:
     return None
 
 
-def _child_env_for_binary(binary: Path) -> dict[str, str]:
-    """Prepare child environment so bundled shared libraries beside ``binary`` load."""
+def _child_env_for_binary(binary: Path, *, pin_gpu: bool = False) -> dict[str, str]:
+    """Prepare child environment so bundled shared libraries beside ``binary`` load.
+
+    ``pin_gpu`` (the serving process) pins the child to muse's first
+    configured card; inside a worker that is the worker's own card. An
+    empty ``CUDA_VISIBLE_DEVICES`` (GPUs hidden for a CPU placement) is kept.
+    """
     env = dict(os.environ)
+    if pin_gpu:
+        from muse.core.memory_probe import gpu_child_env
+        gpu_child_env(env)
     lib_dir = str(binary.resolve().parent)
     if sys.platform.startswith("linux"):
         prev = env.get("LD_LIBRARY_PATH", "")
@@ -595,7 +603,7 @@ class LlamaServerProcess:
     def start(self) -> None:
         cmd = self.build_command()
         popen_kwargs: dict[str, Any] = new_process_group_kwargs(os.name)
-        env = _child_env_for_binary(self.binary)
+        env = _child_env_for_binary(self.binary, pin_gpu=True)
 
         logger.info("starting llama-server on %s: %s", self.base_url, " ".join(cmd))
         proc = subprocess.Popen(

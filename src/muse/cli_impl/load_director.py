@@ -97,6 +97,7 @@ from muse.core.memory_probe import (
     auto_uses_cuda,
     available_capacity_gb,
     declared_device,
+    is_gpu_pool,
     optional_probe_gb,
     resolve_memory_pool,
 )
@@ -288,8 +289,17 @@ class LoadDirector:
         cuda_available_fn: Callable[[], bool] | None = None,
         inflight_wait_timeout_seconds: float | None = None,
         eviction_policy: Literal["lru", "fewest"] = "lru",
+        gpu_pools: "list[str] | tuple[str, ...] | None" = None,
+        gpu_affinity_fn: Callable[[str], str | None] | None = None,
     ):
         self.enable_fn = enable_fn
+        # One accounting pool per NVIDIA card muse uses, in preference order
+        # (memory_probe.gpu_pools): ["cuda"] for zero or one card, else
+        # ["cuda:0", "cuda:1", ...]. A GPU model is placed on exactly one.
+        self.gpu_pools: list[str] = list(gpu_pools or ["cuda"])
+        # model_id -> the GPU pool of an existing shared worker it would join
+        # (colocation), else None. Called without the director lock.
+        self.gpu_affinity_fn = gpu_affinity_fn
         self.disable_fn = disable_fn
         self.memory_probe = memory_probe
         if eviction_policy not in ("lru", "fewest"):
@@ -365,8 +375,7 @@ class LoadDirector:
         # Pressure decisions serialize only within one accounting pool. CPU
         # and CUDA evictions can still progress independently.
         self._eviction_pool_locks = {
-            "cpu": threading.Lock(),
-            "cuda": threading.Lock(),
+            pool: threading.Lock() for pool in ("cpu", "cuda", *self.gpu_pools)
         }
 
         # Fired (fire-and-forget) whenever capacity MAY have freed: a
@@ -799,6 +808,10 @@ class LoadDirector:
         """
         claim: ModelEviction | None = None
         with self.lock:
+            requester = self.loaded.get(exclude_model_id)
+            if pool == "cuda" and requester is not None and is_gpu_pool(requester.pool):
+                # A CUDA OOM is local to the requester's card.
+                pool = requester.pool
             busy_ports = self._busy_worker_ports_locked()
             victim_entry = min((
                 entry for mid, entry in self.loaded.items()
@@ -1123,7 +1136,9 @@ class LoadDirector:
         self._fire_capacity_listener()
         return True
 
-    def adopt_worker(self, model_id: str, *, worker_port: int, manifest: dict) -> bool:
+    def adopt_worker(
+        self, model_id: str, *, worker_port: int, manifest: dict, pool: str | None = None,
+    ) -> bool:
         """Account a worker the supervisor restarted outside a director load.
 
         A revived dead worker comes back through the monitor, not through
@@ -1133,9 +1148,13 @@ class LoadDirector:
         (load, eviction, transition, block) is in charge of it.
         """
         memory_gb = self._memory_requirement_gb(manifest, model_id)
-        pool = self._resolve_pool_device(
+        resolved = self._resolve_pool_device(
             declared_device((manifest or {}).get("capabilities")),
         )
+        # The restarted worker stays on its own card (``pool``).
+        pool = pool if is_gpu_pool(resolved) and pool in self.gpu_pools else resolved
+        if pool == "cuda" and "cuda" not in self.gpu_pools:
+            pool = self.gpu_pools[0]
         with self.lock:
             if (
                 model_id in self.loaded
@@ -1250,7 +1269,8 @@ class LoadDirector:
         #     MPS load keeps its own "mps" bucket matching what
         #     `muse models probe` writes -- distinct from the host-RAM POOL
         #     that _resolve_pool_device("mps") sizes against.
-        if device == "gpu":
+        if device == "gpu" or is_gpu_pool(device):
+            # Measurements stay keyed "cuda": size does not depend on the card.
             device_key = "cuda"
         elif device in ("auto", ""):
             device_key = "cuda" if self._auto_resolves_to_cuda() else "cpu"
@@ -1375,8 +1395,12 @@ class LoadDirector:
         self, model_id: str, *, manifest: dict, bump_refcount: bool = True,
     ) -> tuple:
         """Prepare native placement unlocked, then recheck before admission."""
+        affinity = None
+        if len(self.gpu_pools) > 1 and self.gpu_affinity_fn is not None:
+            affinity = self.gpu_affinity_fn(model_id)
         decision = self._decide_locked(
             model_id, manifest=manifest, bump_refcount=bump_refcount,
+            gpu_affinity=affinity,
         )
         if decision[0] != "prepare_native":
             return decision
@@ -1397,6 +1421,7 @@ class LoadDirector:
             return self._decide_locked(
                 model_id, manifest=manifest, bump_refcount=bump_refcount,
                 native_device=device, prepared=(snapshot, entry), placement_error=failure,
+                gpu_affinity=affinity,
             )
         except OperationError as exc:
             if exc.code == "model_placement_changed":
@@ -1409,7 +1434,7 @@ class LoadDirector:
     def _decide_locked(
         self, model_id: str, *, manifest: dict, bump_refcount: bool,
         native_device: str | None = None, prepared: tuple[dict, dict] | None = None,
-        placement_error: Exception | None = None,
+        placement_error: Exception | None = None, gpu_affinity: str | None = None,
     ) -> tuple:
         """Classify current ownership and admit only under the lock.
 
@@ -1516,6 +1541,16 @@ class LoadDirector:
             memory_gb = self._memory_requirement_gb(manifest, model_id)
             device = native_device or declared_device(manifest.get("capabilities"))
             pool = self._resolve_pool_device(device)
+            if pool == "cuda" and "cuda" not in self.gpu_pools:
+                # Several cards: choose one (first fit, then first fit
+                # after evicting idle models on that card only).
+                choice = self._choose_gpu_locked(
+                    model_id, memory_gb,
+                    [gpu_affinity] if gpu_affinity in self.gpu_pools else self.gpu_pools,
+                )
+                if choice[0] == "evict":
+                    return ("evict_and_retry", choice[2], choice[1], memory_gb)
+                pool = device = choice[1]
 
             # Defense in depth for non-gateway callers (notably admin
             # warmup) and models pulled after boot: never evict a working set
@@ -1573,11 +1608,66 @@ class LoadDirector:
                 memory_gb=memory_gb,
                 pool=pool,
                 owner_thread=threading.current_thread(),
-                device=pool if device in ("", "auto", "gpu") else device,
+                device=pool if device in ("", "auto", "gpu") or is_gpu_pool(pool) else device,
             )
             self.in_flight_loads[model_id] = claim
             self._inflight_epoch += 1
             return ("load", claim)
+
+    def _choose_gpu_locked(
+        self, model_id: str, memory_gb: float, pools: list[str],
+    ) -> tuple:
+        """Pick the card for a GPU load. Callers hold self.lock.
+
+        The one placement rule: the first card, in configured order, where
+        the model fits in free memory without evicting anything; else the
+        first card where evicting idle models on that card makes it fit;
+        else a capacity error naming each card's shortfall. Returns
+        ``("fit", pool)`` or ``("evict", pool, shortfall_gb)``.
+        """
+        from muse.admin.operations import OperationError
+
+        busy_ports = self._busy_worker_ports_locked()
+        rows: list[tuple[str, float, float, float | None]] = []
+        for pool in pools:
+            _, available_gb = self._available_for_device(pool)
+            effective = available_gb - self._reserved_for_pool(pool)
+            if memory_gb <= effective:
+                return ("fit", pool)
+            evictable = sum(
+                entry.memory_gb for entry in self.loaded.values()
+                if entry.pool == pool and entry.worker_port not in busy_ports
+                and entry.model_id not in self._blocked_models
+            )
+            rows.append((pool, effective, evictable, self._hard_capacity_for_device(pool)))
+        for pool, effective, evictable, hard in rows:
+            if (hard is None or memory_gb <= hard) and memory_gb <= effective + evictable:
+                return ("evict", pool, memory_gb - effective)
+        transient = any(
+            entry.pool in pools and entry.worker_port in busy_ports
+            for entry in self.loaded.values()
+        ) or any(
+            mid != model_id and rec.pool in pools for mid, rec in self.in_flight_loads.items()
+        ) or any(rec.pool is None or rec.pool in pools for rec in self._evicting.values())
+        permanent = all(hard is not None and memory_gb > hard for *_, hard in rows)
+        details = "; ".join(
+            f"{pool}: {max(0.0, effective):.2f} GB loadable + {evictable:.2f} GB idle"
+            + (f" of {hard:.2f} GB capacity" if hard is not None else "")
+            + f", short {max(0.0, memory_gb - max(0.0, effective) - evictable):.2f} GB"
+            for pool, effective, evictable, hard in rows
+        )
+        raise OperationError(
+            "model_too_large_for_device",
+            f"cannot fit {model_id!r} ({memory_gb:.2f} GB) on any GPU: {details}",
+            status=503,
+            retryable=transient and not permanent,
+        )
+
+    def placed_pool(self, model_id: str) -> str | None:
+        """The pool a claimed or loaded model is accounted against."""
+        with self.lock:
+            rec = self.in_flight_loads.get(model_id) or self.loaded.get(model_id)
+            return None if rec is None else rec.pool
 
     def _wait_for_in_flight(
         self, model_id: str, claim: InFlightLoad,
@@ -2300,6 +2390,8 @@ class LoadDirector:
         observed_peak (matching what `muse models probe` writes).
         """
         normalized = str(device or "auto").lower()
+        if normalized in self.gpu_pools:
+            return normalized  # an already-placed card
         if normalized not in ("auto", ""):
             return resolve_memory_pool(
                 normalized, gpu_free_gb=None, cuda_available=False,
@@ -2328,9 +2420,10 @@ class LoadDirector:
         exposes it) and never current free memory. A configured budget caps
         that ceiling and also serves as the static fallback.
         """
-        if self._resolve_pool_device(device) == "cuda":
+        pool = self._resolve_pool_device(device)
+        if is_gpu_pool(pool):
             return available_capacity_gb(
-                live_free_gb=optional_probe_gb(self.memory_probe, "gpu_total_gb"),
+                live_free_gb=self._gpu_reading("gpu_total_gb", pool),
                 budget_gb=self.gpu_budget_gb,
                 headroom_gb=self.gpu_headroom_gb,
             )
@@ -2350,8 +2443,8 @@ class LoadDirector:
         not fit accidentally.
         """
         pool = self._resolve_pool_device(device)
-        if pool == "cuda":
-            free = self.memory_probe.gpu_free_gb()
+        if is_gpu_pool(pool):
+            free = self._gpu_reading("gpu_free_gb", pool)
             if free is not None:
                 return float(free)
             if self.gpu_budget_gb is None:
@@ -2362,9 +2455,28 @@ class LoadDirector:
             )
         return float(self.memory_probe.cpu_free_gb())
 
-    def _pool_limits(self, pool: str) -> tuple[float | None, float]:
-        """The configured working-set cap and reserved headroom for a pool."""
+    def _gpu_reading(self, name: str, pool: str) -> float | None:
+        """A per-card probe reading. The single-card pool keeps the
+        historical no-argument call, so injected probes stay compatible."""
         if pool == "cuda":
+            if name == "gpu_free_gb":
+                return self.memory_probe.gpu_free_gb()
+            return optional_probe_gb(self.memory_probe, name)
+        method = getattr(self.memory_probe, name, None)
+        if not callable(method):
+            return None
+        try:
+            value = method(pool)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("memory probe %s(%s) failed: %s", name, pool, exc)
+            return None
+        return None if value is None else float(value)
+
+    def _pool_limits(self, pool: str) -> tuple[float | None, float]:
+        """The configured working-set cap and reserved headroom for a pool.
+
+        GPU budget and headroom apply to each card."""
+        if is_gpu_pool(pool):
             return self.gpu_budget_gb, self.gpu_headroom_gb
         return self.cpu_budget_gb, self.cpu_headroom_gb
 

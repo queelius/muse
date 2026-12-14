@@ -371,7 +371,7 @@ def _build_agent_root(doc: dict) -> dict:
     links = server["links"]
     hardware = {
         k: v for k, v in logistics.items()
-        if k == "device" or k.startswith(("ram_", "vram_"))
+        if k in ("device", "gpus") or k.startswith(("ram_", "vram_"))
     }
     return {
         "object": POINTER["object"],

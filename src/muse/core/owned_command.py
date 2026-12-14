@@ -571,6 +571,7 @@ def run_owned_command(
     timeout: float,
     capture_output: bool = True,
     check: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a command in an isolated group with bounded ownership-safe cleanup.
 
@@ -587,4 +588,5 @@ def run_owned_command(
         timeout=timeout,
         capture_output=capture_output,
         check=check,
+        env=env,
     )

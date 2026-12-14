@@ -102,6 +102,9 @@ def _validate_value(setting: Setting, value: Any) -> Any:
                     f"{label} must be {op} {setting.maximum}, got {value!r}"
                 )
 
+    if setting.key == "server.gpus":
+        return canonical_gpu_list(value, label)
+
     if setting.choices is not None:
         if declared_type != "str":
             raise ConfigError(f"{label} has choices but is not a string setting")
@@ -116,9 +119,34 @@ def _validate_value(setting: Setting, value: Any) -> Any:
     return value
 
 
+def canonical_gpu_list(value: str, label: str = "MUSE_GPUS / server.gpus") -> str:
+    """Canonical `server.gpus` text: comma-separated indices or GPU UUIDs.
+
+    Only the syntax is checked here; whether each card exists is checked
+    against NVML where the cards are used (`memory_probe.configured_gpus`).
+    """
+    items = [part.strip() for part in str(value).split(",")]
+    if not items or any(not part for part in items):
+        raise ConfigError(f"{label} needs comma-separated GPU indices or UUIDs, got {value!r}")
+    seen: set[str] = set()
+    for part in items:
+        if not (part.isdigit() or part.upper().startswith("GPU-")):
+            raise ConfigError(
+                f"{label} entry {part!r} is neither a GPU index nor a GPU UUID (GPU-...)"
+            )
+        key = part.lower()
+        if key in seen:
+            raise ConfigError(f"{label} lists {part!r} twice")
+        seen.add(key)
+    return ",".join(items)
+
+
 def coerce(setting: Setting, raw: Any) -> Any:
     """Parse a raw string per setting.type. Raises ConfigError on failure.
     Callers choose lenient (Config.get) vs strict (config set)."""
+    if setting.key == "server.gpus" and isinstance(raw, (list, tuple)):
+        # A YAML list (`gpus: [1, 0]`) is the natural file form.
+        raw = ",".join(str(item) for item in raw)
     t = setting.type
     if t.startswith("opt_"):
         if raw is None or str(raw).strip() == "":
@@ -234,6 +262,11 @@ SETTINGS: list[Setting] = [
             "str", "auto", "server",
             "Default device for models (auto|cpu|cuda|mps); `muse serve --device` overrides.",
             choices=("auto", "cpu", "cuda", "mps")),
+    Setting("server.gpus", "MUSE_GPUS",
+            "opt_str", None, "server",
+            "NVIDIA GPUs muse may use, in preference order: comma-separated indices "
+            "or UUIDs as `nvidia-smi -L` prints them (e.g. 1,0 or GPU-...). "
+            "Unset uses every NVIDIA GPU in index order."),
     Setting("server.video_cpu_offload", "MUSE_VIDEO_CPU_OFFLOAD",
             "opt_str", None, "server",
             "Global override for video CPU offload mode (model|sequential|off); unset uses the per-model capability.",
@@ -630,8 +663,22 @@ class Config:
                 return setting.default
             # file values come from yaml already typed; still route through
             # coerce via str() so a yaml "true"/"5" and a python bool/int both work
-            return self._coerce_lenient(setting, str(raw), "file")
+            if not isinstance(raw, (list, tuple)):
+                raw = str(raw)
+            return self._coerce_lenient(setting, raw, "file")
         return raw
+
+    def get_strict(self, key: str) -> Any:
+        """One setting's value, raising ConfigError instead of falling back.
+
+        For values where a silent fallback to the default would be a guess
+        (``server.gpus``: a typo must not mean "all cards").
+        """
+        setting = SETTINGS_BY_KEY[key]
+        origin, raw = self._resolve(setting)
+        if origin == "default" or raw is None:
+            return setting.default
+        return coerce(setting, raw)
 
     def _coerce_lenient(self, setting: Setting, raw: Any, origin: str) -> Any:
         try:
@@ -679,6 +726,10 @@ def get(key: str, override: Any | None = None) -> Any:
 
 def source(key: str) -> str:
     return get_config().source(key)
+
+
+def get_strict(key: str) -> Any:
+    return get_config().get_strict(key)
 
 
 def render_template() -> str:

@@ -90,7 +90,29 @@ def run_show(as_json: bool) -> int:
         sys.stdout.write("\n")
         return 0
     _render(rows)
+    gpus = next(r for r in rows if r["key"] == "server.gpus")
+    if "gpu_error" in gpus:
+        print(f"\nserver.gpus: {gpus['gpu_error']}")
+    elif gpus["resolved"]:
+        print("\nNVIDIA GPUs muse uses, in order:")
+        for card in gpus["resolved"]:
+            print(
+                f"  {card['pool']}: GPU {card['index']} {card['name']} "
+                f"{card['uuid']} {card['total_gb']:g} GB"
+            )
+    else:
+        print("\nNVIDIA GPUs muse uses: none visible")
     return 0
+
+
+def _gpu_fields() -> dict:
+    """The cards ``server.gpus`` resolves to on this host, or the error."""
+    from muse.core.memory_probe import GpuConfigError, configured_gpus
+
+    try:
+        return {"resolved": [card.as_dict() for card in configured_gpus()]}
+    except GpuConfigError as exc:
+        return {"resolved": [], "gpu_error": str(exc)}
 
 
 def _redacted_value(key: str, value):
@@ -115,6 +137,8 @@ def _build_rows() -> list[dict]:
             "source": cfg.source(setting.key),
             "env": setting.env,
         })
+        if setting.key == "server.gpus":
+            rows[-1].update(_gpu_fields())
     return rows
 
 

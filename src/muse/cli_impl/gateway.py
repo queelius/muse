@@ -1378,7 +1378,7 @@ def _capabilities_document(
             from muse.cli_impl.load_director import LoadDirector
 
             if isinstance(director, LoadDirector):
-                pools = {p: director.pool_snapshot(p) for p in ("cpu", "cuda")}
+                pools = {p: director.pool_snapshot(p) for p in ("cpu", *director.gpu_pools)}
             for mid, ent in (getattr(director, "loaded", None) or {}).items():
                 loaded_meta[mid] = (
                     getattr(ent, "pool", None),
@@ -1549,8 +1549,12 @@ def _build_server_logistics(
     }
     if gpu_total is not None:
         out["vram_total_gb"] = round(float(gpu_total), 2)
+    # Each NVIDIA card muse uses, with the loaded models on it. The vram_*
+    # fields describe the first card ("cuda" or "cuda:0").
+    out["gpus"] = memory_probe.gpu_report({m: p for m, (p, _) in loaded_meta.items()})
+    first_gpu = next((p for p in pools if p != "cpu"), "cuda")
     for label, pool, device, free in (
-        ("ram", "cpu", "cpu", ram_free), ("vram", "cuda", "gpu", gpu_free),
+        ("ram", "cpu", "cpu", ram_free), ("vram", first_gpu, "gpu", gpu_free),
     ):
         usage = pools.get(pool)
         if usage is None:
@@ -1787,10 +1791,10 @@ async def _route_via_director(
                     loaded_map = getattr(director, "loaded", None) or {}
                     if not pool and model_id in loaded_map:
                         pool = getattr(loaded_map[model_id], "pool", None)
-                    if pool == "cuda":
+                    if str(pool or "").startswith("cuda"):  # alone on its card
                         loaded_cuda = [
                             mid for mid, ent in loaded_map.items()
-                            if getattr(ent, "pool", None) == "cuda"
+                            if getattr(ent, "pool", None) == pool
                         ]
                         solo_gpu = loaded_cuda == [model_id]
             record_request_observation(
