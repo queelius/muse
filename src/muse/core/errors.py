@@ -5,6 +5,10 @@ against their API can reuse error-handling code.
 """
 from __future__ import annotations
 
+import math
+import time
+from typing import Any
+
 from fastapi import HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -59,6 +63,68 @@ def error_response(
                 "type": error_type_for_status(status),
             },
         },
+    )
+
+
+def gateway_error(
+    status: int,
+    code: str,
+    message: str,
+    *,
+    headers: dict[str, str] | None = None,
+    retry_after: float | None = None,
+    **facts: Any,
+) -> JSONResponse:
+    """An envelope from the gateway's error contract (``muse.core.error_codes``).
+
+    Adds the code's ``retryable`` value. For a retryable code with a
+    measured ``retry_after`` (seconds), adds ``retry_after_seconds`` and the
+    same value as a ``Retry-After`` header, both whole seconds rounded up.
+    ``facts`` (the numbers behind the refusal) join the error object; None
+    values are left out.
+    """
+    from muse.core.error_codes import is_retryable
+
+    error: dict[str, Any] = {
+        "code": code,
+        "message": message,
+        "type": error_type_for_status(status),
+    }
+    retryable = is_retryable(code)
+    if retryable is not None:
+        error["retryable"] = retryable
+    out_headers = dict(headers or {})
+    if (
+        retryable
+        and isinstance(retry_after, (int, float))
+        and math.isfinite(retry_after)
+        and retry_after >= 0
+    ):
+        seconds = math.ceil(retry_after)
+        error["retry_after_seconds"] = seconds
+        out_headers["Retry-After"] = str(seconds)
+    for key, value in facts.items():
+        if value is not None:
+            error.setdefault(key, value)
+    return JSONResponse(
+        status_code=status,
+        headers=out_headers or None,
+        content={"error": error},
+    )
+
+
+def operation_error_response(exc: Any, **facts: Any) -> JSONResponse:
+    """Render an ``OperationError`` (status, code, message, details) as a
+    contract envelope. ``exc.retry_at`` (a ``time.monotonic()`` instant from a
+    measurement) becomes ``retry_after`` while it still lies ahead."""
+    retry_at = getattr(exc, "retry_at", None)
+    retry_after = None
+    if isinstance(retry_at, (int, float)):
+        remaining = retry_at - time.monotonic()
+        retry_after = remaining if remaining > 0 else None
+    merged = {**(getattr(exc, "details", None) or {}), **facts}
+    return gateway_error(
+        exc.status, exc.code, exc.message, retry_after=retry_after, **merged,
     )
 
 

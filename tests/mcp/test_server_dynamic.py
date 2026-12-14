@@ -244,6 +244,24 @@ def test_http_error_reports_muse_error_body(fake_http, media_env):
     }
 
 
+def test_http_error_keeps_retryable_retry_after_and_facts(fake_http, media_env):
+    error = {"code": "queue_timeout", "message": "waited 300s", "type": "server_error",
+             "retryable": True, "retry_after_seconds": 42, "blocked_by": "model_load_timeout",
+             "pool": "cuda:0", "queue_depth": 3}
+    client = fake_http(lambda r: httpx.Response(
+        503, json={"error": error}, headers={"Retry-After": "42"}))
+    srv = MCPServer(client=client, filter_kind="inference")
+    result = _call(srv, "muse_chat", {"model": "qwen3.5-4b-q4", "messages": [
+        {"role": "user", "content": "hi"}]})
+    assert result.isError is True
+    assert json.loads(result.content[0].text) == {
+        "error": "muse returned HTTP 503 (queue_timeout): waited 300s",
+        "tool": "muse_chat",
+        "retryable": True, "retry_after_seconds": 42,
+        "blocked_by": "model_load_timeout", "pool": "cuda:0", "queue_depth": 3,
+    }
+
+
 def test_describe_returns_document_with_filters(fake_http, media_env):
     srv = MCPServer(client=fake_http(), filter_kind="inference")
     result = _call(srv, "muse_describe", {"modality": "audio/speech"})

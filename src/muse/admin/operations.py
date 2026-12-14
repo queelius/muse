@@ -352,15 +352,25 @@ class OperationError(Exception):
     """
 
     def __init__(self, code: str, message: str, status: int = 400,
-                 retryable: bool = False):
+                 retryable: bool = False, *,
+                 details: dict | None = None, retry_at: float | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status = status
-        # Spec 2026-07-08: True marks a TRANSIENT capacity failure (in-use
-        # models will release memory); the gateway parks and retries these
-        # instead of surfacing the 503. False (default) = surface as today.
+        # Internal wait hint (spec 2026-07-08): True makes the gateway park on
+        # the capacity notifier and retry instead of surfacing the error.
+        # The `retryable` callers see comes from the code's entry in
+        # muse.core.error_codes; a parked code is always retryable there, but
+        # a retryable code need not park (model_in_use on a shared worker).
         self.retryable = retryable
+        # Facts behind the refusal (pool, required_gb, ...), copied into the
+        # error envelope by muse.core.errors.operation_error_response.
+        self.details = dict(details or {})
+        # time.monotonic() instant at which a retry is expected to succeed,
+        # from a measurement (a fresh profile's cold-load time); None when
+        # muse has no factual basis for one.
+        self.retry_at = retry_at
 
 
 class WorkerCleanupError(OperationError):

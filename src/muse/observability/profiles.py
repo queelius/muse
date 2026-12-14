@@ -295,6 +295,19 @@ def profile_for_model(
     return prof
 
 
+def fresh_cold_load_seconds(model_id: str, pool: str | None) -> float | None:
+    """The measured cold-load time of ``(model_id, pool)`` in seconds, or None
+    when there is no measurement or it is stale. Never raises."""
+    try:
+        prof = profile_for_model(model_id, pool)
+    except Exception:  # noqa: BLE001
+        return None
+    if not prof or prof.get("stale") is not False:
+        return None
+    ms = _finite_pos(prof.get("cold_load_ms"))
+    return None if ms is None else ms / 1000.0
+
+
 def _recompute_hot_stats(entry: dict[str, Any]) -> None:
     recent = [
         float(v) for v in (entry.get("_recent_hot_ms") or [])

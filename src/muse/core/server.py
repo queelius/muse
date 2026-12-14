@@ -27,7 +27,12 @@ from muse.core.capabilities import (
     UnknownFilter, build_document, model_facts, node_name, server_block,
 )
 from muse.core.discovery import modality_discovery
-from muse.core.errors import ModelNotFoundError, error_response, validation_error_response
+from muse.core.errors import (
+    ModelNotFoundError,
+    error_response,
+    gateway_error,
+    validation_error_response,
+)
 from muse.core.provenance import lookup_revision
 from muse.core.registry import ModalityRegistry
 
@@ -146,7 +151,7 @@ def create_app(
                 "CUDA out of memory in %s %s; reclaimed cache and returning 503",
                 request.method, request.url.path,
             )
-            return error_response(
+            return gateway_error(
                 503, "cuda_oom",
                 "GPU out of memory; try again or reduce request size",
             )

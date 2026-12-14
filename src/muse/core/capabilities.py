@@ -656,6 +656,31 @@ def _route_example(route: dict, selected: dict | None) -> list[str]:
     return out
 
 
+def _error_lines(*, full: bool) -> list[str]:
+    """How to read a refusal; the full guide lists every gateway code."""
+    out = [
+        "### Errors and retries",
+        "",
+        "- Errors are `{\"error\": {code, message, type, retryable, ...}}`. `retryable: true`: "
+        "the same request should succeed later; `false`: it fails until something else changes. "
+        "`retry_after_seconds` (and `Retry-After`) appears only with a measured basis. "
+        "Capacity and queue refusals carry their facts (pool, required_gb, available_gb, "
+        "queue_depth, queue_limit, waited_seconds, blocked_by).",
+        "- `X-Muse-Priority: <-10..10>` (default 0) ranks waiting cold models when memory "
+        "frees; it never reorders one model's slots and never preempts running work.",
+    ]
+    if full:
+        from muse.core.error_codes import GATEWAY_ERRORS
+
+        for flag, label in ((True, "Retryable"), (False, "Not retryable")):
+            codes = ", ".join(
+                f"`{code}` {'/'.join(map(str, spec.statuses))}"
+                for code, spec in GATEWAY_ERRORS.items() if spec.retryable is flag
+            )
+            out.append(f"- {label}: {codes}.")
+    return [*out, ""]
+
+
 def render_llms_txt(
     doc: dict,
     *,
@@ -716,6 +741,7 @@ def render_llms_txt(
         "",
         *_access_lines(auth, dashboard=bool(links.get("dashboard"))),
         *_logistics_lines(doc),
+        *_error_lines(full=effective_full),
         "### MCP",
         "",
         "Use `muse_describe` to choose a tool. Media results are saved to local files.",

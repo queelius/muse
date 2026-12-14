@@ -448,7 +448,16 @@ class TestGatewayQueueEnvelopesAsync:
             assert resp.body is not None
             import json
             body = json.loads(resp.body)
-            assert body["error"]["code"] == "queue_timeout"
+            err = body["error"]
+            assert err["code"] == "queue_timeout"
+            assert err["retryable"] is True
+            assert err["queue_timeout_seconds"] == 0.2
+            assert err["max_concurrency"] == 1
+            assert err["queue_depth"] == 0
+            assert 0.1 <= err["waited_seconds"] < 5
+            # No measured basis for when the slot frees: no number, no header.
+            assert "retry_after_seconds" not in err
+            assert "retry-after" not in resp.headers
             release.set()
             await holder
 
@@ -497,7 +506,11 @@ class TestGatewayQueueEnvelopesAsync:
             assert resp.status_code == 503
             import json
             body = json.loads(resp.body)
-            assert body["error"]["code"] == "queue_full"
+            err = body["error"]
+            assert err["code"] == "queue_full"
+            assert err["retryable"] is True
+            assert (err["queue_depth"], err["queue_limit"]) == (1, 1)
+            assert "retry_after_seconds" not in err
             release.set()
             await holder
             await waiter

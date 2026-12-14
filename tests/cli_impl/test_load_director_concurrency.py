@@ -81,7 +81,7 @@ class TestInFlightReservation:
         tB.start()
         tB.join(timeout=5)  # B should 503 fast (nothing evictable)
 
-        assert results.get("B") == ("err", "model_too_large_for_device")
+        assert results.get("B") == ("err", "memory_busy")
         gate.set()
         tA.join(timeout=5)
         assert results["A"][0] == "ok"

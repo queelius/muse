@@ -30,7 +30,6 @@ import contextlib
 import difflib
 import functools
 import importlib
-import io
 import json
 import logging
 import re
@@ -41,10 +40,9 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import Response, StreamingResponse
 from starlette.formparsers import MultiPartParser
-from starlette.routing import Match
 
 if TYPE_CHECKING:
     from muse.cli_impl.load_director import PoolSnapshot
@@ -76,7 +74,7 @@ from muse.core.discovery import (
     strict_request_parsers,
 )
 from muse.core.disconnect import ClientDisconnected, unless_disconnected
-from muse.core.errors import error_response
+from muse.core.errors import gateway_error, operation_error_response
 from muse.core.model_notes import operator_notes
 from muse.core.provenance import ModelRevision, lookup_revision, model_revision, revision_headers
 from muse.core.server import (
@@ -94,7 +92,6 @@ from muse.core.server import (
 # break request forwarding, even if a future change to `record` regresses
 # that guarantee.
 from muse.observability.dashboard import build_dashboard_router
-from muse.observability.dashboard_auth import check_dashboard_token
 from muse.observability.log_tickets import LogTicketStore
 from muse.observability.recorder import record
 from muse.observability.status import Candidate
@@ -121,7 +118,7 @@ from muse.cli_impl.supervisor import (
 # trap director.acquire() failures; importing inside a hot-path function
 # pays a re-import cost on every request even though Python caches the
 # module object.
-from muse.admin.auth import BearerAuthError, check_bearer, is_trusted_lan_request
+from muse.admin.auth import is_trusted_lan_request
 from muse.core.auth import classify_endpoint, load_policy
 from muse.admin.operations import OperationError
 
@@ -194,7 +191,7 @@ class RequestBodyLimitMiddleware:
                 return
 
         async def reject(status: int, code: str, message: str) -> None:
-            await error_response(status, code, message)(scope, receive, send)
+            await gateway_error(status, code, message)(scope, receive, send)
 
         too_large = f"request body exceeds the configured {self.limit} byte limit"
         for name, value in scope.get("headers", []):
@@ -224,11 +221,11 @@ class RequestBodyLimitMiddleware:
                     chunk = bytes(chunk)
                 size = len(chunk)
                 if retained + size > self.limit:
-                    return error_response(413, "request_too_large", too_large)
+                    return gateway_error(413, "request_too_large", too_large)
                 if size:
                     with self.lock:
                         if self.used + size > self.budget:
-                            return error_response(503, "upload_capacity", "gateway upload buffer is full")
+                            return gateway_error(503, "upload_capacity", "gateway upload buffer is full")
                         self.used += size
                         retained += size
                     if chunks and size < self._MIN_BLOCK and len(chunks[-1]) < self._MIN_BLOCK:
@@ -365,7 +362,7 @@ class ShutdownCancellationMiddleware:
                 raise
             if response_started:
                 return
-            response = error_response(
+            response = gateway_error(
                 503,
                 "server_shutting_down",
                 "request cancelled because the server is shutting down",
@@ -1005,9 +1002,9 @@ def build_gateway(
         # here rather than ask for a token to a surface that does not exist.
         # The request ends here, so nothing passes on unauthorized.
         if ep.group == "telemetry" and not app.state.dashboard_enabled:
-            return error_response(404, "not_found", "Unknown gateway operation")
+            return gateway_error(404, "not_found", "Unknown gateway operation")
         if not decision.allowed:
-            return error_response(
+            return gateway_error(
                 decision.status,
                 decision.code or "insufficient_scope",
                 decision.message or "Forbidden",
@@ -1074,7 +1071,7 @@ def build_gateway(
         # permission to start a worker. Explicit gateway routes matched above.
         route_path = "/" + full_path
         if route_path.rstrip("/") in GATEWAY_PATHS or route_path.startswith(("/v1/admin/", "/v1/telemetry/", "/v1/auth/", "/v1/submit/")):
-            return error_response(404, "not_found", "Unknown gateway operation")
+            return gateway_error(404, "not_found", "Unknown gateway operation")
         # Validate against discovered modality routes BEFORE model extraction
         # and BEFORE director.acquire(): unknown paths must 404 (not 400
         # model_required, which tricks agents into retrying a bogus URL with a
@@ -1083,13 +1080,13 @@ def build_gateway(
         if route_modality is None:
             if allowed_methods:
                 allow = ", ".join(sorted(allowed_methods))
-                return error_response(
+                return gateway_error(
                     405,
                     "method_not_allowed",
                     f"Method {request.method} is not allowed on {route_path}; use {allow}.",
                     headers={"Allow": allow},
                 )
-            return error_response(
+            return gateway_error(
                 404,
                 "not_found",
                 _unknown_route_message(request.method, route_path),
@@ -1115,7 +1112,7 @@ def build_gateway(
         else:
             model_id = await extract_model_from_request(request)
         if model_id is not None and not _valid_model_id(model_id):
-            return error_response(
+            return gateway_error(
                 400,
                 "invalid_model",
                 "`model` must be a non-empty string of at most "
@@ -1129,13 +1126,13 @@ def build_gateway(
             # path with no model keeps today's 400 model_required exactly.
             tag = model_optional_paths().get(route_path)
             if tag is None:
-                return error_response(
+                return gateway_error(
                     400, "model_required",
                     "request is missing a `model` field (required for gateway routing)",
                 )
             default_id = _resolve_default_model(tag)
             if default_id is None:
-                return error_response(
+                return gateway_error(
                     503, "no_default_model",
                     f"no enabled model of modality {tag!r} is available to "
                     f"serve {request.url.path!r}; pull and enable one, or "
@@ -1902,16 +1899,16 @@ async def _route_via_director_inner(
     try:
         catalog_entry = _read_catalog().get(model_id)
     except CatalogError as exc:
-        return error_response(
+        return gateway_error(
             503,
             "catalog_unavailable",
-            f"model catalog is temporarily unavailable: {exc}",
+            f"model catalog is unavailable: {exc}",
         )
     if (
         isinstance(catalog_entry, dict)
         and not bool(catalog_entry.get("enabled", True))
     ):
-        return error_response(
+        return gateway_error(
             409,
             "model_disabled",
             f"model {model_id!r} is disabled; enable it before requesting it",
@@ -1970,7 +1967,7 @@ async def _route_via_director_inner(
                 state, model_id, catalog_entry, check_servability=needs_servability_check,
             )
         except KeyError:
-            return error_response(
+            return gateway_error(
                 404, "model_not_found",
                 f"model {model_id!r} is not in the catalog",
             )
@@ -1979,15 +1976,15 @@ async def _route_via_director_inner(
                 "manifest preparation for %r failed: catalog is unavailable: %s",
                 model_id, exc,
             )
-            return error_response(
+            return gateway_error(
                 503,
                 "catalog_unavailable",
-                f"model catalog is temporarily unavailable: {exc}",
+                f"model catalog is unavailable: {exc}",
             )
         except RuntimeError as exc:
             unservable_reason = str(exc)
         if unservable_reason is not None:
-            return error_response(
+            return gateway_error(
                 503,
                 "model_unservable",
                 f"model {model_id!r} cannot be served: {unservable_reason}",
@@ -2012,7 +2009,7 @@ async def _route_via_director_inner(
         and model_modality
         and model_modality != route_modality
     ):
-        return error_response(
+        return gateway_error(
             400,
             "modality_mismatch",
             _modality_mismatch_message(
@@ -2058,15 +2055,13 @@ async def _route_via_director_inner(
     except QueueTimeout:
         # Report the ACTUAL elapsed wait, not the configured budget: an
         # early fast-fail would otherwise claim "waited 300s".
-        return error_response(
-            503, "queue_timeout",
-            f"waited {time.monotonic() - queue_t0:.0f}s for a slot on "
-            f"model {model_id!r} (queue depth {gate.depth(model_id)})",
+        return _queue_timeout_error(
+            model_id, time.monotonic() - queue_t0, gate.depth(model_id),
+            "a slot on", max_concurrency=cap,
         )
     except QueueFull as exc:
-        return error_response(
-            503, "queue_full",
-            f"queue for model {model_id!r} is full (depth {exc.depth})",
+        return _queue_full_error(
+            exc, f"queue for model {model_id!r} is full (depth {exc.depth})",
         )
     finally:
         if trace is not None:
@@ -2111,19 +2106,16 @@ async def _route_via_director_inner(
             )
     except QueueFull as exc:
         _release_slot()
-        return error_response(503, "queue_full", str(exc))
-    except QueueTimeout:
+        return _queue_full_error(exc, str(exc))
+    except QueueTimeout as exc:
         _release_slot()
-        return error_response(
-            503, "queue_timeout",
-            f"waited {time.monotonic() - queue_t0:.0f}s for capacity for "
-            f"model {model_id!r} (queue depth {gate.depth(model_id)})",
+        return _queue_timeout_error(
+            model_id, time.monotonic() - queue_t0, gate.depth(model_id),
+            "capacity for", cause=exc.cause,
         )
     except OperationError as exc:
         _release_slot()
-        return error_response(
-            exc.status, exc.code, exc.message,
-        )
+        return operation_error_response(exc)
     except Exception:  # noqa: BLE001
         # A non-OperationError out of director.acquire (e.g. a pynvml
         # hiccup inside _decide) must not surface as a raw 500 to the
@@ -2137,7 +2129,7 @@ async def _route_via_director_inner(
             "director.acquire(%r) raised an unexpected error",
             model_id, exc_info=True,
         )
-        return error_response(
+        return gateway_error(
             503, "model_load_failed",
             f"load of {model_id!r} failed",
         )
@@ -2193,14 +2185,14 @@ async def _route_via_director_inner(
         )
     except ClientDisconnected:
         # Nobody receives this response; it is recorded as a 499 below.
-        response = error_response(499, "client_disconnected", "the client disconnected")
+        response = gateway_error(499, "client_disconnected", "the client disconnected")
     except httpx.TimeoutException:
-        return error_response(
+        return gateway_error(
             504, "worker_timeout",
             f"worker for model {model_id!r} timed out",
         )
     except httpx.TransportError:
-        return error_response(
+        return gateway_error(
             502, "worker_unavailable",
             f"worker for model {model_id!r} is unavailable",
         )
@@ -2268,14 +2260,14 @@ async def _route_via_director_inner(
                     cancel_on_disconnect=cancel_on_disconnect,
                 )
             except ClientDisconnected:
-                response = error_response(499, "client_disconnected", "the client disconnected")
+                response = gateway_error(499, "client_disconnected", "the client disconnected")
             except httpx.TimeoutException:
-                return error_response(
+                return gateway_error(
                     504, "worker_timeout",
                     f"worker for model {model_id!r} timed out",
                 )
             except httpx.TransportError:
-                return error_response(
+                return gateway_error(
                     502, "worker_unavailable",
                     f"worker for model {model_id!r} is unavailable",
                 )
@@ -2453,7 +2445,7 @@ def _strict_model(target: str, body: bytes) -> tuple[Response | None, Any]:
         parser = _load_strict_parser(target)
     except Exception:  # noqa: BLE001
         logger.error("strict request parser %s is unavailable", target, exc_info=True)
-        return error_response(
+        return gateway_error(
             500, "internal_error", "request parser unavailable; see server logs",
         ), None
     try:
@@ -2465,9 +2457,9 @@ def _strict_model(target: str, body: bytes) -> tuple[Response | None, Any]:
         )
         if isinstance(status, int) and 400 <= status < 500 and isinstance(code, str) \
                 and isinstance(message, str):
-            return error_response(status, code, message), None
+            return gateway_error(status, code, message), None
         logger.error("strict request parser %s failed", target, exc_info=True)
-        return error_response(
+        return gateway_error(
             500, "internal_error", "request parsing failed; see server logs",
         ), None
     return None, getattr(parsed, "model", None)
@@ -2518,6 +2510,36 @@ def _configured_max_concurrency(manifest: dict) -> int | None:
     return config.get("server.default_max_concurrency") or None
 
 
+def _queue_full_error(exc: QueueFull, message: str) -> Response:
+    """``queue_full`` with the depth that was refused and the limit it hit."""
+    return gateway_error(
+        503, "queue_full", message, queue_depth=exc.depth, queue_limit=exc.limit,
+    )
+
+
+def _queue_timeout_error(
+    model_id: str, waited: float, depth: int, what: str, *,
+    cause: Exception | None = None, max_concurrency: int | None = None,
+) -> Response:
+    """``queue_timeout`` with how long the request waited, the queue it was
+    in and, after a capacity wait, the last refusal it parked on (its code as
+    ``blocked_by`` plus its facts and measured retry time, if any)."""
+    message = f"waited {waited:.0f}s for {what} model {model_id!r} (queue depth {depth})"
+    facts: dict[str, Any] = {}
+    retry_after = None
+    if isinstance(cause, OperationError):
+        message += f"; last refusal {cause.code}: {cause.message}"
+        facts = {**cause.details, "blocked_by": cause.code}
+        if cause.retry_at is not None and cause.retry_at > time.monotonic():
+            retry_after = cause.retry_at - time.monotonic()
+    return gateway_error(
+        503, "queue_timeout", message, retry_after=retry_after,
+        waited_seconds=round(waited, 1), queue_depth=depth,
+        queue_timeout_seconds=config.get("server.queue_timeout_seconds"),
+        max_concurrency=max_concurrency, **facts,
+    )
+
+
 def _parse_priority_header(raw: str | None) -> int:
     if not raw:
         return 0
@@ -2564,7 +2586,7 @@ async def _acquire_with_capacity_wait(
                 with waiter():
                     await handle.wait(timeout=remaining)
             except asyncio.TimeoutError:
-                raise QueueTimeout(model_id) from None
+                raise QueueTimeout(model_id, cause=exc) from None
             finally:
                 elapsed = time.monotonic() - wait_t0
                 waited_seconds += elapsed
@@ -2667,6 +2689,7 @@ async def _acquire_coalesced(state, model_id, manifest, *, limits: bool = True) 
             raise OperationError(
                 failure.code, failure.message,
                 status=failure.status, retryable=failure.retryable,
+                details=failure.details, retry_at=failure.retry_at,
             )
         raise OperationError(
             "model_load_failed",

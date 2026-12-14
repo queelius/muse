@@ -188,6 +188,104 @@ categories and a `list_route`. The unfiltered JSON document returns a
 `sample` of up to ten voices. Either filter returns the full `items` list.
 Use `category`, repeatable `tag` and `q` on the list route to narrow it.
 
+## Errors and retries
+
+Every error the gateway builds uses one envelope:
+
+```json
+{"error": {
+  "code": "memory_busy",
+  "message": "cannot fit 'flux-dev' on cuda: shortfall 6.20 GB; ...",
+  "type": "server_error",
+  "retryable": true,
+  "pool": "cuda", "required_gb": 14.5, "available_gb": 8.3, "shortfall_gb": 6.2
+}}
+```
+
+- `retryable: true` means the condition clears through work muse is
+  already doing or ordinary traffic (a request finishing, a load or unload
+  settling, a queue draining): the same request should succeed later.
+  `false` means it fails again until something else changes: the request,
+  the catalog, an operator action, or memory held outside muse.
+- `retry_after_seconds`, with the same value in a `Retry-After` header
+  (whole seconds, rounded up), appears only on a retryable error and only
+  when muse has a measured basis for it. Today that is one case: a request
+  that gave up waiting for another request's cold load of the same model
+  (`model_load_timeout`, or `queue_timeout` with `blocked_by:
+  model_load_timeout`) gets the rest of that model's measured cold-load time
+  from a fresh (not `stale`) profile. Otherwise the number is omitted rather
+  than guessed; use the facts below, `/status` and `/v1/telemetry/profiles`
+  to decide.
+- Facts, when muse has them: `pool` (a card such as `cuda:0` on a
+  multi-GPU host), `required_gb`, `available_gb`, `shortfall_gb`,
+  `capacity_gb` or `budget_gb`, and `pools` (one row per card: `loadable_gb`,
+  `idle_gb`, `capacity_gb`, `short_gb`) for memory refusals; `queue_depth`,
+  `queue_limit`, `max_concurrency`, `waited_seconds` and
+  `queue_timeout_seconds` for queue refusals. A `queue_timeout` after a
+  memory wait names the last refusal it waited on in `blocked_by` and
+  carries that refusal's facts.
+
+A gateway refusal arrives before any response starts, so a `stream: true`
+request gets this JSON body with the error status, not an SSE event. A
+`/v1/submit` step that fails keeps the gateway's error object verbatim in
+`steps[].error_detail` (and `"code: message"` in `error`). MCP tool errors
+keep every field beside the `error` text.
+
+| Code | HTTP | Retryable | When | What the caller can do |
+|---|---|---|---|---|
+| `queue_full` | 503 | true | The model's waiting queue reached `server.max_queue_depth` or the modality's limit. | Retry later, or send fewer concurrent requests. |
+| `queue_timeout` | 503 | true | No slot or no memory came free within `server.queue_timeout_seconds`. | Retry later; `blocked_by` names what held it up. Use `/v1/submit` for work that may wait without a limit. |
+| `memory_busy` | 503 | true | Active requests, loads or unloads in muse hold the memory the model needs (seen directly only when queueing is off). | Retry later. |
+| `insufficient_memory` | 503 | false | The model fits the empty pool, but memory is held by things muse cannot evict: other processes or failed unloads. | Choose a smaller model or another pool. `retryable` is false because nothing muse does will free this memory; a later request can succeed once the other process releases it. |
+| `model_too_large_for_device` | 503 | false | The model exceeds the pool's total capacity or configured budget even with nothing else loaded. | Choose a smaller model, or ask the operator to change placement or budget. |
+| `model_unservable` | 503 | false | The model cannot be sized or cannot fit this machine (`unservable_reason`). | Choose another model, or ask the operator to probe or re-pull it. |
+| `model_load_timeout` | 503 | true | Another request's cold load of this model did not finish within the wait. | Retry after `retry_after_seconds` when present. |
+| `model_load_claim_lost` | 503 | true | The load this request depended on was abandoned. | Retry. |
+| `model_load_failed` | 503 | false | The worker failed to start or load the model. | Choose another model; the operator should read the worker log. |
+| `model_eviction_in_progress` | 503 | true | The model is being unloaded. | Retry after the unload. |
+| `model_worker_transition` | 503 | true | The model's shared worker is restarting. | Retry. |
+| `model_placement_changed` | 503 | true | Placement changed while the load was prepared. | Retry. |
+| `model_in_use` | 409, 503 | true | A shared worker sibling is busy (503), or an admin change met active requests (409). | Retry once they finish. |
+| `worker_load_unconfirmed` | 503 | true | A previous worker generation has not settled. | Retry. |
+| `worker_shutdown_incomplete` | 503 | false | A worker could not be fully released. | Ask the operator to disable the model through the admin API or restart muse. |
+| `model_cleanup_required` | 503 | false | A failed load or restart left an uncertain worker. | Ask the operator to disable the model through the admin API or restart muse. |
+| `worker_unavailable` | 502 | true | The worker connection failed; the supervisor restarts crashed workers. | Retry. |
+| `worker_timeout` | 504 | false | The worker did not answer within the gateway timeout. | Send smaller work; the worker may still be busy with this request. |
+| `cuda_oom` | 503 | true | The GPU ran out of memory during inference, after the gateway's one retry. | Retry later or reduce the request size. |
+| `server_shutting_down` | 503 | true | The server is stopping. | Retry once it is back. |
+| `upload_capacity` | 503 | true | The gateway's upload buffer is full. | Retry. |
+| `upload_timeout` | 408 | true | The request body did not arrive within `server.upload_timeout_seconds`. | Retry on a faster link. |
+| `model_not_found` | 404 | false | The model is not in the catalog. | Pick a model from `/v1/capabilities`. |
+| `model_not_pulled` | 409 | false | The model is known but not pulled. | Ask the operator to pull it. |
+| `missing_venv` | 409 | false | The model's environment is missing. | Ask the operator to re-pull it. |
+| `model_disabled` | 409 | false | The model is disabled. | Pick another model, or ask the operator to enable it. |
+| `invalid_model_manifest` | 503 | false | The model's manifest has an invalid `memory_gb`. | Ask the operator to fix the catalog entry. |
+| `catalog_unavailable` | 503 | false | `catalog.json` cannot be read and no last good copy is cached. | Ask the operator to repair the catalog. |
+| `no_default_model` | 503 | false | `model` was omitted and no model of the modality is enabled. | Pass `model`. |
+| `modality_mismatch` | 400 | false | The model serves another modality than the route. | Use the model's route or another model. |
+| `model_required` | 400 | false | The route needs a `model` field. | Pass `model`. |
+| `invalid_model` | 400 | false | `model` is empty, too long or has control characters. | Fix `model`. |
+| `invalid_request` | 400 | false | The request is malformed (for example a bad `Content-Length`). | Fix the request. |
+| `request_too_large` | 413 | false | The body exceeds the gateway limit. | Send less data. |
+| `not_found` | 404 | false | Unknown route or gateway operation. | Check the route in `/v1/capabilities`. |
+| `method_not_allowed` | 405 | false | The route exists with other methods (`Allow` header). | Use an allowed method. |
+| `client_disconnected` | 499 | false | The client went away (recorded only). | Nothing. |
+| `internal_error` | 500 | false | Unexpected failure in the gateway. | Report it with `X-Muse-Request-Id`. |
+
+Auth refusals (`unauthorized`, `insufficient_scope`, ...) are described in
+[auth](AUTH.md); errors produced by a model's worker keep their own codes.
+
+### Priority among waiting requests
+
+`X-Muse-Priority: <integer>` (-10 to 10, default 0; values outside the
+range are clamped, non-integers count as 0) orders requests that are
+waiting for memory. When memory frees and several cold models are waiting,
+a model's score counts its highest waiting priority (see
+[the shared queue](SCHEDULING.md#the-shared-queue)). It does not reorder
+requests waiting for a slot on one model (first come, first served) and
+never preempts or evicts running work. `/v1/submit` sends each step's
+`priority` as this header.
+
 ## Record provenance and timing
 
 Keep the model ID and available provenance alongside each output.

@@ -583,6 +583,36 @@ class TestGatewaySharedQueue:
         finally:
             await runner.shutdown()
 
+    async def test_step_failure_keeps_the_gateway_error_object(self, gateway_env):
+        """A step refused by the gateway keeps the envelope's error object
+        verbatim, identical to what a direct request receives."""
+        from muse.cli_impl.gateway import build_gateway
+
+        def too_large(model_id, *, manifest):
+            raise OperationError(
+                "model_too_large_for_device", "cannot fit", status=503,
+                details={"pool": "cuda:0", "required_gb": 40.0, "capacity_gb": 24.0},
+            )
+
+        app = build_gateway(state=_gateway_state(too_large))
+        runner = app.state.submit_runner
+        try:
+            async with _client(app) as c:
+                direct = await c.post("/v1/audio/speech",
+                                      json={"model": "fake-model", "input": "x"})
+            batch = await runner.submit({"steps": [
+                {"path": "/v1/audio/speech", "body": {"model": "fake-model", "input": "x"}},
+            ]})
+            await _wait_until(lambda: batch.is_terminal)
+            step = batch.steps[0].to_dict()
+            assert step["state"] == "failed"
+            assert step["error_detail"] == direct.json()["error"]
+            assert step["error_detail"]["retryable"] is False
+            assert step["error_detail"]["required_gb"] == 40.0
+            assert step["error"] == "model_too_large_for_device: cannot fit"
+        finally:
+            await runner.shutdown()
+
     async def test_external_header_gets_no_wait_exemption(self, gateway_env, monkeypatch):
         from muse.cli_impl.gateway import build_gateway
 

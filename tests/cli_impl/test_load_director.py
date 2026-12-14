@@ -404,8 +404,10 @@ class TestPressurePolicies:
                 d.begin_worker_transition(["blocking"])
         with pytest.raises(OperationError) as exc:
             d.acquire("incoming", manifest=_manifest(4))
-        assert exc.value.code == "model_too_large_for_device"
+        assert exc.value.code == "memory_busy"
         assert exc.value.retryable
+        assert exc.value.details["pool"] == "cpu"
+        assert exc.value.details["required_gb"] == 4
         d.disable_fn.assert_not_called()
         d.enable_fn.assert_not_called()
         assert "idle" in d.loaded
@@ -611,8 +613,13 @@ class TestColdAcquireEvictsLRU:
             director.acquire("oversized", manifest=_manifest(memory_gb=100.0, device="cpu"))
 
         err = exc_info.value
-        assert err.code == "model_too_large_for_device"
+        # The busy model holds the memory: transient, distinct from a model
+        # that can never fit.
+        assert err.code == "memory_busy"
+        assert err.retryable is True
         assert err.status == 503
+        assert err.details["pool"] == "cpu"
+        assert err.details["required_gb"] == 100.0
         # No eviction happened: refcount > 0 protected the only candidate.
         disable_fn.assert_not_called()
         # Busy model still loaded.

@@ -158,6 +158,9 @@ class StepRecord:
     status_code: int | None = None
     content_type: str | None = None
     error: str | None = None
+    # The gateway's error object for an HTTP failure, verbatim (code,
+    # message, retryable, retry_after_seconds and the facts behind it).
+    error_detail: dict[str, Any] | None = None
     inline_result: Any = None
     output_data: bytes | None = None
     output_bytes: int | None = None
@@ -195,6 +198,8 @@ class StepRecord:
         }
         if self.output_evicted:
             out["output_evicted"] = True
+        if self.error_detail is not None:
+            out["error_detail"] = self.error_detail
         return out
 
 
@@ -644,6 +649,18 @@ def _parse_and_validate_steps(
     return parsed
 
 
+def _error_object(body: bytes, content_type: str) -> dict[str, Any] | None:
+    """The ``error`` object of an OpenAI-style JSON envelope, else None."""
+    if not (_is_json_content_type(content_type) and body):
+        return None
+    try:
+        payload = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return None
+    err = payload.get("error") if isinstance(payload, dict) else None
+    return err if isinstance(err, dict) else None
+
+
 def _extract_http_error(status_code: int, body: bytes, content_type: str) -> str:
     if _is_json_content_type(content_type) and body:
         try:
@@ -990,6 +1007,7 @@ class SubmitRunner:
                 step.error = _extract_http_error(
                     res.status_code, res.body, res.content_type,
                 )
+                step.error_detail = _error_object(res.body, res.content_type)
         except asyncio.CancelledError:
             step.state = "cancelled"
             step.error = step.error or "cancelled"

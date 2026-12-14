@@ -123,7 +123,12 @@ def test_eviction_on_one_card_never_admits_a_load_on_another():
     # 1 + 2 GB on cuda:0 and 3 GB on cuda:1: neither card alone fits 4 GB,
     # so nothing is evicted even though the cards together have 6 GB.
     assert disabled == []
-    assert exc.value.code == "model_too_large_for_device"
+    # Nothing in muse is busy, so nothing muse does will free the cards.
+    assert exc.value.code == "insufficient_memory"
+    assert exc.value.retryable is False
+    assert exc.value.details["required_gb"] == 4.0
+    assert [c["pool"] for c in exc.value.details["pools"]] == ["cuda:0", "cuda:1"]
+    assert exc.value.details["pools"][0]["short_gb"] == 1.0
     message = str(exc.value)
     assert "on any GPU" in message
     assert "cuda:0: 1.00 GB loadable + 2.00 GB idle" in message

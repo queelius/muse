@@ -386,9 +386,14 @@ describes sizing, admission, sharing and locking.
   failed probe never replaces a larger earlier inference peak.
 - Request queueing (v0.55.0): per-model `capabilities.max_concurrency` (else
   `server.default_max_concurrency`, 0 = unlimited) parks requests FIFO on the loop; transient
-  capacity 503s (`retryable=True`) wait on `CapacityNotifier` under `server.queue_timeout_seconds`
+  capacity 503s (`OperationError(retryable=True)`, e.g. `memory_busy`) wait on `CapacityNotifier` under `server.queue_timeout_seconds`
   (default 300); `server.max_queue_depth` fast-fails `queue_full`. A modality's literal
   `CONCURRENCY_CEILING` clamps every model of that modality (decision/evaluation: 1 / 32).
+- Error contract: every code the request path returns is in `muse.core.error_codes.GATEWAY_ERRORS`
+  with one published `retryable`; `gateway_error` / `operation_error_response` (`muse.core.errors`)
+  add it, `OperationError.details` (facts) and `retry_at` (measured basis only), mirrored as
+  `Retry-After`. `tests/core/test_error_contract.py` AST-checks new codes against the registry and
+  the table in docs/AGENT_DISCOVERY.md "Errors and retries".
 
 ## Configuration
 

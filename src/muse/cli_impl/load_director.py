@@ -655,7 +655,6 @@ class LoadDirector:
                     "before enabling (a catalog-only disable does not clear "
                     "this), or restart muse serve",
                     status=503,
-                    retryable=True,
                 )
             removed = model_id in self._blocked_models
             self._blocked_models.discard(model_id)
@@ -1569,6 +1568,11 @@ class LoadDirector:
                     ),
                     status=503,
                     retryable=False,
+                    details={
+                        "pool": pool,
+                        "required_gb": round(memory_gb, 2),
+                        "capacity_gb": round(hard_capacity_gb, 2),
+                    },
                 )
 
             _, available_gb = self._available_for_device(device)
@@ -1650,17 +1654,37 @@ class LoadDirector:
             mid != model_id and rec.pool in pools for mid, rec in self.in_flight_loads.items()
         ) or any(rec.pool is None or rec.pool in pools for rec in self._evicting.values())
         permanent = all(hard is not None and memory_gb > hard for *_, hard in rows)
-        details = "; ".join(
-            f"{pool}: {max(0.0, effective):.2f} GB loadable + {evictable:.2f} GB idle"
-            + (f" of {hard:.2f} GB capacity" if hard is not None else "")
-            + f", short {max(0.0, memory_gb - max(0.0, effective) - evictable):.2f} GB"
+        cards = [
+            {
+                "pool": pool,
+                "loadable_gb": round(max(0.0, effective), 2),
+                "idle_gb": round(evictable, 2),
+                "capacity_gb": None if hard is None else round(hard, 2),
+                "short_gb": round(max(0.0, memory_gb - max(0.0, effective) - evictable), 2),
+            }
             for pool, effective, evictable, hard in rows
+        ]
+        details = "; ".join(
+            f"{c['pool']}: {c['loadable_gb']:.2f} GB loadable + {c['idle_gb']:.2f} GB idle"
+            + (f" of {c['capacity_gb']:.2f} GB capacity" if c["capacity_gb"] is not None else "")
+            + f", short {c['short_gb']:.2f} GB"
+            for c in cards
         )
+        if permanent:
+            code, cause = "model_too_large_for_device", "exceeds every card's capacity"
+        elif transient:
+            code, cause = "memory_busy", "active requests, loads or unloads hold the memory"
+        else:
+            code, cause = "insufficient_memory", "memory is held outside muse's idle models"
         raise OperationError(
-            "model_too_large_for_device",
-            f"cannot fit {model_id!r} ({memory_gb:.2f} GB) on any GPU: {details}",
+            code,
+            f"cannot fit {model_id!r} ({memory_gb:.2f} GB) on any GPU ({cause}): {details}",
             status=503,
-            retryable=transient and not permanent,
+            retryable=code == "memory_busy",
+            details={
+                "required_gb": round(memory_gb, 2),
+                "pools": [{k: v for k, v in c.items() if v is not None} for c in cards],
+            },
         )
 
     def placed_pool(self, model_id: str) -> str | None:
@@ -1710,11 +1734,21 @@ class LoadDirector:
             return
 
         from muse.admin.operations import OperationError
+        from muse.observability.profiles import fresh_cold_load_seconds
+
+        # A fresh measured cold-load time for this pool says when the active
+        # load should finish; without one there is no basis for a number.
+        cold_seconds = fresh_cold_load_seconds(model_id, claim.pool)
         raise OperationError(
             "model_load_timeout",
             f"timed out waiting for the active load of {model_id!r}",
             status=503,
             retryable=True,
+            details={
+                "pool": claim.pool,
+                "load_elapsed_seconds": round(time.monotonic() - claim.claimed_at, 1),
+            },
+            retry_at=None if cold_seconds is None else claim.claimed_at + cold_seconds,
         )
 
     def _reserved_for_pool(self, pool: str, *, exclude: str | None = None) -> float:
@@ -2081,15 +2115,23 @@ class LoadDirector:
             if max(0.0, budget - protected - headroom) - reserved < required_gb:
                 permanent = required_gb > max(0.0, budget - failed - headroom)
                 if required_gb > max(0.0, budget - headroom):
-                    reason = "the request alone exceeds usable capacity"
+                    code, reason = "model_too_large_for_device", "the request alone exceeds usable capacity"
                 elif permanent:
-                    reason = "failed unloads still occupy capacity"
+                    code, reason = "insufficient_memory", "failed unloads still occupy capacity"
                 else:
-                    reason = "active work or pending reservations prevent a fit"
+                    code, reason = "memory_busy", "active work or pending reservations prevent a fit"
                 raise OperationError(
-                    "model_too_large_for_device",
+                    code,
                     f"cannot fit {model_id!r} in the {budget:.2f} GB {pool} budget: {reason}",
                     status=503, retryable=not permanent,
+                    details={
+                        "pool": pool,
+                        "required_gb": round(required_gb, 2),
+                        "budget_gb": round(budget, 2),
+                        "headroom_gb": round(headroom, 2),
+                        "busy_gb": round(busy + evicting, 2),
+                        "reserved_gb": round(reserved, 2),
+                    },
                 )
             shortfall = max(shortfall, needed + self._resident_for_pool(pool) - budget)
 
@@ -2106,11 +2148,21 @@ class LoadDirector:
             or any(mid != model_id and r.pool == pool for mid, r in self.in_flight_loads.items())
             or any(r.pool in (None, pool) for r in self._evicting.values())
         )
+        if transient:
+            code, cause = "memory_busy", "active requests, loads or unloads hold the rest"
+        else:
+            code, cause = "insufficient_memory", "memory is held outside muse's idle models"
         raise OperationError(
-            "model_too_large_for_device",
+            code,
             f"cannot fit {model_id!r} on {device}: shortfall {shortfall:.2f} GB; "
-            f"no evictable {pool} candidates remain",
+            f"no evictable {pool} candidates remain ({cause})",
             status=503, retryable=transient,
+            details={
+                "pool": pool,
+                "required_gb": round(required_gb, 2),
+                "available_gb": round(max(0.0, available - reserved), 2),
+                "shortfall_gb": round(max(0.0, shortfall), 2),
+            },
         )
 
     def _evict_lru_until_fits(

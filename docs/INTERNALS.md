@@ -34,8 +34,10 @@ and `gpu_total_gb(card)` take a position or pool and default to the first
 card; `_MemoryProbeAdapter.gpu_total_gb()` with no card is the largest card,
 which bounds servability. `LoadDirector._choose_gpu_locked` places a GPU
 load: first card that fits without eviction, else first card where idle
-models on that card cover the gap, else `model_too_large_for_device` with
-per-card shortfalls. A model that would join a shared worker is restricted
+models on that card cover the gap, else a capacity error with per-card
+shortfalls (message and `details.pools`): `model_too_large_for_device` when
+the model exceeds every card's capacity, `memory_busy` when muse work in
+progress holds the memory, else `insufficient_memory`. A model that would join a shared worker is restricted
 to that worker's card (`operations.shared_worker_gpu_pool`, passed in as
 `gpu_affinity_fn`). The placed pool travels as `WorkerSpec.gpu_pool`;
 `spawn_worker`, the probe child (`probe._probe_child_env`, first card) and

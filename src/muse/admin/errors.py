@@ -52,10 +52,10 @@ def install_admin_error_handler(app: FastAPI) -> None:
     app.add_exception_handler(StarletteHTTPException, _handler)
 
     from muse.admin.operations import OperationError
-    from muse.core.errors import error_response
+    from muse.core.errors import error_response, operation_error_response
 
     async def _operation_error_handler(request, exc: OperationError):
-        return error_response(exc.status, exc.code, exc.message)
+        return operation_error_response(exc)
 
     app.add_exception_handler(OperationError, _operation_error_handler)
 

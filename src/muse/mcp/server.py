@@ -72,7 +72,9 @@ output dir plus the working directory, or plus MUSE_MCP_ALLOWED_PATH_PREFIXES \
 when set (it replaces the working directory); a cwd `/` is never allowed. An \
 output path can be fed straight into the next tool, e.g. muse_generate_image \
 then muse_pixelize_image with image_path. Errors carry muse's error code and \
-message.
+message, `retryable` (true: the same call should succeed later; false: it \
+fails until something else changes), `retry_after_seconds` when muse has a \
+measured basis for one, and the facts behind a capacity or queue refusal.
 """
 _ADMIN_INSTRUCTIONS = """\
 Admin tools need the server's admin token, except muse_list_models and \
@@ -127,20 +129,26 @@ def _require_mcp() -> None:
         )
 
 
-def _upstream_error(response: httpx.Response) -> str:
-    """A short description of a muse HTTP error: the status plus the
-    server's OpenAI-shape error code and (bounded) message."""
+def _upstream_error(response: httpx.Response) -> dict:
+    """A muse HTTP error for the calling model: ``error`` is the status plus
+    the server's OpenAI-shape error code and (bounded) message; every other
+    field of the server's error object (``retryable``,
+    ``retry_after_seconds``, the facts behind a refusal) is kept as is."""
     try:
         error = response.json().get("error") or {}
-        code, message = str(error.get("code", "")), str(error.get("message", ""))
+        if not isinstance(error, dict):
+            error = {}
     except Exception:  # noqa: BLE001
-        code, message = "", ""
+        error = {}
+    code, message = str(error.get("code", "")), str(error.get("message", ""))
     text = f"muse returned HTTP {response.status_code}"
     if code:
         text += f" ({code})"
     if message:
         text += f": {message[:_MAX_ERROR_CHARS]}"
-    return text
+    out = {"error": text}
+    out.update({k: v for k, v in error.items() if k not in ("code", "message", "type")})
+    return out
 
 
 def _resource_description(model: dict) -> str | None:
@@ -376,11 +384,9 @@ class MCPServer:
             }})]
         except Exception as e:  # noqa: BLE001
             log.exception("tool %s failed", name)
-            message = (
-                _upstream_error(e.response)
-                if isinstance(e, httpx.HTTPStatusError) else str(e)
-            )
-            return [_error_block({"error": message, "tool": name})]
+            if isinstance(e, httpx.HTTPStatusError):
+                return [_error_block({**_upstream_error(e.response), "tool": name})]
+            return [_error_block({"error": str(e), "tool": name})]
 
     async def run_stdio(self) -> None:
         """Drive the MCP server over stdio (default for desktop apps)."""

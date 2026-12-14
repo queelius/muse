@@ -107,9 +107,20 @@ this order:
    of waiters, the highest `X-Muse-Priority` among them, and the age of its
    oldest waiter. A waiter older than 30 seconds wins over that score.
 
+**`X-Muse-Priority`.** Any direct request may send `X-Muse-Priority:
+<integer>`, -10 to 10, default 0 (clamped; a non-integer counts as 0). It
+enters only the score in step 3, so it decides which cold model is loaded
+next when several wait for memory. It does not reorder requests waiting
+for a slot on one model (first come, first served), never preempts a
+running request and never evicts a busy model. `/v1/submit` sends a step's
+`priority` as this header.
+
 `server.max_queue_depth` caps how many requests may wait per model; the
 next one gets `503 queue_full`. A request that waits past the limit gets
-`503 queue_timeout`.
+`503 queue_timeout`. Both are `retryable: true` and carry the queue facts
+(depth, limit, how long the request waited, and for a memory wait the
+refusal it was blocked by); see
+[errors and retries](AGENT_DISCOVERY.md#errors-and-retries) for every code.
 
 The shared queue needs no API changes. OpenAI SDK clients, `curl`, MCP
 bridges and independent agents all go through it.
@@ -199,7 +210,8 @@ reference, a dependency cycle, or a `(method, path)` that matches no
 modality route (`404` or `405`, using the gateway's own route table). Model
 problems (unknown, disabled, wrong modality) are found by the gateway when
 the step runs and show up as that step's failure, with the gateway's error
-code in `error`.
+code in `error` and its whole error object (`retryable`, any
+`retry_after_seconds`, the facts) in `error_detail`.
 
 #### Server-side binary chaining
 

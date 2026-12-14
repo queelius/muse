@@ -26,20 +26,26 @@ BATCH_STEP_SCOPE_KEY = "muse.batch_step"
 
 
 class QueueTimeout(Exception):
-    """Waited past the deadline for a concurrency slot."""
+    """Waited past the deadline for a concurrency slot or for capacity.
 
-    def __init__(self, model_id: str):
+    ``cause`` is the last capacity refusal (an ``OperationError``) a capacity
+    wait parked on, so the timeout can report what blocked the request.
+    """
+
+    def __init__(self, model_id: str, cause: Exception | None = None):
         super().__init__(f"queue timeout for {model_id!r}")
         self.model_id = model_id
+        self.cause = cause
 
 
 class QueueFull(Exception):
-    """Per-model waiter count exceeds server.max_queue_depth."""
+    """Per-model waiter count reached a queue-depth limit."""
 
-    def __init__(self, model_id: str, depth: int):
+    def __init__(self, model_id: str, depth: int, limit: int | None = None):
         super().__init__(f"queue full for {model_id!r} (depth {depth})")
         self.model_id = model_id
         self.depth = depth
+        self.limit = limit
 
 
 class ConcurrencyGate:
@@ -146,7 +152,7 @@ class ConcurrencyGate:
     def _check_depth(model_id: str, depth: int, max_queue_depth: int | None) -> None:
         for limit in (config.get("server.max_queue_depth"), max_queue_depth):
             if limit and limit > 0 and depth >= limit:
-                raise QueueFull(model_id, depth)
+                raise QueueFull(model_id, depth, limit)
 
     def _sem(self, model_id: str, cap: int) -> asyncio.Semaphore:
         sem = self._sems.get(model_id)
