@@ -53,6 +53,10 @@ _STREAM_POLL_SECONDS = 0.1
 # Every name llama-server reads as the output-token limit. Each is bounded
 # like max_tokens, and a request may send only one.
 _TOKEN_LIMIT_FIELDS = ("max_tokens", "max_completion_tokens", "n_predict")
+# llama-server fields that steer the shared server process (a slot, loaded
+# adapters) or multiply the work of one request. Muse owns these, so a
+# request that sends one is refused.
+_SERVER_CONTROL_FIELDS = ("id_slot", "lora", "n_cmpl", "n")
 
 
 class _ForwardedRequest(BaseModel):
@@ -111,6 +115,15 @@ def _field_error(model: Any, model_id: str, fields: dict[str, Any]) -> Any:
             400, "unsupported_parameter",
             "extra_body is not a request field; send backend fields at the "
             "top level of the body (the OpenAI SDK's extra_body does this)",
+        )
+    control = [name for name in _SERVER_CONTROL_FIELDS
+               if name in fields and not (name in ("n", "n_cmpl") and fields[name] == 1)]
+    if control:
+        return error_response(
+            400, "unsupported_parameter",
+            f"{', '.join(control)}: muse does not forward fields that select a "
+            "server slot, change loaded adapters or ask for several completions "
+            "in one request; send one request per completion",
         )
     limits = [name for name in _TOKEN_LIMIT_FIELDS if name in fields]
     if len(limits) > 1:

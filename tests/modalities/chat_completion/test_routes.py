@@ -453,7 +453,7 @@ def test_backend_refusal_is_relayed():
 
     client = _client_for(_Refusing())
     r = client.post("/v1/chat/completions", json={
-        "model": "refuse", "messages": [{"role": "user", "content": "hi"}], "n": 2,
+        "model": "refuse", "messages": [{"role": "user", "content": "hi"}], "top_k": 0,
     })
     assert r.status_code == 400
     assert r.json()["error"]["code"] == "backend_rejected"
@@ -461,7 +461,7 @@ def test_backend_refusal_is_relayed():
 
     with client.stream("POST", "/v1/chat/completions", json={
         "model": "refuse", "messages": [{"role": "user", "content": "hi"}],
-        "n": 2, "stream": True,
+        "top_k": 0, "stream": True,
     }) as resp:
         body = resp.read().decode()
     errors = [d for e, d in iter_sse_events(body.splitlines()) if e == "error"]
@@ -847,3 +847,15 @@ async def test_disconnect_after_first_events_releases_inference_lock(disconnect_
     finally:
         gc.enable()
         stop.set()
+
+
+@pytest.mark.parametrize("field, value", [
+    ("id_slot", 0), ("lora", [{"id": 0, "scale": 1.0}]), ("n", 4), ("n_cmpl", 4),
+])
+def test_server_control_fields_are_refused(client, field, value):
+    r = client.post("/v1/chat/completions", json={
+        "model": "fake-chat", "messages": [{"role": "user", "content": "hi"}], field: value,
+    })
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "unsupported_parameter"
+    assert field in r.json()["error"]["message"]

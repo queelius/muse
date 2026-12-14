@@ -176,10 +176,12 @@ rejected with 400 naming the field. Muse never drops or rewrites a field.
   `model` and `stream`, including fields it does not know. This covers
   the OpenAI fields (`stop`, `seed`, `tools`, `tool_choice`,
   `response_format`, `logprobs`, `frequency_penalty`, `presence_penalty`,
-  `logit_bias`, `n`, `stream_options`, ...) and `llama-server`'s own
+  `logit_bias`, `stream_options`, ...) and `llama-server`'s own
   (`top_k`, `min_p`, `repeat_penalty`, `grammar`, `cache_prompt`,
   `chat_template_kwargs`, `reasoning_format`, `n_probs`, `samplers`, ...).
-  `llama-server` validates them. When it refuses a request (4xx), muse
+  Refused with 400: `id_slot`, `lora`, and `n` or `n_cmpl` above 1,
+  because they steer the shared server process or multiply one request's
+  work. `llama-server` validates the rest. When it refuses a request (4xx), muse
   returns the same status with code `backend_rejected` and its message;
   in a stream this is an `error` event. `llama-server` ignores a field
   it does not implement.
