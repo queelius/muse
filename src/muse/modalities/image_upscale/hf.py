@@ -1,15 +1,12 @@
 """HF resolver plugin for diffusers-shape image upscalers.
 
-Sniffs HF repos for `model_index.json` (the diffusers pipeline config)
-plus the `image-to-image` tag plus an upscaler-name allowlist
-(upscaler / super-resolution / esrgan / upscale / x4-upscaler /
-ldm-super). Synthesizes a manifest with capabilities inferred from
-repo name (x4 -> [4]; fallback -> [4]).
+Sniffs HF repos whose `model_index.json` declares the diffusers pipeline
+class `StableDiffusionUpscalePipeline` (read from the Hub's config
+summary). The class, not the repo name, tells an upscaler from a regular
+image-to-image checkpoint with the same file shape. The capabilities are
+that pipeline's fixed 4x scale and defaults.
 
-Priority 105: between image/animation (110) and image/generation (100),
-so upscaler repos get correctly classified even though they share the
-diffusers `model_index.json` shape and the `image-to-image` tag with
-regular i2i checkpoints.
+Priority 105: between image/animation (110) and image/generation (100).
 
 GAN-based upscalers (AuraSR, Real-ESRGAN) have non-diffusers shapes
 and are NOT claimed by this plugin. They need their own runtime
@@ -24,10 +21,17 @@ from typing import Any, Iterable
 
 from huggingface_hub import HfApi, snapshot_download
 
-from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
+from muse.core.resolvers import (
+    ResolvedModel,
+    ResolverError,
+    SearchResult,
+    hf_commit_revision,
+)
 from muse.core.hf_plugin_helpers import (
+    diffusers_pipeline_class,
     hf_model_id,
     hf_repo_license,
+    hf_sibling_names,
     hf_tag_search,
 )
 
@@ -44,24 +48,12 @@ _PIP_EXTRAS = (
     "Pillow",
     "safetensors",
 )
-_UPSCALER_NAMES = (
-    "x4-upscaler",
-    "upscaler",
-    "super-resolution",
-    "upscale",
-    "ldm-super",
-    "esrgan",
-)
+_PIPELINE_CLASSES = frozenset({"StableDiffusionUpscalePipeline"})
 
 
-def _is_upscaler_name(repo_id: str) -> bool:
-    rid = (repo_id or "").lower()
-    return any(s in rid for s in _UPSCALER_NAMES)
-
-
-def _infer_defaults(repo_id: str) -> dict[str, Any]:
+def _pipeline_defaults() -> dict[str, Any]:
     """Defaults for the one supported pipeline (StableDiffusionUpscalePipeline,
-    fixed 4x). A future upscaler family with other scales branches here."""
+    fixed 4x). A future upscaler pipeline class with other scales branches here."""
     return {
         "default_scale": 4,
         "supported_scales": [4],
@@ -71,19 +63,20 @@ def _infer_defaults(repo_id: str) -> dict[str, Any]:
 
 
 def _sniff(info) -> bool:
-    siblings = [s.rfilename for s in getattr(info, "siblings", [])]
-    tags = getattr(info, "tags", None) or []
     has_pipeline_config = any(
-        Path(f).name == "model_index.json" for f in siblings
+        Path(f).name == "model_index.json" for f in hf_sibling_names(info)
     )
-    has_i2i_tag = "image-to-image" in tags
-    return has_pipeline_config and has_i2i_tag and _is_upscaler_name(
-        getattr(info, "id", "") or ""
-    )
+    return has_pipeline_config and diffusers_pipeline_class(info) in _PIPELINE_CLASSES
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
-    defaults = _infer_defaults(repo_id)
+    pipeline_class = diffusers_pipeline_class(info)
+    if pipeline_class not in _PIPELINE_CLASSES:
+        raise ResolverError(
+            f"image/upscale serves {', '.join(sorted(_PIPELINE_CLASSES))} repos "
+            f"only; {repo_id!r} declares diffusers pipeline class {pipeline_class!r}"
+        )
+    defaults = _pipeline_defaults()
     capabilities = {
         **defaults,
         "device": "cuda",
@@ -144,7 +137,7 @@ def _search(api: HfApi, query: str, *, sort: str, limit: int) -> Iterable[Search
     return hf_tag_search(
         api, query, sort=sort, limit=limit,
         tag="image-to-image", modality="image/upscale",
-        keep=_is_upscaler_name,
+        keep=lambda repo: diffusers_pipeline_class(repo) in _PIPELINE_CLASSES,
     )
 
 

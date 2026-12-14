@@ -5,6 +5,9 @@ covers BART/PEGASUS/T5-shape summarizers via AutoModelForSeq2SeqLM.
 Chat-style summarizers (Qwen-summarize, Llama-summarize) belong in the
 chat/completion modality.
 
+Whether a summarizer was tuned on dialog is not in the repo metadata, so
+`supports_dialog_summarization` is set only by curated entries.
+
 Priority 110: matches embedding/text. The `summarization` tag is
 specific enough that no other plugin should claim it; we don't need
 extra specificity. Wins over text/classification (200, catch-all),
@@ -22,6 +25,7 @@ from huggingface_hub import HfApi, snapshot_download
 
 from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
+    hf_has_task,
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
@@ -35,21 +39,8 @@ _RUNTIME_PATH = (
 _PIP_EXTRAS = ("torch>=2.1.0", "transformers>=4.36.0")
 
 
-# Repo-name substrings that suggest the repo was fine-tuned on dialog
-# data (meeting/chat transcripts). Used for the
-# supports_dialog_summarization capability hint.
-_DIALOG_HINTS = ("samsum", "dialog", "chat", "meeting")
-
-
 def _sniff(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    return "summarization" in tags
-
-
-def _supports_dialog(repo_id: str) -> bool:
-    """True if the repo name suggests dialog-tuned summarization."""
-    name = repo_id.lower()
-    return any(hint in name for hint in _DIALOG_HINTS)
+    return hf_has_task(info, "summarization")
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
@@ -66,7 +57,6 @@ def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
             "device": "auto",
             "default_length": "medium",
             "default_format": "paragraph",
-            "supports_dialog_summarization": _supports_dialog(repo_id),
             "memory_gb": 1.5,
             "max_input_tokens": 1024,
         },

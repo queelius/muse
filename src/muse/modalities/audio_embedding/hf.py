@@ -1,9 +1,14 @@
 """HF resolver plugin for audio embedders.
 
-Sniffs HF repos that carry the `feature-extraction` task tag AND a
-repo-name pattern matching `clap`, `mert`, `audio-encoder`, `wav2vec`,
-or `audio-embedding`. The dual check (tag plus name pattern) stops
-text-only feature extractors from being picked up.
+Sniffs HF repos that carry the `feature-extraction` task AND whose
+config `model_type` is an audio encoder architecture (`_AUDIO_MODEL_TYPES`).
+The dual check stops text-only feature extractors from being picked up.
+The repo name is never consulted.
+
+Capabilities come from metadata or the runtime: `supports_text_embeddings_too`
+is true for the CLAP architecture (a joint audio-text model); the
+embedding width and the sample rate are read by the runtime at load from
+the model config and the feature extractor.
 
 Priority 105: between embedding/text (110) and image-generation
 file-pattern (100). Loses to file-pattern plugins (GGUF,
@@ -20,16 +25,14 @@ from typing import Any, Iterable
 
 from huggingface_hub import HfApi, snapshot_download
 
-from muse.core.resolvers import (
-    ResolvedModel,
-    ResolverError,
-    SearchResult,
-    hf_commit_revision,
-)
+from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
+    hf_has_task,
     hf_model_id,
+    hf_model_type,
     hf_repo_license,
     hf_tag_search,
+    hf_tags,
     transformers_allow_patterns,
 )
 
@@ -45,87 +48,35 @@ _PIP_EXTRAS = (
 )
 
 
-_NAME_PATTERNS = (
+# transformers `model_type` values of audio encoders AutoModel loads. The
+# Hub also lists the model_type as a tag, which the search filter reads.
+_AUDIO_MODEL_TYPES = frozenset({
     "clap",
-    "mert",
-    "audio-encoder",
-    "wav2vec",
-    "audio-embedding",
-)
+    "data2vec-audio",
+    "hubert",
+    "unispeech",
+    "unispeech-sat",
+    "wav2vec2",
+    "wav2vec2-bert",
+    "wav2vec2-conformer",
+    "wavlm",
+})
 
 
 def _sniff(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    if "feature-extraction" not in tags:
+    if not hf_has_task(info, "feature-extraction"):
         return False
-    repo_id = (getattr(info, "id", "") or "").lower()
-    return any(s in repo_id for s in _NAME_PATTERNS)
-
-
-def _infer_defaults(repo_id: str) -> dict[str, Any]:
-    """Per-pattern capability defaults inferred from repo name.
-
-    The size buckets (small / base / large) follow each family's
-    naming convention; manual override via curated `capabilities:`
-    overlay or per-call request fields wins.
-    """
-    rid = repo_id.lower()
-    # CLAP family: cross-modal aligned audio + text.
-    if "clap" in rid:
-        return {
-            "supports_text_embeddings_too": True,
-            "dimensions": 512,
-            "sample_rate": 48000,
-        }
-    # MERT v1: music understanding, mean-pool over time. Needs
-    # trust_remote_code=True (the repo ships a custom feature
-    # extractor); _download already pulls *.py for this reason, so
-    # the capability must actually be set or the runtime's
-    # trust_remote_code=False default raises transformers' error at
-    # load. Only the MERT family gets this flag; every other pattern
-    # stays security-conservative (no trust_remote_code key at all).
-    if "mert" in rid:
-        return {
-            "supports_text_embeddings_too": False,
-            "dimensions": 768,
-            "sample_rate": 24000,
-            "trust_remote_code": True,
-        }
-    # wav2vec / wav2vec2: speech foundation models, hidden_size pool.
-    if "wav2vec" in rid:
-        if "large" in rid:
-            return {
-                "supports_text_embeddings_too": False,
-                "dimensions": 1024,
-                "sample_rate": 16000,
-            }
-        return {
-            "supports_text_embeddings_too": False,
-            "dimensions": 768,
-            "sample_rate": 16000,
-        }
-    # Generic audio-encoder / audio-embedding: leave dimensions absent
-    # so the runtime auto-detects.
-    return {
-        "supports_text_embeddings_too": False,
-        "sample_rate": 16000,
-    }
+    return hf_model_type(info) in _AUDIO_MODEL_TYPES
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
-    defaults = _infer_defaults(repo_id)
     capabilities: dict[str, Any] = {
         "device": "auto",
         "memory_gb": 1.0,
         "max_duration_seconds": 60.0,
+        "supports_text_embeddings_too": hf_model_type(info) == "clap",
     }
-    capabilities.update(defaults)
     revision = hf_commit_revision(info)
-    if capabilities.get("trust_remote_code") and revision is None:
-        raise ResolverError(
-            f"refusing to enable trust_remote_code for {repo_id!r} without "
-            "an immutable Hugging Face commit"
-        )
 
     manifest = {
         "model_id": hf_model_id(repo_id),
@@ -167,16 +118,15 @@ def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
 
 
 def _search(api: HfApi, query: str, *, sort: str, limit: int) -> Iterable[SearchResult]:
-    """Search HuggingFace for feature-extraction repos matching audio
-    name patterns.
+    """Search HuggingFace for feature-extraction repos of audio encoders.
 
-    Filter: feature-extraction task tag. Returns one row per repo
-    whose id contains a recognized audio-embedding family marker.
+    Filter: feature-extraction task tag. Keeps repos whose tags include an
+    audio encoder model_type (the Hub tags each repo with its model_type).
     """
     return hf_tag_search(
         api, query, sort=sort, limit=limit,
         tag="feature-extraction", modality="audio/embedding",
-        keep=lambda rid: any(s in rid.lower() for s in _NAME_PATTERNS),
+        keep=lambda repo: bool(hf_tags(repo) & _AUDIO_MODEL_TYPES),
     )
 
 

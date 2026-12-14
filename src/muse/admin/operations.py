@@ -1506,11 +1506,24 @@ def probe_model(
     )
 
 
-def pull_model(identifier: str, *, store: JobStore, job: Job) -> None:
+def pull_model(
+    identifier: str,
+    *,
+    store: JobStore,
+    job: Job,
+    modality: str | None = None,
+    catalog_id: str | None = None,
+    base: str | None = None,
+    no_probe: bool = False,
+) -> None:
     """Async wrapper around `muse pull <identifier>`.
 
     `identifier` may be a curated alias, a bundled model id, or a
-    resolver URI. The subprocess persists the resulting catalog entry
+    resolver URI. `modality`, `catalog_id`, `base` and `no_probe` map to
+    `muse pull --modality/--id/--base/--no-probe` (validated by the
+    route; `catalog_id` is not named `model_id` because launch_async
+    already passes the identifier under that name). The subprocess
+    persists the resulting catalog entry
     directly (catalog.json is written under MUSE_CATALOG_DIR); the next
     `enable` call sees it because `known_models()` re-merges whenever
     the catalog file's mtime changes. (It did NOT before that mtime
@@ -1519,9 +1532,19 @@ def pull_model(identifier: str, *, store: JobStore, job: Job) -> None:
     enable 404'd "unknown model" for anything pulled after the freeze.)
     """
     store.update(job.job_id, state="running")
-    # "--" terminates option parsing (see probe_model's comment) so an
-    # identifier beginning with "-" is always treated as positional.
-    cmd = [sys.executable, "-m", "muse.cli", "pull", "--", identifier]
+    # Options use the `--name=value` form so a value can never be read as
+    # another option. "--" terminates option parsing (see probe_model's
+    # comment) so an identifier beginning with "-" is always positional.
+    cmd = [sys.executable, "-m", "muse.cli", "pull"]
+    if modality is not None:
+        cmd.append(f"--modality={modality}")
+    if catalog_id is not None:
+        cmd.append(f"--id={catalog_id}")
+    if base is not None:
+        cmd.append(f"--base={base}")
+    if no_probe:
+        cmd.append("--no-probe")
+    cmd.extend(["--", identifier])
     _run_subprocess_into_job(
         cmd, store=store, job=job, success_op="pull",
         timeout=_pull_job_timeout(),

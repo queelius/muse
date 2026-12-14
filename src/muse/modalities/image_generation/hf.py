@@ -1,14 +1,22 @@
 """HF resolver plugin for diffusers text-to-image models.
 
 Sniffs HF repos for `model_index.json` (the diffusers pipeline config)
-plus the `text-to-image` tag. Synthesizes a manifest with capabilities
-inferred from repo name (turbo/flux/sdxl/sd3 patterns set sensible
-default steps/guidance/size).
+plus the `text-to-image` task, or a LoRA adapter repo. The runtime is
+chosen by the diffusers pipeline class (model_index.json `_class_name`,
+read from the Hub's config summary or the `diffusers:<Class>` tag):
+`Flux2KleinPipeline` goes to the reference-image runtime, everything else
+to the generic diffusers runtime. The repo name is never consulted.
+
+Step, guidance and size defaults are not in repo metadata. The generic
+runtime leaves them to the pipeline's own call defaults unless a curated
+entry states them. Klein presets follow the pipeline's `is_distilled`
+flag in model_index.json (4-step distilled vs 28-step undistilled).
 
 Loaded via single-file import; no relative imports.
 """
 from __future__ import annotations
 
+import copy
 import logging
 import re
 from pathlib import Path
@@ -23,9 +31,11 @@ from muse.core.resolvers import (
     hf_commit_revision,
 )
 from muse.core.hf_plugin_helpers import (
+    diffusers_pipeline_class,
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
+    read_repo_json,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,83 +68,13 @@ _KLEIN_PIP_EXTRAS = (
 )
 
 
-def _is_klein_name(ref: str) -> bool:
-    """True when a repo id or muse catalog id names a FLUX.2 klein model.
-
-    Tests the name part (after the last "/"), case-insensitively, so it
-    matches `black-forest-labs/FLUX.2-klein-4B` and `flux2-klein-4b` alike.
-    """
-    name = ref.rsplit("/", 1)[-1].lower()
-    return "flux.2-klein" in name or "flux2-klein" in name
+_KLEIN_PIPELINE_CLASS = "Flux2KleinPipeline"
 
 
-def _is_klein_base_name(ref: str) -> bool:
-    """True for a non-distilled klein "base" repo or catalog id."""
-    return _is_klein_name(ref) and "base" in ref.rsplit("/", 1)[-1].lower()
-
-
-def _curated_reference_opt_in(ref: str) -> bool:
-    """True when the curated entry for `ref` sets `reference_runtime: true`.
-
-    `ref` is an HF repo id (matched against the entry's hf:// URI) or a muse
-    catalog id (matched against the entry's id), case-insensitively. This is
-    the only way a klein "base" repo reaches the reference runtime with its
-    undistilled presets: an explicit curated entry, never a name match.
-    """
-    try:
-        from muse.core.curated import load_curated
-
-        entries = load_curated()
-    except Exception as e:  # noqa: BLE001 - a broken yaml must not break resolve
-        logger.debug("curated lookup failed for %s: %s", ref, e)
-        return False
-    key = ref.lower()
-    for e in entries:
-        uri_ref = None
-        if e.uri and e.uri.startswith("hf://"):
-            uri_ref = e.uri[len("hf://"):].split("@", 1)[0].lower()
-        if e.id.lower() == key or uri_ref == key:
-            return (e.capabilities or {}).get("reference_runtime") is True
-    return False
-
-
-def _reference_family(
-    repo_id: str, *, allow_base: bool = False,
-) -> dict[str, Any] | None:
-    """Capabilities for repos served by the reference-image runtime, else None.
-
-    Matches distilled FLUX.2 klein on the repo name part, case-insensitively. Returns
-    a fresh dict each call so callers may mutate it. `allow_base` keeps
-    non-distilled "base" names (used for LoRA bases, whose adapter decides).
-    A "base" repo opted in by a curated `reference_runtime: true` entry is
-    always kept and gets undistilled presets (28 steps, real CFG 4.0).
-    """
-    if not _is_klein_name(repo_id):
-        return None
-    is_base = _is_klein_base_name(repo_id)
-    opted_in = is_base and _curated_reference_opt_in(repo_id)
-    # Non-distilled "base" checkpoints are not tuned for the 4-step schedule.
-    if is_base and not (allow_base or opted_in):
-        return None
-    caps = _klein_capabilities()
-    if opted_in:
-        caps.update(
-            default_steps=28,
-            default_guidance=4.0,
-            supports_guidance=True,
-            quality_presets={
-                "low": {"steps": 20, "max_pixels": 1048576},
-                "medium": {"steps": 28},
-                "high": {"steps": 50},
-            },
-        )
-    return caps
-
-
-def _klein_capabilities() -> dict[str, Any]:
-    """Fresh distilled-klein capability dict (4-step presets)."""
-    return {
-        "pipeline_class": "Flux2KleinPipeline",
+def _klein_capabilities(*, distilled: bool) -> dict[str, Any]:
+    """Fresh klein capability dict; presets follow the checkpoint's distillation."""
+    caps: dict[str, Any] = {
+        "pipeline_class": _KLEIN_PIPELINE_CLASS,
         "default_size": [1024, 1024],
         "default_steps": 4,
         "default_guidance": 1.0,
@@ -156,48 +96,48 @@ def _klein_capabilities() -> dict[str, Any]:
         "supports_inpainting": False,
         "supports_variations": False,
     }
+    if not distilled:
+        # Undistilled checkpoints use real CFG and a longer schedule.
+        caps.update(
+            default_steps=28,
+            default_guidance=4.0,
+            supports_guidance=True,
+            quality_presets={
+                "low": {"steps": 20, "max_pixels": 1048576},
+                "medium": {"steps": 28},
+                "high": {"steps": 50},
+            },
+        )
+    return caps
 
 
-def _infer_defaults(repo_id: str) -> dict[str, Any]:
-    """Sensible per-pattern defaults so each model lands with reasonable
-    steps/guidance/size without users having to tweak. Override per-call
-    via request fields or per-model via curated capabilities overlay."""
-    rid = repo_id.lower()
-    if "flux" in rid and "schnell" in rid:
-        return {
-            "default_size": [1024, 1024],
-            "default_steps": 4,
-            "default_guidance": 0.0,
-        }
-    if "flux" in rid and "dev" in rid:
-        return {
-            "default_size": [1024, 1024],
-            "default_steps": 28,
-            "default_guidance": 3.5,
-        }
-    if "turbo" in rid:
-        return {
-            "default_size": [512, 512],
-            "default_steps": 1,
-            "default_guidance": 0.0,
-        }
-    if "sdxl" in rid or "stable-diffusion-xl" in rid:
-        return {
-            "default_size": [1024, 1024],
-            "default_steps": 25,
-            "default_guidance": 7.5,
-        }
-    if "stable-diffusion-3" in rid or "sd3" in rid:
-        return {
-            "default_size": [1024, 1024],
-            "default_steps": 28,
-            "default_guidance": 4.5,
-        }
-    return {
-        "default_size": [512, 512],
-        "default_steps": 25,
-        "default_guidance": 7.5,
-    }
+# The keys a klein LoRA inherits from its base entry's manifest.
+_KLEIN_PRESET_KEYS = (
+    "default_steps", "default_guidance", "supports_guidance", "quality_presets",
+)
+
+
+def _klein_distilled(repo_id: str, revision: str | None) -> bool:
+    """The pipeline's `is_distilled` flag from the repo's model_index.json.
+
+    diffusers' Flux2KleinPipeline registers `is_distilled` (default False)
+    and itself skips CFG when it is set, so muse follows the same flag.
+    """
+    index = read_repo_json(repo_id, "model_index.json", revision=revision) or {}
+    return index.get("is_distilled") is True
+
+
+_STANDARD_CAPABILITIES = {
+    "supports_negative_prompt": True,
+    "supports_seeded_generation": True,
+    "supports_img2img": True,
+    # Most diffusers text-to-image checkpoints support inpainting and
+    # variations via from_pipe(...) on the AutoPipelineForInpainting /
+    # AutoPipelineForImage2Image factories. Default both to True; rare
+    # exceptions can be overridden per-curated-entry.
+    "supports_inpainting": True,
+    "supports_variations": True,
+}
 
 
 def _is_lora_adapter(siblings: list[str], tags: list[str]) -> bool:
@@ -277,6 +217,61 @@ def _estimate_repo_weights_gb(repo_id: str) -> float | None:
         return None
 
 
+def _hf_base_klein_presets(repo_id: str) -> dict[str, Any] | None:
+    """Klein presets for an HF base repo, or None when it is not klein.
+
+    Reads the base repo's pipeline class from its Hub metadata and, for
+    klein, its `is_distilled` flag. Failure to read raises: the runtime
+    cannot be chosen without it.
+    """
+    try:
+        info = HfApi().model_info(repo_id)
+    except Exception as exc:  # noqa: BLE001
+        raise ResolverError(
+            f"could not read the LoRA base {repo_id!r} from the Hub to choose "
+            f"its runtime: {type(exc).__name__}: {exc}"
+        ) from exc
+    if diffusers_pipeline_class(info) != _KLEIN_PIPELINE_CLASS:
+        return None
+    caps = _klein_capabilities(
+        distilled=_klein_distilled(repo_id, hf_commit_revision(info)),
+    )
+    return {key: caps[key] for key in _KLEIN_PRESET_KEYS}
+
+
+def _base_klein_presets(base: str) -> dict[str, Any] | None:
+    """Klein presets for a LoRA base, or None when the base is not klein.
+
+    `base` is a muse catalog id or an HF repo id. A pulled muse id is read
+    from its own manifest (klein when its pipeline_class says so; presets
+    are copied from it). An unpulled curated id is read through its HF
+    URI. Anything else must be an `org/name` HF repo.
+    """
+    if "/" in base:
+        return _hf_base_klein_presets(base)
+    from muse.core.catalog import get_manifest
+
+    try:
+        manifest = get_manifest(base)
+    except Exception:  # noqa: BLE001 - unknown id
+        manifest = None
+    if isinstance(manifest, dict):
+        caps = manifest.get("capabilities") or {}
+        if caps.get("pipeline_class") != _KLEIN_PIPELINE_CLASS:
+            return None
+        defaults = _klein_capabilities(distilled=True)
+        return {key: copy.deepcopy(caps.get(key, defaults[key])) for key in _KLEIN_PRESET_KEYS}
+    from muse.core.curated import find_curated
+
+    entry = find_curated(base)
+    if entry is not None and entry.uri and entry.uri.startswith("hf://"):
+        return _hf_base_klein_presets(entry.uri[len("hf://"):].split("@", 1)[0])
+    raise ResolverError(
+        f"LoRA base {base!r} is not a pulled model, a curated id or an "
+        f"org/name Hugging Face repo; pull the base first or pass --base"
+    )
+
+
 _STEP_SUFFIX_RE = re.compile(r"[_-]\d{3,}$")
 
 
@@ -303,17 +298,16 @@ def _resolve_lora(
     """Synthesize a manifest for an adapter-only repo.
 
     The manifest reuses the standard diffusers runtime, or the
-    reference-image runtime when the effective base names a FLUX.2 klein
-    model; either runtime's lora_adapter branch loads the BASE pipeline and
+    reference-image runtime when the effective base is a FLUX.2 klein
+    pipeline (per its metadata or pulled manifest); either runtime's
+    lora_adapter branch loads the BASE pipeline and
     layers the adapter on top (unfused). base_model may be absent here
     (tagless repo with no --base override); catalog.pull validates the
     merged result.
 
     `base_override` (the operator's `--base` pin, fix I2) wins over the
-    tag-declared base when set. Generation defaults (steps/guidance/size)
-    and the memory estimate then derive from this EFFECTIVE base, so a
-    `--base sdxl-turbo` pairing re-derives turbo defaults instead of
-    keeping whatever the adapter's own tags declared.
+    tag-declared base when set. The runtime, klein presets and the memory
+    estimate then derive from this EFFECTIVE base.
     """
     siblings = [s.rfilename for s in getattr(info, "siblings", [])]
     tags = getattr(info, "tags", None) or []
@@ -343,14 +337,16 @@ def _resolve_lora(
         )
 
     base = base_override or _lora_base_from_tags(tags)
-    klein_caps = _reference_family(base, allow_base=True) if base else None
-    if klein_caps is not None:
+    klein_presets = _base_klein_presets(base) if base else None
+    if klein_presets is not None:
         # FLUX.2 klein base: the reference-image runtime (Flux2KleinPipeline,
         # model CPU offload). Its img2img/inpaint/variations flags stay False.
+        # Step and guidance presets follow the base's distillation.
         runtime_path = _REFERENCE_RUNTIME_PATH
         pip_extras = _KLEIN_LORA_PIP_EXTRAS
         capabilities: dict[str, Any] = {
-            **klein_caps,
+            **_klein_capabilities(distilled=True),
+            **klein_presets,
             "lora_adapter": True,
             "lora_scale": 1.0,
             "base_model": base,
@@ -363,18 +359,12 @@ def _resolve_lora(
     else:
         runtime_path = _RUNTIME_PATH
         pip_extras = _LORA_PIP_EXTRAS
+        # Step, guidance and size defaults are left to the base pipeline
+        # (or a curated entry); they are not in the adapter's metadata.
         capabilities = {
-            # Generation defaults follow the EFFECTIVE base (override wins
-            # over tag-declared); turbo bases get 1-step/no-guidance
-            # automatically, whether declared by the repo or by --base.
-            **_infer_defaults(base if base else repo_id),
             "lora_adapter": True,
             "lora_scale": 1.0,
-            "supports_negative_prompt": True,
-            "supports_seeded_generation": True,
-            "supports_img2img": True,
-            "supports_inpainting": True,
-            "supports_variations": True,
+            **_STANDARD_CAPABILITIES,
         }
         if base:
             capabilities["base_model"] = base
@@ -456,33 +446,24 @@ def _resolve(
     # Non-LoRA t2i repos have no base to override; base_override is a
     # silent no-op below (falls through to the standard pipeline path).
 
-    reference_caps = _reference_family(repo_id)
-    if reference_caps is not None:
-        capabilities = reference_caps
+    is_klein = diffusers_pipeline_class(info) == _KLEIN_PIPELINE_CLASS
+    if is_klein:
+        capabilities = _klein_capabilities(
+            distilled=_klein_distilled(repo_id, revision),
+        )
         runtime_path = _REFERENCE_RUNTIME_PATH
         pip_extras = _KLEIN_PIP_EXTRAS
     else:
         runtime_path = _RUNTIME_PATH
         pip_extras = _PIP_EXTRAS
-        capabilities = {
-            **_infer_defaults(repo_id),
-            "supports_negative_prompt": True,
-            "supports_seeded_generation": True,
-            "supports_img2img": True,
-            # Most diffusers text-to-image checkpoints support inpainting
-            # and variations via from_pipe(...) on the AutoPipelineForInpainting /
-            # AutoPipelineForImage2Image factories. Default both to True; rare
-            # exceptions can be overridden per-curated-entry.
-            "supports_inpainting": True,
-            "supports_variations": True,
-        }
+        capabilities = dict(_STANDARD_CAPABILITIES)
     manifest = {
         "model_id": hf_model_id(repo_id),
         "modality": "image/generation",
         "hf_repo": repo_id,
         "description": (
             f"Diffusers reference-image model: {repo_id}"
-            if reference_caps is not None
+            if is_klein
             else f"Diffusers text-to-image: {repo_id}"
         ),
         "license": hf_repo_license(info),

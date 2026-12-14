@@ -277,6 +277,81 @@ class TestPullRoute:
         assert r.json()["error"]["code"] == "missing_identifier"
 
 
+class TestPullOptions:
+    """modality / id / base / no_probe in the pull body."""
+
+    def _launch(self, monkeypatch):
+        from muse.admin.jobs import Job
+        captured = {}
+
+        def fake_launch(op, **kwargs):
+            captured.update(kwargs)
+            return Job(job_id="j", op="pull", model_id=kwargs["model_id"])
+
+        monkeypatch.setattr("muse.admin.routes.models.launch_async", fake_launch)
+        return captured
+
+    def test_options_reach_the_job(self, client, headers, tmp_catalog, monkeypatch):
+        captured = self._launch(monkeypatch)
+        r = client.post(
+            "/v1/admin/models/_/pull", headers=headers,
+            json={
+                "identifier": "hf://org/t5-translator", "modality": "text/translation",
+                "id": "my-t5", "no_probe": True,
+            },
+        )
+        assert r.status_code == 202, r.json()
+        assert captured["modality"] == "text/translation"
+        assert captured["model_id"] == "hf://org/t5-translator"
+        assert captured["catalog_id"] == "my-t5"
+        assert captured["no_probe"] is True
+        assert "base" not in captured
+
+    def test_base_option(self, client, headers, tmp_catalog, monkeypatch):
+        captured = self._launch(monkeypatch)
+        r = client.post(
+            "/v1/admin/models/_/pull", headers=headers,
+            json={"identifier": "hf://org/lora", "base": "sdxl-turbo"},
+        )
+        assert r.status_code == 202
+        assert captured["base"] == "sdxl-turbo"
+        assert "no_probe" not in captured
+
+    def test_unknown_modality_is_400(self, client, headers, tmp_catalog, monkeypatch):
+        self._launch(monkeypatch)
+        r = client.post(
+            "/v1/admin/models/_/pull", headers=headers,
+            json={"identifier": "hf://org/x", "modality": "audio/nope"},
+        )
+        assert r.status_code == 400
+        body = r.json()["error"]
+        assert body["code"] == "invalid_parameter"
+        assert "audio/nope" in body["message"]
+        assert "text/translation" in body["message"]
+
+    def test_modality_needs_a_uri(self, client, headers, tmp_catalog, monkeypatch):
+        self._launch(monkeypatch)
+        r = client.post(
+            "/v1/admin/models/_/pull", headers=headers,
+            json={"identifier": "kokoro-82m", "modality": "audio/speech"},
+        )
+        assert r.status_code == 400
+
+    @pytest.mark.parametrize("body", [
+        {"modality": ""}, {"modality": 3}, {"id": "-x"}, {"base": ""},
+        {"no_probe": "yes"},
+    ])
+    def test_bad_option_values_are_400(
+        self, client, headers, tmp_catalog, monkeypatch, body,
+    ):
+        self._launch(monkeypatch)
+        r = client.post(
+            "/v1/admin/models/_/pull", headers=headers,
+            json={"identifier": "hf://org/x", **body},
+        )
+        assert r.status_code == 400
+
+
 class TestDeleteRoute:
     def test_unknown_returns_404(self, client, headers, tmp_catalog):
         _seed_catalog({})

@@ -244,7 +244,7 @@ def test_resolve_unrecognized_repo_shape_raises():
             tags=["some-unsupported-tag"],
         )
         r = HFResolver()
-        with pytest.raises(ResolverError, match="no HF plugin matched"):
+        with pytest.raises(ResolverError, match="Pass --modality"):
             r.resolve("hf://org/weird-repo")
 
 
@@ -465,7 +465,7 @@ def test_resolve_unknown_error_message_includes_repo_diagnostics():
             resolver.resolve("hf://x/y")
         except ResolverError as e:
             msg = str(e)
-            assert "no HF plugin matched" in msg
+            assert "Pass --modality" in msg
             assert "x/y" in msg
             assert "something-unknown" in msg
             assert "random.bin" in msg

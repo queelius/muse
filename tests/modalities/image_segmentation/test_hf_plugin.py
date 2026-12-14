@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+
+import pytest
 from unittest.mock import MagicMock
 
 from muse.modalities.image_segmentation.hf import HF_PLUGIN
 
 
-def _fake_info(*, repo_id="x", siblings=(), tags=(), card_data=None):
+def _fake_info(*, repo_id="x", siblings=(), tags=(), card_data=None, model_type=None):
     return SimpleNamespace(
         id=repo_id,
         siblings=[SimpleNamespace(rfilename=f) for f in siblings],
         tags=list(tags),
         card_data=card_data,
+        config={"model_type": model_type} if model_type else None,
     )
 
 
@@ -53,10 +56,18 @@ def test_sniff_mask_generation_tag():
     assert HF_PLUGIN["sniff"](info) is True
 
 
-def test_sniff_image_segmentation_tag_with_sam_name():
+def test_sniff_image_segmentation_tag_with_sam_config():
+    for model_type in ("sam", "sam2", "sam_hq"):
+        info = _fake_info(
+            repo_id="org/any", tags=["image-segmentation"], model_type=model_type,
+        )
+        assert HF_PLUGIN["sniff"](info) is True, model_type
+
+
+def test_sniff_ignores_sam_in_the_name():
     for repo_id in ("facebook/sam-vit-base", "someone/SAM2-finetune", "x/sam"):
         info = _fake_info(repo_id=repo_id, tags=["image-segmentation"])
-        assert HF_PLUGIN["sniff"](info) is True, repo_id
+        assert HF_PLUGIN["sniff"](info) is False, repo_id
 
 
 def test_sniff_rejects_non_mask_generation_segmenters():
@@ -98,47 +109,22 @@ def test_sniff_handles_missing_tags_attr():
 # ---------------- _resolve: SAM-2 family ----------------
 
 
-def test_resolve_sam2_hiera_tiny_capabilities():
-    info = _fake_info(
-        repo_id="facebook/sam2-hiera-tiny",
-        tags=["mask-generation"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "facebook/sam2-hiera-tiny", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert caps["max_masks"] == 64
-    assert caps["memory_gb"] == 0.8
+@pytest.mark.parametrize("repo_id", [
+    "facebook/sam2-hiera-tiny", "facebook/sam2-hiera-large",
+    "user/some-other-segmenter",
+])
+def test_resolve_capabilities_are_the_runtime_prompt_kinds(repo_id):
+    """Size-dependent values (mask cap, memory) are not guessed from the
+    name: the runtime default and the measured or on-disk size apply, and
+    curated entries state them."""
+    info = _fake_info(repo_id=repo_id, tags=["mask-generation"])
+    caps = HF_PLUGIN["resolve"](repo_id, None, info).manifest["capabilities"]
+    assert "max_masks" not in caps
+    assert "memory_gb" not in caps
     assert caps["supports_text_prompts"] is False
     assert caps["supports_point_prompts"] is True
     assert caps["supports_box_prompts"] is True
     assert caps["supports_automatic"] is True
-
-
-def test_resolve_sam2_hiera_base_plus_capabilities():
-    info = _fake_info(
-        repo_id="facebook/sam2-hiera-base-plus",
-        tags=["mask-generation"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "facebook/sam2-hiera-base-plus", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert caps["max_masks"] == 64
-    assert caps["memory_gb"] == 1.5
-
-
-def test_resolve_sam2_hiera_large_capabilities():
-    info = _fake_info(
-        repo_id="facebook/sam2-hiera-large",
-        tags=["mask-generation"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "facebook/sam2-hiera-large", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert caps["max_masks"] == 64
-    assert caps["memory_gb"] == 2.5
 
 
 def test_resolve_original_sam_family():
@@ -151,22 +137,6 @@ def test_resolve_original_sam_family():
     )
     caps = resolved.manifest["capabilities"]
     assert caps["supports_point_prompts"] is True
-    assert caps["supports_text_prompts"] is False
-
-
-def test_resolve_fallback_capabilities():
-    info = _fake_info(
-        repo_id="user/some-other-segmenter",
-        tags=["mask-generation"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "user/some-other-segmenter", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert caps["max_masks"] == 16
-    assert caps["supports_point_prompts"] is True
-    assert caps["supports_box_prompts"] is True
-    assert caps["supports_automatic"] is True
     assert caps["supports_text_prompts"] is False
 
 

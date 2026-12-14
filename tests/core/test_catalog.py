@@ -4308,7 +4308,7 @@ def test_pull_curated_klein_lora_lands_curated_capabilities(tmp_catalog):
     from muse.core.curated import find_curated
     from muse.modalities.image_generation.hf import _resolve_lora
     from tests.modalities.image_generation.test_hf_plugin import (
-        _LIMBIC_REPO, _limbic_info,
+        _LIMBIC_REPO, _limbic_info, fake_klein_hub,
     )
 
     curated = find_curated("klein-pixel-art")
@@ -4319,7 +4319,8 @@ def test_pull_curated_klein_lora_lands_curated_capabilities(tmp_catalog):
 
     info = _limbic_info()
     info.sha = "0ac8e5c3400af68228811edc324721e25fc26777"
-    resolved = _resolve_lora(_LIMBIC_REPO, info)
+    with fake_klein_hub():
+        resolved = _resolve_lora(_LIMBIC_REPO, info)
     synthesized = dict(resolved.manifest["capabilities"])
     weights = tmp_catalog / "weights" / "klein-pixel-art"
     resolved = dataclasses.replace(

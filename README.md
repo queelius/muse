@@ -413,7 +413,7 @@ for diagnosis. A null reason is not a dependency or inference smoke test.
 | Command | Description |
 |---|---|
 | `muse serve` | start the HTTP gateway and load models on demand |
-| `muse pull <model-id-or-uri>` | download weights + install deps + run probe (accepts bundled id OR resolver URI like `hf://org/repo@variant`; a failed probe exits 1 and leaves the model disabled; `--no-probe` opts out; `--id` names the catalog entry for a URI) |
+| `muse pull <model-id-or-uri>` | download weights + install deps + run probe (accepts bundled id OR resolver URI like `hf://org/repo@variant`; a failed probe exits 1 and leaves the model disabled; `--no-probe` opts out; `--id` names the catalog entry for a URI; `--modality <tag>` picks the modality when the repo's Hub metadata does not decide it, since muse never guesses from repo names) |
 | `muse search <query> [--modality M]` | search Hugging Face via the available modality plugins |
 | `muse models list [--modality X]` | list known/pulled models with five-state status (enabled_loaded / enabled_unloaded / disabled / recommended / available) |
 | `muse models info <model-id>` | show catalog entry |

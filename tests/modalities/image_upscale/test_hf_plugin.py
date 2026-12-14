@@ -5,9 +5,13 @@ from unittest.mock import MagicMock
 from muse.modalities.image_upscale.hf import HF_PLUGIN
 
 
-def _fake_info(*, repo_id="x", siblings=(), tags=()):
+_UPSCALE = "StableDiffusionUpscalePipeline"
+
+
+def _fake_info(*, repo_id="x", siblings=(), tags=(), pipeline_class=None):
     return SimpleNamespace(
         id=repo_id,
+        config={"diffusers": {"_class_name": pipeline_class}} if pipeline_class else None,
         siblings=[SimpleNamespace(rfilename=f) for f in siblings],
         tags=list(tags),
         card_data=None,
@@ -45,6 +49,7 @@ def test_sniff_x4_upscaler():
             "unet/diffusion_pytorch_model.safetensors",
         ],
         tags=["image-to-image", "diffusers"],
+        pipeline_class=_UPSCALE,
     )
     assert HF_PLUGIN["sniff"](info) is True
 
@@ -68,11 +73,11 @@ def test_sniff_rejects_repo_without_model_index():
     assert HF_PLUGIN["sniff"](info) is False
 
 
-def test_sniff_rejects_repo_without_i2i_tag():
+def test_sniff_needs_the_pipeline_class_not_the_name():
     info = _fake_info(
         repo_id="stabilityai/stable-diffusion-x4-upscaler",
         siblings=["model_index.json"],
-        tags=["text-to-image"],
+        tags=["image-to-image"],
     )
     assert HF_PLUGIN["sniff"](info) is False
 
@@ -89,22 +94,13 @@ def test_sniff_aura_currently_excluded():
     assert HF_PLUGIN["sniff"](info) is False
 
 
-def test_sniff_super_resolution_name():
-    info = _fake_info(
-        repo_id="acme/super-resolution-pipeline",
-        siblings=["model_index.json"],
-        tags=["image-to-image"],
-    )
-    assert HF_PLUGIN["sniff"](info) is True
-
-
-def test_sniff_ldm_super_name():
-    info = _fake_info(
-        repo_id="acme/ldm-super-resolution",
-        siblings=["model_index.json"],
-        tags=["image-to-image"],
-    )
-    assert HF_PLUGIN["sniff"](info) is True
+def test_sniff_ignores_upscaler_words_in_the_name():
+    for repo_id in ("acme/super-resolution-pipeline", "acme/ldm-super-resolution"):
+        info = _fake_info(
+            repo_id=repo_id, siblings=["model_index.json"], tags=["image-to-image"],
+            pipeline_class="StableDiffusionImg2ImgPipeline",
+        )
+        assert HF_PLUGIN["sniff"](info) is False, repo_id
 
 
 def test_resolve_x4_upscaler_capabilities():
@@ -112,6 +108,7 @@ def test_resolve_x4_upscaler_capabilities():
         repo_id="stabilityai/stable-diffusion-x4-upscaler",
         siblings=["model_index.json"],
         tags=["image-to-image"],
+        pipeline_class=_UPSCALE,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-diffusion-x4-upscaler", None, info,
@@ -124,18 +121,17 @@ def test_resolve_x4_upscaler_capabilities():
     assert caps["device"] == "cuda"
 
 
-def test_resolve_fallback_capabilities():
+def test_resolve_refuses_another_pipeline_class():
+    import pytest
+
+    from muse.core.resolvers import ResolverError
+
     info = _fake_info(
-        repo_id="user/some-other-upscaler",
-        siblings=["model_index.json"],
-        tags=["image-to-image"],
+        repo_id="user/some-other-upscaler", siblings=["model_index.json"],
+        tags=["image-to-image"], pipeline_class="StableDiffusionImg2ImgPipeline",
     )
-    resolved = HF_PLUGIN["resolve"](
-        "user/some-other-upscaler", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert caps["default_scale"] == 4
-    assert caps["supported_scales"] == [4]
+    with pytest.raises(ResolverError, match="StableDiffusionUpscalePipeline"):
+        HF_PLUGIN["resolve"]("user/some-other-upscaler", None, info)
 
 
 def test_resolve_modality_is_image_upscale():
@@ -143,6 +139,7 @@ def test_resolve_modality_is_image_upscale():
         repo_id="stabilityai/stable-diffusion-x4-upscaler",
         siblings=["model_index.json"],
         tags=["image-to-image"],
+        pipeline_class=_UPSCALE,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-diffusion-x4-upscaler", None, info,
@@ -155,6 +152,7 @@ def test_resolve_backend_path_points_at_diffusers_upscaler():
         repo_id="stabilityai/stable-diffusion-x4-upscaler",
         siblings=["model_index.json"],
         tags=["image-to-image"],
+        pipeline_class=_UPSCALE,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-diffusion-x4-upscaler", None, info,
@@ -170,6 +168,7 @@ def test_resolve_pip_extras_includes_diffusers_and_transformers():
         repo_id="stabilityai/stable-diffusion-x4-upscaler",
         siblings=["model_index.json"],
         tags=["image-to-image"],
+        pipeline_class=_UPSCALE,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-diffusion-x4-upscaler", None, info,
@@ -185,6 +184,7 @@ def test_resolve_synthesizes_model_id():
         repo_id="stabilityai/stable-diffusion-x4-upscaler",
         siblings=["model_index.json"],
         tags=["image-to-image"],
+        pipeline_class=_UPSCALE,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-diffusion-x4-upscaler", None, info,
@@ -197,20 +197,22 @@ def test_search_yields_only_upscaler_results():
     api.list_models.return_value = [
         SimpleNamespace(
             id="stabilityai/stable-diffusion-x4-upscaler", downloads=1000,
+            tags=[f"diffusers:{_UPSCALE}"],
         ),
         # NOT an upscaler; gets filtered out.
         SimpleNamespace(
             id="runwayml/stable-diffusion-v1-5", downloads=2000,
+            tags=["diffusers:StableDiffusionPipeline"],
         ),
+        # Upscaler-sounding name, other class: filtered out too.
         SimpleNamespace(
             id="acme/ldm-super-resolution", downloads=50,
+            tags=["diffusers:LDMSuperResolutionPipeline"],
         ),
     ]
     results = list(HF_PLUGIN["search"](api, "upscaler", sort="downloads", limit=10))
     uris = [r.uri for r in results]
-    assert any("stable-diffusion-x4-upscaler" in u for u in uris)
-    assert any("ldm-super-resolution" in u for u in uris)
-    assert not any("stable-diffusion-v1-5" in u for u in uris)
+    assert uris == ["hf://stabilityai/stable-diffusion-x4-upscaler"]
 
 
 def test_search_results_carry_modality():
@@ -218,7 +220,8 @@ def test_search_results_carry_modality():
     api.list_models.return_value = [
         SimpleNamespace(
             id="stabilityai/stable-diffusion-x4-upscaler", downloads=1000,
+            tags=[f"diffusers:{_UPSCALE}"],
         ),
     ]
     results = list(HF_PLUGIN["search"](api, "x4", sort="downloads", limit=10))
-    assert all(r.modality == "image/upscale" for r in results)
+    assert results and all(r.modality == "image/upscale" for r in results)

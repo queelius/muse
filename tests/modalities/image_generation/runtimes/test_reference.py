@@ -173,7 +173,7 @@ def test_negative_prompt_reported_ignored_through_the_route():
     from muse.modalities.image_generation.routes import build_router
 
     m, pipe, _, _ = _build(pipe=NoNegPipe(), default_size=(256, 256))
-    caps = _klein_capabilities()
+    caps = _klein_capabilities(distilled=True)
     reg = ModalityRegistry()
     reg.register("image/generation", m, manifest={
         "model_id": "klein", "modality": "image/generation", "capabilities": caps,

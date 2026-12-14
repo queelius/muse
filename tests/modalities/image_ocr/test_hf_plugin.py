@@ -48,16 +48,21 @@ def test_sniff_true_when_both_image_tags_present():
     assert HF_PLUGIN["sniff"](info) is True
 
 
-def test_sniff_true_on_texteller_name_with_vlm_tag():
-    """Regression watchdog: TexTeller's HF repo carries the
-    image-text-to-text tag for SDK-routing reasons, but it's an
-    OCR model. Repo-name allowlist beats the tag check.
-    """
+def test_sniff_does_not_claim_texteller_by_name():
+    """TexTeller's repo carries image-text-to-text, not image-to-text; its
+    name no longer overrides that. Its curated entry states image/ocr."""
     info = _fake_info(
         tags=["image-text-to-text", "vision-encoder-decoder"],
         repo_id="OleehyO/TexTeller",
     )
-    assert HF_PLUGIN["sniff"](info) is True
+    assert HF_PLUGIN["sniff"](info) is False
+
+
+def test_curated_texteller_states_its_modality():
+    from muse.core.curated import load_curated
+
+    entries = [e for e in load_curated() if e.uri and "OleehyO/TexTeller" in e.uri]
+    assert entries and all(e.modality == "image/ocr" for e in entries)
 
 
 def test_sniff_false_on_random_tag():
@@ -65,52 +70,24 @@ def test_sniff_false_on_random_tag():
     assert HF_PLUGIN["sniff"](info) is False
 
 
-def test_sniff_repo_name_fallback_trocr():
-    """Some checkpoints ship without the canonical tag; repo-name
-    fallback catches them."""
-    info = _fake_info(tags=[], repo_id="custom-org/my-trocr-finetune")
-    assert HF_PLUGIN["sniff"](info) is True
+def test_sniff_ignores_ocr_family_names_without_the_task():
+    for repo_id in ("custom-org/my-trocr-finetune", "some-org/nougat-base-finetune",
+                    "OleehyO/TexTeller"):
+        info = _fake_info(tags=[], repo_id=repo_id)
+        assert HF_PLUGIN["sniff"](info) is False, repo_id
 
 
-def test_sniff_repo_name_fallback_nougat():
-    info = _fake_info(tags=[], repo_id="some-org/nougat-base-finetune")
-    assert HF_PLUGIN["sniff"](info) is True
-
-
-def test_sniff_repo_name_fallback_texteller():
-    info = _fake_info(tags=[], repo_id="OleehyO/TexTeller")
-    assert HF_PLUGIN["sniff"](info) is True
-
-
-def test_resolve_sets_supports_handwritten_for_handwritten_repo():
-    info = _fake_info(
-        tags=["image-to-text"],
-        repo_id="microsoft/trocr-large-handwritten",
-    )
-    result = HF_PLUGIN["resolve"](
-        "microsoft/trocr-large-handwritten", None, info,
-    )
-    assert isinstance(result, ResolvedModel)
-    caps = result.manifest["capabilities"]
-    assert caps.get("supports_handwritten") is True
-
-
-def test_resolve_sets_supports_math_for_nougat():
-    info = _fake_info(
-        tags=["image-to-text"],
-        repo_id="facebook/nougat-base",
-    )
-    result = HF_PLUGIN["resolve"]("facebook/nougat-base", None, info)
-    assert result.manifest["capabilities"].get("supports_math") is True
-
-
-def test_resolve_sets_supports_math_for_texteller():
-    info = _fake_info(
-        tags=["image-to-text"],
-        repo_id="OleehyO/TexTeller",
-    )
-    result = HF_PLUGIN["resolve"]("OleehyO/TexTeller", None, info)
-    assert result.manifest["capabilities"].get("supports_math") is True
+def test_resolve_sets_no_math_or_handwriting_flags_from_the_name():
+    """supports_math / supports_handwritten are advisory and only curated
+    entries state them."""
+    for repo_id in ("microsoft/trocr-large-handwritten", "facebook/nougat-base",
+                    "OleehyO/TexTeller"):
+        info = _fake_info(tags=["image-to-text"], repo_id=repo_id)
+        result = HF_PLUGIN["resolve"](repo_id, None, info)
+        assert isinstance(result, ResolvedModel)
+        caps = result.manifest["capabilities"]
+        assert "supports_math" not in caps, repo_id
+        assert "supports_handwritten" not in caps, repo_id
 
 
 def test_resolve_no_capability_flags_for_plain_trocr():

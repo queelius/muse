@@ -1,14 +1,11 @@
 """HF resolver plugin for audio/classification.
 
-Sniffs `audio-classification` tag with repo-name fallback for known
-audio classifier families. Priority 110 (the same tier as image/cv and
-embedding/text; audio/embedding is 105). Name hints are matched against
-whole hyphen/slash-delimited tokens, so "ast-" matches `MIT/ast-...` but not
-"fast-", "podcast-" or "contrast-".
+Sniffs the `audio-classification` task (the repo's `pipeline_tag` or a
+tag). The repo name is never consulted. Priority 110 (the same tier as
+image/cv and embedding/text; audio/embedding is 105).
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Iterable
 
@@ -16,6 +13,7 @@ from huggingface_hub import HfApi, snapshot_download
 
 from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
+    hf_has_task,
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
@@ -30,31 +28,8 @@ _RUNTIME_PATH = (
 _PIP_EXTRAS = ("torch>=2.1.0", "transformers>=4.40.0", "librosa>=0.10.0")
 
 
-_NAME_HINTS = (
-    "wav2vec2-emotion",
-    "wav2vec2-superb",
-    "hubert-superb",
-    "ast-",
-    "audio-classification",
-    "mms-lid",
-    "panns",
-    "audioset",
-    "yamnet",
-)
-# Each hint must start a name token (after the org slash or a separator).
-_NAME_HINT_RE = re.compile(
-    r"(?:^|[/_.-])(?:" + "|".join(re.escape(h) for h in _NAME_HINTS) + ")"
-)
-
-
 def _sniff(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    if "audio-classification" in tags:
-        return True
-    repo_id = getattr(info, "id", "")
-    if not isinstance(repo_id, str):
-        return False
-    return _NAME_HINT_RE.search(repo_id.lower()) is not None
+    return hf_has_task(info, "audio-classification")
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:

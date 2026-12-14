@@ -2,19 +2,24 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from muse.modalities.audio_embedding.hf import HF_PLUGIN
 
 
 _FAKE_REVISION = "1" * 40
 
 
-def _fake_info(repo_id, tags=(), siblings=(), card=None, sha=_FAKE_REVISION):
+def _fake_info(
+    repo_id, tags=(), siblings=(), card=None, sha=_FAKE_REVISION, model_type=None,
+):
     return SimpleNamespace(
         id=repo_id,
         tags=list(tags),
         siblings=[SimpleNamespace(rfilename=s) for s in siblings],
         card_data=card,
         sha=sha,
+        config={"model_type": model_type} if model_type else None,
     )
 
 
@@ -44,49 +49,20 @@ def test_plugin_pip_extras_includes_torch_transformers_librosa():
     assert any("librosa" in e for e in extras)
 
 
-def test_sniff_true_for_clap_with_feature_extraction_tag():
+@pytest.mark.parametrize("model_type", ["clap", "wav2vec2", "hubert", "wavlm"])
+def test_sniff_true_for_audio_model_type_with_feature_extraction(model_type):
     info = _fake_info(
-        "laion/clap-htsat-fused",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json", "model.safetensors"],
+        "org/any-name", tags=["feature-extraction"], model_type=model_type,
     )
     assert HF_PLUGIN["sniff"](info) is True
 
 
-def test_sniff_true_for_mert_with_feature_extraction_tag():
-    info = _fake_info(
-        "m-a-p/MERT-v1-95M",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json", "model.safetensors", "feature_extraction.py"],
-    )
-    assert HF_PLUGIN["sniff"](info) is True
-
-
-def test_sniff_true_for_wav2vec_with_feature_extraction_tag():
-    info = _fake_info(
-        "facebook/wav2vec2-base-960h",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    assert HF_PLUGIN["sniff"](info) is True
-
-
-def test_sniff_true_for_audio_encoder_pattern():
-    info = _fake_info(
-        "acme/some-audio-encoder",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    assert HF_PLUGIN["sniff"](info) is True
-
-
-def test_sniff_true_for_audio_embedding_pattern():
-    info = _fake_info(
-        "acme/audio-embedding-model",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    assert HF_PLUGIN["sniff"](info) is True
+@pytest.mark.parametrize("repo_id", [
+    "laion/clap-htsat-fused", "m-a-p/MERT-v1-95M", "acme/audio-encoder-v1",
+])
+def test_sniff_ignores_audio_names_without_an_audio_model_type(repo_id):
+    info = _fake_info(repo_id, tags=["feature-extraction"])
+    assert HF_PLUGIN["sniff"](info) is False
 
 
 def test_sniff_false_when_tag_missing():
@@ -95,12 +71,13 @@ def test_sniff_false_when_tag_missing():
         "laion/clap-htsat-fused",
         tags=["audio-classification"],
         siblings=["preprocessor_config.json"],
+        model_type="clap",
     )
     assert HF_PLUGIN["sniff"](info) is False
 
 
-def test_sniff_false_when_no_name_match():
-    """Tag present but the repo name doesn't match an audio family."""
+def test_sniff_false_for_a_text_model_type():
+    """Tag present but the config is not an audio architecture."""
     info = _fake_info(
         "sentence-transformers/all-MiniLM-L6-v2",
         tags=["feature-extraction"],
@@ -126,122 +103,37 @@ def test_sniff_false_for_no_tags_attribute():
     assert HF_PLUGIN["sniff"](info) is False
 
 
-def test_resolve_synthesizes_manifest_for_clap_htsat_fused():
+def test_resolve_synthesizes_manifest_for_clap():
     info = _fake_info(
-        "laion/clap-htsat-fused",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json", "model.safetensors"],
-        card=SimpleNamespace(license="bsd-3-clause"),
+        "laion/clap-htsat-fused", tags=["feature-extraction"],
+        siblings=["preprocessor_config.json"], model_type="clap",
+        card=SimpleNamespace(license="apache-2.0"),
     )
-    resolved = HF_PLUGIN["resolve"]("laion/clap-htsat-fused", None, info)
-    m = resolved.manifest
+    m = HF_PLUGIN["resolve"]("laion/clap-htsat-fused", None, info).manifest
     assert m["model_id"] == "clap-htsat-fused"
     assert m["modality"] == "audio/embedding"
-    assert m["hf_repo"] == "laion/clap-htsat-fused"
-    assert m["license"] == "bsd-3-clause"
+    assert m["license"] == "apache-2.0"
     caps = m["capabilities"]
-    assert caps["device"] == "auto"
-    assert caps["dimensions"] == 512
-    assert caps["sample_rate"] == 48000
     assert caps["supports_text_embeddings_too"] is True
-    assert caps["max_duration_seconds"] == 60.0
-
-
-def test_resolve_clap_capability_defaults():
-    info = _fake_info(
-        "laion/clap-htsat-fused",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"]("laion/clap-htsat-fused", None, info)
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 512
-    assert caps["sample_rate"] == 48000
-    assert caps["supports_text_embeddings_too"] is True
-
-
-def test_resolve_mert_capability_defaults():
-    info = _fake_info(
-        "m-a-p/MERT-v1-95M",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"]("m-a-p/MERT-v1-95M", None, info)
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 768
-    assert caps["sample_rate"] == 24000
-    assert caps["supports_text_embeddings_too"] is False
-
-
-def test_resolve_wav2vec_base_capability_defaults():
-    info = _fake_info(
-        "facebook/wav2vec2-base-960h",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"]("facebook/wav2vec2-base-960h", None, info)
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 768
-    assert caps["sample_rate"] == 16000
-    assert caps["supports_text_embeddings_too"] is False
-
-
-def test_resolve_wav2vec_large_capability_defaults():
-    info = _fake_info(
-        "facebook/wav2vec2-large-960h",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"]("facebook/wav2vec2-large-960h", None, info)
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 1024
-
-
-def test_resolve_fallback_when_unknown_pattern():
-    """Generic audio-encoder: dimensions absent (auto-detected),
-    sample_rate=16000, supports_text_embeddings_too=False."""
-    info = _fake_info(
-        "acme/some-audio-encoder",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"]("acme/some-audio-encoder", None, info)
-    caps = resolved.manifest["capabilities"]
+    # Width and sample rate are read from the model at load, never the name.
     assert "dimensions" not in caps
-    assert caps["sample_rate"] == 16000
+    assert "sample_rate" not in caps
+
+
+def test_resolve_wav2vec_is_audio_only():
+    info = _fake_info(
+        "facebook/wav2vec2-base", tags=["feature-extraction"], model_type="wav2vec2",
+    )
+    caps = HF_PLUGIN["resolve"]("facebook/wav2vec2-base", None, info).manifest["capabilities"]
     assert caps["supports_text_embeddings_too"] is False
+    assert "dimensions" not in caps
 
 
-def test_resolve_mert_repo_sets_trust_remote_code_true():
-    """Finding 3 (Low): _download deliberately pulls *.py 'so
-    trust_remote_code paths can read the custom feature extractor
-    (e.g. MERT)', but _resolve never set the capability, so the
-    runtime's trust_remote_code=False default made a pulled
-    hf://...mert-* repo raise transformers' trust_remote_code error at
-    load. MERT-family repos must carry trust_remote_code=True."""
-    info = _fake_info(
-        "m-a-p/MERT-v1-95M",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"]("m-a-p/MERT-v1-95M", None, info)
-    caps = resolved.manifest["capabilities"]
-    assert caps["trust_remote_code"] is True
-    assert resolved.manifest["revision"] == _FAKE_REVISION
-
-
-def test_resolve_mert_refuses_nonhex_remote_code_revision():
-    import pytest
-
-    from muse.core.resolvers import ResolverError
-
-    info = _fake_info(
-        "m-a-p/MERT-v1-95M",
-        tags=["feature-extraction"],
-        sha="z" * 40,
-    )
-    with pytest.raises(ResolverError, match="immutable Hugging Face commit"):
-        HF_PLUGIN["resolve"]("m-a-p/MERT-v1-95M", None, info)
+def test_resolve_never_sets_trust_remote_code():
+    """Remote code is authorized only by a curated entry (MERT)."""
+    info = _fake_info("m-a-p/MERT-v1-95M", tags=["feature-extraction"])
+    caps = HF_PLUGIN["resolve"]("m-a-p/MERT-v1-95M", None, info).manifest["capabilities"]
+    assert "trust_remote_code" not in caps
 
 
 def test_mert_download_uses_resolved_commit(tmp_path, monkeypatch):
@@ -310,32 +202,16 @@ def test_resolve_when_card_data_missing_license_is_none():
     assert resolved.manifest["license"] is None
 
 
-def test_search_yields_results_for_audio_pattern():
+def test_search_keeps_repos_tagged_with_an_audio_model_type():
     api = MagicMock()
-    repo1 = SimpleNamespace(id="laion/clap-htsat-fused", downloads=2_000_000)
-    repo2 = SimpleNamespace(id="m-a-p/MERT-v1-95M", downloads=500_000)
-    api.list_models.return_value = [repo1, repo2]
-    out = list(HF_PLUGIN["search"](
-        api, "audio", sort="downloads", limit=10,
-    ))
-    assert len(out) == 2
-    assert out[0].uri == "hf://laion/clap-htsat-fused"
-    assert out[0].modality == "audio/embedding"
-    assert out[0].downloads == 2_000_000
-    assert out[1].model_id == "mert-v1-95m"
-
-
-def test_search_filters_out_non_audio_repos():
-    """Repos tagged feature-extraction but without audio-name match are dropped."""
-    api = MagicMock()
-    audio_repo = SimpleNamespace(id="laion/clap-htsat-fused", downloads=1000)
-    text_repo = SimpleNamespace(id="sentence-transformers/all-MiniLM-L6-v2", downloads=2000)
-    api.list_models.return_value = [audio_repo, text_repo]
-    out = list(HF_PLUGIN["search"](
-        api, "embedding", sort="downloads", limit=10,
-    ))
-    assert len(out) == 1
-    assert out[0].model_id == "clap-htsat-fused"
+    api.list_models.return_value = [
+        SimpleNamespace(id="laion/clap-htsat-fused", downloads=2_000, tags=["clap"]),
+        SimpleNamespace(id="org/audio-embedder", downloads=900, tags=["bert"]),
+        SimpleNamespace(id="facebook/wav2vec2-base", downloads=500, tags=["wav2vec2"]),
+    ]
+    out = list(HF_PLUGIN["search"](api, "audio", sort="downloads", limit=10))
+    assert [r.model_id for r in out] == ["clap-htsat-fused", "wav2vec2-base"]
+    assert all(r.modality == "audio/embedding" for r in out)
 
 
 def test_search_calls_list_models_with_feature_extraction_filter():

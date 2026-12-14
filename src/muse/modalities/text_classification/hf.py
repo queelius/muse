@@ -1,14 +1,15 @@
 """HF resolver plugin for HF text-classification models.
 
-Tag-based sniff with two-way dispatch:
+Task-based sniff (pipeline_tag or tag) with two-way dispatch:
 
-  - Repos tagged `zero-shot-classification` (or whose name suggests
-    NLI: 'zero-shot', or an 'mnli'/'xnli'/'nli' name token) resolve to the
+  - The `zero-shot-classification` task resolves to the
     HFZeroShotPipeline runtime with supports_zero_shot=True.
-  - Repos tagged `text-classification` (or whose name suggests
-    sentiment / classification heads, after the zero-shot check
-    fails) resolve to HFTextClassifier with
-    supports_classification=True.
+  - Otherwise the `text-classification` task resolves to
+    HFTextClassifier with supports_classification=True.
+
+The repo name is never consulted. An NLI checkpoint published only under
+`text-classification` resolves as a classifier; a curated entry is the
+place to state otherwise.
 
 Priority 200 so this plugin runs LAST after more specific shapes
 (GGUF file pattern, faster-whisper CT2 shape, sentence-transformers
@@ -18,7 +19,6 @@ Loaded via single-file import; no relative imports.
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Iterable
 
@@ -26,6 +26,7 @@ from huggingface_hub import HfApi, snapshot_download
 
 from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
+    hf_has_task,
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
@@ -43,38 +44,16 @@ _ZERO_SHOT_RUNTIME = (
 )
 _PIP_EXTRAS = ("transformers>=4.36.0", "torch>=2.1.0")
 
-# NLI-checkpoint names: "zero-shot"/"zeroshot" anywhere, or an (m|x|a|s)nli
-# name token. A bare "nli" substring would match "online" or "unlimited".
-_NLI_NAME_RE = re.compile(r"zero-?shot|(?:^|[/_.-])[a-z]?nli(?:$|[/_.-])")
-
-
-def _nli_name(info) -> bool:
-    repo_id = getattr(info, "id", "")
-    if not isinstance(repo_id, str):
-        return False
-    return _NLI_NAME_RE.search(repo_id.lower()) is not None
-
-
 def _sniff(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    if "text-classification" in tags or "zero-shot-classification" in tags:
-        return True
-    # Some NLI checkpoints ship under generic 'text-classification' or
-    # without our preferred tags but the repo name makes intent clear.
-    return _nli_name(info)
+    return (
+        hf_has_task(info, "text-classification")
+        or hf_has_task(info, "zero-shot-classification")
+    )
 
 
 def _is_zero_shot(info) -> bool:
-    """Return True if this repo should resolve to HFZeroShotPipeline.
-
-    Zero-shot-classification tag wins. Fallback: repo name pattern,
-    since some NLI checkpoints carry only the generic
-    `text-classification` tag.
-    """
-    tags = getattr(info, "tags", None) or []
-    if "zero-shot-classification" in tags:
-        return True
-    return _nli_name(info)
+    """True when the repo declares the zero-shot-classification task."""
+    return hf_has_task(info, "zero-shot-classification")
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:

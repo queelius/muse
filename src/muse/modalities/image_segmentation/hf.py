@@ -1,18 +1,16 @@
 """HF resolver plugin for promptable segmenters (SAM / SAM-2 family).
 
 The one runtime, ``SAM2Runtime``, loads ``AutoModelForMaskGeneration``,
-so the sniff claims only repos that model class can serve: any repo
-tagged ``mask-generation``, plus ``image-segmentation``-tagged repos
-whose name is a SAM-family token (``sam``, ``sam2``, ``sam-...``).
-Semantic/panoptic segmenters (SegFormer, Mask2Former, OneFormer,
-BiRefNet, DETR-panoptic) and CLIPSeg are not claimed: they would
-install and then fail to load. Capabilities by repo-name pattern:
+so the sniff claims only repos that model class can serve: the
+``mask-generation`` task, plus ``image-segmentation`` repos whose config
+``model_type`` is a SAM architecture. Semantic/panoptic segmenters
+(SegFormer, Mask2Former, OneFormer, BiRefNet, DETR-panoptic) and CLIPSeg
+are not claimed: they would install and then fail to load. The repo name
+is never consulted.
 
-  - ``*sam2-hiera-tiny*``: small (40MB), points + boxes + auto.
-  - ``*sam2-hiera-base*``: balanced (150MB).
-  - ``*sam2-hiera-large*``: best quality (225MB).
-  - ``*sam-*``: original SAM family.
-  - fallback: conservative defaults preferring point + box prompts.
+Capabilities are the prompt kinds the runtime supports for every SAM
+checkpoint. The default mask cap is the runtime's; memory is sized from
+the weights on disk until the probe measures it.
 
 Priority 110: equal to image/animation; the tag-set is unique to
 segmenters so collisions with i2i upscalers (priority 105) do not
@@ -22,15 +20,16 @@ Loaded via single-file import; no relative imports.
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Iterable
 
 from huggingface_hub import HfApi, snapshot_download
 
 from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
+    hf_has_task,
     hf_model_id,
+    hf_model_type,
     hf_repo_license,
     hf_tag_search,
 )
@@ -48,75 +47,26 @@ _PIP_EXTRAS = (
 )
 
 
-def _infer_capabilities(repo_id: str) -> dict[str, Any]:
-    """Sensible per-pattern defaults by repo-id substring match."""
-    rid = (repo_id or "").lower()
-    if "sam2-hiera-tiny" in rid:
-        return {
-            "max_masks": 64,
-            "memory_gb": 0.8,
-            "supports_text_prompts": False,
-            "supports_point_prompts": True,
-            "supports_box_prompts": True,
-            "supports_automatic": True,
-        }
-    if "sam2-hiera-base" in rid:
-        return {
-            "max_masks": 64,
-            "memory_gb": 1.5,
-            "supports_text_prompts": False,
-            "supports_point_prompts": True,
-            "supports_box_prompts": True,
-            "supports_automatic": True,
-        }
-    if "sam2-hiera-large" in rid:
-        return {
-            "max_masks": 64,
-            "memory_gb": 2.5,
-            "supports_text_prompts": False,
-            "supports_point_prompts": True,
-            "supports_box_prompts": True,
-            "supports_automatic": True,
-        }
-    if "sam-" in rid or rid.endswith("/sam"):
-        return {
-            "max_masks": 64,
-            "memory_gb": 1.5,
-            "supports_text_prompts": False,
-            "supports_point_prompts": True,
-            "supports_box_prompts": True,
-            "supports_automatic": True,
-        }
-    return {
-        "max_masks": 16,
-        "memory_gb": 1.0,
-        "supports_text_prompts": False,
-        "supports_point_prompts": True,
-        "supports_box_prompts": True,
-        "supports_automatic": True,
-    }
-
-
-_SAM_NAME_RE = re.compile(r"(?:^|[-_.])sam2?(?=$|[-_.])")
+# transformers model_type values AutoModelForMaskGeneration serves.
+_SAM_MODEL_TYPES = frozenset({"sam", "sam2", "sam_hq"})
 
 
 def _sniff(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    if "mask-generation" in tags:
+    if hf_has_task(info, "mask-generation"):
         return True
-    if "image-segmentation" not in tags:
-        return False
-    repo_id = getattr(info, "id", "")
-    if not isinstance(repo_id, str):
-        return False
-    name = repo_id.rsplit("/", 1)[-1].lower()
-    return _SAM_NAME_RE.search(name) is not None
+    return (
+        hf_has_task(info, "image-segmentation")
+        and hf_model_type(info) in _SAM_MODEL_TYPES
+    )
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
     capabilities = {
         "device": "auto",
-        **_infer_capabilities(repo_id),
+        "supports_text_prompts": False,
+        "supports_point_prompts": True,
+        "supports_box_prompts": True,
+        "supports_automatic": True,
     }
     revision = hf_commit_revision(info)
     manifest = {

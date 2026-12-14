@@ -47,13 +47,15 @@ def test_sniff_utmos_shape():
     assert HF_PLUGIN["sniff"](info) is True
 
 
-def test_sniff_audiobox_before_audio_classification_catchall():
+def test_sniff_does_not_claim_a_generic_audiobox_shape():
+    """model.safetensors + config.json does not identify Audiobox: the repo
+    needs --modality audio/quality (its curated entry states it)."""
     info = _info(
         "facebook/audiobox-aesthetics",
         ["checkpoint.pt", "config.json", "model.safetensors"],
         tags=["audio-classification"],
     )
-    assert HF_PLUGIN["sniff"](info) is True
+    assert HF_PLUGIN["sniff"](info) is False
 
 
 def test_sniff_requires_known_name_and_files():
@@ -140,7 +142,10 @@ def test_search_yields_only_supported_families():
     assert [row.model_id for row in rows] == [
         "audiobox-aesthetics", "utmos-pytorch",
     ]
-    assert all(row.modality == "audio/quality" for row in rows)
+    by_id = {row.model_id: row.modality for row in rows}
+    assert by_id == {
+        "audiobox-aesthetics": "unknown", "utmos-pytorch": "audio/quality",
+    }
     searches = {
         call.kwargs["search"] for call in api.list_models.call_args_list
     }

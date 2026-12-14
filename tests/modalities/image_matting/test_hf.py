@@ -37,9 +37,11 @@ def _info(
     sha: str = "0123456789abcdef0123456789abcdef01234567",
     license_name: str = "mit",
     siblings: list[str] | None = None,
+    architectures: list[str] | None = None,
 ):
     return SimpleNamespace(
         id=repo_id,
+        config={"architectures": architectures} if architectures else None,
         tags=tags if tags is not None else ["image-segmentation", "transformers"],
         pipeline_tag=pipeline_tag,
         sha=sha,
@@ -66,21 +68,19 @@ def test_plugin_metadata_and_priority():
     assert "einops" in plugin["pip_extras"]
 
 
+def test_sniff_matches_the_birefnet_architecture():
+    mod = _load_plugin_standalone()
+    info = _info("org/any-background-remover", architectures=["BiRefNet"])
+    assert mod.HF_PLUGIN["sniff"](info) is True
+
+
 @pytest.mark.parametrize(
     "repo_id",
-    [
-        "ZhengPeng7/BiRefNet_lite",
-        "ZhengPeng7/BiRefNet",
-        "ZhengPeng7/BiRefNet_HR",
-        "briaai/RMBG-2.0",
-        "briaai/RMBG-1.4",
-        "PramaLLC/BEN2",
-        "org/ben2-base",
-    ],
+    ["ZhengPeng7/BiRefNet_lite", "briaai/RMBG-2.0", "PramaLLC/BEN2", "org/ben2-base"],
 )
-def test_sniff_matches_matting_repos(repo_id):
+def test_sniff_ignores_matting_names_without_the_architecture(repo_id):
     mod = _load_plugin_standalone()
-    assert mod.HF_PLUGIN["sniff"](_info(repo_id)) is True
+    assert mod.HF_PLUGIN["sniff"](_info(repo_id)) is False
 
 
 @pytest.mark.parametrize(
@@ -101,7 +101,10 @@ def test_sniff_rejects_non_matting_repos(info):
 def test_resolve_builds_manifest_and_download(monkeypatch, tmp_path):
     mod = _load_plugin_standalone()
     commit_sha = "deadbeef" * 5
-    info = _info("ZhengPeng7/BiRefNet_lite", sha=commit_sha, license_name="mit")
+    info = _info(
+        "ZhengPeng7/BiRefNet_lite", sha=commit_sha, license_name="mit",
+        architectures=["BiRefNet"],
+    )
 
     resolved = mod.HF_PLUGIN["resolve"]("ZhengPeng7/BiRefNet_lite", None, info)
     manifest = resolved.manifest
@@ -111,8 +114,10 @@ def test_resolve_builds_manifest_and_download(monkeypatch, tmp_path):
     assert manifest["revision"] == commit_sha
     assert manifest["license"] == "mit"
     assert manifest["capabilities"]["device"] == "auto"
-    assert manifest["capabilities"]["memory_gb"] == 1.5
-    assert manifest["capabilities"]["input_size"] == 1024
+    # Input size is the runtime's (1024) and memory is sized from the
+    # weights on disk, unless a curated entry states them.
+    assert "memory_gb" not in manifest["capabilities"]
+    assert "input_size" not in manifest["capabilities"]
     assert resolved.backend_path == (
         "muse.modalities.image_matting.runtimes.birefnet:BiRefNetRuntime"
     )
@@ -128,28 +133,23 @@ def test_resolve_builds_manifest_and_download(monkeypatch, tmp_path):
     assert "*.safetensors" in call_kwargs["allow_patterns"]
 
 
-def test_resolve_hr_and_rmbg_capabilities():
+def test_resolve_never_reads_size_from_the_name():
     mod = _load_plugin_standalone()
     hr = mod.HF_PLUGIN["resolve"](
         "ZhengPeng7/BiRefNet_HR", None, _info("ZhengPeng7/BiRefNet_HR")
     )
-    assert hr.manifest["capabilities"]["memory_gb"] == 4.0
-    assert hr.manifest["capabilities"]["input_size"] == 2048
-
-    rmbg = mod.HF_PLUGIN["resolve"](
-        "briaai/RMBG-2.0", None, _info("briaai/RMBG-2.0")
-    )
-    assert rmbg.manifest["capabilities"]["memory_gb"] == 2.0
-    assert rmbg.manifest["capabilities"]["input_size"] == 1024
+    assert "input_size" not in hr.manifest["capabilities"]
+    assert "memory_gb" not in hr.manifest["capabilities"]
 
 
 def test_search_filters_to_matting_repos():
     mod = _load_plugin_standalone()
     api = MagicMock()
     api.list_models.return_value = [
-        SimpleNamespace(id="ZhengPeng7/BiRefNet_lite", downloads=5000),
-        SimpleNamespace(id="nvidia/segformer-b0", downloads=9000),
-        SimpleNamespace(id="briaai/RMBG-2.0", downloads=12000),
+        SimpleNamespace(id="ZhengPeng7/BiRefNet_lite", downloads=5000, tags=["birefnet"]),
+        SimpleNamespace(id="nvidia/segformer-b0", downloads=9000, tags=["segformer"]),
+        SimpleNamespace(id="briaai/RMBG-2.0", downloads=12000, tags=["birefnet"]),
+        SimpleNamespace(id="org/rmbg-named", downloads=7000, tags=["other"]),
     ]
     results = list(mod.HF_PLUGIN["search"](api, "background", sort="downloads", limit=10))
     assert [r.uri for r in results] == [

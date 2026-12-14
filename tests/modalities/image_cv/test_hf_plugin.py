@@ -43,8 +43,9 @@ def test_sniff_true_on_object_detection_tag():
     assert HF_PLUGIN["sniff"](_fake_info(tags=["object-detection"])) is True
 
 
-def test_sniff_true_on_depth_repo_name_fallback():
-    """A repo without depth-estimation tag but a depth family in the name."""
+def test_sniff_ignores_depth_family_names_without_the_task():
+    """A depth family in the name, without the depth-estimation task, is
+    not claimed: pull it with --modality image/cv."""
     for repo_id in (
         "custom-org/depth-anything-finetune",
         "custom-org/dpt-hybrid-custom",
@@ -52,7 +53,13 @@ def test_sniff_true_on_depth_repo_name_fallback():
         "custom-org/midas-small",
     ):
         info = _fake_info(tags=[], repo_id=repo_id)
-        assert HF_PLUGIN["sniff"](info) is True, repo_id
+        assert HF_PLUGIN["sniff"](info) is False, repo_id
+
+
+def test_sniff_reads_the_depth_pipeline_tag():
+    info = _fake_info(tags=[], repo_id="org/x")
+    info.pipeline_tag = "depth-estimation"
+    assert HF_PLUGIN["sniff"](info) is True
 
 
 def test_sniff_rejects_controlnet_depth_repos():
@@ -80,9 +87,9 @@ def test_sniff_rejects_owlvit_zero_shot_detectors():
         assert HF_PLUGIN["sniff"](info) is False, repo_id
 
 
-def test_sniff_true_on_keypoint_repo_name_fallback():
+def test_sniff_ignores_a_keypoint_family_name():
     info = _fake_info(tags=[], repo_id="custom-org/vitpose-finetune")
-    assert HF_PLUGIN["sniff"](info) is True
+    assert HF_PLUGIN["sniff"](info) is False
 
 
 def test_sniff_true_on_vitpose_config_without_name_or_tag():
@@ -121,9 +128,9 @@ def test_sniff_tolerates_malformed_architecture_metadata():
     assert HF_PLUGIN["sniff"](info) is True
 
 
-def test_sniff_true_on_detection_repo_name_fallback():
+def test_sniff_ignores_a_detection_family_name():
     info = _fake_info(tags=[], repo_id="custom-org/detr-finetune")
-    assert HF_PLUGIN["sniff"](info) is True
+    assert HF_PLUGIN["sniff"](info) is False
 
 
 def test_sniff_false_on_random_repo():
@@ -222,26 +229,29 @@ def test_resolve_object_detection_dispatches_to_detection_runtime():
     assert caps["supports_keypoints"] is False
 
 
-def test_resolve_zoedepth_sets_metric_depth_true():
+def test_resolve_zoedepth_config_sets_metric_depth_true():
     info = _fake_info(
-        tags=["depth-estimation"],
-        repo_id="Intel/zoedepth-nyu-kitti",
+        tags=["depth-estimation"], repo_id="org/any",
+        config={"model_type": "zoedepth"},
     )
-    result = HF_PLUGIN["resolve"](
-        "Intel/zoedepth-nyu-kitti", None, info,
-    )
+    result = HF_PLUGIN["resolve"]("org/any", None, info)
     assert result.manifest["capabilities"]["metric_depth"] is True
 
 
-def test_resolve_metric_substring_sets_metric_depth_true():
+def test_resolve_depth_estimation_type_metric_sets_metric_depth_true():
     info = _fake_info(
-        tags=["depth-estimation"],
-        repo_id="custom-org/depth-metric-fine",
+        tags=["depth-estimation"], repo_id="org/any",
+        config={"model_type": "depth_anything", "depth_estimation_type": "metric"},
     )
-    result = HF_PLUGIN["resolve"](
-        "custom-org/depth-metric-fine", None, info,
-    )
+    result = HF_PLUGIN["resolve"]("org/any", None, info)
     assert result.manifest["capabilities"]["metric_depth"] is True
+
+
+def test_resolve_metric_or_zoedepth_in_the_name_is_ignored():
+    for repo_id in ("Intel/zoedepth-nyu-kitti", "custom-org/depth-metric-fine"):
+        info = _fake_info(tags=["depth-estimation"], repo_id=repo_id)
+        result = HF_PLUGIN["resolve"](repo_id, None, info)
+        assert result.manifest["capabilities"]["metric_depth"] is False, repo_id
 
 
 def test_resolve_relative_depth_metric_false():
@@ -310,7 +320,10 @@ def test_search_yields_results():
     ]
 
 
-def test_search_omits_unsupported_keypoint_family():
+def test_search_labels_keypoint_rows_by_their_tag():
+    """Search does not filter keypoint repos by name; the keypoint-detection
+    tag labels them image/cv. Pulling an unsupported family is refused by
+    its config at resolve time."""
     fake_api = MagicMock()
     fake_api.list_models.side_effect = [
         [],
@@ -322,7 +335,8 @@ def test_search_omits_unsupported_keypoint_family():
         fake_api, "x", sort="downloads", limit=30,
     ))
 
-    assert rows == []
+    assert [r.uri for r in rows] == ["hf://org/rtmpose-x"]
+    assert rows[0].modality == "image/cv"
 
 
 def test_search_dedupes_overlapping_repos():

@@ -419,6 +419,10 @@
   quality_tier: draft
   capabilities:
     memory_gb: 8.0
+    # Written explicitly: these used to be inferred from the repo name.
+    default_size: [512, 512]
+    default_steps: 1
+    default_guidance: 0.0
 
 - id: flux-schnell
   uri: hf://black-forest-labs/FLUX.1-schnell
@@ -437,6 +441,10 @@
   quality_tier: good
   capabilities:
     memory_gb: 24.0
+    # Written explicitly: these used to be inferred from the repo name.
+    default_size: [1024, 1024]
+    default_steps: 4
+    default_guidance: 0.0
 
 - id: flux2-klein-4b
   uri: hf://black-forest-labs/FLUX.2-klein-4B
@@ -455,6 +463,14 @@
   quality_tier: good
   capabilities:
     memory_gb: 9.5
+    # Written explicitly: these used to be inferred from the repo name.
+    default_steps: 4
+    default_guidance: 1.0
+    supports_guidance: false
+    quality_presets:
+      low: {steps: 4, max_pixels: 1048576}
+      medium: {steps: 4}
+      high: {steps: 6}
 
 - id: pixel-art-xl
   uri: hf://nerijs/pixel-art-xl
@@ -507,6 +523,13 @@
     prompt_prefix: "pixel art sprite, "
     default_size: [512, 512]
     default_steps: 4
+    # Written explicitly: these used to be inferred from the repo name.
+    default_guidance: 1.0
+    supports_guidance: false
+    quality_presets:
+      low: {steps: 4, max_pixels: 1048576}
+      medium: {steps: 4}
+      high: {steps: 6}
 
 - id: flux2-klein-base-4b
   uri: hf://black-forest-labs/FLUX.2-klein-base-4B
@@ -523,10 +546,15 @@
     - "Runs with CPU offload on 12 GB: slow first load, and about 16 GB of host RAM that muse's memory accounting does not count"
   quality_tier: good
   capabilities:
-    # Opts this "base" repo into the reference runtime with undistilled
-    # presets (28 steps, guidance 4.0); see image_generation/hf.py.
-    reference_runtime: true
     memory_gb: 9.5
+    # Written explicitly: these used to be inferred from the repo name.
+    default_steps: 28
+    default_guidance: 4.0
+    supports_guidance: true
+    quality_presets:
+      low: {steps: 20, max_pixels: 1048576}
+      medium: {steps: 28}
+      high: {steps: 50}
 
 - id: klein-pixel-walk
   uri: hf://svntax-dev/pixel_spritesheet_4walk_small_lora_v1
@@ -552,6 +580,14 @@
     lora_scale: 1.0
     prompt_prefix: "The spritesheet is a 4 by 4 grid of four rows of frames - first row is 3 walking frames facing down and 1 frame both arms raised, second row is 3 walking frames facing left and 1 frame jumping left, third row is 3 walking frames facing right and 1 frame jumping right, fourth row is 3 walking frames back view facing up and 1 frame lying on floor. "
     default_size: [512, 512]
+    # Written explicitly: these used to be inferred from the repo name.
+    default_steps: 28
+    default_guidance: 4.0
+    supports_guidance: true
+    quality_presets:
+      low: {steps: 20, max_pixels: 1048576}
+      medium: {steps: 28}
+      high: {steps: 50}
 
 # ---------- audio/transcription (ASR via faster-whisper) ----------
 
@@ -1197,6 +1233,9 @@
   quality_tier: draft
   capabilities:
     memory_gb: 9.0
+    # Written explicitly: these used to be inferred from the repo name.
+    default_steps: 4
+    default_guidance: 1.0
 
 # ---------- audio/generation (music + sfx) ----------
 
@@ -1249,6 +1288,8 @@
   capabilities:
     device: cpu
     memory_gb: 1.5
+    # Written explicitly: these used to be inferred from the repo name.
+    supports_dialog_summarization: false
 
 # ---------- text/translation (m2m100 / NLLB / opus-mt family) ----------
 
@@ -1445,6 +1486,8 @@
     dimensions: 768
     image_size: 224
     memory_gb: 0.8
+    # Written explicitly: these used to be inferred from the repo name.
+    supports_text_embeddings_too: false
 
 - id: dinov2-large
   uri: hf://facebook/dinov2-large
@@ -1463,6 +1506,8 @@
     dimensions: 1024
     image_size: 224
     memory_gb: 1.5
+    # Written explicitly: these used to be inferred from the repo name.
+    supports_text_embeddings_too: false
 
 # ---------- image/upscale (super-resolution) ----------
 
@@ -1576,6 +1621,10 @@
     default_steps: 50
     default_guidance: 6.0
     device: cuda
+    # Written explicitly: these used to be inferred from the repo name.
+    min_duration_seconds: 1.0
+    max_duration_seconds: 10.0
+    supports_image_to_video: false
 
 - id: ltx-video
   uri: hf://Lightricks/LTX-Video
@@ -1598,6 +1647,8 @@
     default_steps: 20
     default_guidance: 3.0
     device: cuda
+    # Written explicitly: these used to be inferred from the repo name.
+    supports_image_to_video: false
 
 
 # ===== 3D generation =====

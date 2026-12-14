@@ -55,8 +55,36 @@ entry can request a specific modality directly, skipping the sniff step.
 The plugin returns a manifest and downloader pinned to that commit.
 Muse verifies the repository and revision before downloading.
 
+Muse does not guess from repository names. A plugin decides only from
+deterministic metadata: the `pipeline_tag`, library tags, file names, the
+diffusers pipeline class and the transformers config (`model_type`,
+`architectures`). If no plugin can decide, the pull fails, names the
+metadata it saw and lists the installed modalities. Choose one with
+`--modality`:
+
+```
+$ muse pull hf://Org/some-t5-translator
+error: cannot determine the modality of 'Org/some-t5-translator' from its Hub metadata (...); muse does not guess from repository names. Pass --modality <tag> to pull it as one of: ...
+$ muse pull hf://Org/some-t5-translator --modality text/translation
+```
+
+`--modality` skips the sniff and uses that modality's plugin. It accepts
+only installed modality tags and only `hf://` and other URIs. A re-pull of
+a resolver-pulled model reuses the modality recorded in its manifest. A
+plugin can still refuse a repo its runtime cannot serve; for example,
+`video/generation` needs a known diffusers pipeline class.
+
+Capabilities follow the same rule. A value comes from the repo's config
+(for example a Marian tokenizer's `source_lang` / `target_lang`, or the
+`is_distilled` flag of a FLUX.2 klein pipeline), is detected by the runtime
+at load, or is measured by the probe. Values that only a person can know,
+such as step and guidance presets for a turbo checkpoint, live in
+`src/muse/curated.yaml`.
+
 `muse search foo --modality M` consults plugins for that modality.
-Without the filter all search plugins participate. See
+Without the filter all search plugins participate. Search labels each row
+from the repo's tags; a row whose modality the tags do not settle is
+labelled `unknown`. See
 [authoring HF plugins](HF_PLUGINS.md) for a tested example.
 
 GGUF repositories require a variant so you can choose the memory and
@@ -112,7 +140,7 @@ row per repo (no variants).
 ## Pulling
 
 ```
-muse pull <uri>
+muse pull <uri> [--modality <tag>] [--id <new-id>] [--base <base>] [--no-probe]
 ```
 
 The resolver builds a manifest, selects a backend and stages the chosen

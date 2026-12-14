@@ -1,57 +1,33 @@
 """HF resolver plugin for text/translation.
 
-Sniffs the `translation` task tag, plus a repo-name fallback for the
-four families TranslationRuntime supports: m2m100, nllb, opus-mt,
-madlad. The name fallback exists because HF repos in this space are
-inconsistently tagged -- some carry `text2text-generation` instead of
-(or in addition to) `translation`, and the name pattern is a reliable
-tell regardless of tagging.
+Sniffs the `translation` task (pipeline_tag or tag), plus the two
+translation-only transformers architectures read from the repo's config:
+`marian` (opus-mt) and `m2m_100` (M2M100 and NLLB). The repo name is never
+consulted; a madlad (T5) or other seq2seq translator that carries no
+`translation` task needs `--modality text/translation`.
 
-Disambiguation vs text/summarization's plugin (spec-normative, see
-docs/superpowers/specs/2026-07-09-text-translation-design.md):
+Disambiguation vs text/summarization's plugin:
 
-  (a) tagged BOTH `summarization` and `translation` -> claimed here iff
-      the repo name matches one of the four translation families.
-  (b) tagged `summarization` WITHOUT `translation` -> NEVER claimed
-      here, even on a family-name match. An "nllb-meeting-summarizer"
-      fine-tune is a summarizer, not a translator; a family-name hit
-      alone cannot override an explicit, unambiguous summarization tag
-      with no competing translation tag.
-  (c) otherwise -> claimed iff the `translation` tag is present or the
-      name matches a translation family.
+  (a) both the `summarization` and the `translation` task -> claimed here
+      iff the config architecture is a translation-only one.
+  (b) `summarization` WITHOUT `translation` -> never claimed here: an
+      explicit, unambiguous summarization task wins.
+  (c) otherwise -> claimed iff the `translation` task is present or the
+      architecture is a translation-only one.
 
-AS-BUILT NOTE (priority 110 -> 109): text/summarization's plugin also
-sat at priority 110 when this plugin first shipped. HFResolver.resolve()
-iterates plugins in (priority, modality) order (lower priority checked
-first; see docs/HF_PLUGINS.md), first sniff wins; the tie-break at equal
-priority is alphabetical by modality string, and
-"text/summarization" < "text/translation" alphabetically. That meant
-summarization's plugin was *always* consulted before this one in real
-dispatch -- its own sniff (`"summarization" in tags`) claims ANY
-summarization-tagged repo unconditionally, with no chance for this
-plugin's disambiguation rule (a)/(b)/(c) above to run at all on a
-both-tagged repo. The rule was implemented and unit-tested in isolation,
-but unreachable through the real resolver.
+Priority 109, one below the 110 tier (text/summarization and others), so
+this sniff runs first and rule (a) is reachable; it returns False for any
+repo it does not recognize, so nothing else in the 110 tier loses a repo.
 
-The fix adjudicated for this task: move this plugin to priority 109, one
-tier below the 110 group (audio_classification, embedding_text,
-image_animation, image_cv, image_ocr, image_segmentation,
-model_3d_generation, text_summarization). Being checked first means
-translation's own sniff runs before ANY of those, decides per rules
-(a)/(b)/(c) above, and defers (returns False) for every repo it doesn't
-recognize as a translation family -- including plain summarization-only
-repos and repos belonging to the other seven 110-tier modalities (see
-the collateral-shadowing regression tests in
-tests/modalities/text_translation/test_hf_plugin.py). Net effect: the
-both-tagged disambiguation is now genuinely reachable, and nothing else
-in the 110 tier loses any repo it previously claimed.
+An opus-mt (marian) model translates one fixed pair. Its tokenizer config
+declares the pair (`source_lang` / `target_lang`), which resolve reads
+into `source_language` / `target_language`.
 
 Loaded via single-file import; no relative imports. See
 docs/HF_PLUGINS.md for authoring rules.
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Iterable
 
@@ -59,9 +35,12 @@ from huggingface_hub import HfApi, snapshot_download
 
 from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
+    hf_has_task,
     hf_model_id,
+    hf_model_type,
     hf_repo_license,
     hf_tag_search,
+    read_repo_json,
     transformers_allow_patterns,
 )
 
@@ -72,76 +51,45 @@ _RUNTIME_PATH = (
 )
 _PIP_EXTRAS = ("torch>=2.1.0", "transformers>=4.36.0", "sentencepiece")
 
-# Case-insensitive substring markers identifying the four families
-# TranslationRuntime dispatches on. Mirrors
-# muse.modalities.text_translation.runtimes.hf_translation._FAMILY_MARKERS
-# (not imported -- hf.py may not import modality siblings; see
-# docs/HF_PLUGINS.md authoring rules).
-_FAMILY_PATTERNS = ("m2m100", "nllb", "opus-mt", "madlad")
-
-# opus-mt-{src}-{tgt} where src/tgt are exactly two lowercase letters
-# (plain ISO-639-1 codes). Anything else -- a language-group name like
-# "ROMANCE", a 3-letter macro-language code, or a multi-part variant
-# name like "opus-mt-tc-big-en-pt" -- does not match, and pair
-# extraction is skipped rather than guessed.
-_OPUS_PAIR_RE = re.compile(r"^opus-mt-([a-z]{2})-([a-z]{2})$")
+# transformers model_type values whose architecture only translates.
+_TRANSLATION_MODEL_TYPES = frozenset({"marian", "m2m_100"})
 
 
-def _matches_family(repo_id: str) -> bool:
-    # Scoped to the stripped model-name segment (after the org's
-    # trailing slash), matching _opus_pair's existing discipline. An
-    # org merely NAMED after a translation family (e.g. a hobbyist org
-    # "nllb-fan-org") hosting an unrelated model must not match just
-    # because the family string appears in the ORG segment.
-    name = hf_model_id(repo_id)
-    return any(pattern in name for pattern in _FAMILY_PATTERNS)
-
-
-def _opus_pair(repo_id: str) -> tuple[str, str] | None:
-    """Parse a `src`/`tgt` ISO-639-1 pair from an opus-mt-shaped model
-    name. Returns None (no guessing) when the name doesn't match the
-    strict two-letter-pair shape.
-    """
-    name = hf_model_id(repo_id)
-    m = _OPUS_PAIR_RE.fullmatch(name)
-    if not m:
-        return None
-    return m.group(1), m.group(2)
+def _translation_architecture(info) -> bool:
+    return hf_model_type(info) in _TRANSLATION_MODEL_TYPES
 
 
 def _sniff(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    repo_id = getattr(info, "id", "") or ""
-    family_match = _matches_family(repo_id)
-    has_summarization = "summarization" in tags
-    has_translation = "translation" in tags
-
+    architecture = _translation_architecture(info)
+    has_summarization = hf_has_task(info, "summarization")
+    has_translation = hf_has_task(info, "translation")
     if has_summarization and has_translation:
-        # (a) Both-tagged: only claim here when the name unambiguously
-        # identifies a translation family; otherwise defer to
-        # text/summarization's plugin.
-        return family_match
-
+        return architecture  # (a)
     if has_summarization:
-        # (b) Summarization-tagged WITHOUT a translation tag: never
-        # claim here, even on a family-name match. An
-        # "nllb-meeting-summarizer" fine-tune is a summarizer, not a
-        # translator -- an explicit, unambiguous summarization tag with
-        # no competing translation tag always wins.
-        return False
+        return False  # (b)
+    return has_translation or architecture  # (c)
 
-    # (c) Otherwise: claim iff the translation tag is present or the
-    # name matches a translation family.
-    return has_translation or family_match
+
+def _marian_pair(repo_id: str, revision: str | None) -> tuple[str, str] | None:
+    """The fixed (source, target) pair a Marian tokenizer config declares."""
+    config = read_repo_json(repo_id, "tokenizer_config.json", revision=revision) or {}
+    src, tgt = config.get("source_lang"), config.get("target_lang")
+    if isinstance(src, str) and src and isinstance(tgt, str) and tgt:
+        return src, tgt
+    return None
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
     capabilities: dict = {"device": "auto"}
-    pair = _opus_pair(repo_id)
-    if pair is not None:
-        capabilities["source_language"], capabilities["target_language"] = pair
-
     revision = hf_commit_revision(info)
+    if hf_model_type(info) == "marian":
+        # Without a declared pair the runtime refuses to load an opus-mt
+        # model, so a pull without one fails at its probe, naming the
+        # missing source_language / target_language.
+        pair = _marian_pair(repo_id, revision)
+        if pair is not None:
+            capabilities["source_language"], capabilities["target_language"] = pair
+
     manifest = {
         "model_id": hf_model_id(repo_id),
         "modality": "text/translation",
@@ -198,16 +146,9 @@ HF_PLUGIN = {
     "runtime_path": _RUNTIME_PATH,
     "pip_extras": _PIP_EXTRAS,
     "system_packages": (),
-    # 109: tag-based, more specific than text-classification's catch-all
-    # (200) but loses to file-pattern plugins (100). Deliberately ONE
-    # BELOW the 110 tier (text/summarization, audio_classification,
-    # embedding_text, image_animation, image_cv, image_ocr,
-    # image_segmentation, model_3d_generation) so this plugin's sniff is
-    # checked FIRST and its both-tagged disambiguation rule (see the
-    # module docstring's AS-BUILT note) is actually reachable in real
-    # dispatch, rather than being shadowed by text/summarization's
-    # unconditional `"summarization" in tags` catch-all under the old
-    # 110/110 alphabetical tie-break.
+    # 109: one below the 110 tier so this sniff runs before
+    # text/summarization's and rule (a) is reachable (see the module
+    # docstring).
     "priority": 109,
     "sniff": _sniff,
     "resolve": _resolve,

@@ -9,20 +9,17 @@ synthesized manifest:
                            supports_keypoints=True
   object-detection      -> HFObjectDetectionRuntime, supports_detection=True
 
-Repo-name fallbacks catch checkpoints without the canonical tag:
+Decisions read only repository metadata, never the repo name:
 
-  depth: trocr is excluded; substrings 'depth', 'dpt', 'zoedepth',
-         'midas' all suggest depth.
-  keypoint: supported ViTPose and SuperPoint config/name evidence suggests
-            keypoint detection. A canonical tag without config metadata is
-            accepted with the safe dependency superset; explicitly unsupported
-            config families are rejected.
-  detection: 'detr', 'yolos', 'rtdetr', 'rt-detr', 'owlvit',
-             'conditional-detr' suggest object detection.
+  depth / detection: the task (pipeline_tag or tag).
+  keypoint: the config's ViTPose or SuperPoint model_type / architecture,
+            or the `keypoint-detection` task. A canonical task without
+            config metadata is accepted with the safe dependency superset;
+            explicitly unsupported config families are rejected.
 
-`metric_depth` is auto-set to True when the resolved depth model's
-name contains 'zoedepth' or 'metric'; relative-depth models default
-to False.
+`metric_depth` is True when the config says so: the ZoeDepth
+architecture (always metric) or `depth_estimation_type: metric`.
+Otherwise False (relative depth); curated entries state it explicitly.
 
 Priority 110: tag-based, same slot as image/ocr, image/segmentation.
 Loses to file-pattern plugins (100); wins over text-classification
@@ -45,6 +42,7 @@ from muse.core.resolvers import (
     hf_commit_revision,
 )
 from muse.core.hf_plugin_helpers import (
+    hf_has_task,
     hf_model_id,
     hf_repo_license,
     transformers_allow_patterns,
@@ -81,31 +79,8 @@ _PIP_EXTRAS_KEYPOINT_SAFE = (
 _PIP_EXTRAS_DETECTION = (*_PIP_EXTRAS_BASE, "timm")
 
 
-# Name-hint fallbacks for repos missing the canonical task tag. They match
-# the repo NAME only (never the org) and name a family the runtime loads:
-# a bare "depth" would also claim ControlNet-depth conditioning models.
-_DEPTH_NAME_HINTS = (
-    "depth-anything", "depth_anything", "dpt", "zoedepth", "midas",
-)
-_KEYPOINT_NAME_HINTS = ("vitpose", "superpoint")
-# Zero-shot detectors (OWL-ViT, Grounding DINO) are not in
-# AutoModelForObjectDetection's mapping, so they are not hinted.
-_DETECTION_NAME_HINTS = ("detr", "yolos", "rtdetr", "rt-detr")
-
-
-def _repo_name(info) -> str:
-    repo_id = getattr(info, "id", "")
-    if not isinstance(repo_id, str):
-        return ""
-    return repo_id.rsplit("/", 1)[-1].lower()
-
-
 def _is_depth(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    if "depth-estimation" in tags:
-        return True
-    name = _repo_name(info)
-    return any(h in name for h in _DEPTH_NAME_HINTS)
+    return hf_has_task(info, "depth-estimation")
 
 
 def _is_keypoint(info) -> bool:
@@ -114,8 +89,7 @@ def _is_keypoint(info) -> bool:
         return False
     if family is not None:
         return True
-    tags = getattr(info, "tags", None) or []
-    return "keypoint-detection" in tags
+    return hf_has_task(info, "keypoint-detection")
 
 
 def _architecture_names(config: Mapping) -> tuple[str, ...]:
@@ -127,25 +101,21 @@ def _architecture_names(config: Mapping) -> tuple[str, ...]:
 
 
 def _is_vitpose(info) -> bool:
-    """Recognize ViTPose without treating every pose model as ViTPose."""
+    """Recognize ViTPose from its config without treating every pose model as ViTPose."""
     config = getattr(info, "config", None)
-    if isinstance(config, Mapping):
-        model_type = config.get("model_type")
-        architectures = _architecture_names(config)
-        if isinstance(model_type, str) or architectures:
-            return (
-                isinstance(model_type, str)
-                and model_type.lower() == "vitpose"
-            ) or any(
-                name.lower() == "vitposeforposeestimation"
-                for name in architectures
-            )
-    repo_id = (getattr(info, "id", "") or "").lower()
-    return "vitpose" in repo_id
+    if not isinstance(config, Mapping):
+        return False
+    model_type = config.get("model_type")
+    return (
+        isinstance(model_type, str) and model_type.lower() == "vitpose"
+    ) or any(
+        name.lower() == "vitposeforposeestimation"
+        for name in _architecture_names(config)
+    )
 
 
 def _keypoint_family(info) -> str | None:
-    """Return a supported family, unsupported evidence, or opaque metadata."""
+    """Return a supported family, unsupported evidence, or None (no config)."""
     if _is_vitpose(info):
         return "vitpose"
     config = getattr(info, "config", None)
@@ -162,23 +132,22 @@ def _keypoint_family(info) -> str | None:
             return "superpoint"
         if isinstance(model_type, str) or architectures:
             return "unsupported"
-    repo_id = (getattr(info, "id", "") or "").lower()
-    if "superpoint" in repo_id:
-        return "superpoint"
     return None
 
 
 def _is_object_detection(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    if "object-detection" in tags:
+    return hf_has_task(info, "object-detection")
+
+
+def _is_metric_depth(info) -> bool:
+    """Metric (meters) vs relative depth, from the repo's config."""
+    config = getattr(info, "config", None)
+    if not isinstance(config, Mapping):
+        return False
+    model_type = config.get("model_type")
+    if isinstance(model_type, str) and model_type.lower() == "zoedepth":
         return True
-    name = _repo_name(info)
-    return any(h in name for h in _DETECTION_NAME_HINTS)
-
-
-def _is_metric_depth(repo_id: str) -> bool:
-    name = repo_id.lower()
-    return "zoedepth" in name or "metric" in name
+    return config.get("depth_estimation_type") == "metric"
 
 
 def _sniff(info) -> bool:
@@ -191,11 +160,7 @@ def _sniff(info) -> bool:
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
     revision = hf_commit_revision(info)
-    # Per-primitive dispatch. _is_depth / _is_keypoint /
-    # _is_object_detection each OR a canonical tag check with a
-    # repo-name-hint fallback: a matching tag short-circuits to True;
-    # if there's no tag, the name hints catch checkpoints whose
-    # uploaders forgot the canonical tag.
+    # Per-primitive dispatch on the task and config metadata.
     if _is_depth(info):
         runtime_path = _DEPTH_RUNTIME
         pip_extras = list(_PIP_EXTRAS_BASE)
@@ -204,7 +169,7 @@ def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
             "supports_depth": True,
             "supports_keypoints": False,
             "supports_detection": False,
-            "metric_depth": _is_metric_depth(repo_id),
+            "metric_depth": _is_metric_depth(info),
         }
         kind = "Depth"
     elif _is_keypoint(info):
@@ -287,10 +252,6 @@ def _search(api: HfApi, query: str, *, sort: str, limit: int) -> Iterable[Search
         )
         for repo in repos:
             if repo.id in seen:
-                continue
-            if task == "keypoint-detection" and not any(
-                hint in repo.id.lower() for hint in _KEYPOINT_NAME_HINTS
-            ):
                 continue
             seen.add(repo.id)
             yield SearchResult(

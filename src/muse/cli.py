@@ -404,6 +404,17 @@ def pull(
             ),
         ),
     ] = None,
+    modality: Annotated[
+        str | None,
+        typer.Option(
+            "--modality",
+            help=(
+                "(resolver URIs) the repo's modality tag, e.g. image/upscale. "
+                "Required when the repo's Hub metadata does not identify it; "
+                "muse never guesses from the repo name."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Download weights + install deps for a model.
 
@@ -422,7 +433,8 @@ def pull(
     """
     from muse.cli_impl.pull_cmd import run_pull
     rc = run_pull(
-        identifier, no_probe=no_probe, verbose=verbose, base=base, model_id=model_id,
+        identifier, no_probe=no_probe, verbose=verbose, base=base,
+        model_id=model_id, modality=modality,
     )
     if rc:
         raise typer.Exit(rc)

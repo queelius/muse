@@ -16,12 +16,14 @@ def run_pull(
     verbose: bool,
     base: str | None,
     model_id: str | None,
+    modality: str | None = None,
 ) -> int:
     """Pull, then probe (unless `no_probe`); a failed probe disables it.
 
     Unrecognized pull failures re-raise so real bugs keep their traceback.
     """
     from muse.core.catalog import pull as _pull
+    from muse.core.catalog_pull import PullOptionError
     from muse.core.catalog_store import (
         ModelIdConflictError,
         ModelInUseError,
@@ -36,6 +38,21 @@ def run_pull(
     # imports happen on actual resolve(), not on module import).
     import muse.core.resolvers_hf  # noqa: F401  (registers HFResolver on import)
     import muse.core.resolvers_file  # noqa: F401  (registers FileResolver on import)
+
+    if modality is not None:
+        from muse.core.catalog_pull import validate_pull_modality
+
+        if "://" not in identifier:
+            typer.echo(
+                "error: --modality only applies to resolver URIs (hf://..., file://...)",
+                err=True,
+            )
+            return 2
+        try:
+            validate_pull_modality(modality)
+        except ValueError as e:
+            typer.echo(f"error: {e}", err=True)
+            return 2
 
     if model_id is not None:
         if "://" not in identifier:
@@ -52,11 +69,19 @@ def run_pull(
 
     with install_output_mode(verbose=verbose):
         try:
-            pulled_id = _pull(identifier, base_override=base, model_id=model_id)
+            pulled_id = _pull(
+                identifier, base_override=base, model_id=model_id,
+                **({"modality": modality} if modality is not None else {}),
+            )
         except KeyError as e:
             typer.echo(f"error: {e}", err=True)
             return 2
         except (ModelIdConflictError, ModelInUseError) as e:
+            typer.echo(f"error: {e}", err=True)
+            return 2
+        except PullOptionError as e:
+            # Option conflicts found while dispatching, e.g. a --modality
+            # that contradicts the curated entry for the same URI.
             typer.echo(f"error: {e}", err=True)
             return 2
         except Exception as e:  # noqa: BLE001

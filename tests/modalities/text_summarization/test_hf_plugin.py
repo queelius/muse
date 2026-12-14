@@ -94,57 +94,16 @@ def test_resolve_synthesizes_manifest_for_bart_cnn():
     assert caps["default_length"] == "medium"
     assert caps["default_format"] == "paragraph"
     assert caps["max_input_tokens"] == 1024
-    # Generic news repo: not dialog-tuned.
-    assert caps["supports_dialog_summarization"] is False
+    # Dialog tuning is not in repo metadata: curated entries state it.
+    assert "supports_dialog_summarization" not in caps
 
 
-def test_resolve_dialog_heuristic_samsum():
-    info = _fake_info(
-        "philschmid/bart-large-cnn-samsum",
-        tags=["summarization"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "philschmid/bart-large-cnn-samsum", None, info,
-    )
-    assert resolved.manifest["capabilities"]["supports_dialog_summarization"] is True
-
-
-def test_resolve_dialog_heuristic_dialog():
-    info = _fake_info(
-        "acme/dialog-summarizer",
-        tags=["summarization"],
-    )
-    resolved = HF_PLUGIN["resolve"]("acme/dialog-summarizer", None, info)
-    assert resolved.manifest["capabilities"]["supports_dialog_summarization"] is True
-
-
-def test_resolve_dialog_heuristic_chat():
-    info = _fake_info(
-        "acme/chat-summarizer",
-        tags=["summarization"],
-    )
-    resolved = HF_PLUGIN["resolve"]("acme/chat-summarizer", None, info)
-    assert resolved.manifest["capabilities"]["supports_dialog_summarization"] is True
-
-
-def test_resolve_dialog_heuristic_meeting():
-    info = _fake_info(
-        "acme/meeting-notes-summarizer",
-        tags=["summarization"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "acme/meeting-notes-summarizer", None, info,
-    )
-    assert resolved.manifest["capabilities"]["supports_dialog_summarization"] is True
-
-
-def test_resolve_dialog_heuristic_default_false_for_news_summarizer():
-    info = _fake_info(
-        "google/pegasus-xsum",
-        tags=["summarization"],
-    )
-    resolved = HF_PLUGIN["resolve"]("google/pegasus-xsum", None, info)
-    assert resolved.manifest["capabilities"]["supports_dialog_summarization"] is False
+def test_resolve_never_infers_dialog_support_from_the_name():
+    for repo_id in ("philschmid/bart-large-cnn-samsum", "acme/dialog-summarizer",
+                    "acme/meeting-notes-summarizer", "google/pegasus-xsum"):
+        info = _fake_info(repo_id, tags=["summarization"])
+        caps = HF_PLUGIN["resolve"](repo_id, None, info).manifest["capabilities"]
+        assert "supports_dialog_summarization" not in caps, repo_id
 
 
 def test_resolve_backend_path_points_to_bart_seq2seq_runtime():

@@ -108,6 +108,20 @@ def _load_processor(
         )
 
 
+def _processor_sampling_rate(processor: Any) -> int | None:
+    """The input sample rate the loaded processor declares, or None.
+
+    A feature extractor carries `sampling_rate` (read from the repo's
+    preprocessor_config.json); a composite processor (CLAP) keeps it on
+    its `feature_extractor`.
+    """
+    for obj in (processor, getattr(processor, "feature_extractor", None)):
+        value = getattr(obj, "sampling_rate", None) if obj is not None else None
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
 def _detect_dimensions(model: Any) -> int:
     """Best-effort native-dimension detection from the loaded model.
 
@@ -198,7 +212,8 @@ class AudioEmbeddingRuntime:
       - device ("auto" | "cpu" | "cuda" | "mps")
       - dtype ("float32" | "float16" | "bfloat16" and aliases)
       - sample_rate (int; model's preferred rate; librosa resamples
-        on the way in)
+        on the way in). When absent it is read from the loaded feature
+        extractor's `sampling_rate`; a processor without one is an error
       - max_duration_seconds (float; truncate decoded audio to bound
         memory; default 60.0)
       - dimensions (optional override; auto-detected if absent)
@@ -220,7 +235,7 @@ class AudioEmbeddingRuntime:
         local_dir: str | None = None,
         device: str = "auto",
         dtype: str = "float32",
-        sample_rate: int = 16000,
+        sample_rate: int | None = None,
         max_duration_seconds: float = 60.0,
         dimensions: int | None = None,
         trust_remote_code: bool = False,
@@ -242,7 +257,6 @@ class AudioEmbeddingRuntime:
         self.model_id = model_id
         self._device = select_device(device, torch_module=torch)
         self._dtype = dtype
-        self._sample_rate = int(sample_rate)
         self._max_duration_seconds = float(max_duration_seconds)
         self._trust_remote_code = bool(trust_remote_code)
 
@@ -251,14 +265,22 @@ class AudioEmbeddingRuntime:
             {"revision": revision} if revision and not local_dir else {}
         )
         logger.info(
-            "loading audio embedder from %s (device=%s, dtype=%s, sr=%d)",
-            src, self._device, dtype, self._sample_rate,
+            "loading audio embedder from %s (device=%s, dtype=%s)",
+            src, self._device, dtype,
         )
         if code_revision:
             hub_kwargs["code_revision"] = code_revision
         self._processor = _load_processor(
             src, trust_remote_code=self._trust_remote_code, **hub_kwargs,
         )
+        if sample_rate is None:
+            sample_rate = _processor_sampling_rate(self._processor)
+            if sample_rate is None:
+                raise RuntimeError(
+                    f"{model_id}: the feature extractor declares no "
+                    "sampling_rate; set capabilities.sample_rate"
+                )
+        self._sample_rate = int(sample_rate)
         torch_dtype = dtype_for_name(dtype, torch_module=torch)
         kwargs: dict[str, Any] = dict(hub_kwargs)
         if torch_dtype is not None:

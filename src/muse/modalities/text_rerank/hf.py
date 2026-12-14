@@ -1,11 +1,10 @@
 """HF resolver plugin for cross-encoder rerankers.
 
-Sniffs HF repos with the `cross-encoder` or `text-ranking` tag, OR repos
-with both the
-`text-classification` tag and `rerank` in the repo name (case-insensitive).
-This second branch catches BAAI/bge-reranker-v2-m3 and similar repos
-that ship under text-classification without the dedicated cross-encoder
-tag.
+Sniffs HF repos with the `cross-encoder` tag or the `text-ranking` task
+(pipeline_tag or tag). A reranker published only under
+`text-classification` is not recognized from metadata; pull it with
+`--modality text/rerank`. The repo name is never consulted. `max_length`
+is left to the runtime, which reads the tokenizer's limit at load.
 
 Priority 115: sniffed AFTER embedding/text (110; lower runs first), whose
 sniff therefore declines cross-encoder / text-ranking / "rerank" repos
@@ -24,9 +23,11 @@ from huggingface_hub import HfApi, snapshot_download
 
 from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
+    hf_has_task,
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
+    hf_tags,
     transformers_allow_patterns,
 )
 
@@ -38,28 +39,12 @@ _PIP_EXTRAS = ("torch>=2.1.0", "sentence-transformers>=5.0.0")
 
 
 def _sniff(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    if "cross-encoder" in tags or "text-ranking" in tags:
+    tags = hf_tags(info)
+    if "cross-encoder" in tags or hf_has_task(info, "text-ranking"):
         return True
-    if "text-classification" in tags:
-        repo_id = (getattr(info, "id", "") or "").lower()
-        return "rerank" in repo_id
-    return False
-
-
-def _max_length_for(repo_id: str) -> int:
-    """Heuristic max_length per known reranker lineage.
-
-    Most rerankers default to 512. The bge-m3 lineage ships an 8K
-    context. Jina v2 defaults to 1024. Override via curated capabilities
-    when needed.
-    """
-    name = repo_id.lower()
-    if "bge-reranker-v2-m3" in name or "bge-m3" in name:
-        return 8192
-    if "jina-reranker-v2" in name:
-        return 1024
-    return 512
+    # A sentence-transformers repo whose task is text-classification is a
+    # CrossEncoder (embedders are sentence-similarity / feature-extraction).
+    return "sentence-transformers" in tags and hf_has_task(info, "text-classification")
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
@@ -74,7 +59,6 @@ def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
         "system_packages": [],
         "capabilities": {
             "device": "auto",
-            "max_length": _max_length_for(repo_id),
         },
     }
     if revision is not None:
@@ -102,13 +86,7 @@ def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
 
 
 def _search(api: HfApi, query: str, *, sort: str, limit: int) -> Iterable[SearchResult]:
-    """Search HuggingFace for cross-encoder rerankers.
-
-    Filter: cross-encoder tag (when available). Some reranker repos
-    ship under text-classification only and won't show up via the tag
-    filter; we surface those via the `query` term `rerank` when the
-    user passes one.
-    """
+    """Search HuggingFace for cross-encoder rerankers (the cross-encoder tag)."""
     return hf_tag_search(
         api, query, sort=sort, limit=limit,
         tag="cross-encoder", modality="text/rerank",

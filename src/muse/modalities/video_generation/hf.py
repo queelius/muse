@@ -1,33 +1,40 @@
 """HF resolver plugin for text-to-video repos.
 
-Sniffs HF repos with the `text-to-video` tag whose name (the part
-after the org) matches one of the supported architecture patterns:
-wan (as a name token, so `wangfuyun/AnimateLCM` is not Wan), cogvideox,
-ltx, mochi, hunyuan. Priority 105.
+Sniffs HF repos with the `text-to-video` task whose diffusers pipeline
+class (model_index.json `_class_name`, read from the Hub's config summary
+or the `diffusers:<Class>` tag) is one muse has defaults for. The repo
+name is never consulted. Priority 105.
 
-Per-architecture dispatch:
-  - *wan*           -> WanRuntime (production-ready)
-  - *cogvideox*     -> CogVideoXRuntime (production-ready)
-  - *ltx-video*     -> WanRuntime fallback (manifest synthesized but
-                       pipeline class won't match; v1.next adds
-                       LTXVideoRuntime)
-  - *mochi*         -> WanRuntime fallback (v1.next: MochiRuntime)
-  - *hunyuan*       -> WanRuntime fallback (v1.next: HunyuanRuntime)
-  - generic         -> WanRuntime (conservative defaults)
+Per pipeline class (`_ARCHITECTURES`):
+  - WanPipeline           -> WanRuntime (production-ready)
+  - CogVideoXPipeline     -> CogVideoXRuntime (production-ready)
+  - LTXPipeline           -> WanRuntime fallback (v1.next: LTXVideoRuntime)
+  - MochiPipeline         -> WanRuntime fallback (v1.next: MochiRuntime)
+  - HunyuanVideoPipeline  -> WanRuntime fallback (v1.next: HunyuanRuntime)
+
+Any other pipeline class is refused, including on an explicit
+`--modality`: there is no generic default.
 
 Loaded via single-file import; no relative imports. Stdlib +
 huggingface_hub + muse.core only at module top.
 """
 from __future__ import annotations
 
-import re
+import copy
 from pathlib import Path
 from typing import Any, Iterable
 
 from huggingface_hub import HfApi, snapshot_download
 
-from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
+from muse.core.resolvers import (
+    ResolvedModel,
+    ResolverError,
+    SearchResult,
+    hf_commit_revision,
+)
 from muse.core.hf_plugin_helpers import (
+    diffusers_pipeline_class,
+    hf_has_task,
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
@@ -51,125 +58,83 @@ _PIP_EXTRAS = (
 )
 
 
-# "wan" is too short for a substring match ("wangfuyun/AnimateLCM",
-# "swan-..."): it must be a token of the repo NAME (not the org).
-_WAN_TOKEN_RE = re.compile(r"(?:^|[-_.])wan(?=$|[-_.\d])")
-
-
-def _repo_name(repo_id: str) -> str:
-    """The lowercased name part after the org; families never match the org."""
-    return repo_id.rsplit("/", 1)[-1].lower()
-
-
-def _is_wan(name: str) -> bool:
-    return _WAN_TOKEN_RE.search(name) is not None
-
-
-def _infer_defaults(repo_id: str) -> tuple[str, dict[str, Any]]:
-    """Return (runtime_path, capabilities) per architecture pattern."""
-    rid = _repo_name(repo_id)
-    if "cogvideox" in rid:
-        caps = {
-            "device": "cuda",
-            "default_duration_seconds": 6.0,
-            "default_fps": 8,
-            "default_size": [720, 480],
-            "min_duration_seconds": 1.0,
-            "max_duration_seconds": 10.0,
-            "default_steps": 50,
-            "default_guidance": 6.0,
-            "supports_image_to_video": False,
-            "memory_gb": 9.0,
-        }
-        return _COGVIDEOX_RUNTIME_PATH, caps
-    if _is_wan(rid):
-        caps = {
-            "device": "cuda",
-            "default_duration_seconds": 5.0,
-            "default_fps": 5,
-            "default_size": [832, 480],
-            "min_duration_seconds": 1.0,
-            "max_duration_seconds": 10.0,
-            "default_steps": 30,
-            "default_guidance": 5.0,
-            "supports_image_to_video": False,
-            "memory_gb": 6.0,
-        }
-        return _WAN_RUNTIME_PATH, caps
-    if (
-        "ltx-video" in rid
-        or "ltx_video" in rid
-        or "ltxvideo" in rid
-    ):
-        caps = {
-            "device": "cuda",
-            "default_duration_seconds": 5.0,
-            "default_fps": 30,
-            "default_size": [1216, 704],
-            "default_steps": 20,
-            "default_guidance": 3.0,
-            "supports_image_to_video": False,
-            "memory_gb": 16.0,
-        }
-        return _WAN_RUNTIME_PATH, caps
-    if "mochi" in rid:
-        caps = {
-            "device": "cuda",
-            "default_duration_seconds": 5.0,
-            "default_fps": 30,
-            "default_size": [848, 480],
-            "default_steps": 64,
-            "default_guidance": 4.5,
-            "supports_image_to_video": False,
-            "memory_gb": 24.0,
-        }
-        return _WAN_RUNTIME_PATH, caps
-    if "hunyuan" in rid:
-        caps = {
-            "device": "cuda",
-            "default_duration_seconds": 5.0,
-            "default_fps": 24,
-            "default_size": [1280, 720],
-            "default_steps": 50,
-            "default_guidance": 6.0,
-            "supports_image_to_video": False,
-            "memory_gb": 60.0,
-        }
-        return _WAN_RUNTIME_PATH, caps
-    # Generic fallback
-    caps = {
+# Per diffusers pipeline class: (runtime, capability defaults for that
+# architecture). Values are muse's published defaults for each family.
+_ARCHITECTURES: dict[str, tuple[str, dict[str, Any]]] = {
+    "CogVideoXPipeline": (_COGVIDEOX_RUNTIME_PATH, {
+        "device": "cuda",
+        "default_duration_seconds": 6.0,
+        "default_fps": 8,
+        "default_size": [720, 480],
+        "min_duration_seconds": 1.0,
+        "max_duration_seconds": 10.0,
+        "default_steps": 50,
+        "default_guidance": 6.0,
+        "supports_image_to_video": False,
+        "memory_gb": 9.0,
+    }),
+    "WanPipeline": (_WAN_RUNTIME_PATH, {
         "device": "cuda",
         "default_duration_seconds": 5.0,
-        "default_fps": 8,
-        "default_size": [768, 432],
+        "default_fps": 5,
+        "default_size": [832, 480],
+        "min_duration_seconds": 1.0,
+        "max_duration_seconds": 10.0,
         "default_steps": 30,
         "default_guidance": 5.0,
         "supports_image_to_video": False,
-        "memory_gb": 8.0,
-    }
-    return _WAN_RUNTIME_PATH, caps
-
-
-_KNOWN_PATTERNS = (
-    "cogvideox",
-    "ltx-video", "ltx_video", "ltxvideo",
-    "mochi", "hunyuan",
-)
+        "memory_gb": 6.0,
+    }),
+    "LTXPipeline": (_WAN_RUNTIME_PATH, {
+        "device": "cuda",
+        "default_duration_seconds": 5.0,
+        "default_fps": 30,
+        "default_size": [1216, 704],
+        "default_steps": 20,
+        "default_guidance": 3.0,
+        "supports_image_to_video": False,
+        "memory_gb": 16.0,
+    }),
+    "MochiPipeline": (_WAN_RUNTIME_PATH, {
+        "device": "cuda",
+        "default_duration_seconds": 5.0,
+        "default_fps": 30,
+        "default_size": [848, 480],
+        "default_steps": 64,
+        "default_guidance": 4.5,
+        "supports_image_to_video": False,
+        "memory_gb": 24.0,
+    }),
+    "HunyuanVideoPipeline": (_WAN_RUNTIME_PATH, {
+        "device": "cuda",
+        "default_duration_seconds": 5.0,
+        "default_fps": 24,
+        "default_size": [1280, 720],
+        "default_steps": 50,
+        "default_guidance": 6.0,
+        "supports_image_to_video": False,
+        "memory_gb": 60.0,
+    }),
+}
 
 
 def _sniff(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    if "text-to-video" not in tags:
-        return False
-    repo_id = getattr(info, "id", "")
-    if not isinstance(repo_id, str):
-        return False
-    name = _repo_name(repo_id)
-    return _is_wan(name) or any(p in name for p in _KNOWN_PATTERNS)
+    return (
+        hf_has_task(info, "text-to-video")
+        and diffusers_pipeline_class(info) in _ARCHITECTURES
+    )
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
-    runtime_path, capabilities = _infer_defaults(repo_id)
+    pipeline_class = diffusers_pipeline_class(info)
+    if pipeline_class not in _ARCHITECTURES:
+        raise ResolverError(
+            f"video/generation has no runtime for {repo_id!r}: its diffusers "
+            f"pipeline class is {pipeline_class!r}; supported: "
+            f"{', '.join(sorted(_ARCHITECTURES))}"
+        )
+    runtime_path, defaults = _ARCHITECTURES[pipeline_class]
+    capabilities = copy.deepcopy(defaults)
     revision = hf_commit_revision(info)
     manifest = {
         "model_id": hf_model_id(repo_id),
@@ -202,12 +167,13 @@ def _search(api: HfApi, query: str, *, sort: str, limit: int) -> Iterable[Search
     return hf_tag_search(
         api, query, sort=sort, limit=limit,
         tag="text-to-video", modality="video/generation",
+        keep=lambda repo: diffusers_pipeline_class(repo) in _ARCHITECTURES,
     )
 
 
 HF_PLUGIN = {
     "modality": "video/generation",
-    # Nominal runtime; resolve() dispatches to the correct path per arch.
+    # Nominal runtime; resolve() dispatches per pipeline class.
     "runtime_path": _WAN_RUNTIME_PATH,
     "pip_extras": _PIP_EXTRAS,
     "system_packages": (),

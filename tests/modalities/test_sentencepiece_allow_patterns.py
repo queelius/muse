@@ -70,7 +70,8 @@ _DIFFUSERS_FILES = [
     (IMAGE_GENERATION, "muse.modalities.image_generation.hf",
      ["text-to-image", "diffusers"], "org/flux-like"),
     (IMAGE_UPSCALE, "muse.modalities.image_upscale.hf",
-     ["image-to-image", "diffusers"], "org/sd-x4-upscaler"),
+     ["image-to-image", "diffusers", "diffusers:StableDiffusionUpscalePipeline"],
+     "org/sd-x4-upscaler"),
 ])
 def test_diffusers_plugins_keep_t5_sentencepiece(plugin, module, tags, repo):
     got = _downloaded(plugin, module, repo, list(_DIFFUSERS_FILES), tags)

@@ -252,11 +252,51 @@ def _run_automatic_storage_maintenance() -> None:
         )
 
 
+class PullOptionError(ValueError):
+    """A pull option the identifier cannot take (shown as a usage error)."""
+
+
+def validate_pull_modality(modality: str) -> None:
+    """Refuse a `--modality` that is not an installed modality tag."""
+    from muse.core.discovery import modality_tags
+
+    tags = modality_tags()
+    if modality not in tags:
+        raise PullOptionError(
+            f"unknown modality {modality!r}; installed modalities: {', '.join(tags)}"
+        )
+
+
+def _persisted_modality(model_id: str) -> str | None:
+    """The modality an earlier resolver pull persisted for `model_id`."""
+    entry = _read_catalog().get(model_id)
+    manifest = entry.get("manifest") if isinstance(entry, dict) else None
+    value = manifest.get("modality") if isinstance(manifest, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _explicit_modality(uri_curated, modality: str | None) -> str | None:
+    """The modality a resolver pull uses: the caller's, else the curated one.
+
+    A caller's modality that contradicts the curated entry for the same URI
+    is refused rather than silently overriding the reviewed value.
+    """
+    if modality is None:
+        return uri_curated.modality if uri_curated is not None else None
+    if uri_curated is not None and uri_curated.modality not in (None, modality):
+        raise PullOptionError(
+            f"--modality {modality} contradicts the curated entry "
+            f"{uri_curated.id!r} for this URI, which is {uri_curated.modality}"
+        )
+    return modality
+
+
 def pull(
     identifier: str,
     *,
     base_override: str | None = None,
     model_id: str | None = None,
+    modality: str | None = None,
 ) -> str:
     """Pull a model and return the catalog id it was installed under.
 
@@ -289,9 +329,24 @@ def pull(
     catalog id, e.g. a second publisher's repo whose synthesized id is
     already taken. It applies only to resolver URIs; the id must not name
     a bundled script or a different curated entry.
+
+    `modality` (`muse pull --modality`) states the repo's modality, so the
+    resolver skips metadata sniffing and uses that modality's plugin. It
+    must be an installed modality tag and applies only to resolver URIs; a
+    curated entry for the same URI must agree with it.
     """
+    if modality is not None:
+        validate_pull_modality(modality)
+        if "://" not in identifier:
+            raise PullOptionError(
+                f"--modality only applies to resolver URIs (hf://..., file://...), "
+                f"not {identifier!r}"
+            )
+
     if model_id is not None:
-        return _pull_uri_as(identifier, model_id, base_override=base_override)
+        return _pull_uri_as(
+            identifier, model_id, base_override=base_override, modality=modality,
+        )
 
     curated = find_curated(identifier)
     if curated is not None:
@@ -345,9 +400,14 @@ def pull(
                     model_id_override=uri_curated.id,
                     base_override=base_override,
                     allow_source_change=True,
-                    **_curated_resolver_kwargs(uri_curated),
+                    **_curated_resolver_kwargs(uri_curated, modality),
                 )
-            return _pull_via_resolver(identifier, base_override=base_override)
+            if modality is None and existing_source_id is not None:
+                # A re-pull keeps the modality the first pull settled on.
+                modality = _persisted_modality(existing_source_id)
+            return _pull_via_resolver(
+                identifier, base_override=base_override, modality_override=modality,
+            )
 
     # Bare id: a bundled script OR a resolver-pulled model (whose persisted
     # manifest also lists it in known_models()). A resolver model, detected
@@ -379,6 +439,7 @@ def pull(
                 source_uri,
                 model_id_override=identifier,
                 base_override=base_override,
+                modality_override=_persisted_modality(identifier),
                 revision_override=existing.get("revision"),
                 code_revision_override=existing.get("code_revision"),
             )
@@ -407,7 +468,10 @@ def pull(
     raise KeyError(msg)
 
 
-def _pull_uri_as(uri: str, model_id: str, *, base_override: str | None) -> str:
+def _pull_uri_as(
+    uri: str, model_id: str, *, base_override: str | None,
+    modality: str | None = None,
+) -> str:
     """`pull(uri, model_id=...)`: install a resolver URI under an explicit id."""
     if "://" not in uri:
         raise ValueError(
@@ -429,21 +493,21 @@ def _pull_uri_as(uri: str, model_id: str, *, base_override: str | None) -> str:
             uri,
             model_id_override=model_id,
             base_override=base_override,
-            **_curated_resolver_kwargs(uri_curated),
+            **_curated_resolver_kwargs(uri_curated, modality),
         )
 
 
-def _curated_resolver_kwargs(entry) -> dict[str, Any]:
-    """Resolver-pull options a curated entry contributes (none for None).
+def _curated_resolver_kwargs(entry, modality: str | None = None) -> dict[str, Any]:
+    """Resolver-pull options a curated entry contributes, plus `--modality`.
 
     The capabilities overlay carries runtime settings such as
     trust_remote_code or chat_format into the persisted manifest.
     """
     if entry is None:
-        return {}
+        return {"modality_override": modality} if modality is not None else {}
     return {
         "capabilities_overlay": dict(entry.capabilities or {}) or None,
-        "modality_override": entry.modality,
+        "modality_override": _explicit_modality(entry, modality),
         "revision_override": entry.revision,
         "code_revision_override": entry.code_revision,
     }
@@ -930,8 +994,8 @@ def _pull_via_resolver(
 
     - `model_id_override`: catalog id to use instead of the synthesized one
       (a curated alias's friendly id, or `muse pull --id`).
-    - `modality_override`: a curated `modality:` that bypasses sniff dispatch
-      (rerankers ship as sentence-transformers repos, for example).
+    - `modality_override`: a curated `modality:` or the caller's
+      `--modality`; it bypasses sniff dispatch.
     - `capabilities_overlay`: curated capabilities, shallow-merged over the
       synthesized ones (overlay wins) and passed to the runtime.
     - `revision_override`: the curated, immutable Hugging Face snapshot.

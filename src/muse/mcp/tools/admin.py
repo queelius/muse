@@ -80,7 +80,13 @@ def _handle_search_models(client: MuseClient, args: dict) -> list[dict]:
 
 def _handle_pull_model(client: MuseClient, args: dict) -> list[dict]:
     return _job_reply(
-        client.admin.pull(args["identifier"]),
+        client.admin.pull(
+            args["identifier"],
+            modality=args.get("modality"),
+            model_id=args.get("id"),
+            base=args.get("base"),
+            no_probe=args.get("no_probe") is True,
+        ),
         "30 seconds to 5 minutes depending on model size and download speed",
     )
 
@@ -259,7 +265,10 @@ ADMIN_TOOLS.extend([
                 "alias (e.g. 'kokoro-82m') or resolver URI (e.g. "
                 "'hf://Qwen/Qwen3-9B-GGUF@q4_k_m'). The pull ends with a "
                 "probe; if the probe fails the job fails and the model is "
-                "left disabled. Requires admin token."
+                "left disabled. If the job fails because the repo's "
+                "metadata does not identify its modality, retry with "
+                "`modality`; muse never guesses from repo names. "
+                "Requires admin token."
             ),
             inputSchema={
                 "type": "object",
@@ -269,6 +278,32 @@ ADMIN_TOOLS.extend([
                         "description": (
                             "Curated alias or resolver URI to pull."
                         ),
+                    },
+                    "modality": {
+                        "type": "string",
+                        "description": (
+                            "Resolver URIs only: the repo's modality tag "
+                            "(e.g. 'image/upscale'), used instead of reading "
+                            "it from Hub metadata."
+                        ),
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": (
+                            "Resolver URIs only: catalog id to install under."
+                        ),
+                    },
+                    "base": {
+                        "type": "string",
+                        "description": (
+                            "LoRA adapters: base model (a pulled muse id or "
+                            "an org/name HF repo)."
+                        ),
+                    },
+                    "no_probe": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Skip the post-pull probe.",
                     },
                 },
                 "required": ["identifier"],

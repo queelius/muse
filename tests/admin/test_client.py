@@ -72,6 +72,15 @@ class TestPullProbe:
         assert call.args[1].endswith("/v1/admin/models/_/pull")
         assert call.kwargs["json"] == {"identifier": "hf://Qwen/Qwen3-9B-GGUF@q4_k_m"}
 
+    def test_pull_sends_only_set_options(self, client, mock_httpx_client):
+        mock_httpx_client.request.return_value = _ok(202, {"job_id": "j2", "status": "pending"})
+        client.pull("hf://org/t5-translator", modality="text/translation", model_id="abc", no_probe=True)
+        body = mock_httpx_client.request.call_args.kwargs["json"]
+        assert body == {
+            "identifier": "hf://org/t5-translator", "modality": "text/translation",
+            "id": "abc", "no_probe": True,
+        }
+
     def test_probe_passes_options(self, client, mock_httpx_client):
         mock_httpx_client.request.return_value = _ok(202, {"job_id": "j3", "status": "pending"})
         client.probe("kokoro-82m", no_inference=True, device="cpu")

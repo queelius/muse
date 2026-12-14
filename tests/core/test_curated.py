@@ -529,12 +529,14 @@ _WALK_TEMPLATE = (
 )
 
 
-def test_curated_klein_base_entry_opts_into_reference_runtime():
+def test_curated_klein_base_entry_states_undistilled_presets():
     entry = find_curated("flux2-klein-base-4b")
     assert entry is not None
     assert entry.uri == "hf://black-forest-labs/FLUX.2-klein-base-4B"
     assert entry.modality == "image/generation"
-    assert entry.capabilities["reference_runtime"] is True
+    assert "reference_runtime" not in entry.capabilities
+    assert entry.capabilities["default_steps"] == 28
+    assert entry.capabilities["supports_guidance"] is True
     assert entry.limits
 
 

@@ -1,6 +1,8 @@
 """HF plugin tests for audio/classification."""
 from unittest.mock import MagicMock
 
+import pytest
+
 from muse.core.discovery import REQUIRED_HF_PLUGIN_KEYS
 from muse.core.resolvers import ResolvedModel
 from muse.modalities.audio_classification.hf import HF_PLUGIN
@@ -30,20 +32,19 @@ def test_sniff_audio_classification_tag():
     assert HF_PLUGIN["sniff"](_fake_info(tags=["audio-classification"])) is True
 
 
-def test_sniff_repo_name_fallback_ast():
-    info = _fake_info(tags=[], repo_id="MIT/ast-finetuned-audioset")
-    assert HF_PLUGIN["sniff"](info) is True
+@pytest.mark.parametrize("repo_id", [
+    "MIT/ast-finetuned-audioset", "ehcalabres/wav2vec2-emotion-foo",
+    "facebook/mms-lid-126",
+])
+def test_sniff_ignores_the_repo_name(repo_id):
+    """A suggestive name without the audio-classification task is not enough."""
+    info = _fake_info(tags=[], repo_id=repo_id)
+    assert HF_PLUGIN["sniff"](info) is False
 
 
-def test_sniff_repo_name_fallback_emotion():
-    info = _fake_info(
-        tags=[], repo_id="ehcalabres/wav2vec2-emotion-foo",
-    )
-    assert HF_PLUGIN["sniff"](info) is True
-
-
-def test_sniff_repo_name_fallback_lid():
-    info = _fake_info(tags=[], repo_id="facebook/mms-lid-126")
+def test_sniff_reads_pipeline_tag():
+    info = _fake_info(tags=[], repo_id="org/x")
+    info.pipeline_tag = "audio-classification"
     assert HF_PLUGIN["sniff"](info) is True
 
 

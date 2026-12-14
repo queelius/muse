@@ -54,7 +54,7 @@ class CrossEncoderRuntime:
         hf_repo: str,
         local_dir: str | None = None,
         device: str = "auto",
-        max_length: int = 512,
+        max_length: int | None = None,
         trust_remote_code: bool = False,
         code_revision: str | None = None,
         **_: Any,
@@ -70,9 +70,11 @@ class CrossEncoderRuntime:
         self._max_length = max_length
 
         src = local_dir or hf_repo
+        # max_length=None lets sentence-transformers take the tokenizer's
+        # own model_max_length, read from the repo at load.
         logger.info(
-            "loading cross-encoder reranker from %s (device=%s, max_length=%d)",
-            src, self._device, max_length,
+            "loading cross-encoder reranker from %s (device=%s, max_length=%s)",
+            src, self._device, max_length if max_length is not None else "tokenizer",
         )
         remote_code_kwargs: dict[str, Any] = {}
         if code_revision is not None:

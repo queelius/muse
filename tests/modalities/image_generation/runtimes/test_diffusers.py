@@ -1264,3 +1264,38 @@ class TestLoraScaleFactor:
         m = _lora_model(fake_class, tmp_path, monkeypatch, lora_scale=0.7)
         m.generate("a knight")
         assert pipe.call_args.kwargs["cross_attention_kwargs"] == {"scale": 0.7}
+
+
+def test_generate_leaves_unset_defaults_to_the_pipeline():
+    """A manifest that states no steps/guidance/size passes none of them,
+    so the diffusers pipeline applies its own call defaults."""
+    pipe = _patched_pipe()
+    fake_class = MagicMock()
+    fake_class.from_pretrained.return_value = pipe
+    with patch(
+        "muse.modalities.image_generation.runtimes.diffusers.AutoPipelineForText2Image",
+        fake_class,
+    ), patch(
+        "muse.modalities.image_generation.runtimes.diffusers.torch",
+        MagicMock(),
+    ):
+        m = DiffusersText2ImageModel(
+            hf_repo="org/repo", local_dir="/tmp/fake", device="cpu", model_id="m",
+        )
+        m.generate("a fox")
+    call_kwargs = pipe.call_args.kwargs
+    for key in ("num_inference_steps", "guidance_scale", "width", "height"):
+        assert key not in call_kwargs
+
+
+def test_call_default_reads_the_pipeline_signature():
+    from muse.modalities.image_generation.runtimes.diffusers import _call_default
+
+    class _Pipe:
+        def __call__(self, prompt, num_inference_steps=50, guidance_scale=7.5, flag=True):
+            return None
+
+    assert _call_default(_Pipe(), "num_inference_steps") == 50
+    assert _call_default(_Pipe(), "guidance_scale") == 7.5
+    assert _call_default(_Pipe(), "flag") is None
+    assert _call_default(_Pipe(), "missing") is None

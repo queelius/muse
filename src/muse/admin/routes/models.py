@@ -45,6 +45,43 @@ from muse.core.errors import error_response
 _PROBE_DEVICES = ("auto", "cpu", "cuda", "mps")
 
 
+def _pull_options(body: dict, identifier: str) -> dict[str, Any] | JSONResponse:
+    """Validate the optional `muse pull` options in an admin pull body."""
+    from muse.core.catalog_pull import PullOptionError, validate_pull_modality
+    from muse.core.catalog_store import _validate_model_id_for_fs
+
+    options: dict[str, Any] = {}
+    for key in ("modality", "id", "base"):
+        value = body.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip() or value.startswith("-"):
+            return _invalid(f"`{key}` must be a non-empty string not starting with '-'")
+        options["catalog_id" if key == "id" else key] = value
+    no_probe = body.get("no_probe", False)
+    if type(no_probe) is not bool:
+        return _invalid("`no_probe` must be a boolean")
+    if no_probe:
+        options["no_probe"] = True
+    for key in ("modality", "catalog_id"):
+        if key in options and "://" not in identifier:
+            name = "id" if key == "catalog_id" else key
+            return _invalid(
+                f"`{name}` only applies to resolver URIs (hf://..., file://...)"
+            )
+    if "modality" in options:
+        try:
+            validate_pull_modality(options["modality"])
+        except PullOptionError as e:
+            return _invalid(str(e))
+    if "catalog_id" in options:
+        try:
+            _validate_model_id_for_fs(options["catalog_id"])
+        except ValueError as e:
+            return _invalid(f"`id`: {e}")
+    return options
+
+
 def _invalid(message: str) -> JSONResponse:
     return error_response(400, "invalid_parameter", message)
 
@@ -137,6 +174,11 @@ def build_models_router() -> APIRouter:
         without `://`). A present `identifier` must be a non-empty
         string: `{"identifier": ""}` is a 400, not a fallback to the path
         (omit the key or send null for that).
+
+        Optional body fields mirror `muse pull`'s options: `modality`
+        (an installed modality tag; resolver URIs only), `id` (catalog id
+        for a resolver URI), `base` (LoRA base) and `no_probe` (bool).
+        Each is validated here, so a bad value is a 400, not a failed job.
         """
         store = get_default_store()
         body = body or {}
@@ -151,6 +193,9 @@ def build_models_router() -> APIRouter:
                 "missing_identifier",
                 "pull requires an `identifier` in the request body or a non-`_` path",
             )
+        options = _pull_options(body, identifier)
+        if isinstance(options, JSONResponse):
+            return options
         # The job tracks the operand under model_id even when the path
         # was the `_` placeholder; that way job.model_id is the meaningful
         # identifier the user pulled, and it is also pull_model's
@@ -160,6 +205,7 @@ def build_models_router() -> APIRouter:
             op_name="pull",
             model_id=identifier,
             store=store,
+            **options,
         ))
 
     @router.delete("/models/{model_id}")

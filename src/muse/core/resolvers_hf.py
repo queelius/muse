@@ -1,14 +1,16 @@
 """HuggingFace Hub resolver.
 
 URI shapes:
-  hf://org/repo                  # sentence-transformers (embedding/text)
+  hf://org/repo                  # any repo; the modality comes from its metadata
   hf://org/repo-GGUF@<variant>   # GGUF (chat/completion); variant required
-  hf://org/faster-whisper-tiny   # CT2 faster-whisper (audio/transcription)
-  hf://org/Text-Moderation       # text-classification (text/classification)
 
 Each modality that supports `hf://` pulls ships its own hf.py plugin
-(see docs/HF_PLUGINS.md). The resolver itself is a thin dispatcher: it sniffs each plugin in (priority, modality)
-order on resolve, and filters by modality on search.
+(see docs/HF_PLUGINS.md). The resolver itself is a thin dispatcher: it
+sniffs each plugin in (priority, modality) order on resolve, and filters
+by modality on search. Sniffs read only repository metadata (Hub task
+fields, tags, file names, config summaries), never the repo name. When no
+plugin recognizes a repo, the pull fails and names `--modality` plus the
+candidate modalities; an explicit modality skips the sniff.
 """
 from __future__ import annotations
 
@@ -121,6 +123,24 @@ def _validated_hf_result(
         allow_patterns=allow_patterns,
     )
 
+def _undecided_message(repo_id: str, info, plugins: list[dict]) -> str:
+    """The "pass --modality" error for a repo no plugin recognized."""
+    tags = list(getattr(info, "tags", None) or [])
+    pipeline_tag = getattr(info, "pipeline_tag", None)
+    files = [
+        getattr(s, "rfilename", "") for s in (getattr(info, "siblings", None) or [])
+    ]
+    shown = files[:20] + (["..."] if len(files) > 20 else [])
+    candidates = ", ".join(sorted({p["modality"] for p in plugins}))
+    return (
+        f"cannot determine the modality of {repo_id!r} from its Hub metadata "
+        f"(pipeline_tag={pipeline_tag!r}, tags={tags}, files={shown}); muse "
+        f"does not guess "
+        f"from repository names. Pass --modality <tag> to pull it as one of: "
+        f"{candidates}"
+    )
+
+
 # Transient-failure retry for Hub metadata fetches. repo_info() can fail
 # under rapid calls (rate-limit 429, 5xx, flaky socket) or return a
 # partial/malformed response that makes huggingface_hub itself raise an
@@ -198,11 +218,12 @@ class HFResolver(Resolver):
     ) -> ResolvedModel:
         """Resolve ``uri`` through the first plugin whose sniff matches.
 
-        A ``modality`` (from a curated entry) selects that modality's
-        plugin directly, bypassing sniff: reranker repos such as
-        BAAI/bge-reranker-base are sentence-transformers models that the
-        embedding/text plugin would otherwise claim. ``base_override`` is
-        forwarded only to plugin resolve callables that accept it.
+        A ``modality`` (a curated entry's, or the caller's ``--modality``)
+        selects that modality's plugin directly, bypassing sniff. Without
+        one, the repo's metadata must identify a plugin; otherwise this
+        raises a ResolverError that asks for ``--modality`` and lists the
+        candidates. ``base_override`` is forwarded only to plugin resolve
+        callables that accept it.
         """
         scheme, repo_id, variant = parse_uri(uri)
         if scheme != "hf":
@@ -235,12 +256,7 @@ class HFResolver(Resolver):
             None,
         )
         if plugin is None:
-            tags = getattr(info, "tags", None) or []
-            siblings = [s.rfilename for s in getattr(info, "siblings", [])][:5]
-            raise ResolverError(
-                f"no HF plugin matched {repo_id!r}; tags={tags}, "
-                f"siblings={siblings}..."
-            )
+            raise ResolverError(_undecided_message(repo_id, info, candidates))
 
         resolve_fn = plugin["resolve"]
         if base_override is not None and _accepts_kwarg(resolve_fn, "base_override"):

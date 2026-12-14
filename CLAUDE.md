@@ -98,6 +98,15 @@ Modality backends implementing modality-specific protocols
   missing from the repo (`muse.core.gguf.gguf_shard_files`). Search implemented for
   both modalities with per-variant deduping (sharded GGUFs don't emit
   one row per shard). Registers `hf://` scheme on import.
+- No name guessing: HF plugins decide modality, runtime and capabilities
+  only from Hub metadata (pipeline_tag, tags, files, config `model_type` /
+  `architectures`, diffusers pipeline class, repo JSON via
+  `hf_plugin_helpers.read_repo_json`). When nothing decides, the pull fails
+  and asks for `muse pull <uri> --modality <tag>` (also the admin pull body
+  `modality` and the MCP pull tool, which also take `id`, `base`,
+  `no_probe`). Presets only a person knows (turbo steps, AnimateLCM CFG)
+  are written in `curated.yaml`. Exact reviewed repo-id tables (3D
+  families, audio alignment, decision sources) are allowed.
 - `muse.core.curated`: loads `src/muse/curated.yaml` (hand-edited
   recommendations list). `find_curated(id)` / `find_curated_by_uri(uri)`.
   Curated entries either alias a bundled script (`bundled: true`) or
@@ -139,7 +148,7 @@ Each modality subpackage (`src/muse/modalities/<mime_name>/`) contains:
 - `runtimes/` (optional): *generic* runtime classes that serve many models from one implementation. `chat_completion/runtimes/llama_cpp.py:LlamaCppModel` wraps any GGUF; `embedding_text/runtimes/sentence_transformers.py:SentenceTransformerModel` wraps any sentence-transformers repo. Runtime class paths are referenced by resolver-synthesized manifests.
 - `backends/` (optional): *private helpers* used by this modality's own model scripts. NOT a plugin surface. Only `audio_speech/backends/` exists (`base.py` with `voices_dir` + `BaseModel`; `transformers.py` with the Narro engine Soprano delegates to).
 - `audio_transcription/` was muse's first modality with multipart/form-data uploads (OpenAI Whisper wire shape). `routes.py` handles UploadFile + Form fields inline. As of v0.21.0, `image_generation/` is the second multipart consumer (`/v1/images/edits` + `/v1/images/variations`); v0.25.0 adds `image_upscale/` (`/v1/images/upscale`) as the third. Shared helpers live in `muse.modalities._common` (`uploads`: bounded upload reads, spooled temp files that are removed only after the backend returns, the fallback decode-error heuristic; `audio_decode`: TorchCodec decoding with typed errors; `audio_codec`: PCM16/WAV/Opus; `streaming`: the producer-thread SSE helper; `inference`: `run_locked`, `cap`, `check_text_batch`, `offload_call`, `result_images`, `produce_each`; `fields`: shared Form-field parsing; `video_codec`: mp4/webm/frames encoding; `gguf`: llama.cpp loading; `probe_audio`: the probe WAV; see docs/MODALITIES.md). Image inputs go through `_common/images` (typed 413/400 errors, decode off-loop); image routes run backend call plus encoding through `_common/inference.offload_call`. Routes look backends up with `registry.get_or_404(modality, model)` and read `registry.capabilities(modality, model)` (always a dict). Positive size caps read `config.get_positive(key)`.
-- `text_classification/` is muse's first modality whose internal MIME tag (`text/classification`) is broader than its primary URL route (`/v1/moderations`). The wire path is OpenAI-specific; v0.35.0 added the second route `/v1/text/classifications` on the same modality tag, sharing dataclasses + protocols. Two runtimes coexist: `HFTextClassifier` (existing, for fine-tuned classifier heads) and `HFZeroShotPipeline` (v0.35.0, wraps `transformers.pipeline("zero-shot-classification")`). Capability flags `supports_classification` and `supports_zero_shot` on the manifest gate which routes / runtime calls each model accepts: a request with `candidate_labels` against a model with `supports_zero_shot=False` returns 400 `zero_shot_not_supported`; the inverse mismatch returns 400 `candidate_labels_required`, and `/v1/moderations` against a zero-shot-only model returns 400 `classification_not_supported`. The HF plugin's `_resolve` dispatches to either runtime based on tag (`zero-shot-classification`) or repo-name fallback (`zero-shot`, or an `mnli`/`xnli`/`nli` name token). See docs/MODALITIES.md for the shared text caps.
+- `text_classification/` is muse's first modality whose internal MIME tag (`text/classification`) is broader than its primary URL route (`/v1/moderations`). The wire path is OpenAI-specific; v0.35.0 added the second route `/v1/text/classifications` on the same modality tag, sharing dataclasses + protocols. Two runtimes coexist: `HFTextClassifier` (existing, for fine-tuned classifier heads) and `HFZeroShotPipeline` (v0.35.0, wraps `transformers.pipeline("zero-shot-classification")`). Capability flags `supports_classification` and `supports_zero_shot` on the manifest gate which routes / runtime calls each model accepts: a request with `candidate_labels` against a model with `supports_zero_shot=False` returns 400 `zero_shot_not_supported`; the inverse mismatch returns 400 `candidate_labels_required`, and `/v1/moderations` against a zero-shot-only model returns 400 `classification_not_supported`. The HF plugin's `_resolve` dispatches to either runtime by the `zero-shot-classification` task alone; muse never reads the repo name. See docs/MODALITIES.md for the shared text caps.
 
 Four distinct concepts worth keeping straight:
 
@@ -438,7 +447,7 @@ Endpoints:
 | `POST /v1/admin/models/{id}/disable` | sync | unload + catalog flip |
 | `POST /v1/admin/models/{id}/warmup` | sync (blocks on the load) | load via the director without a refcount |
 | `POST /v1/admin/models/{id}/probe` | async | run `muse models probe` in venv |
-| `POST /v1/admin/models/_/pull` | async | run `muse pull <body.identifier>` |
+| `POST /v1/admin/models/_/pull` | async | run `muse pull <body.identifier>`; optional `modality`, `id`, `base`, `no_probe` (unknown modality is a 400) |
 | `DELETE /v1/admin/models/{id}?purge=bool` | sync | refuses 409 if loaded |
 | `GET /v1/admin/models/{id}/status` | sync | merged catalog + worker view |
 | `GET /v1/admin/workers` | sync | list workers + pid/uptime/restarts |

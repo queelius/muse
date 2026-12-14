@@ -168,6 +168,23 @@ class TestPullModel:
         assert "muse_get_jobs" in out["poll_with"]
         assert out["estimated_time"]
 
+    def test_passes_pull_options(self, server):
+        server.client.admin.pull.return_value = {"job_id": "abc", "status": "pending"}
+        server.call_handler("muse_pull_model", {
+            "identifier": "hf://org/t5-translator", "modality": "text/translation",
+            "id": "abc", "base": "b", "no_probe": True,
+        })
+        server.client.admin.pull.assert_called_once_with(
+            "hf://org/t5-translator", modality="text/translation", model_id="abc",
+            base="b", no_probe=True,
+        )
+
+    def test_schema_offers_modality(self, server):
+        from muse.mcp.tools.admin import ADMIN_TOOLS
+        entry = next(t for t in ADMIN_TOOLS if t.tool.name == "muse_pull_model")
+        props = entry.tool.inputSchema["properties"]
+        assert {"modality", "id", "base", "no_probe"} <= set(props)
+
     def test_admin_error_translated(self, server):
         server.client.admin.pull.side_effect = AdminClientError(
             503, "admin_disabled", "no token", {},

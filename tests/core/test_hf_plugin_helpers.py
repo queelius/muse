@@ -74,7 +74,7 @@ def test_hf_tag_search_builds_rows_and_filters():
     rows = list(hf_tag_search(
         api, "q", sort="downloads", limit=5,
         tag="summarization", modality="text/summarization",
-        keep=lambda rid: "keep" in rid.lower(),
+        keep=lambda repo: "keep" in repo.id.lower(),
     ))
     assert api.calls == [
         {"search": "q", "filter": "summarization", "sort": "downloads", "limit": 5},

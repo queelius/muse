@@ -64,6 +64,7 @@ _PLUGIN_CASES = (
         "stabilityai/stable-audio-open-1.0",
         files=("model_index.json",),
         tags=("text-to-audio",),
+        config={"diffusers": {"_class_name": "StableAudioPipeline"}},
     ),
     _case(
         "muse.modalities.audio_quality.hf",
@@ -170,6 +171,7 @@ _PLUGIN_CASES = (
         "stabilityai/stable-diffusion-x4-upscaler",
         files=("model_index.json",),
         tags=("image-to-image",),
+        config={"diffusers": {"_class_name": "StableDiffusionUpscalePipeline"}},
     ),
     _case(
         "muse.modalities.model_3d_generation.hf",
@@ -200,6 +202,7 @@ _PLUGIN_CASES = (
         "muse.modalities.video_generation.hf",
         "Wan-AI/Wan2.1-T2V-1.3B",
         tags=("text-to-video",),
+        config={"diffusers": {"_class_name": "WanPipeline"}},
     ),
 )
 

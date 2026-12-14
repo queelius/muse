@@ -1,8 +1,14 @@
 """HF resolver plugin for fused-checkpoint AnimateDiff variants.
 
 Sniffs HF repos that ship a complete diffusers pipeline (model_index.json
-sibling), advertise the `text-to-video` tag, and have `animate` or
-`motion` in the repo name. AnimateLCM is the canonical match.
+sibling), advertise the `text-to-video` task, and whose pipeline class is
+an AnimateDiff one (`AnimateDiff*`, read from the Hub's config summary or
+the `diffusers:<Class>` tag). AnimateLCM is the canonical match. The repo
+name is never consulted.
+
+Step and guidance defaults are the runtime's (25 steps, CFG 7.5) unless a
+curated entry states them; AnimateLCM's 4-step, CFG 1.0 schedule is
+written in its curated entry.
 
 The plugin pairs every match with one immutable SD 1.5 base
 (`emilianJR/epiCRealism`) and pulls both repositories as a local bundle.
@@ -22,8 +28,11 @@ from huggingface_hub import HfApi, snapshot_download
 from muse.core.artifacts import download_hf_artifact_bundle
 from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
+    diffusers_pipeline_class,
+    hf_has_task,
     hf_model_id,
     hf_repo_license,
+    hf_sibling_names,
     hf_tag_search,
 )
 
@@ -88,8 +97,8 @@ _BASE_REQUIRED_PATTERNS = (
 )
 
 
-def _infer_defaults(repo_id: str) -> dict[str, Any]:
-    """Sensible per-pattern defaults for fused AnimateDiff variants.
+def _capabilities() -> dict[str, Any]:
+    """Capabilities of every fused AnimateDiff variant this plugin resolves.
 
     Resolver-pulled models advertise `supports_text_to_animation: True`
     and `supports_image_to_animation: False`. The base-model fields describe
@@ -97,8 +106,7 @@ def _infer_defaults(repo_id: str) -> dict[str, Any]:
     loads. Direct runtime construction without ``local_dir`` may still pass a
     different compatible base repository.
     """
-    rid = repo_id.lower()
-    base = {
+    return {
         "default_size": [512, 512],
         "default_frames": 16,
         "default_fps": 8,
@@ -111,26 +119,22 @@ def _infer_defaults(repo_id: str) -> dict[str, Any]:
         "min_frames": 8,
         "max_frames": 24,
     }
-    if "animatelcm" in rid:
-        return {**base, "default_steps": 4, "default_guidance": 1.0}
-    return {**base, "default_steps": 25, "default_guidance": 7.5}
 
 
 def _sniff(info) -> bool:
-    siblings = [s.rfilename for s in getattr(info, "siblings", [])]
-    tags = getattr(info, "tags", None) or []
-    repo_id = getattr(info, "id", "") or ""
     has_pipeline_config = any(
-        Path(f).name == "model_index.json" for f in siblings
+        Path(f).name == "model_index.json" for f in hf_sibling_names(info)
     )
-    has_t2v_tag = "text-to-video" in tags
-    rid = repo_id.lower()
-    name_matches = ("animate" in rid) or ("motion" in rid)
-    return has_pipeline_config and has_t2v_tag and name_matches
+    pipeline_class = diffusers_pipeline_class(info) or ""
+    return (
+        has_pipeline_config
+        and hf_has_task(info, "text-to-video")
+        and pipeline_class.startswith("AnimateDiff")
+    )
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
-    capabilities = _infer_defaults(repo_id)
+    capabilities = _capabilities()
     revision = hf_commit_revision(info)
     manifest = {
         "model_id": hf_model_id(repo_id),
@@ -191,6 +195,7 @@ def _search(api: HfApi, query: str, *, sort: str, limit: int) -> Iterable[Search
     return hf_tag_search(
         api, query, sort=sort, limit=limit,
         tag="text-to-video", modality="image/animation",
+        keep=lambda repo: (diffusers_pipeline_class(repo) or "").startswith("AnimateDiff"),
     )
 
 

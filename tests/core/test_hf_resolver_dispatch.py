@@ -51,7 +51,7 @@ def test_resolve_no_plugin_matches_raises_clean_error():
     resolver = HFResolver(plugins=[p1])
     fake_info = MagicMock(siblings=[], tags=["random"], sha="a" * 40)
     with patch.object(resolver._api, "repo_info", return_value=fake_info):
-        with pytest.raises(ResolverError, match="no HF plugin matched"):
+        with pytest.raises(ResolverError, match="Pass --modality <tag> to pull it as one of: x/y"):
             resolver.resolve("hf://org/repo")
 
 

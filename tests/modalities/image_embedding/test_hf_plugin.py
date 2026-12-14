@@ -2,12 +2,15 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from muse.modalities.image_embedding.hf import HF_PLUGIN
 
 
-def _fake_info(repo_id, tags=(), siblings=(), card=None):
+def _fake_info(repo_id, tags=(), siblings=(), card=None, model_type=None):
     return SimpleNamespace(
         id=repo_id,
+        config={"model_type": model_type} if model_type else None,
         tags=list(tags),
         siblings=[SimpleNamespace(rfilename=s) for s in siblings],
         card_data=card,
@@ -137,127 +140,37 @@ def test_resolve_synthesizes_manifest_for_dinov2_small():
     assert m["license"] == "apache-2.0"
     caps = m["capabilities"]
     assert caps["device"] == "auto"
-    assert caps["dimensions"] == 384  # DINOv2 small heuristic
-    assert caps["supports_text_embeddings_too"] is False
-    assert caps["image_size"] == 224
-
-
-def test_resolve_clip_capability_defaults_base():
-    info = _fake_info(
-        "openai/clip-vit-base-patch32",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "openai/clip-vit-base-patch32", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 512
-    assert caps["supports_text_embeddings_too"] is True
-
-
-def test_resolve_clip_capability_defaults_large():
-    info = _fake_info(
-        "openai/clip-vit-large-patch14",
-        tags=["feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "openai/clip-vit-large-patch14", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 768
-    assert caps["supports_text_embeddings_too"] is True
-
-
-def test_resolve_siglip_capability_defaults_base():
-    info = _fake_info(
-        "google/siglip2-base-patch16-256",
-        tags=["image-feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "google/siglip2-base-patch16-256", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 768
-    assert caps["supports_text_embeddings_too"] is True
-    assert caps["image_size"] == 256
-
-
-def test_resolve_siglip_capability_defaults_large():
-    info = _fake_info(
-        "google/siglip-large-patch16-384",
-        tags=["image-feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "google/siglip-large-patch16-384", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 1024
-    assert caps["supports_text_embeddings_too"] is True
-
-
-def test_resolve_dinov2_small_dim_384():
-    info = _fake_info(
-        "facebook/dinov2-small",
-        tags=["image-feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"]("facebook/dinov2-small", None, info)
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 384
+    # Width is detected from the loaded model; image size is the processor's.
+    assert "dimensions" not in caps
+    assert "image_size" not in caps
     assert caps["supports_text_embeddings_too"] is False
 
 
-def test_resolve_dinov2_base_dim_768():
+@pytest.mark.parametrize("model_type", ["clip", "siglip", "siglip2", "chinese_clip"])
+def test_resolve_joint_image_text_model_type_embeds_text(model_type):
     info = _fake_info(
-        "facebook/dinov2-base",
-        tags=["image-feature-extraction"],
+        "org/any", tags=["feature-extraction"],
+        siblings=["preprocessor_config.json"], model_type=model_type,
+    )
+    caps = HF_PLUGIN["resolve"]("org/any", None, info).manifest["capabilities"]
+    assert caps["supports_text_embeddings_too"] is True
+    assert "dimensions" not in caps
+
+
+@pytest.mark.parametrize("repo_id", [
+    "openai/clip-vit-base-patch32", "google/siglip2-base-patch16-256",
+    "facebook/dinov2-large", "google/vit-large-patch16-224",
+])
+def test_resolve_reads_nothing_from_the_name(repo_id):
+    """No width, image size or text support from the repo name."""
+    info = _fake_info(
+        repo_id, tags=["image-feature-extraction"],
         siblings=["preprocessor_config.json"],
     )
-    resolved = HF_PLUGIN["resolve"]("facebook/dinov2-base", None, info)
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 768
-
-
-def test_resolve_dinov2_large_dim_1024():
-    info = _fake_info(
-        "facebook/dinov2-large",
-        tags=["image-feature-extraction"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"]("facebook/dinov2-large", None, info)
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 1024
-
-
-def test_resolve_vit_capability_default_dim_768():
-    info = _fake_info(
-        "google/vit-base-patch16-224",
-        tags=["image-classification"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "google/vit-base-patch16-224", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 768
+    caps = HF_PLUGIN["resolve"](repo_id, None, info).manifest["capabilities"]
+    assert "dimensions" not in caps
+    assert "image_size" not in caps
     assert caps["supports_text_embeddings_too"] is False
-
-
-def test_resolve_vit_large_dim_1024():
-    info = _fake_info(
-        "google/vit-large-patch16-224",
-        tags=["image-classification"],
-        siblings=["preprocessor_config.json"],
-    )
-    resolved = HF_PLUGIN["resolve"](
-        "google/vit-large-patch16-224", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert caps["dimensions"] == 1024
 
 
 def test_resolve_fallback_when_unknown_pattern():

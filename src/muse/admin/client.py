@@ -166,14 +166,28 @@ class AdminClient:
             body["device"] = device
         return self._request("POST", f"/v1/admin/models/{_seg(model_id)}/probe", json=body)
 
-    def pull(self, identifier: str) -> dict:
+    def pull(
+        self,
+        identifier: str,
+        *,
+        modality: str | None = None,
+        model_id: str | None = None,
+        base: str | None = None,
+        no_probe: bool = False,
+    ) -> dict:
         # Use the documented `_` placeholder path; identifier in body
-        # avoids URL-encoding hf://... slashes.
-        return self._request(
-            "POST",
-            "/v1/admin/models/_/pull",
-            json={"identifier": identifier},
-        )
+        # avoids URL-encoding hf://... slashes. Options are sent only
+        # when set, matching `muse pull --modality/--id/--base/--no-probe`.
+        body: dict[str, Any] = {"identifier": identifier}
+        if modality is not None:
+            body["modality"] = modality
+        if model_id is not None:
+            body["id"] = model_id
+        if base is not None:
+            body["base"] = base
+        if no_probe:
+            body["no_probe"] = True
+        return self._request("POST", "/v1/admin/models/_/pull", json=body)
 
     def remove(self, model_id: str, *, purge: bool = False) -> dict:
         return self._request(

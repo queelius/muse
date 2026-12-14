@@ -325,7 +325,7 @@ def test_decode_audio_returns_float32():
 
 def test_runtime_constructs_with_local_dir_preference():
     fake_processor_class = MagicMock()
-    fake_processor_class.from_pretrained.return_value = MagicMock()
+    fake_processor_class.from_pretrained.return_value = MagicMock(sampling_rate=16000)
     fake_model = MagicMock()
     fake_model.to.return_value = fake_model
     fake_model.config = SimpleNamespace(hidden_size=768)
@@ -354,7 +354,7 @@ def test_runtime_constructs_with_local_dir_preference():
 
 def test_runtime_falls_back_to_hf_repo_when_no_local_dir():
     fake_processor_class = MagicMock()
-    fake_processor_class.from_pretrained.return_value = MagicMock()
+    fake_processor_class.from_pretrained.return_value = MagicMock(sampling_rate=16000)
     fake_model = MagicMock()
     fake_model.to.return_value = fake_model
     fake_model.config = SimpleNamespace(hidden_size=768)
@@ -428,7 +428,7 @@ def test_runtime_raises_when_librosa_missing():
 
 def test_runtime_threads_trust_remote_code_to_processor():
     fake_processor_class = MagicMock()
-    fake_processor_class.from_pretrained.return_value = MagicMock()
+    fake_processor_class.from_pretrained.return_value = MagicMock(sampling_rate=16000)
     fake_model = MagicMock()
     fake_model.to.return_value = fake_model
     fake_model.config = SimpleNamespace(hidden_size=768)
@@ -603,3 +603,35 @@ def test_decode_audio_stops_decoding_at_max_seconds():
     with patch.object(ae_mod, "librosa", fake_librosa):
         _decode_audio(b"raw", sample_rate=16000, max_seconds=12.5)
     assert fake_librosa.load.call_args.kwargs["duration"] == 12.5
+
+
+def test_processor_sampling_rate_reads_the_feature_extractor():
+    from muse.modalities.audio_embedding.runtimes.transformers_audio import (
+        _processor_sampling_rate,
+    )
+
+    assert _processor_sampling_rate(SimpleNamespace(sampling_rate=16000)) == 16000
+    composite = SimpleNamespace(feature_extractor=SimpleNamespace(sampling_rate=48000))
+    assert _processor_sampling_rate(composite) == 48000
+    assert _processor_sampling_rate(SimpleNamespace()) is None
+
+
+def test_runtime_refuses_when_no_sample_rate_is_known():
+    import pytest
+
+    fake_processor_class = MagicMock()
+    fake_processor_class.from_pretrained.return_value = SimpleNamespace()
+    fake_model = MagicMock()
+    fake_model.to.return_value = fake_model
+    fake_model.config = SimpleNamespace(hidden_size=768)
+    fake_model_class = MagicMock()
+    fake_model_class.from_pretrained.return_value = fake_model
+    fake_torch = MagicMock()
+    fake_torch.cuda.is_available.return_value = False
+    fake_torch.backends.mps.is_available.return_value = False
+    with patch.object(ae_mod, "AutoModel", fake_model_class), \
+            patch.object(ae_mod, "AutoProcessor", fake_processor_class), \
+            patch.object(ae_mod, "torch", fake_torch), \
+            patch.object(ae_mod, "librosa", MagicMock()):
+        with pytest.raises(RuntimeError, match="sample_rate"):
+            AudioEmbeddingRuntime(model_id="m", hf_repo="org/repo", device="cpu")

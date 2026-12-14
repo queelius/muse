@@ -7,6 +7,11 @@ sibling) AND carry one of the relevant task tags
 extractors and pure-classifier repos that don't ship image processors
 from being picked up.
 
+Capabilities never come from the repo name. `supports_text_embeddings_too`
+is true for joint image-text architectures (config `model_type` in
+`_JOINT_TEXT_MODEL_TYPES`). The embedding width is detected by the runtime
+from the loaded model config; `image_size` is left to the image processor.
+
 Priority 105: between embedding/text (110) and image-generation
 file-pattern (100). Loses to file-pattern plugins (GGUF,
 faster-whisper, diffusers) so a multi-purpose repo that also ships a
@@ -25,6 +30,7 @@ from huggingface_hub import HfApi, snapshot_download
 from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
     hf_model_id,
+    hf_model_type,
     hf_repo_license,
     hf_tag_search,
     transformers_allow_patterns,
@@ -61,92 +67,19 @@ def _sniff(info) -> bool:
     return has_image_processor_config and has_relevant_tag
 
 
-def _infer_defaults(repo_id: str) -> dict[str, Any]:
-    """Per-pattern capability defaults inferred from repo name.
-
-    The ranges (small / base / large) are heuristic but honest: each
-    family's published checkpoints follow a naming convention we can
-    pattern-match. Manual override via curated `capabilities:` overlay
-    or per-call request fields wins.
-    """
-    rid = repo_id.lower()
-    # CLIP family: cross-modal aligned, projection_dim is the public spec.
-    if "clip" in rid:
-        if "large" in rid or "/clip-vit-l" in rid:
-            return {
-                "supports_text_embeddings_too": True,
-                "dimensions": 768,
-                "image_size": 224,
-            }
-        return {
-            "supports_text_embeddings_too": True,
-            "dimensions": 512,
-            "image_size": 224,
-        }
-    # SigLIP / SigLIP2: similar to CLIP, slightly larger projection.
-    if "siglip" in rid:
-        if "large" in rid:
-            return {
-                "supports_text_embeddings_too": True,
-                "dimensions": 1024,
-                "image_size": 256,
-            }
-        return {
-            "supports_text_embeddings_too": True,
-            "dimensions": 768,
-            "image_size": 256,
-        }
-    # DINOv2 / DINOv3: pure image, hidden_size is the embedding dim.
-    if "dinov" in rid:
-        if "small" in rid:
-            return {
-                "supports_text_embeddings_too": False,
-                "dimensions": 384,
-                "image_size": 224,
-            }
-        if "large" in rid:
-            return {
-                "supports_text_embeddings_too": False,
-                "dimensions": 1024,
-                "image_size": 224,
-            }
-        # base / unspecified
-        return {
-            "supports_text_embeddings_too": False,
-            "dimensions": 768,
-            "image_size": 224,
-        }
-    # Generic ViT / vit-base / vit-large.
-    if "vit" in rid:
-        if "large" in rid:
-            return {
-                "supports_text_embeddings_too": False,
-                "dimensions": 1024,
-                "image_size": 224,
-            }
-        return {
-            "supports_text_embeddings_too": False,
-            "dimensions": 768,
-            "image_size": 224,
-        }
-    # Fallback: unknown architecture. Leave dimensions unset so the
-    # runtime's own _detect_dimensions auto-fills it from model.config.
-    return {
-        "supports_text_embeddings_too": False,
-        "dimensions": None,
-        "image_size": 224,
-    }
+# transformers model_type values of joint image-text encoders (CLIP-style
+# contrastive models that also embed text).
+_JOINT_TEXT_MODEL_TYPES = frozenset({
+    "align", "altclip", "chinese_clip", "clip", "siglip", "siglip2",
+})
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
-    defaults = _infer_defaults(repo_id)
     capabilities: dict[str, Any] = {
         "device": "auto",
         "memory_gb": 1.0,
+        "supports_text_embeddings_too": hf_model_type(info) in _JOINT_TEXT_MODEL_TYPES,
     }
-    capabilities.update({k: v for k, v in defaults.items() if v is not None})
-    # If the inferred dimensions is None we keep it absent so the
-    # runtime auto-detects it; the rest of the caps still flow through.
 
     revision = hf_commit_revision(info)
     manifest = {

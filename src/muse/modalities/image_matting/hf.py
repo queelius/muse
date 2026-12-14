@@ -1,23 +1,29 @@
 """HF resolver plugin for neural foreground matting / background removal models
-(BiRefNet, BiRefNet_lite, RMBG, BEN2).
+(the BiRefNet architecture, which RMBG-2.0 also uses).
 
 Loaded via single-file import; no relative imports.
-Priority 95: below promptable segmenters (110) and i2i upscalers (105),
-matching specifically by BiRefNet / RMBG / BEN2 repo-name tokens so it never
-captures SAM / SegFormer / Mask2Former repos.
+Sniff: the repo's config declares the `BiRefNet` architecture class (read
+from config.json by the Hub). The repo name is never consulted, so it never
+captures SAM / SegFormer / Mask2Former repos. Priority 95: below promptable
+segmenters (110) and i2i upscalers (105).
+
+The runtime's input size (1024) and memory sized from the weights on disk
+apply unless a curated entry states otherwise (a 2048 px HR checkpoint
+needs `input_size: 2048`).
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any, Iterable
 
 from huggingface_hub import HfApi, snapshot_download
 
 from muse.core.hf_plugin_helpers import (
+    hf_architectures,
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
+    hf_tags,
     transformers_allow_patterns,
 )
 from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
@@ -33,62 +39,15 @@ _PIP_EXTRAS = (
     "einops",
 )
 
-_MATTING_NAME_RE = re.compile(
-    r"(?:^|[-_.])(birefnet|rmbg|ben2)(?:$|[-_.0-9])",
-    re.IGNORECASE,
-)
-
-_NON_VISION_PIPELINES = frozenset({
-    "text-generation",
-    "text2text-generation",
-    "automatic-speech-recognition",
-    "text-to-speech",
-    "text-to-audio",
-    "text-to-video",
-    "feature-extraction",
-    "sentence-similarity",
-    "translation",
-    "summarization",
-    "text-classification",
-    "fill-mask",
-    "token-classification",
-    "question-answering",
-})
+_ARCHITECTURES = frozenset({"birefnet"})
 
 
-def _is_matting_repo_name(repo_id: str) -> bool:
-    if not isinstance(repo_id, str) or not repo_id:
-        return False
-    name = repo_id.rsplit("/", 1)[-1].lower()
-    return _MATTING_NAME_RE.search(name) is not None
-
-
-def _infer_capabilities(repo_id: str) -> dict[str, Any]:
-    name = (repo_id or "").rsplit("/", 1)[-1].lower()
-    if "birefnet" in name and "lite" in name:
-        return {"memory_gb": 1.5, "input_size": 1024}
-    if "birefnet" in name and (
-        "_hr" in name or "-hr" in name or name.endswith("hr")
-    ):
-        return {"memory_gb": 4.0, "input_size": 2048}
-    if "birefnet" in name:
-        return {"memory_gb": 2.5, "input_size": 1024}
-    if "rmbg" in name:
-        return {"memory_gb": 2.0, "input_size": 1024}
-    if "ben2" in name:
-        return {"memory_gb": 2.0, "input_size": 1024}
-    return {"memory_gb": 2.0, "input_size": 1024}
+def _is_matting_architecture(architectures) -> bool:
+    return any(name.lower() in _ARCHITECTURES for name in architectures)
 
 
 def _sniff(info: Any) -> bool:
-    tags = [str(t).lower() for t in (getattr(info, "tags", None) or [])]
-    if "gguf" in tags:
-        return False
-    pipeline_tag = getattr(info, "pipeline_tag", None)
-    if isinstance(pipeline_tag, str) and pipeline_tag.lower() in _NON_VISION_PIPELINES:
-        return False
-    repo_id = getattr(info, "id", "")
-    return _is_matting_repo_name(repo_id)
+    return _is_matting_architecture(hf_architectures(info))
 
 
 def _resolve(repo_id: str, variant: str | None, info: Any) -> ResolvedModel:
@@ -98,7 +57,6 @@ def _resolve(repo_id: str, variant: str | None, info: Any) -> ResolvedModel:
         "supports_defringe": True,
         "supports_hard_alpha": True,
         "supports_crop": True,
-        **_infer_capabilities(repo_id),
     }
     revision = hf_commit_revision(info)
     manifest: dict[str, Any] = {
@@ -148,7 +106,7 @@ def _search(
         limit=limit,
         tag="image-segmentation",
         modality="image/matting",
-        keep=_is_matting_repo_name,
+        keep=lambda repo: "birefnet" in hf_tags(repo),
     )
 
 

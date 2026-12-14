@@ -79,9 +79,14 @@ def test_sniff_true_for_cross_encoder_tag():
     assert HF_PLUGIN["sniff"](info) is True
 
 
-def test_sniff_true_for_text_classification_with_rerank_in_name():
+def test_sniff_ignores_rerank_in_the_name():
     info = _fake_info("BAAI/bge-reranker-v2-m3",
                      tags=["text-classification"])
+    assert HF_PLUGIN["sniff"](info) is False
+
+
+def test_sniff_true_for_text_ranking_task():
+    info = _fake_info("any/repo", tags=["text-ranking"])
     assert HF_PLUGIN["sniff"](info) is True
 
 
@@ -109,23 +114,8 @@ def test_resolve_synthesizes_manifest():
     assert m["modality"] == "text/rerank"
     assert m["hf_repo"] == "BAAI/bge-reranker-v2-m3"
     assert m["license"] == "apache-2.0"
-    # max_length heuristic: m3 lineage ships 8K context.
-    assert m["capabilities"]["max_length"] == 8192
-
-
-def test_resolve_max_length_heuristic_default_for_unknown_repo():
-    info = _fake_info("acme/some-cross-encoder", tags=["cross-encoder"])
-    resolved = HF_PLUGIN["resolve"]("acme/some-cross-encoder", None, info)
-    assert resolved.manifest["capabilities"]["max_length"] == 512
-
-
-def test_resolve_max_length_heuristic_jina_v2():
-    info = _fake_info("jinaai/jina-reranker-v2-base-multilingual",
-                     tags=["cross-encoder"])
-    resolved = HF_PLUGIN["resolve"](
-        "jinaai/jina-reranker-v2-base-multilingual", None, info,
-    )
-    assert resolved.manifest["capabilities"]["max_length"] == 1024
+    # No max_length from the name: the runtime uses the tokenizer's limit.
+    assert "max_length" not in m["capabilities"]
 
 
 def test_resolve_backend_path_points_to_cross_encoder_runtime():

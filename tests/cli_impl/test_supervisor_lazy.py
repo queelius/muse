@@ -2762,9 +2762,10 @@ class TestSizingLadderBaseChase:
         manifest)."""
         from muse.modalities.image_generation.hf import _resolve_lora
         from tests.modalities.image_generation.test_hf_plugin import (
-            _LIMBIC_REPO, _limbic_info,
+            _LIMBIC_REPO, _limbic_info, fake_klein_hub,
         )
-        caps = _resolve_lora(_LIMBIC_REPO, _limbic_info()).manifest["capabilities"]
+        with fake_klein_hub():
+            caps = _resolve_lora(_LIMBIC_REPO, _limbic_info()).manifest["capabilities"]
         assert caps["base_model"] == "black-forest-labs/FLUX.2-klein-4B"
         assert "memory_gb" not in caps
         lora = self._lora(tmp_path)

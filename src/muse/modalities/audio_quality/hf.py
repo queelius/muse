@@ -1,8 +1,12 @@
 """HF resolver plugin for ``audio/quality`` model families.
 
-Only explicitly supported custom checkpoints are claimed. This plugin runs
-at priority 100 so ``facebook/audiobox-aesthetics`` reaches its quality
-runtime before the broad ``audio/classification`` tag resolver.
+Families are told apart by their files, never by the repo name. A UTMOS
+checkpoint ships ``utmos_scripted.pt``, a file name unique to it, so the
+sniff claims it. An Audiobox Aesthetics checkpoint is a plain
+``model.safetensors`` plus ``config.json``, which identifies no modality,
+so it resolves only with an explicit modality (the curated entry or
+``--modality audio/quality``). Priority 100, ahead of the broad
+``audio/classification`` tag resolver.
 """
 from __future__ import annotations
 
@@ -37,7 +41,7 @@ _AUDIOBOX_EXTRAS = (
 
 @dataclass(frozen=True)
 class _Family:
-    name_hints: tuple[str, ...]
+    search_hint: str
     required_files: tuple[str, ...]
     runtime_path: str
     pip_extras: tuple[str, ...]
@@ -47,69 +51,68 @@ class _Family:
     search_terms: tuple[str, ...]
     quality_axes: tuple[str, ...]
     primary_score: str
+    # True when the required files alone identify the family (and so the
+    # modality); False when they are a generic checkpoint shape.
+    files_identify_family: bool
 
 
-_FAMILIES = (
-    _Family(
-        name_hints=("utmos",),
-        required_files=("utmos_scripted.pt",),
-        runtime_path=_UTMOS_RUNTIME,
-        pip_extras=_UTMOS_EXTRAS,
-        system_packages=("ffmpeg",),
-        allow_patterns=("utmos_scripted.pt", "README.md"),
-        description="UTMOS speech-naturalness MOS predictor",
-        search_terms=(
-            "audio", "speech", "quality", "naturalness", "mos", "tts",
-        ),
-        quality_axes=("naturalness",),
-        primary_score="naturalness",
+_UTMOS = _Family(
+    search_hint="utmos",
+    required_files=("utmos_scripted.pt",),
+    runtime_path=_UTMOS_RUNTIME,
+    pip_extras=_UTMOS_EXTRAS,
+    system_packages=("ffmpeg",),
+    allow_patterns=("utmos_scripted.pt", "README.md"),
+    description="UTMOS speech-naturalness MOS predictor",
+    search_terms=(
+        "audio", "speech", "quality", "naturalness", "mos", "tts",
     ),
-    _Family(
-        name_hints=("audiobox-aesthetics",),
-        required_files=("model.safetensors", "config.json"),
-        runtime_path=_AUDIOBOX_RUNTIME,
-        pip_extras=_AUDIOBOX_EXTRAS,
-        system_packages=("ffmpeg",),
-        allow_patterns=("model.safetensors", "config.json", "README.md"),
-        description="Audiobox Aesthetics four-axis audio quality assessor",
-        search_terms=(
-            "audio", "speech", "quality", "production", "aesthetics",
-            "music", "sound",
-        ),
-        quality_axes=(
-            "content_enjoyment",
-            "content_usefulness",
-            "production_complexity",
-            "production_quality",
-        ),
-        primary_score="production_quality",
-    ),
+    quality_axes=("naturalness",),
+    primary_score="naturalness",
+    files_identify_family=True,
 )
-
-
-def _family_for_name(repo_id: str) -> _Family | None:
-    name = repo_id.lower()
-    return next(
-        (family for family in _FAMILIES
-         if any(hint in name for hint in family.name_hints)),
-        None,
-    )
+_AUDIOBOX = _Family(
+    search_hint="audiobox-aesthetics",
+    required_files=("model.safetensors", "config.json"),
+    runtime_path=_AUDIOBOX_RUNTIME,
+    pip_extras=_AUDIOBOX_EXTRAS,
+    system_packages=("ffmpeg",),
+    allow_patterns=("model.safetensors", "config.json", "README.md"),
+    description="Audiobox Aesthetics four-axis audio quality assessor",
+    search_terms=(
+        "audio", "speech", "quality", "production", "aesthetics",
+        "music", "sound",
+    ),
+    quality_axes=(
+        "content_enjoyment",
+        "content_usefulness",
+        "production_complexity",
+        "production_quality",
+    ),
+    primary_score="production_quality",
+    files_identify_family=False,
+)
+# File-identified families first: a repo with utmos_scripted.pt is UTMOS
+# even if it also ships a model.safetensors + config.json.
+_FAMILIES = (_UTMOS, _AUDIOBOX)
 
 
 def _family_for_info(info) -> _Family | None:
-    repo_id = getattr(info, "id", "") or ""
-    family = _family_for_name(repo_id)
-    if family is None:
-        return None
+    """The first family whose required files the repo ships, else None."""
     siblings = {
         sibling.rfilename
         for sibling in (getattr(info, "siblings", None) or [])
     }
-    return family if all(name in siblings for name in family.required_files) else None
+    return next(
+        (family for family in _FAMILIES
+         if all(name in siblings for name in family.required_files)),
+        None,
+    )
 
 
 def _sniff(info) -> bool:
-    return _family_for_info(info) is not None
+    family = _family_for_info(info)
+    return family is not None and family.files_identify_family
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
@@ -161,7 +164,7 @@ def _matches_query(repo_id: str, family: _Family, query: str) -> bool:
     haystack = " ".join((
         repo_id.lower(),
         family.description.lower(),
-        *family.name_hints,
+        family.search_hint,
         *family.search_terms,
     ))
     return all(token in haystack for token in tokens)
@@ -184,24 +187,20 @@ def _search(
     if limit <= 0:
         return
     # Generic queries such as "speech quality" do not necessarily occur in
-    # repository ids. Search each supported family, then apply relevance and
-    # shape validation locally before enforcing the caller's output limit.
+    # repository ids. Search the Hub with each family's search term, then
+    # label each hit by its files: a file-identified family is
+    # audio/quality, a generic checkpoint shape is "unknown" (pull it with
+    # --modality audio/quality).
     candidates: dict[str, SearchResult] = {}
-    hints = dict.fromkeys(
-        hint for family in _FAMILIES for hint in family.name_hints
-    )
-    for hint in hints:
+    for searched in _FAMILIES:
         for repo in api.list_models(
-            search=hint,
+            search=searched.search_hint,
             sort=sort,
             limit=None,
             full=True,
         ):
-            if repo.id in candidates:
-                continue
-            hinted_family = _family_for_name(repo.id)
-            if hinted_family is None or not _matches_query(
-                repo.id, hinted_family, query,
+            if repo.id in candidates or not _matches_query(
+                repo.id, searched, query,
             ):
                 continue
             info = _complete_info(api, repo)
@@ -211,7 +210,9 @@ def _search(
             candidates[repo.id] = SearchResult(
                 uri=f"hf://{repo.id}",
                 model_id=hf_model_id(repo.id),
-                modality="audio/quality",
+                modality=(
+                    "audio/quality" if family.files_identify_family else "unknown"
+                ),
                 size_gb=None,
                 downloads=getattr(info, "downloads", None),
                 license=hf_repo_license(info),

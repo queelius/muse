@@ -127,6 +127,14 @@ class TranslationRuntime:
                 self._family = "opus_mt"
             else:
                 raise
+        if self._family == "opus_mt" and self._declared_pair is None:
+            # An opus-mt model translates one fixed pair; without it every
+            # request would fail. Refuse at load so the pull's probe fails.
+            raise ValueError(
+                f"{model_id}: an opus-mt model needs capabilities.source_language "
+                "and capabilities.target_language (its tokenizer config declares "
+                "no source_lang / target_lang)"
+            )
 
         self._device = select_device(device, torch_module=torch)
         self._dtype = dtype

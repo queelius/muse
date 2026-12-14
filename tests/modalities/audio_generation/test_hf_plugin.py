@@ -5,9 +5,13 @@ from unittest.mock import MagicMock
 from muse.modalities.audio_generation.hf import HF_PLUGIN
 
 
-def _fake_info(repo_id, tags=(), siblings=(), card=None):
+_STABLE_AUDIO = "StableAudioPipeline"
+
+
+def _fake_info(repo_id, tags=(), siblings=(), card=None, pipeline_class=None):
     return SimpleNamespace(
         id=repo_id,
+        config={"diffusers": {"_class_name": pipeline_class}} if pipeline_class else None,
         tags=list(tags),
         siblings=[SimpleNamespace(rfilename=s) for s in siblings],
         card_data=card,
@@ -53,6 +57,7 @@ def test_sniff_true_for_stable_audio_open_repo():
         "stabilityai/stable-audio-open-1.0",
         tags=["text-to-audio", "diffusers"],
         siblings=["model_index.json", "scheduler/scheduler_config.json"],
+        pipeline_class=_STABLE_AUDIO,
     )
     assert HF_PLUGIN["sniff"](info) is True
 
@@ -64,6 +69,7 @@ def test_sniff_false_when_text_to_audio_tag_missing():
         "stabilityai/stable-audio-open-1.0",
         tags=["text-generation"],
         siblings=["model_index.json"],
+        pipeline_class=_STABLE_AUDIO,
     )
     assert HF_PLUGIN["sniff"](info) is False
 
@@ -74,6 +80,7 @@ def test_sniff_false_when_model_index_missing():
         "stabilityai/stable-audio-open-1.0",
         tags=["text-to-audio"],
         siblings=["pytorch_model.bin", "config.json"],
+        pipeline_class=_STABLE_AUDIO,
     )
     assert HF_PLUGIN["sniff"](info) is False
 
@@ -108,11 +115,20 @@ def test_sniff_false_for_unrelated_repo():
     assert HF_PLUGIN["sniff"](info) is False
 
 
-def test_sniff_case_insensitive_on_repo_name():
-    """Stable-Audio with different case should still match."""
+def test_sniff_ignores_a_stable_audio_name_without_the_class():
+    """A Stable-Audio-sounding name with another pipeline class is not claimed."""
     info = _fake_info(
         "Org/Stable-Audio-Open-Custom",
         tags=["text-to-audio"],
+        siblings=["model_index.json"],
+        pipeline_class="AudioLDM2Pipeline",
+    )
+    assert HF_PLUGIN["sniff"](info) is False
+
+
+def test_sniff_reads_the_diffusers_class_tag():
+    info = _fake_info(
+        "org/any", tags=["text-to-audio", f"diffusers:{_STABLE_AUDIO}"],
         siblings=["model_index.json"],
     )
     assert HF_PLUGIN["sniff"](info) is True
@@ -124,6 +140,7 @@ def test_resolve_synthesizes_manifest():
         tags=["text-to-audio"],
         siblings=["model_index.json"],
         card=SimpleNamespace(license="apache-2.0"),
+        pipeline_class=_STABLE_AUDIO,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-audio-open-1.0", None, info,
@@ -140,6 +157,7 @@ def test_resolve_capabilities_have_music_and_sfx_flags():
         "stabilityai/stable-audio-open-1.0",
         tags=["text-to-audio"],
         siblings=["model_index.json"],
+        pipeline_class=_STABLE_AUDIO,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-audio-open-1.0", None, info,
@@ -159,6 +177,7 @@ def test_resolve_backend_path_points_to_stable_audio_runtime():
         "stabilityai/stable-audio-open-1.0",
         tags=["text-to-audio"],
         siblings=["model_index.json"],
+        pipeline_class=_STABLE_AUDIO,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-audio-open-1.0", None, info,
@@ -171,6 +190,7 @@ def test_resolve_pip_extras_declared():
         "stabilityai/stable-audio-open-1.0",
         tags=["text-to-audio"],
         siblings=["model_index.json"],
+        pipeline_class=_STABLE_AUDIO,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-audio-open-1.0", None, info,
@@ -185,6 +205,7 @@ def test_resolve_system_packages_includes_ffmpeg():
         "stabilityai/stable-audio-open-1.0",
         tags=["text-to-audio"],
         siblings=["model_index.json"],
+        pipeline_class=_STABLE_AUDIO,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-audio-open-1.0", None, info,
@@ -196,13 +217,18 @@ def test_search_yields_stable_audio_results_only():
     api = MagicMock()
     repo1 = SimpleNamespace(
         id="stabilityai/stable-audio-open-1.0", downloads=10000,
+        tags=[f"diffusers:{_STABLE_AUDIO}"],
     )
     repo2 = SimpleNamespace(
-        id="facebook/musicgen-small", downloads=5000,
+        id="facebook/musicgen-small", downloads=5000, tags=["musicgen"],
     )
-    api.list_models.return_value = iter([repo1, repo2])
+    repo3 = SimpleNamespace(
+        id="org/stable-audio-lookalike", downloads=4000,
+        tags=["diffusers:AudioLDM2Pipeline"],
+    )
+    api.list_models.return_value = iter([repo1, repo2, repo3])
     out = list(HF_PLUGIN["search"](api, "audio", sort="downloads", limit=10))
-    # MusicGen filtered out by the post-filter (not stable-audio in name).
+    # Only the StableAudioPipeline class survives; names do not count.
     assert len(out) == 1
     assert out[0].uri == "hf://stabilityai/stable-audio-open-1.0"
     assert out[0].model_id == "stable-audio-open-1.0"
@@ -222,6 +248,7 @@ def test_resolve_manifest_includes_description_with_repo():
         "stabilityai/stable-audio-open-1.0",
         tags=["text-to-audio"],
         siblings=["model_index.json"],
+        pipeline_class=_STABLE_AUDIO,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-audio-open-1.0", None, info,
@@ -235,6 +262,7 @@ def test_resolve_no_card_data_yields_none_license():
         tags=["text-to-audio"],
         siblings=["model_index.json"],
         card=None,
+        pipeline_class=_STABLE_AUDIO,
     )
     resolved = HF_PLUGIN["resolve"](
         "stabilityai/stable-audio-open-1.0", None, info,

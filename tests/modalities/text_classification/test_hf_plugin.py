@@ -65,13 +65,11 @@ def test_sniff_true_on_zero_shot_classification_tag():
     assert HF_PLUGIN["sniff"](info) is True
 
 
-def test_sniff_true_on_nli_repo_name_fallback():
-    """Some NLI checkpoints ship without our preferred tags but the
-    repo name makes intent clear."""
-    info = _fake_info(tags=[], repo_id="MoritzLaurer/some-zero-shot-model")
-    assert HF_PLUGIN["sniff"](info) is True
-    info = _fake_info(tags=[], repo_id="some-org/mnli-roberta")
-    assert HF_PLUGIN["sniff"](info) is True
+def test_sniff_ignores_nli_words_in_the_name():
+    """Without a classification task, an NLI-sounding name is not claimed."""
+    for repo_id in ("MoritzLaurer/some-zero-shot-model", "some-org/mnli-roberta"):
+        info = _fake_info(tags=[], repo_id=repo_id)
+        assert HF_PLUGIN["sniff"](info) is False, repo_id
 
 
 def test_resolve_zero_shot_dispatches_to_zero_shot_pipeline():
@@ -107,9 +105,9 @@ def test_resolve_classifier_dispatches_to_text_classifier():
     assert caps["supports_zero_shot"] is False
 
 
-def test_resolve_zero_shot_via_repo_name_fallback():
-    """A repo without the zero-shot-classification tag but with NLI
-    keywords in its id still dispatches to the NLI runtime."""
+def test_resolve_nli_name_without_the_zero_shot_task_is_a_classifier():
+    """Zero-shot support comes from the zero-shot-classification task, not
+    from NLI words in the id; a curated entry can state it."""
     info = _fake_info(
         tags=["text-classification"],  # only the generic tag
         repo_id="cross-encoder/nli-deberta-v3-large",
@@ -117,8 +115,8 @@ def test_resolve_zero_shot_via_repo_name_fallback():
     result = HF_PLUGIN["resolve"](
         "cross-encoder/nli-deberta-v3-large", None, info,
     )
-    assert "HFZeroShotPipeline" in result.backend_path
-    assert result.manifest["capabilities"]["supports_zero_shot"] is True
+    assert "HFTextClassifier" in result.backend_path
+    assert result.manifest["capabilities"].get("supports_zero_shot") is not True
 
 
 def test_existing_text_moderation_resolves_to_classifier():

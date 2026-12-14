@@ -4,22 +4,43 @@ Mirrors tests/modalities/text_summarization/test_hf_plugin.py in shape.
 Also pins the cross-plugin disambiguation behavior described in
 docs/superpowers/specs/2026-07-09-text-translation-design.md: a repo
 tagged BOTH `summarization` and `translation` resolves to translation
-only when its name matches a known translation family (m2m100, nllb,
-opus-mt, madlad); otherwise it is left to text/summarization's plugin.
+only when its config declares a translation-only architecture (marian,
+m2m_100); otherwise it is left to text/summarization's plugin. The repo
+name is never consulted.
 """
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from muse.modalities.text_translation.hf import HF_PLUGIN
 
 
-def _fake_info(repo_id, tags=(), siblings=(), card=None):
+def _fake_info(repo_id, tags=(), siblings=(), card=None, model_type=None):
     return SimpleNamespace(
         id=repo_id,
         tags=list(tags),
         siblings=[SimpleNamespace(rfilename=s) for s in siblings],
         card_data=card,
+        config={"model_type": model_type} if model_type else None,
     )
+
+
+@pytest.fixture
+def tokenizer_config(tmp_path, monkeypatch):
+    """Serve tokenizer_config.json to read_repo_json without the Hub."""
+    import huggingface_hub
+
+    served = {}
+
+    def fake_download(repo_id, filename, **_kwargs):
+        path = tmp_path / filename
+        path.write_text(json.dumps(served))
+        return str(path)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    return served
 
 
 def test_plugin_keys_present():
@@ -66,26 +87,23 @@ def test_sniff_true_for_translation_tag_with_others():
     assert HF_PLUGIN["sniff"](info) is True
 
 
-# ---------- sniff: name-pattern fallback (each family) ----------
+# ---------- sniff: translation-only architectures ----------
 
-def test_sniff_true_for_m2m100_name_no_tags():
-    info = _fake_info("facebook/m2m100_418M", tags=["text2text-generation"])
+@pytest.mark.parametrize("model_type", ["marian", "m2m_100"])
+def test_sniff_true_for_translation_architecture_without_tags(model_type):
+    info = _fake_info("org/any", tags=["text2text-generation"], model_type=model_type)
     assert HF_PLUGIN["sniff"](info) is True
 
 
-def test_sniff_true_for_nllb_name_no_tags():
-    info = _fake_info("facebook/nllb-200-distilled-600M", tags=[])
-    assert HF_PLUGIN["sniff"](info) is True
-
-
-def test_sniff_true_for_opus_mt_name_no_tags():
-    info = _fake_info("Helsinki-NLP/opus-mt-en-es", tags=[])
-    assert HF_PLUGIN["sniff"](info) is True
-
-
-def test_sniff_true_for_madlad_name_no_tags():
-    info = _fake_info("google/madlad400-3b-mt", tags=["text2text-generation"])
-    assert HF_PLUGIN["sniff"](info) is True
+@pytest.mark.parametrize("repo_id", [
+    "facebook/m2m100_418M", "facebook/nllb-200-distilled-600M",
+    "Helsinki-NLP/opus-mt-en-es", "google/madlad400-3b-mt",
+])
+def test_sniff_ignores_translation_family_names(repo_id):
+    """No translation task and no translation architecture: pull it with
+    --modality text/translation."""
+    info = _fake_info(repo_id, tags=["text2text-generation"])
+    assert HF_PLUGIN["sniff"](info) is False
 
 
 # ---------- sniff: rejections ----------
@@ -127,24 +145,27 @@ def test_sniff_false_when_family_name_only_in_org_segment():
 
 # ---------- sniff: both-tagged disambiguation (spec-normative) ----------
 
-def test_sniff_both_tagged_true_when_name_matches_translation_family():
-    """Tagged both summarization and translation, name matches a
-    translation family (opus-mt) -> claimed here.
+def test_sniff_both_tagged_true_for_a_translation_architecture():
+    """Tagged both summarization and translation, config is marian ->
+    claimed here.
     """
     info = _fake_info(
-        "acme/opus-mt-en-es-hybrid",
+        "acme/any-name",
         tags=["summarization", "translation"],
+        model_type="marian",
     )
     assert HF_PLUGIN["sniff"](info) is True
 
 
-def test_sniff_both_tagged_false_when_name_does_not_match_translation_family():
-    """Tagged both summarization and translation, name does NOT match
-    any translation family -> left to text/summarization's plugin.
+def test_sniff_both_tagged_false_without_a_translation_architecture():
+    """Tagged both summarization and translation, config is not a
+    translation-only architecture (even with an opus-mt name) -> left to
+    text/summarization's plugin.
     """
     info = _fake_info(
-        "acme/generic-seq2seq-model",
+        "acme/opus-mt-en-es-hybrid",
         tags=["summarization", "translation"],
+        model_type="bart",
     )
     assert HF_PLUGIN["sniff"](info) is False
 
@@ -159,6 +180,7 @@ def test_sniff_false_for_summarization_only_repo_even_with_family_name():
     info = _fake_info(
         "acme/nllb-meeting-summarizer",
         tags=["summarization"],
+        model_type="m2m_100",
     )
     assert HF_PLUGIN["sniff"](info) is False
 
@@ -221,56 +243,28 @@ def test_resolve_when_card_data_missing_license_is_none():
 
 # ---------- resolve: opus-mt pair parsing ----------
 
-def test_resolve_parses_opus_pair_two_letter_codes():
-    info = _fake_info("Helsinki-NLP/opus-mt-en-es", tags=["translation"])
-    resolved = HF_PLUGIN["resolve"]("Helsinki-NLP/opus-mt-en-es", None, info)
-    caps = resolved.manifest["capabilities"]
+def test_resolve_reads_the_marian_pair_from_the_tokenizer_config(tokenizer_config):
+    tokenizer_config.update(source_lang="en", target_lang="es")
+    info = _fake_info("org/any-marian", tags=["translation"], model_type="marian")
+    info.sha = "a" * 40
+    caps = HF_PLUGIN["resolve"]("org/any-marian", None, info).manifest["capabilities"]
     assert caps["source_language"] == "en"
     assert caps["target_language"] == "es"
 
 
-def test_resolve_parses_opus_pair_en_de():
-    info = _fake_info("Helsinki-NLP/opus-mt-en-de", tags=["translation"])
-    resolved = HF_PLUGIN["resolve"]("Helsinki-NLP/opus-mt-en-de", None, info)
-    caps = resolved.manifest["capabilities"]
-    assert caps["source_language"] == "en"
-    assert caps["target_language"] == "de"
-
-
-def test_resolve_skips_opus_pair_for_non_two_letter_target():
-    """opus-mt-en-ROMANCE targets a language *group*, not an ISO-639-1
-    code. Per design decision: skip pair extraction and synthesize
-    WITHOUT the pair rather than guessing.
-    """
-    info = _fake_info("Helsinki-NLP/opus-mt-en-ROMANCE", tags=["translation"])
-    resolved = HF_PLUGIN["resolve"](
-        "Helsinki-NLP/opus-mt-en-ROMANCE", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
+def test_resolve_marian_without_a_declared_pair_states_none(tokenizer_config):
+    info = _fake_info("Helsinki-NLP/opus-mt-en-de", tags=["translation"], model_type="marian")
+    info.sha = "a" * 40
+    caps = HF_PLUGIN["resolve"]("Helsinki-NLP/opus-mt-en-de", None, info).manifest["capabilities"]
     assert "source_language" not in caps
     assert "target_language" not in caps
 
 
-def test_resolve_skips_opus_pair_for_multi_part_variant_name():
-    """opus-mt-tc-big-en-pt has more than two dash-separated segments
-    after the opus-mt- prefix; do not guess a pair from it.
-    """
-    info = _fake_info("Helsinki-NLP/opus-mt-tc-big-en-pt", tags=["translation"])
-    resolved = HF_PLUGIN["resolve"](
-        "Helsinki-NLP/opus-mt-tc-big-en-pt", None, info,
-    )
-    caps = resolved.manifest["capabilities"]
-    assert "source_language" not in caps
-    assert "target_language" not in caps
-
-
-def test_resolve_skips_opus_pair_for_three_letter_code():
-    """A 3-letter macro-language code (not plain ISO-639-1) should also
-    be skipped rather than guessed.
-    """
-    info = _fake_info("Helsinki-NLP/opus-mt-en-itc", tags=["translation"])
-    resolved = HF_PLUGIN["resolve"]("Helsinki-NLP/opus-mt-en-itc", None, info)
-    caps = resolved.manifest["capabilities"]
+def test_resolve_never_parses_a_pair_from_the_name():
+    """Without the marian architecture nothing is read and no pair is set,
+    whatever the name says."""
+    info = _fake_info("Helsinki-NLP/opus-mt-en-es", tags=["translation"])
+    caps = HF_PLUGIN["resolve"]("Helsinki-NLP/opus-mt-en-es", None, info).manifest["capabilities"]
     assert "source_language" not in caps
     assert "target_language" not in caps
 
@@ -321,9 +315,9 @@ def _sorted_translation_and_summarization_plugins():
     )
 
 
-def test_dispatch_resolves_both_tagged_family_named_repo_to_translation():
-    """Both-tagged AND family-named -> real dispatch resolves to
-    text/translation (the priority fix makes this reachable).
+def test_dispatch_resolves_both_tagged_translation_architecture_to_translation():
+    """Both-tagged AND a translation-only architecture -> real dispatch
+    resolves to text/translation (the priority fix makes this reachable).
     """
     from muse.core.resolvers_hf import HFResolver
 
@@ -331,6 +325,7 @@ def test_dispatch_resolves_both_tagged_family_named_repo_to_translation():
     info = _fake_info(
         "acme/opus-mt-en-es-hybrid",
         tags=["summarization", "translation"],
+        model_type="m2m_100",
     )
     info.sha = "a" * 40
     with patch.object(resolver._api, "repo_info", return_value=info):
@@ -338,8 +333,8 @@ def test_dispatch_resolves_both_tagged_family_named_repo_to_translation():
     assert resolved.manifest["modality"] == "text/translation"
 
 
-def test_dispatch_resolves_both_tagged_non_family_repo_to_summarization():
-    """Both-tagged, NOT family-named -> real dispatch falls through to
+def test_dispatch_resolves_both_tagged_other_architecture_to_summarization():
+    """Both-tagged, no translation-only architecture -> real dispatch falls through to
     text/summarization (translation's own sniff declines; summarization's
     unconditional tag-match then claims it).
     """

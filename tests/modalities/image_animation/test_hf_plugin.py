@@ -7,9 +7,15 @@ from muse.core.discovery import REQUIRED_HF_PLUGIN_KEYS
 from muse.core.resolvers import ResolvedModel
 
 
-def _fake_info(repo_id="org/repo", siblings=None, tags=None, sha="a" * 40):
+def _fake_info(
+    repo_id="org/repo", siblings=None, tags=None, sha="a" * 40, pipeline_class=None,
+):
     info = MagicMock()
     info.id = repo_id
+    info.pipeline_tag = None
+    info.config = (
+        {"diffusers": {"_class_name": pipeline_class}} if pipeline_class else {}
+    )
     info.siblings = [MagicMock(rfilename=f) for f in (siblings or [])]
     info.tags = tags or []
     info.card_data = MagicMock(license=None)
@@ -31,62 +37,69 @@ def test_plugin_metadata_correct():
     assert HF_PLUGIN["priority"] == 110
 
 
-def test_sniff_true_on_animatediff_repo():
-    """Repo with model_index.json + text-to-video tag + 'animate' in name."""
+def test_sniff_true_on_animatediff_pipeline_class():
+    """model_index.json + text-to-video task + an AnimateDiff pipeline class."""
     info = _fake_info(
-        repo_id="guoyww/animatediff-motion-adapter-v1-5-3",
+        repo_id="org/any-name",
         siblings=["model_index.json", "unet/diffusion_pytorch_model.safetensors"],
         tags=["text-to-video", "diffusers"],
+        pipeline_class="AnimateDiffPipeline",
     )
     assert HF_PLUGIN["sniff"](info) is True
 
 
-def test_sniff_true_on_motion_in_name():
-    """Repo with model_index.json + text-to-video tag + 'motion' in name."""
+def test_sniff_reads_the_diffusers_class_tag():
     info = _fake_info(
-        repo_id="someorg/motion-adapter-v3",
         siblings=["model_index.json"],
-        tags=["text-to-video"],
+        tags=["text-to-video", "diffusers:AnimateDiffPipeline"],
     )
     assert HF_PLUGIN["sniff"](info) is True
 
 
 def test_sniff_false_without_text_to_video_tag():
-    """Has model_index.json + animate in name but no text-to-video tag."""
     info = _fake_info(
-        repo_id="someorg/animatediff-something",
-        siblings=["model_index.json"],
-        tags=["text-to-image"],
+        siblings=["model_index.json"], tags=["text-to-image"],
+        pipeline_class="AnimateDiffPipeline",
     )
     assert HF_PLUGIN["sniff"](info) is False
 
 
-def test_sniff_false_without_animate_or_motion_in_name():
-    """Has model_index.json + text-to-video tag but generic repo name."""
-    info = _fake_info(
-        repo_id="someorg/generic-video",
-        siblings=["model_index.json"],
-        tags=["text-to-video"],
-    )
-    assert HF_PLUGIN["sniff"](info) is False
+def test_sniff_ignores_animate_or_motion_in_the_name():
+    """A suggestive name without an AnimateDiff pipeline class is not claimed."""
+    for repo_id in ("someorg/motion-adapter-v3", "guoyww/animatediff-motion-adapter"):
+        info = _fake_info(
+            repo_id=repo_id, siblings=["model_index.json"], tags=["text-to-video"],
+            pipeline_class="TextToVideoSDPipeline",
+        )
+        assert HF_PLUGIN["sniff"](info) is False
 
 
-def test_resolve_animatelcm_uses_lcm_defaults():
-    """AnimateLCM repos get steps=4 guidance=1.0 + base_model + supports_text_to_animation."""
+def test_resolve_leaves_steps_and_guidance_to_runtime_or_curated():
+    """No step/guidance preset from the name; AnimateLCM's 4 steps / CFG 1.0
+    are written in its curated entry."""
     info = _fake_info(
         repo_id="wangfuyun/AnimateLCM",
         siblings=["model_index.json"],
         tags=["text-to-video"],
+        pipeline_class="AnimateDiffPipeline",
     )
     result = HF_PLUGIN["resolve"]("wangfuyun/AnimateLCM", None, info)
     assert isinstance(result, ResolvedModel)
     caps = result.manifest["capabilities"]
-    assert caps["default_steps"] == 4
-    assert caps["default_guidance"] == 1.0
+    assert "default_steps" not in caps
+    assert "default_guidance" not in caps
     assert "base_model" in caps
     assert caps["supports_text_to_animation"] is True
     assert caps["adapter_model_subdir"] == "motion_adapter"
     assert caps["base_model_subdir"] == "base_model"
+
+
+def test_curated_animatelcm_states_its_schedule():
+    from muse.core.curated import find_curated
+
+    caps = find_curated("animatelcm").capabilities
+    assert caps["default_steps"] == 4
+    assert caps["default_guidance"] == 1.0
 
 
 def test_download_materializes_pinned_adapter_and_base(monkeypatch, tmp_path):
@@ -152,8 +165,15 @@ def test_download_materializes_pinned_adapter_and_base(monkeypatch, tmp_path):
 def test_search_yields_results_with_modality_tag():
     """Search filters by text-to-video and yields image/animation rows."""
     fake_api = MagicMock()
-    fake_repo = MagicMock(id="org/animatediff-thing", downloads=42)
-    fake_api.list_models.return_value = [fake_repo]
+    fake_repo = MagicMock(
+        id="org/animatediff-thing", downloads=42,
+        tags=["text-to-video", "diffusers:AnimateDiffPipeline"], config=None,
+    )
+    other = MagicMock(
+        id="org/animatediff-named-but-not", downloads=9,
+        tags=["text-to-video", "diffusers:TextToVideoSDPipeline"], config=None,
+    )
+    fake_api.list_models.return_value = [fake_repo, other]
     rows = list(HF_PLUGIN["search"](fake_api, "animate", sort="downloads", limit=20))
     assert len(rows) == 1
     assert rows[0].modality == "image/animation"

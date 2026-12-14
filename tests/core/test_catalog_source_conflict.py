@@ -48,7 +48,7 @@ class _BasenameResolver(Resolver):
     def __init__(self):
         self.downloads: list[str] = []
 
-    def resolve(self, uri):
+    def resolve(self, uri, **_options):
         ref = uri.split("://", 1)[1]
         repo, _, variant = ref.partition("@")
         model_id = repo.split("/", 1)[-1].lower()

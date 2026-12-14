@@ -1,9 +1,10 @@
 """HF resolver plugin for image/ocr.
 
-Sniffs the canonical `image-to-text` tag for vision-encoder + text-
-decoder OCR models. Repo-name fallback for `trocr` / `nougat` /
-`texteller` substrings catches checkpoints that ship without the
-canonical tag.
+Sniffs the canonical `image-to-text` task (pipeline_tag or tag) for
+vision-encoder + text-decoder OCR models. The repo name is never
+consulted: a checkpoint without the task needs `--modality image/ocr`.
+`supports_math` and `supports_handwritten` are not in repo metadata, so
+only curated entries set them.
 
 Does NOT claim `image-text-to-text` tag (those are VLMs, future #97
 image/description modality). The exclusion is explicit because some
@@ -25,6 +26,7 @@ from huggingface_hub import HfApi, snapshot_download
 
 from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
+    hf_has_task,
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
@@ -52,34 +54,15 @@ _PIP_EXTRAS = (
 
 
 def _sniff(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    repo_id = (getattr(info, "id", "") or "").lower()
-    # Repo-name allowlist: well-known OCR repos always claim, even
-    # when their HF tags are sloppy. Explicit list dominates the
-    # tag-based fallback below; this is what makes `muse pull texteller`
-    # work even if the upstream re-tags later.
-    if any(s in repo_id for s in ("trocr", "nougat", "texteller")):
-        return True
-    # Tag-based dispatch:
-    # - `image-to-text` alone -> OCR shape (vision-encoder-decoder).
-    # - `image-text-to-text` alone -> VLM shape (Llava / Qwen-VL
-    #   style; takes image + text input). Defer to the future
-    #   image/description modality (#97).
-    # - BOTH tags -> the model accepts both paths but the
-    #   image-to-text presence proves it has an OCR-compatible mode.
-    #   Claim it for image/ocr; the user can disambiguate via the
-    #   curated YAML if a real VLM ends up here.
-    return "image-to-text" in tags
+    # `image-to-text` -> OCR shape (vision-encoder-decoder). A repo tagged
+    # only `image-text-to-text` is a VLM (Llava / Qwen-VL style) and is
+    # left to chat/completion. Both tags -> the image-to-text presence
+    # proves an OCR-compatible mode, so it is claimed here.
+    return hf_has_task(info, "image-to-text")
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
-    name = repo_id.lower()
     capabilities: dict = {"device": "auto"}
-    # Auto-detect from repo name; users can override via curated.yaml.
-    if "handwritten" in name:
-        capabilities["supports_handwritten"] = True
-    if any(s in name for s in ("nougat", "texteller", "math", "latex")):
-        capabilities["supports_math"] = True
 
     revision = hf_commit_revision(info)
     manifest = {

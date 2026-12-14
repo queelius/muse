@@ -52,3 +52,78 @@ def _darwin_process_semantics_everywhere(monkeypatch):
     if darwin_process_semantics.globally_enabled():
         darwin_process_semantics.install(monkeypatch)
     yield
+
+
+class NetworkBlockedError(OSError):
+    """A test tried to reach a non-loopback host."""
+
+
+import socket as _socket  # noqa: E402
+
+
+class DnsBlockedError(_socket.gaierror):
+    """A test tried to resolve a non-loopback host name."""
+
+
+@pytest.fixture(autouse=True)
+def _block_external_network(monkeypatch):
+    """No test reaches the Hugging Face Hub or any other remote host.
+
+    Loopback and Unix sockets stay open for in-process servers. The opt-in
+    integration suite (MUSE_REMOTE_SERVER set) is exempt. A blocked connect
+    raises immediately, so an unmocked Hub call fails loudly instead of
+    silently downloading.
+    """
+    import ipaddress
+    import os
+    import socket
+
+    if os.environ.get("MUSE_REMOTE_SERVER"):
+        return
+
+    def _allowed(sock, address) -> bool:
+        if sock.family not in (socket.AF_INET, socket.AF_INET6):
+            return True
+        host = address[0] if isinstance(address, tuple) else address
+        if host in ("localhost", ""):
+            return True
+        try:
+            return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
+        except ValueError:
+            return False
+
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+
+    def connect(sock, address):
+        if not _allowed(sock, address):
+            raise NetworkBlockedError(f"tests may not connect to {address!r}")
+        return real_connect(sock, address)
+
+    def connect_ex(sock, address):
+        if not _allowed(sock, address):
+            raise NetworkBlockedError(f"tests may not connect to {address!r}")
+        return real_connect_ex(sock, address)
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def getaddrinfo(host, *args, **kwargs):
+        # DNS is network too: only loopback names and IP literals resolve.
+        name = host.decode() if isinstance(host, bytes) else host
+        if name in (None, "", "localhost") or _is_ip_literal(name):
+            return real_getaddrinfo(host, *args, **kwargs)
+        raise DnsBlockedError(socket.EAI_NONAME, f"tests may not resolve {name!r}")
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+
+def _is_ip_literal(name: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(name.split("%", 1)[0])
+    except ValueError:
+        return False
+    return True

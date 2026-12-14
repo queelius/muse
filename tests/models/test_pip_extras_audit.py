@@ -82,6 +82,7 @@ SKIP_NAMES: set[str] = {
     "json",
     "logging",
     "math",
+    "inspect",
     "os",
     "pathlib",
     "queue",

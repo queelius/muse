@@ -2,7 +2,10 @@
 
 One runtime serves many models. The model_id, default_size, default_steps,
 and default_guidance are injected at construction time from manifest
-capabilities. Heavy imports (torch, diffusers) are lazy: discovery must
+capabilities. A default the manifest does not state is left to the
+diffusers pipeline: the kwarg is omitted, so the pipeline class applies its
+own call default (its documented steps and guidance, and a size from its
+model config). Heavy imports (torch, diffusers) are lazy: discovery must
 work without them on the host python.
 
 The bundled sd-turbo script aliases this class as its Model. Tests
@@ -12,6 +15,7 @@ directly; `_ensure_deps()` short-circuits when sentinels are non-None
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import threading
@@ -32,6 +36,20 @@ from muse.modalities.image_generation.runtimes._lora import (
 
 
 logger = logging.getLogger(__name__)
+
+
+def _call_default(pipe: Any, name: str) -> int | float | None:
+    """The default a pipeline's __call__ declares for `name`, or None."""
+    try:
+        param = inspect.signature(pipe.__call__).parameters.get(name)
+    except (TypeError, ValueError):
+        return None
+    if param is None:
+        return None
+    value = param.default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
 
 
 def _local_has_fp16_variant(src: str) -> bool:
@@ -100,6 +118,7 @@ class DiffusersText2ImageModel:
       - default_size: (width, height) when request omits size
       - default_steps: num_inference_steps default
       - default_guidance: guidance_scale default
+        (each optional: when unset, the pipeline's own call default applies)
       - lora_adapter: True when hf_repo/local_dir hold a LoRA adapter,
         not a full pipeline; the base pipeline loads from base_model
       - base_model: muse catalog id or HF repo id of the base pipeline
@@ -125,9 +144,9 @@ class DiffusersText2ImageModel:
         device: str = "auto",
         dtype: str = "float16",
         model_id: str,
-        default_size: tuple[int, int] = (512, 512),
-        default_steps: int = 1,
-        default_guidance: float = 0.0,
+        default_size: tuple[int, int] | None = None,
+        default_steps: int | None = None,
+        default_guidance: float | None = None,
         lora_adapter: bool = False,
         base_model: str | None = None,
         base_model_revision: str | None = None,
@@ -146,8 +165,9 @@ class DiffusersText2ImageModel:
             )
         self.model_id = model_id
         # JSON round-trips turn (512, 512) into [512, 512]; coerce back to
-        # the documented tuple shape so consumers can rely on it.
-        self.default_size = tuple(default_size)
+        # the documented tuple shape so consumers can rely on it. None means
+        # the pipeline picks its native size.
+        self.default_size = tuple(default_size) if default_size else None
         self._default_steps = default_steps
         self._default_guidance = default_guidance
         self._device = select_device(device, torch_module=torch)
@@ -269,8 +289,9 @@ class DiffusersText2ImageModel:
                 seed=seed,
                 lora_scale=lora_scale,
             )
-        w = width or self.default_size[0]
-        h = height or self.default_size[1]
+        default_w, default_h = self.default_size or (None, None)
+        w = width or default_w
+        h = height or default_h
         n_steps = steps if steps is not None else self._default_steps
         cfg = guidance if guidance is not None else self._default_guidance
 
@@ -281,13 +302,16 @@ class DiffusersText2ImageModel:
             if _torch is not None:
                 gen = _torch.Generator(device=self._device).manual_seed(seed)
 
-        call_kwargs: dict = {
-            "prompt": prompt,
-            "width": w,
-            "height": h,
-            "num_inference_steps": n_steps,
-            "guidance_scale": cfg,
-        }
+        # Unset values are omitted so the pipeline's own defaults apply.
+        call_kwargs: dict = {"prompt": prompt}
+        if w is not None:
+            call_kwargs["width"] = w
+        if h is not None:
+            call_kwargs["height"] = h
+        if n_steps is not None:
+            call_kwargs["num_inference_steps"] = n_steps
+        if cfg is not None:
+            call_kwargs["guidance_scale"] = cfg
         if negative_prompt is not None:
             call_kwargs["negative_prompt"] = negative_prompt
         if gen is not None:
@@ -347,6 +371,8 @@ class DiffusersText2ImageModel:
                     self._i2i_pipe = _i2i.from_pipe(self._pipe)
 
         n_steps = steps if steps is not None else self._default_steps
+        if n_steps is None:
+            n_steps = _call_default(self._i2i_pipe, "num_inference_steps")
         cfg = guidance if guidance is not None else self._default_guidance
         s = strength if strength is not None else 0.5
 
@@ -360,7 +386,7 @@ class DiffusersText2ImageModel:
         # reachable.
         s = max(s, 0.01)
         min_steps_for_strength = max(1, math.ceil(1.0 / s))
-        if n_steps < min_steps_for_strength:
+        if n_steps is not None and n_steps < min_steps_for_strength:
             logger.info(
                 "img2img bumping num_inference_steps from %d to %d to satisfy "
                 "strength=%.2f * steps >= 1 contract",
@@ -379,9 +405,11 @@ class DiffusersText2ImageModel:
             "prompt": prompt,
             "image": init_image,
             "strength": s,
-            "num_inference_steps": n_steps,
-            "guidance_scale": cfg,
         }
+        if n_steps is not None:
+            call_kwargs["num_inference_steps"] = n_steps
+        if cfg is not None:
+            call_kwargs["guidance_scale"] = cfg
         if negative_prompt is not None:
             call_kwargs["negative_prompt"] = negative_prompt
         if gen is not None:
@@ -463,12 +491,14 @@ class DiffusersText2ImageModel:
             mask_image = mask_image.convert("L")
 
         n_steps = steps if steps is not None else self._default_steps
+        if n_steps is None:
+            n_steps = _call_default(self._inp_pipe, "num_inference_steps")
         cfg = guidance if guidance is not None else self._default_guidance
         s = strength if strength is not None else 0.99
 
         # Same steps * strength >= 1 contract as img2img.
         min_steps_for_strength = max(1, math.ceil(1.0 / max(s, 0.01)))
-        if n_steps < min_steps_for_strength:
+        if n_steps is not None and n_steps < min_steps_for_strength:
             logger.info(
                 "inpaint bumping num_inference_steps from %d to %d to satisfy "
                 "strength=%.2f * steps >= 1 contract",
@@ -488,9 +518,11 @@ class DiffusersText2ImageModel:
             "image": init_image,
             "mask_image": mask_image,
             "strength": s,
-            "num_inference_steps": n_steps,
-            "guidance_scale": cfg,
         }
+        if n_steps is not None:
+            call_kwargs["num_inference_steps"] = n_steps
+        if cfg is not None:
+            call_kwargs["guidance_scale"] = cfg
         if negative_prompt is not None:
             call_kwargs["negative_prompt"] = negative_prompt
         if width is not None:

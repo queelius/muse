@@ -1,28 +1,24 @@
 """HF resolver plugin for 3d/generation.
 
-Sniffs HF repos whose name is a family muse has a runtime for
-(TripoSR, Shap-E, TRELLIS, Hunyuan3D) and synthesizes a manifest
-pointing at that runtime. An image-to-3d / text-to-3d tag alone does
-not claim a repo: Wonder3D, InstantMesh and other unsupported families
-would fall back to the TripoSR runtime and fail at load. Priority 110, same slot as the
-other modality-specific plugins (audio_classification, audio_embedding,
-image_segmentation, image_ocr, image_cv).
+Each runtime here wraps one publisher SDK or checkpoint layout, and the
+Hub metadata of these repos (custom files, no transformers or diffusers
+class in common) does not say which. So every family lists the exact
+repositories it was reviewed against (`_Family.repos`), and only those
+resolve. The match is the whole repo id, case-insensitive, never a
+substring of the name: a fork or another family (Wonder3D, InstantMesh)
+is refused rather than falling back to a runtime that fails at load.
+Priority 110, same slot as the other modality-specific plugins.
 
-Per-family dispatch via _family_for(): Shap-E repos route to
-ShapERuntime; TRELLIS repos route to TRELLISRuntime; Hunyuan3D-2
-repos route to Hunyuan3DRuntime (both added via v0.44.0+ _Family
-entries); TripoSR repos route to TripoSRRuntime. Any other repo is
-refused by _resolve too (curated pulls skip the sniff). Wonder3D is
-deferred indefinitely. Adding a new
-family means appending one _Family entry to _FAMILIES plus shipping a
-runtime file; no new dispatch functions and no new conditional branches
-in _resolve.
+Per-family dispatch via _family_for(): Shap-E routes to ShapERuntime,
+TRELLIS to TRELLISRuntime, Hunyuan3D-2 to Hunyuan3DRuntime and TripoSR
+to TripoSRRuntime. Adding a repo means adding its id to a family after
+checking that the runtime loads it; adding a family means one _Family
+entry plus a runtime file.
 
 Loaded via single-file import; no relative imports.
 """
 from __future__ import annotations
 
-import re
 import copy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -177,7 +173,7 @@ class _Family:
     dispatch functions, no new conditional branches in _resolve.
 
     Fields:
-      name_hints: repo-name substrings (lowercased) that identify this family.
+      repos: exact HF repo ids (lowercased) reviewed against this runtime.
       runtime_path: backend_path written into the catalog manifest.
       pip_extras: per-model pip dependencies installed into the model venv.
       python_sources: reviewed non-packaged source trees installed into the venv.
@@ -187,7 +183,7 @@ class _Family:
         Empty for most families; Wonder3D / TRELLIS may declare libGL.
     """
 
-    name_hints: tuple[str, ...]
+    repos: tuple[str, ...]
     runtime_path: str
     pip_extras: tuple[str, ...]
     python_sources: tuple[dict, ...] = ()
@@ -197,7 +193,7 @@ class _Family:
 
 _FAMILIES: tuple[_Family, ...] = (
     _Family(  # Shap-E (unchanged from v0.43.x)
-        name_hints=("shap-e", "shape-e"),
+        repos=("openai/shap-e",),
         runtime_path=_SHAPE_E_RUNTIME_PATH,
         pip_extras=_SHAPE_E_PIP_EXTRAS,
         capability_overrides={
@@ -206,7 +202,7 @@ _FAMILIES: tuple[_Family, ...] = (
         },
     ),
     _Family(  # TRELLIS (unchanged from v0.44.0)
-        name_hints=("trellis",),
+        repos=("jeffreyxiang/trellis-image-large",),
         runtime_path=_TRELLIS_RUNTIME_PATH,
         pip_extras=_TRELLIS_PIP_EXTRAS,
         python_sources=_TRELLIS_PYTHON_SOURCES,
@@ -217,7 +213,7 @@ _FAMILIES: tuple[_Family, ...] = (
         system_packages=("git", "nvcc"),
     ),
     _Family(  # NEW v0.45.0: Hunyuan3D-2, dual-direction
-        name_hints=("hunyuan3d",),
+        repos=("tencent/hunyuan3d-2",),
         runtime_path=_HUNYUAN3D_RUNTIME_PATH,
         pip_extras=_HUNYUAN3D_PIP_EXTRAS,
         capability_overrides={
@@ -229,7 +225,7 @@ _FAMILIES: tuple[_Family, ...] = (
 )
 
 _TRIPOSR_FAMILY = _Family(
-    name_hints=("triposr",),
+    repos=("stabilityai/triposr",),
     runtime_path=_TRIPOSR_RUNTIME_PATH,
     pip_extras=_TRIPOSR_PIP_EXTRAS,
 )
@@ -238,30 +234,12 @@ _TRIPOSR_FAMILY = _Family(
 _ALL_FAMILIES: tuple[_Family, ...] = (*_FAMILIES, _TRIPOSR_FAMILY)
 
 
-def _matches_hint(name: str, hint: str) -> bool:
-    """Word-boundary substring match.
-
-    The hint matches `name` only when it appears with non-alphanumeric
-    chars on both sides (or at string boundaries). Prevents false positives
-    like `my-reshape-enhancer` matching `shape-e`.
-    """
-    pattern = re.compile(
-        rf"(?<![a-z0-9]){re.escape(hint)}(?![a-z0-9])",
-        re.IGNORECASE,
-    )
-    return bool(pattern.search(name))
-
-
 def _family_for(repo_id: str) -> _Family | None:
-    """The family whose name hint matches the repo NAME, else None."""
+    """The family that lists this exact repo id, else None."""
     if not isinstance(repo_id, str):
         return None
-    name = repo_id.rsplit("/", 1)[-1].lower()
-    return next(
-        (f for f in _ALL_FAMILIES if any(_matches_hint(name, h) for h in f.name_hints)),
-        None,
-    )
-
+    key = repo_id.lower()
+    return next((f for f in _ALL_FAMILIES if key in f.repos), None)
 
 
 # Search queries these tags, then keeps only repos the sniff would claim.
@@ -299,16 +277,16 @@ def _download_hunyuan_bundle(
 
 
 def _sniff(info) -> bool:
-    # Known families claim regardless of HF tags (some repos are sloppy
-    # with them); the match is on the repo name, never the org.
+    # Reviewed repos claim regardless of HF tags (some are sloppy with
+    # them); the match is the exact repo id.
     return _is_known_family(getattr(info, "id", "") or "")
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
     """Synthesize a ResolvedModel by dispatching to the matching _Family.
 
-    The per-family registry (_FAMILIES) selects the runtime by repo-name
-    substring match. Current families: Shap-E (text-to-3D),
+    The per-family registry (_FAMILIES) selects the runtime by exact repo
+    id. Current families: Shap-E (text-to-3D),
     TRELLIS (image-to-3D, installed SDK), Hunyuan3D-2 (both
     directions, installed SDK), TripoSR (image-to-3D). Any other repo
     raises ResolverError: curated pulls name the modality and skip the
@@ -318,8 +296,8 @@ def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
     family = _family_for(repo_id)
     if family is None:
         raise ResolverError(
-            f"no 3d/generation runtime for {repo_id!r}: muse serves TripoSR, "
-            f"Shap-E, TRELLIS and Hunyuan3D repos only"
+            f"no 3d/generation runtime for {repo_id!r}: muse serves only the "
+            f"reviewed repos {', '.join(sorted(r for f in _ALL_FAMILIES for r in f.repos))}"
         )
     revision = hf_commit_revision(info)
     is_hunyuan = family.runtime_path == _HUNYUAN3D_RUNTIME_PATH

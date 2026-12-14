@@ -139,6 +139,13 @@ def test_construct_unknown_repo_without_pair_raises_value_error():
         _build_runtime("some-org/mystery-model")
 
 
+def test_construct_opus_mt_without_a_declared_pair_refuses_to_load():
+    """An opus-mt model translates one fixed pair; without it every request
+    would fail, so the load (and the pull's probe) fails instead."""
+    with pytest.raises(ValueError, match="source_language"):
+        _build_runtime("Helsinki-NLP/opus-mt-en-es")
+
+
 def test_construct_unknown_repo_with_pair_falls_back_to_opus_mt():
     rt, fake_tok, fake_model = _build_runtime(
         "some-org/mystery-model", source_language="en", target_language="es",

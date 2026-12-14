@@ -17,9 +17,11 @@ from huggingface_hub import HfApi, snapshot_download
 
 from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
+    hf_has_task,
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
+    hf_tags,
     transformers_allow_patterns,
 )
 
@@ -28,20 +30,22 @@ _RUNTIME_PATH = "muse.modalities.embedding_text.runtimes.sentence_transformers:S
 _PIP_EXTRAS = ("torch>=2.1.0", "sentence-transformers>=5.0.0")
 
 
-def _is_reranker(info, tags) -> bool:
+def _is_reranker(info) -> bool:
     """sentence-transformers v4+ tags CrossEncoder repos with the library
-    name too; those belong to text/rerank (priority 115, sniffed after us)."""
-    if "cross-encoder" in tags or "text-ranking" in tags:
-        return True
-    repo_id = getattr(info, "id", "")
-    return isinstance(repo_id, str) and "rerank" in repo_id.lower()
+    name too; those belong to text/rerank (priority 115, sniffed after us).
+    Decided by tags only: the `cross-encoder` tag, the `text-ranking` task,
+    or the `text-classification` task (a sentence-transformers repo with
+    that task is a CrossEncoder; an embedder is `sentence-similarity` or
+    `feature-extraction`)."""
+    tags = hf_tags(info)
+    return ("cross-encoder" in tags or hf_has_task(info, "text-ranking")
+            or hf_has_task(info, "text-classification"))
 
 
 def _sniff(info) -> bool:
-    tags = getattr(info, "tags", None) or []
-    if _is_reranker(info, tags):
+    if _is_reranker(info):
         return False
-    if "sentence-transformers" in tags:
+    if "sentence-transformers" in hf_tags(info):
         return True
     siblings = [s.rfilename for s in getattr(info, "siblings", [])]
     return any(Path(f).name == "sentence_transformers_config.json" for f in siblings)

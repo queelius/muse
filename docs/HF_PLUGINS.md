@@ -25,6 +25,20 @@ Top-level `HF_PLUGIN: dict` with these keys:
 
 ## Authoring rules
 
+Decide only from deterministic metadata: `pipeline_tag` and tags
+(`hf_has_task`, `hf_tags`), sibling file names (`hf_sibling_names`), the
+transformers config (`hf_model_type`, `hf_architectures`), the diffusers
+pipeline class (`diffusers_pipeline_class`) and repo JSON files read with
+`read_repo_json`. Never match substrings of the repository name, in
+`sniff`, `resolve` or a search filter. When metadata cannot decide,
+return False from `sniff`; the resolver then fails and asks the caller for
+`--modality`. An exact, reviewed repo-id table is acceptable when a
+runtime only supports specific repos (see `model_3d_generation/hf.py`).
+
+For capabilities, read the value from the repo's config, leave it out when
+the runtime detects it at load or the probe measures it, and put anything
+else in the curated entry. Do not invent defaults from a name.
+
 Muse loads `hf.py` directly with `spec_from_file_location`. The modality
 package's `__init__.py` does not run first. Use absolute imports from the
 standard library, `huggingface_hub` and lightweight helpers such as
@@ -52,8 +66,10 @@ skip unrelated files.
 | 200 | Tag-only (broad catch-all). Example: text-classification |
 
 When several plugins match a repo, the lowest numeric priority wins.
-Modality tag breaks ties alphabetically. An explicit modality from a
-curated entry selects the matching plugin directly and skips `sniff`.
+Modality tag breaks ties alphabetically. An explicit modality, from a
+curated entry or `muse pull --modality`, selects the matching plugin
+directly and skips `sniff`. `resolve` must still refuse a repo its runtime
+cannot serve.
 
 ## Example skeleton
 

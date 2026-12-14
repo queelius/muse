@@ -2373,6 +2373,22 @@ class TestProbeAndPull:
         cmd = mock_popen.call_args.args[0]
         assert cmd[-2:] == ["--", "--evil-id"], cmd
 
+    def test_pull_cmd_passes_options_before_terminator(self, tmp_catalog, store):
+        job = store.create("pull", "hf://org/t5-translator")
+        process = _fake_admin_process(stdout="pulled")
+        with _mock_admin_popen(process) as mock_popen:
+            pull_model(
+                "hf://org/t5-translator", store=store, job=job, modality="text/translation",
+                catalog_id="my-t5", base="b", no_probe=True,
+            )
+        cmd = mock_popen.call_args.args[0]
+        head = cmd[:cmd.index("--")]
+        assert "--modality=text/translation" in head
+        assert "--id=my-t5" in head
+        assert "--base=b" in head
+        assert "--no-probe" in head
+        assert cmd[-2:] == ["--", "hf://org/t5-translator"]
+
     def test_probe_cmd_has_dashdash_terminator_before_identifier(
         self, tmp_catalog, store,
     ):

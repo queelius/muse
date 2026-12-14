@@ -105,13 +105,12 @@ def test_family_for_rejects_false_positive_substring():
     assert _family_for("user/my-reshape-enhancer") is None
 
 
-def test_family_for_accepts_word_boundary_match():
-    """Legitimate fork-style names (e.g. `my-shap-e-fork`) should still match."""
-    from muse.modalities.model_3d_generation.hf import (
-        _family_for, _SHAPE_E_RUNTIME_PATH,
-    )
-    family = _family_for("someuser/my-shap-e-fork")
-    assert family.runtime_path == _SHAPE_E_RUNTIME_PATH
+def test_family_for_refuses_forks_of_reviewed_repos():
+    """Only the reviewed repo ids resolve; a fork needs its own review."""
+    from muse.modalities.model_3d_generation.hf import _family_for
+
+    assert _family_for("someuser/my-shap-e-fork") is None
+    assert _family_for("OpenAI/Shap-E").runtime_path.endswith(":ShapERuntime")
 
 
 def test_family_default_has_empty_system_packages():

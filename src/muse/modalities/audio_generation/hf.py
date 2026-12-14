@@ -1,17 +1,15 @@
 """HF resolver plugin for Stable Audio Open shaped repos.
 
-Sniff: HF repo with the `text-to-audio` tag AND `model_index.json`
-sibling AND `stable-audio` substring in the repo id (case-insensitive).
-The triple guard pins this plugin to repos that share the
-`diffusers.StableAudioPipeline` shape so the synthesized manifest
-plus generic StableAudioRuntime are guaranteed to work.
+Sniff: the `text-to-audio` task (pipeline_tag or tag) AND a
+`model_index.json` whose diffusers `_class_name` is `StableAudioPipeline`
+(read from the Hub's config summary). The pipeline class, not the repo
+name, pins this plugin to repos the generic StableAudioRuntime can load;
+resolve refuses any other class, including on an explicit `--modality`.
 
-Priority 105: more specific than embedding/text (110) since the sniff
-requires three conditions; less specific than file-pattern plugins at
-100 (GGUF, model_index.json + text-to-image, faster-whisper). Other
-text-to-audio architectures (MusicGen, AudioGen, AudioLDM2) need
-their own runtimes; for v1 those are deferred and arrive as bundled
-scripts when implemented.
+Priority 105: more specific than embedding/text (110); less specific
+than file-pattern plugins at 100 (GGUF, model_index.json + text-to-image,
+faster-whisper). Other text-to-audio architectures (MusicGen, AudioGen,
+AudioLDM2) need their own runtimes.
 
 Loaded via single-file import; no relative imports. See
 docs/HF_PLUGINS.md for authoring rules.
@@ -23,10 +21,18 @@ from typing import Iterable
 
 from huggingface_hub import HfApi, snapshot_download
 
-from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
+from muse.core.resolvers import (
+    ResolvedModel,
+    ResolverError,
+    SearchResult,
+    hf_commit_revision,
+)
 from muse.core.hf_plugin_helpers import (
+    diffusers_pipeline_class,
+    hf_has_task,
     hf_model_id,
     hf_repo_license,
+    hf_sibling_names,
     hf_tag_search,
 )
 
@@ -44,26 +50,21 @@ _PIP_EXTRAS = (
 )
 
 
+_PIPELINE_CLASS = "StableAudioPipeline"
+
+
 def _sniff(info) -> bool:
     """Match Stable Audio Open shaped repos (and only those).
 
-    Three conditions must hold:
-      1. tag includes `text-to-audio`
-      2. `model_index.json` is a sibling (diffusers pipeline shape)
-      3. repo name contains `stable-audio` (case-insensitive)
-
-    The third guard is what excludes MusicGen, AudioGen, AudioLDM2,
-    Bark, etc. Those have different pipeline classes and need their
-    own runtimes; this plugin's runtime is StableAudioPipeline-specific.
+    The `text-to-audio` task, a `model_index.json`, and the diffusers
+    pipeline class `StableAudioPipeline` must all be present. The class
+    is what excludes MusicGen, AudioGen, AudioLDM2, Bark, etc.
     """
-    tags = getattr(info, "tags", None) or []
-    if "text-to-audio" not in tags:
+    if not hf_has_task(info, "text-to-audio"):
         return False
-    siblings = [s.rfilename for s in getattr(info, "siblings", [])]
-    if not any(Path(f).name == "model_index.json" for f in siblings):
+    if not any(Path(f).name == "model_index.json" for f in hf_sibling_names(info)):
         return False
-    repo_id = (getattr(info, "id", "") or "").lower()
-    return "stable-audio" in repo_id
+    return diffusers_pipeline_class(info) == _PIPELINE_CLASS
 
 
 def _stable_audio_capabilities() -> dict:
@@ -93,6 +94,12 @@ def _stable_audio_capabilities() -> dict:
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
+    pipeline_class = diffusers_pipeline_class(info)
+    if pipeline_class != _PIPELINE_CLASS:
+        raise ResolverError(
+            f"audio/generation serves {_PIPELINE_CLASS} repos only; "
+            f"{repo_id!r} declares diffusers pipeline class {pipeline_class!r}"
+        )
     revision = hf_commit_revision(info)
     manifest = {
         "model_id": hf_model_id(repo_id),
@@ -148,15 +155,12 @@ def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
 
 
 def _search(api: HfApi, query: str, *, sort: str, limit: int) -> Iterable[SearchResult]:
-    """Search HuggingFace for stable-audio repos.
-
-    Filter: text-to-audio tag. Post-filter requires `stable-audio`
-    in the repo name to keep the result set narrow.
-    """
+    """Search HuggingFace for text-to-audio repos whose `diffusers:<Class>`
+    tag names StableAudioPipeline."""
     return hf_tag_search(
         api, query, sort=sort, limit=limit,
         tag="text-to-audio", modality="audio/generation",
-        keep=lambda rid: "stable-audio" in rid.lower(),
+        keep=lambda repo: diffusers_pipeline_class(repo) == _PIPELINE_CLASS,
     )
 
 
@@ -166,8 +170,8 @@ HF_PLUGIN = {
     "pip_extras": _PIP_EXTRAS,
     "system_packages": ("ffmpeg",),
     # 105: more specific than embedding/text (110); less specific
-    # than file-pattern plugins at 100. Triple-guarded sniff (tag +
-    # file shape + name pattern) makes this plugin reliable on the
+    # than file-pattern plugins at 100. Triple-guarded sniff (task +
+    # file shape + pipeline class) makes this plugin reliable on the
     # Stable Audio Open lineage and inert elsewhere.
     "priority": 105,
     "sniff": _sniff,

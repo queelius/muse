@@ -1,9 +1,65 @@
-"""Tests for the image_generation HF plugin (diffusers text-to-image)."""
-from unittest.mock import MagicMock
+"""Tests for the image_generation HF plugin (diffusers text-to-image).
+
+The runtime follows the diffusers pipeline class; FLUX.2 klein presets
+follow the pipeline's `is_distilled` flag. Nothing is read from names.
+"""
+import json
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 from muse.modalities.image_generation.hf import HF_PLUGIN
 from muse.core.discovery import REQUIRED_HF_PLUGIN_KEYS
 from muse.core.resolvers import ResolvedModel
+
+# Hub metadata the fake Hub serves: repo id -> (pipeline class, is_distilled).
+_HUB = {
+    "black-forest-labs/FLUX.2-klein-4B": ("Flux2KleinPipeline", True),
+    "black-forest-labs/FLUX.2-klein-base-4B": ("Flux2KleinPipeline", False),
+}
+_DEFAULT_CLASS = ("StableDiffusionXLPipeline", None)
+
+
+class _FakeHubApi:
+    """HfApi stand-in serving `_HUB`'s pipeline classes as `diffusers:` tags."""
+
+    def model_info(self, repo_id, **_kwargs):
+        cls, _ = _HUB.get(repo_id, _DEFAULT_CLASS)
+        return SimpleNamespace(
+            id=repo_id, sha="b" * 40, tags=[f"diffusers:{cls}"],
+            config=None, siblings=[],
+        )
+
+
+def _fake_model_index_download(repo_id, filename, **_kwargs):
+    """hf_hub_download stand-in serving `_HUB`'s model_index.json."""
+    import tempfile
+    from pathlib import Path
+
+    cls, distilled = _HUB.get(repo_id, _DEFAULT_CLASS)
+    index = {"_class_name": cls}
+    if distilled is not None:
+        index["is_distilled"] = distilled
+    path = Path(tempfile.mkdtemp()) / filename
+    path.write_text(json.dumps(index))
+    return str(path)
+
+
+@contextmanager
+def fake_klein_hub():
+    """Patch the Hub reads the image_generation plugin makes (LoRA base
+    lookups, model_index.json); usable from other test modules."""
+    with patch("muse.modalities.image_generation.hf.HfApi", _FakeHubApi), \
+            patch("huggingface_hub.hf_hub_download", _fake_model_index_download):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def fake_hub():
+    with fake_klein_hub():
+        yield
 
 
 def _fake_info(siblings=None, tags=None, pipeline_tag=None):
@@ -82,34 +138,19 @@ def test_sniff_false_when_pipeline_tag_is_unrelated():
     assert HF_PLUGIN["sniff"](info) is False
 
 
-def test_resolve_returns_resolved_model_with_turbo_defaults():
-    """Repo name containing 'turbo' should default steps=1, guidance=0."""
-    info = _fake_info(
-        siblings=["model_index.json"],
-        tags=["text-to-image"],
-    )
-    result = HF_PLUGIN["resolve"]("stabilityai/sdxl-turbo", None, info)
+@pytest.mark.parametrize("repo_id", [
+    "stabilityai/sdxl-turbo", "black-forest-labs/FLUX.1-schnell", "random-org/random-sd",
+])
+def test_resolve_invents_no_generation_defaults(repo_id):
+    """Steps, guidance and size are not in repo metadata: the pipeline's own
+    defaults apply, and curated entries (sdxl-turbo, flux-schnell) state theirs."""
+    info = _fake_info(siblings=["model_index.json"], tags=["text-to-image"])
+    result = HF_PLUGIN["resolve"](repo_id, None, info)
     assert isinstance(result, ResolvedModel)
     caps = result.manifest["capabilities"]
-    assert caps["default_steps"] == 1
-    assert caps["default_guidance"] == 0.0
-
-
-def test_resolve_flux_schnell_defaults():
-    info = _fake_info(siblings=["model_index.json"], tags=["text-to-image"])
-    result = HF_PLUGIN["resolve"]("black-forest-labs/FLUX.1-schnell", None, info)
-    caps = result.manifest["capabilities"]
-    assert caps["default_steps"] == 4
-    assert caps["default_size"] == [1024, 1024]
-
-
-def test_resolve_default_fallback():
-    """Non-turbo, non-flux gets the conservative fallback."""
-    info = _fake_info(siblings=["model_index.json"], tags=["text-to-image"])
-    result = HF_PLUGIN["resolve"]("random-org/random-sd", None, info)
-    caps = result.manifest["capabilities"]
-    assert caps["default_steps"] == 25
-    assert caps["default_guidance"] == 7.5
+    for key in ("default_steps", "default_guidance", "default_size"):
+        assert key not in caps
+    assert result.backend_path.endswith(":DiffusersText2ImageModel")
 
 
 def test_resolve_advertises_supports_img2img():
@@ -299,9 +340,9 @@ def test_resolve_lora_without_base_tag_omits_base_model():
     assert "base_model" not in caps
 
 
-def test_resolve_lora_defaults_derive_from_base_id():
-    """An SDXL base yields the sdxl defaults (25 steps, 1024), proving
-    _infer_defaults ran against the BASE, not the adapter repo name."""
+def test_resolve_lora_on_a_non_klein_base_gets_no_presets():
+    """An SDXL base (per its Hub pipeline class) keeps the generic runtime
+    and invents no step or size defaults."""
     from unittest.mock import patch
     with patch(
         "muse.modalities.image_generation.hf._estimate_repo_weights_gb",
@@ -309,8 +350,9 @@ def test_resolve_lora_defaults_derive_from_base_id():
     ):
         result = HF_PLUGIN["resolve"]("nerijs/pixel-art-xl", None, _lora_info())
     caps = result.manifest["capabilities"]
-    assert caps["default_steps"] == 25
-    assert caps["default_size"] == [1024, 1024]
+    assert result.backend_path.endswith(":DiffusersText2ImageModel")
+    assert "default_steps" not in caps
+    assert "default_size" not in caps
 
 
 def test_resolve_lora_multiple_safetensors_fails_actionably():
@@ -335,11 +377,8 @@ def test_resolve_lora_memory_estimate_from_base_weights():
 
 
 def test_resolve_lora_base_override_wins_over_tag_declared_base():
-    """I2: --base wins over the tag-declared base AND re-derives
-    generation defaults from the OVERRIDE base, not the tag base. The
-    fixture's tags declare an SDXL base (25 steps / 1024); overriding
-    to sdxl-turbo must flip capabilities.base_model AND the derived
-    defaults to turbo values (1 step / 0.0 guidance)."""
+    """I2: --base wins over the tag-declared base; the runtime is chosen
+    from the OVERRIDE base (sdxl-turbo, a curated id read through its URI)."""
     from unittest.mock import patch
     with patch(
         "muse.modalities.image_generation.hf._estimate_repo_weights_gb",
@@ -351,8 +390,8 @@ def test_resolve_lora_base_override_wins_over_tag_declared_base():
         )
     caps = result.manifest["capabilities"]
     assert caps["base_model"] == "sdxl-turbo"
-    assert caps["default_steps"] == 1
-    assert caps["default_guidance"] == 0.0
+    assert result.backend_path.endswith(":DiffusersText2ImageModel")
+    assert "default_steps" not in caps
 
 
 def test_resolve_lora_base_override_satisfies_tagless_repo():
@@ -414,7 +453,10 @@ _KLEIN_SIBLINGS = [
 
 
 def _klein_info():
-    info = _fake_info(siblings=_KLEIN_SIBLINGS, tags=["text-to-image"])
+    info = _fake_info(
+        siblings=_KLEIN_SIBLINGS,
+        tags=["text-to-image", "diffusers:Flux2KleinPipeline"],
+    )
     info.card_data = MagicMock(license="apache-2.0")
     return info
 
@@ -449,14 +491,17 @@ def test_klein_repo_resolves_to_reference_runtime():
     assert result.manifest["description"] == f"Diffusers reference-image model: {_KLEIN_REPO}"
 
 
-def test_klein_base_repo_not_reference_family():
-    """Without a curated reference_runtime opt-in, base repos stay excluded."""
-    from unittest.mock import patch
-    from muse.modalities.image_generation.hf import _reference_family
+def test_klein_name_without_the_pipeline_class_is_generic():
+    info = _fake_info(siblings=_KLEIN_SIBLINGS, tags=["text-to-image"])
+    result = HF_PLUGIN["resolve"](_KLEIN_REPO, None, info)
+    assert result.backend_path.endswith(":DiffusersText2ImageModel")
 
-    with patch("muse.core.curated.load_curated", return_value=[]):
-        assert _reference_family("black-forest-labs/FLUX.2-klein-base-4B") is None
-    assert _reference_family(_KLEIN_REPO) is not None
+
+def test_klein_capabilities_need_an_explicit_distillation():
+    from muse.modalities.image_generation.hf import _klein_capabilities
+
+    with pytest.raises(TypeError):
+        _klein_capabilities()
 
 
 def test_klein_download_keeps_every_subfolder_file():
@@ -598,8 +643,9 @@ def test_resolve_lora_klein_base_override_catalog_id():
     assert r.manifest["capabilities"]["base_model"] == "flux2-klein-4b"
 
 
-def test_resolve_lora_klein_base_named_base_still_reference():
-    """The klein name test ignores the reference family's `base` exclusion."""
+def test_resolve_lora_on_the_undistilled_klein_base_gets_its_presets():
+    """The base's pipeline class picks the runtime; its is_distilled flag
+    (False here) picks the 28-step presets."""
     from unittest.mock import patch
     info = _limbic_info()
     info.tags = [
@@ -612,6 +658,7 @@ def test_resolve_lora_klein_base_named_base_still_reference():
     ):
         r = HF_PLUGIN["resolve"](_LIMBIC_REPO, None, info)
     assert r.backend_path.endswith(":DiffusersReferenceModel")
+    assert r.manifest["capabilities"]["default_steps"] == 28
 
 
 def test_resolve_lora_sdxl_override_on_klein_tagged_repo_uses_diffusers():
@@ -684,7 +731,7 @@ def test_resolve_lora_sdxl_unchanged():
     assert r.allow_patterns == ("*.safetensors", "*.json", "*.txt")
 
 
-# ---------------- klein base opt-in (curated reference_runtime: true) ----------------
+# ---------------- undistilled klein base (is_distilled: false) ----------------
 
 _KLEIN_BASE_REPO = "black-forest-labs/FLUX.2-klein-base-4B"
 _WALK_REPO = "svntax-dev/pixel_spritesheet_4walk_small_lora_v1"
@@ -698,21 +745,12 @@ _WALK_SIBLINGS = [
 ]
 
 
-def _curated_stub(*, opted_in=True):
-    from muse.core.curated import CuratedEntry
-    caps = {"reference_runtime": True, "memory_gb": 9.5} if opted_in else {}
-    return [CuratedEntry(
-        id="flux2-klein-base-4b", bundled=False,
-        uri=f"hf://{_KLEIN_BASE_REPO}", modality="image/generation",
-        size_gb=16.0, description=None, tags=(), capabilities=caps,
-    )]
-
-
 def _klein_base_info():
     info = _fake_info(
         siblings=[s.replace("flux-2-klein-4b", "flux-2-klein-base-4b")
                   for s in _KLEIN_SIBLINGS],
-        tags=["text-to-image", "image-to-image"], pipeline_tag="image-to-image",
+        tags=["text-to-image", "image-to-image", "diffusers:Flux2KleinPipeline"],
+        pipeline_tag="image-to-image",
     )
     info.card_data = MagicMock(license="apache-2.0")
     return info
@@ -744,44 +782,20 @@ def _assert_base_presets(caps):
     assert caps["size_multiple"] == 16
 
 
-def test_klein_base_opt_in_routes_to_reference_runtime():
-    from unittest.mock import patch
-    with patch("muse.core.curated.load_curated", return_value=_curated_stub()):
-        r = HF_PLUGIN["resolve"](_KLEIN_BASE_REPO, None, _klein_base_info())
+def test_klein_base_routes_to_reference_runtime_with_undistilled_presets():
+    r = HF_PLUGIN["resolve"](_KLEIN_BASE_REPO, None, _klein_base_info())
     assert r.backend_path.endswith("runtimes.reference:DiffusersReferenceModel")
     _assert_base_presets(r.manifest["capabilities"])
     assert r.manifest["pip_extras"][1] == "diffusers>=0.37.0"
 
 
-def test_klein_base_without_opt_in_keeps_exclusion():
-    from unittest.mock import patch
-    for entries in ([], _curated_stub(opted_in=False)):
-        with patch("muse.core.curated.load_curated", return_value=entries):
-            r = HF_PLUGIN["resolve"](_KLEIN_BASE_REPO, None, _klein_base_info())
-        assert r.backend_path.endswith(":DiffusersText2ImageModel")
-
-
-def test_klein_distilled_repo_ignores_opt_in_lookup():
-    """The distilled repo keeps its 4-step presets whatever curated says."""
-    from unittest.mock import patch
-    with patch("muse.core.curated.load_curated", return_value=_curated_stub()):
-        r = HF_PLUGIN["resolve"](_KLEIN_REPO, None, _klein_info())
-    assert r.manifest["capabilities"]["default_steps"] == 4
-
-
-def test_real_curated_opts_klein_base_in():
-    r = HF_PLUGIN["resolve"](_KLEIN_BASE_REPO, None, _klein_base_info())
-    assert r.backend_path.endswith(":DiffusersReferenceModel")
-    _assert_base_presets(r.manifest["capabilities"])
-
-
-def test_lora_on_opted_in_base_gets_base_presets():
-    from unittest.mock import patch
-    with patch("muse.core.curated.load_curated", return_value=_curated_stub()):
-        tagged = HF_PLUGIN["resolve"](_WALK_REPO, None, _walk_info())
-        pinned = HF_PLUGIN["resolve"](
-            _WALK_REPO, None, _walk_info(), base_override="flux2-klein-base-4b",
-        )
+def test_lora_on_the_klein_base_gets_base_presets():
+    """Both the tag-declared HF base and a curated muse-id base resolve the
+    base's distillation from its own metadata."""
+    tagged = HF_PLUGIN["resolve"](_WALK_REPO, None, _walk_info())
+    pinned = HF_PLUGIN["resolve"](
+        _WALK_REPO, None, _walk_info(), base_override="flux2-klein-base-4b",
+    )
     for r in (tagged, pinned):
         assert r.backend_path.endswith(":DiffusersReferenceModel")
         caps = r.manifest["capabilities"]
@@ -791,12 +805,13 @@ def test_lora_on_opted_in_base_gets_base_presets():
     assert pinned.manifest["capabilities"]["base_model"] == "flux2-klein-base-4b"
 
 
-def test_lora_on_klein_base_without_opt_in_keeps_distilled_presets():
-    from unittest.mock import patch
-    with patch("muse.core.curated.load_curated", return_value=[]):
-        r = HF_PLUGIN["resolve"](_WALK_REPO, None, _walk_info())
-    assert r.backend_path.endswith(":DiffusersReferenceModel")
-    assert r.manifest["capabilities"]["default_steps"] == 4
+def test_lora_base_that_is_not_findable_fails_actionably():
+    from muse.core.resolvers import ResolverError
+
+    with pytest.raises(ResolverError, match="pull the base first"):
+        HF_PLUGIN["resolve"](
+            _WALK_REPO, None, _walk_info(), base_override="no-such-model",
+        )
 
 
 def test_lora_prefers_final_weight_over_intermediate_checkpoints():
