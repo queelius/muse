@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 
 from muse.cli_impl.gateway import build_gateway
 from muse.core import config
+from muse.core.auth import reset_policy_cache
 from tests.cli_impl.test_gateway_lazy import (
     _make_state_with_director,
     _manifest,
@@ -360,3 +361,113 @@ def test_disabled_status_and_snapshot_never_trigger_a_model_load(monkeypatch):
     for path in ("/status", "/snapshot.sqlite", "/dashboard", "/v1/telemetry/traces"):
         assert client.get(path, params={"model": "fake-model"}).status_code == 404
     state.director.acquire.assert_not_called()
+
+
+def test_disabled_telemetry_routes_are_404_for_every_caller_and_method(monkeypatch):
+    """With telemetry off, each telemetry route of the auth universe is simply
+    absent: 404 whatever the method or credential, and never a model load."""
+    from muse.core.auth import endpoint_universe
+
+    monkeypatch.setenv("MUSE_TELEMETRY_ENABLED", "false")
+    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "admin-secret")
+    config.reset_config()
+    state = _make_state_with_director(acquire_port=9001)
+    client = TestClient(build_gateway(state=state))
+
+    paths = sorted({
+        ep.path.replace("{model}", "fake-model")
+        for ep in endpoint_universe() if ep.group == "telemetry"
+    })
+    assert "/status" in paths and "/v1/telemetry/logs/fake-model" in paths
+    paths += ["/v1/telemetry", "/v1/telemetry/unlisted"]
+    credentials = ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Bearer admin-secret"})
+    for path in paths:
+        for method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+            for headers in credentials:
+                r = client.request(method, path, params={"model": "fake-model"}, headers=headers)
+                assert r.status_code == 404, (method, path, headers, r.text)
+    state.director.acquire.assert_not_called()
+
+
+def _closed_gateway(monkeypatch, tmp_path):
+    """A gateway where an anonymous caller may do nothing at all."""
+    (tmp_path / "tokens.yaml").write_text("anonymous: none\ntrusted: none\n", encoding="utf-8")
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "admin-secret")
+    config.reset_config()
+    reset_policy_cache()
+    state = _make_state_with_director(acquire_port=9001)
+    return state, build_gateway(state=state)
+
+
+@pytest.mark.parametrize("telemetry", ["true", "false"])
+def test_admission_authorizes_the_routed_path_not_the_rebuilt_url(monkeypatch, tmp_path, telemetry):
+    """`request.url` is assembled from request headers. Whatever it claims,
+    the request is classified by the path the router matches."""
+    from starlette.datastructures import URL
+    from starlette.requests import HTTPConnection
+
+    monkeypatch.setenv("MUSE_TELEMETRY_ENABLED", telemetry)
+    state, app = _closed_gateway(monkeypatch, tmp_path)
+    client = TestClient(app)
+    body = {"model": "fake-model", "input": "hi"}
+    assert client.post("/v1/audio/speech", json=body).status_code == 401
+
+    # A URL that names a public or switched-off route must not carry an
+    # inference request past the check.
+    for claimed in ("/status", "/health", "/v1/telemetry/report", "/llms.txt"):
+        monkeypatch.setattr(
+            HTTPConnection, "url", property(lambda self, c=claimed: URL(f"http://testserver{c}")),
+        )
+        r = client.post("/v1/audio/speech", json=body)
+        assert r.status_code == 401, (claimed, r.text)
+        assert r.json()["error"]["code"] == "missing_token"
+    state.director.acquire.assert_not_called()
+
+
+def test_admission_classifies_by_the_in_app_path_under_a_mount(monkeypatch, tmp_path):
+    from starlette.applications import Starlette
+    from starlette.routing import Mount
+
+    state, app = _closed_gateway(monkeypatch, tmp_path)
+    direct = TestClient(app)
+    mounted = TestClient(Starlette(routes=[Mount("/muse", app=app)]))
+    for method, path in (
+        ("GET", "/v1/admin/unlisted"),
+        ("POST", "/v1/admin/models/fake-model/disable"),
+        ("GET", "/status"),
+        ("POST", "/v1/audio/speech"),
+    ):
+        a = direct.request(method, path)
+        b = mounted.request(method, "/muse" + path)
+        assert (b.status_code, b.json()["error"]["code"]) == (401, "missing_token"), (method, path)
+        assert (a.status_code, a.json()) == (b.status_code, b.json())
+    ok = mounted.get("/muse/v1/admin/unlisted", headers={"Authorization": "Bearer admin-secret"})
+    assert ok.status_code == 404
+    state.director.acquire.assert_not_called()
+
+
+def test_admission_sees_the_name_the_handler_will_serve(monkeypatch, tmp_path):
+    """`%3F` and `%20` decode into the routed path. A token for one voice is
+    not a token for a voice whose name merely starts the same way."""
+    from muse.core.auth import hash_token
+
+    (tmp_path / "tokens.yaml").write_text(
+        "anonymous: none\ntrusted: none\ntokens:\n"
+        f"  - name: one-voice\n    sha256: {hash_token('voice-secret')}\n"
+        "    scope: GET /v1/audio/speech/voices/a\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    config.reset_config()
+    reset_policy_cache()
+    state = _make_state_with_director(acquire_port=9001)
+    client = TestClient(build_gateway(state=state))
+    headers = {"Authorization": "Bearer voice-secret"}
+
+    assert client.get("/v1/audio/speech/voices/a", headers=headers).status_code not in (401, 403)
+    assert client.get("/v1/audio/speech/voices/a?x=1", headers=headers).status_code not in (401, 403)
+    for other in ("a%3Fb", "a%20", "%20a", "ab", "a%3F"):
+        r = client.get(f"/v1/audio/speech/voices/{other}", headers=headers)
+        assert r.status_code == 403, (other, r.text)
+        assert r.json()["error"]["code"] == "insufficient_scope"

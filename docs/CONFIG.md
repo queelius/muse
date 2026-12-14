@@ -153,6 +153,7 @@ operate independently. See the [workload comparison](benchmarks/2026-12-12-resid
 | key | env | default |
 |---|---|---|
 | `auth.tokens_file` | `MUSE_AUTH_TOKENS_FILE` | null (-> catalog_dir/tokens.yaml; see [AUTH.md](AUTH.md)) |
+| `auth.token` | `MUSE_TOKEN` | null (set adds a universal `*` token; see [AUTH.md](AUTH.md)) |
 
 ### admin / client
 

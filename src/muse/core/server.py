@@ -39,6 +39,18 @@ def app_base_url(request: Request) -> str:
     return str(request.base_url.replace(path=request.scope.get("root_path", ""))).rstrip("/")
 
 
+def scope_route_path(scope: Mapping[str, Any]) -> str:
+    """The path this app's router matches for an ASGI scope: the request path
+    without a parent application's mount prefix.
+
+    Read from the scope, as the router does, never from the URL that
+    ``request.url`` rebuilds out of request headers.
+    """
+    path = scope.get("path") or "/"
+    prefix = (scope.get("root_path") or "").rstrip("/")
+    return path[len(prefix):] if prefix and path.startswith(f"{prefix}/") else path
+
+
 def app_route_path(request: Request) -> str:
     """Match the original request against route declarations inside this app."""
     path = request.url.path

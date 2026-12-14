@@ -80,7 +80,13 @@ from muse.core.disconnect import ClientDisconnected, unless_disconnected
 from muse.core.errors import error_response
 from muse.core.model_notes import operator_notes
 from muse.core.provenance import ModelRevision, lookup_revision, model_revision, revision_headers
-from muse.core.server import _format_loaded_at, app_base_url, app_route_path, build_model_entry
+from muse.core.server import (
+    _format_loaded_at,
+    app_base_url,
+    app_route_path,
+    build_model_entry,
+    scope_route_path,
+)
 
 # Bare name (not `from muse.observability import recorder`) so tests can
 # monkeypatch `muse.cli_impl.gateway.record` directly. `record` is itself
@@ -274,7 +280,8 @@ def _filter_capabilities_for_principal(doc: dict, principal: Any) -> dict:
     Universal, anonymous, and invalid callers keep the public view (with
     private options already omitted when inference is not granted). Valid
     non-universal scoped tokens see only modalities, routes, models, and links
-    that ``principal.allows(...)`` permits.
+    they may use. A templated route is kept when the scope reaches any path
+    under it (``principal.may_use``), since the caller can call some of it.
     """
     if principal is None or getattr(principal, "kind", None) not in ("token", "derived"):
         return doc
@@ -286,7 +293,7 @@ def _filter_capabilities_for_principal(doc: dict, principal: Any) -> dict:
         tag = mod.get("modality")
         routes = [
             r for r in (mod.get("routes") or ())
-            if principal.allows(
+            if principal.may_use(
                 classify_endpoint(
                     str(r.get("method") or "POST"),
                     str(r.get("path") or "/"),
@@ -314,7 +321,7 @@ def _filter_capabilities_for_principal(doc: dict, principal: Any) -> dict:
             path = url.split("?", 1)[0]
             method = "POST" if key in ("submit", "auth_derive") else "GET"
             ep = classify_endpoint(method, path)
-            if ep.group == "discovery" or principal.allows(ep):
+            if ep.group == "discovery" or principal.may_use(ep):
                 kept_links[key] = url
         doc["server"]["links"] = kept_links
     return doc
@@ -959,12 +966,15 @@ def build_gateway(
         internal_hdr = request.headers.get("x-muse-internal-submit")
         if internal_hdr and secrets.compare_digest(internal_hdr, internal_submit_secret):
             return None
+        # Authorize the path the router will match. `request.url` is rebuilt
+        # from request headers and must never decide what a request is.
+        route_path = scope_route_path(scope)
         # Short-lived SSE log-stream ticket bypass (EventSource cannot set headers).
         follow_q = (request.query_params.get("follow") or "").lower() in {"1", "true", "yes"}
         accept_sse = "text/event-stream" in (request.headers.get("accept") or "").lower()
         if (
             request.method == "GET"
-            and request.url.path.startswith("/v1/telemetry/logs/")
+            and route_path.startswith("/v1/telemetry/logs/")
             and (follow_q or accept_sse)
             and tickets
             and tickets.validate(request.query_params.get("ticket"))
@@ -972,7 +982,7 @@ def build_gateway(
             return None
 
         policy = load_policy()
-        ep = classify_endpoint(request.method, request.url.path)
+        ep = classify_endpoint(request.method, route_path, routed=True)
         decision = policy.authorize(
             ep,
             request.headers.get("authorization"),
@@ -994,6 +1004,11 @@ def build_gateway(
             and decision.principal.kind != "invalid"
         ):
             return None
+        # With telemetry switched off its routes are not mounted: answer 404
+        # here rather than ask for a token to a surface that does not exist.
+        # The request ends here, so nothing passes on unauthorized.
+        if ep.group == "telemetry" and not app.state.dashboard_enabled:
+            return error_response(404, "not_found", "Unknown gateway operation")
         if not decision.allowed:
             return error_response(
                 decision.status,

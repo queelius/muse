@@ -427,6 +427,24 @@ def modality_discovery(dirs: list[Path] | None = None) -> dict[str, dict]:
 
 
 @_memoize_default_scan
+def modality_routes(dirs: list[Path] | None = None) -> tuple[tuple[str, str, str], ...]:
+    """(modality tag, METHOD, path) for every route in `modality_discovery`,
+    tags in sorted order and routes in declaration order.
+
+    An immutable projection for callers on the request path (authorization
+    classifies every request against it): the memoized default scan returns
+    the same tuple object each call, with no deep copy of the declarations.
+    That identity is also how a caller can tell the scan was redone.
+    """
+    discovered = modality_discovery(dirs)
+    return tuple(
+        (tag, str(route["method"]).strip().upper(), str(route["path"]))
+        for tag in sorted(discovered)
+        for route in discovered[tag].get("routes", ())
+    )
+
+
+@_memoize_default_scan
 def strict_request_parsers(dirs: list[Path] | None = None) -> dict[str, str]:
     """{request path: "module:callable"} for every modality package that
     exports STRICT_REQUEST_PARSERS.

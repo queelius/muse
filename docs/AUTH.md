@@ -55,21 +55,65 @@ Degenerate cases fall out without special-case branches:
 ### Why finiteness matters
 
 Because `U` is finite and known before a single model loads (and
-`muse.core.auth` stays import-light with stdlib + `yaml` only), every
-`ScopeExpr` compiles to an exact, decidable subset of `U`:
+`muse.core.auth` stays import-light with stdlib + `yaml` only), a
+`ScopeExpr` can be evaluated over all of `U`:
 
 - **Inspectable policies:** `muse auth explain <expr>` evaluates `S`
-  against `U` and prints the exact endpoints granted.
+  against `U` and prints the endpoints granted.
 - **Dead-rule detection:** `S.is_empty()` (`S == ∅`) immediately flags
   typos or contradictory intersections (for example `admin & inference`
   or `modality:does-not-exist/*`). `muse auth mint` rejects empty scopes
   by default instead of issuing a useless credential.
-- **Exact containment and non-escalation:** `S₁.is_subset_of(S₂)` is
-  decidable, and child token attenuation is literally
+- **Containment and non-escalation:** `S₁.is_subset_of(S₂)` is checked
+  over `U`, and child token attenuation is literally
   `S_parent & S_requested`.
 - **Scoped discovery:** `/llms.txt` and `/v1/capabilities` filter
   advertised modalities and endpoints against `S(principal)` so agents
   only see routes they can actually invoke.
+
+### Requests and routes
+
+A request is decided exactly: `scope.matches(endpoint)` tests the concrete
+method and path, and nothing else decides a request. The gateway
+authorizes the path its router matched, character for character: a
+request for `/v1/audio/speech/voices/a%3Fb` asks for the voice named
+`a?b`, and a scope for `voices/a` does not grant it. Only a trailing `/`
+is ignored.
+
+Questions about a scope as a set are asked route by route over `U`. Most
+elements of `U` are one path each, so the answer is exact. A templated
+route such as `/v1/audio/speech/voices/{name}` stands for many request
+paths, and a route pattern can grant all of them, none, or some. Each
+route therefore gets one of three answers (`scope.cover(route)`):
+
+| Answer | Example scope against `GET /v1/audio/speech/voices/{name}` |
+| --- | --- |
+| full | `GET /v1/audio/speech/voices/{name}`, `/v1/audio/speech/voices*`, `modality:audio/speech` |
+| partial | `GET /v1/audio/speech/voices/narrator`, `/v1/audio/speech/voices/n*` |
+| none | `POST /v1/audio/speech`, `modality:image/*` |
+
+Operators combine the three answers as Kleene's strong three-valued
+logic: `~` swaps full and none and keeps partial, `&` takes the lesser,
+`|` the greater, and `a - b` is `a & ~b`. The set queries then err only
+in the safe direction:
+
+| Query | Says yes when | Never wrong about |
+| --- | --- | --- |
+| `is_universal()` | every route is granted in full | a scope that denies some request is never universal |
+| `is_subset_of(other)` | `other` grants in full every route this scope reaches, or `other` is part of this scope's own expression (`other & x`, `other - x`) | a scope is never reported inside one that denies a request it grants |
+| `is_empty()` | no route is reached at all | a scope that grants some request is never empty |
+| `evaluate()` | lists every route reached, in full or in part | never omits a route the scope can use |
+
+These answers are about requests to the routes of `U`. A path outside
+`U` (classified by the group-prefix fallback) belongs to no set query; a
+request for it is still decided exactly by `matches`.
+
+What this costs: two scopes that name different paths under one templated
+route are not compared with each other. `voices/narrator` is not reported
+as a subset of `voices/n*`, although it is one, and `voices/narrator &
+voices/other` is not reported empty, although it grants nothing. A route
+pattern with a `[...]` class or longer than 256 characters is not
+analysed and counts as partial on any templated route it could touch.
 
 ## Boolean set algebra grammar
 
@@ -89,11 +133,17 @@ references raise `ScopeSyntaxError`.
 | Route glob / template | `/v1/audio/speech/voices*`, `POST /v1/audio/speech`, `GET /v1/audio/speech/voices/{name}`, `/v1/submit/{batch_id}/*` | Endpoints matching the optional HTTP method and normalized path pattern (exact path, `fnmatch` globs `*`/`?`/`[...]`, and `{param}` single-segment templates). |
 | Named set | `voice`, `cheap-inference`, `read_only` | Alias defined under `sets:` in `tokens.yaml` (supports letters, digits, `_`, and `-` when declared in `sets:`). |
 
-Path templates are checked symmetrically when evaluating against `U`: a
-concrete scope such as `/v1/audio/speech/voices/narrator` is non-empty
-against `U`'s `/v1/audio/speech/voices/{name}` (so dead-rule checks do
-not falsely reject it), while still matching only `narrator` and
-rejecting `/v1/audio/speech/voices/other` at request time.
+A concrete scope such as `/v1/audio/speech/voices/narrator` reaches `U`'s
+`/v1/audio/speech/voices/{name}` in part (so dead-rule checks do not
+reject it), while matching only `narrator` and rejecting
+`/v1/audio/speech/voices/other` at request time. See
+[Requests and routes](#requests-and-routes).
+
+In a pattern, `{param}` matches one non-empty path segment, `*` matches
+any run of characters including `/`, and `?` matches one character. A
+request path is always literal: a request for the path spelled
+`/v1/audio/speech/voices/{name}` asks for a voice with that name, and a
+scope for `voices/narrator` does not grant it.
 
 ### Operators and precedence
 
@@ -223,7 +273,7 @@ deployments:
 
 | Setting / env var | Compiled effect in `AuthPolicy` |
 | --- | --- |
-| `MUSE_TOKEN` (env) | Adds a universal `*` token (`name: "token"`). |
+| `MUSE_TOKEN` / `auth.token` | Adds a universal `*` token (`name: "token"`). |
 | `MUSE_ADMIN_TOKEN` / `admin.token` | Adds a universal `*` token (`name: "admin"`). |
 | `MUSE_INFERENCE_TOKEN` / `server.inference_token` | Adds an `inference \| submit` token (`name: "inference"`) and removes `inference \| submit` from the default `anonymous` scope. |
 | `telemetry.require_auth` (`MUSE_TELEMETRY_REQUIRE_AUTH`, default `true`) | When `false` and `tokens.yaml` omits `anonymous:`, unions `telemetry` into the default `anonymous` scope. |
@@ -262,6 +312,13 @@ silently promoted to `trusted-lan`.
 | Bearer credential is unknown, malformed, expired, or revoked (`kind == "invalid"`, `S = ∅`) | `403` | `invalid_token` | Presented credential failed verification. |
 | Valid token or `trusted-lan` caller, but `e ∉ S(principal)` | `403` | `insufficient_scope` | Caller authenticated, but their scope set does not include `(method, path)`. |
 
+Two cases sit outside the table. With `telemetry.enabled` off, the
+telemetry routes are not mounted and answer `404 not_found` to every
+caller. A path under `/v1/admin`, `/v1/auth`, `/v1/telemetry` or
+`/v1/submit` that names no route is still authorized as its group first,
+so an anonymous caller sees that group's closed or `401` answer and a
+caller with access sees `404`.
+
 Example `403 insufficient_scope` response:
 
 ```json
@@ -292,10 +349,15 @@ exposes runtime attenuation backed by `DerivedTokenStore`:
 `DerivedTokenStore.derive()` enforces three mathematical invariants:
 
 1. **Monotonic non-escalation:** `S_child = S_parent & S_requested`. Even
-   if a caller requests `*`, the child can never exceed `S_parent`.
+   if a caller requests `*`, the child can never exceed `S_parent`. This
+   holds request by request, because the child's scope is that
+   conjunction and nothing else.
 2. **Non-empty check:** If `S_parent ∩ S_requested == ∅`, `POST /v1/auth/derive`
-   rejects the request with `400 empty_scope` (syntax errors return
-   `400 invalid_scope`).
+   rejects the request with `400 empty_scope` (syntax errors, and a
+   requested scope longer than 8192 characters, return
+   `400 invalid_scope`). An intersection of two different paths under one
+   templated route is not detected as empty; the token is minted and
+   grants nothing.
 3. **Bounded lifetime:** `expires_at = min(now + min(ttl_seconds, max_ttl_seconds), parent.expires_at)`
    (`ttl_seconds` defaults to `3600.0` and must satisfy `0 < ttl_seconds <= 86400.0`).
    A child token can never outlive its parent.
@@ -378,6 +440,10 @@ filter their advertised modalities and routes against the caller's
 - A caller holding `discovery | modality:audio/speech` sees only
   `audio/speech` and its permitted routes—not `image/generation`,
   `video/generation`, or `/v1/admin/*`.
+- A templated route is advertised when the scope reaches any path under
+  it: a caller scoped to `GET /v1/audio/speech/voices/narrator` sees
+  `GET /v1/audio/speech/voices/{name}`. Advertising is not authorization;
+  the request for another voice is still refused.
 - Scoped agents avoid spending context tokens on routes they cannot call
   and avoid trial-and-error `403 insufficient_scope` retries.
 
@@ -414,7 +480,9 @@ libraries. Every subcommand supports `--json`.
 
 Parse a scope expression against `U` (including named sets from
 `tokens.yaml`) and print the canonical expression, counts, groups,
-modalities, and exact endpoints granted:
+modalities, and endpoints granted. A route the scope reaches only in
+part is marked `~` in the text output and carries `"partial": true` in
+`--json` (`GET /v1/auth/whoami` marks its endpoints the same way):
 
 ```bash
 # Inspect what a voice-only agent can call
@@ -485,6 +553,16 @@ muse auth policy
 # Machine-readable policy dump
 muse auth policy --json
 ```
+
+## Prior art
+
+- Restricting a credential by intersection is the attenuation idea of
+  Macaroons (Birgisson et al., NDSS 2014). A macaroon holder adds caveats
+  offline, and caveats only conjoin. Muse derives children at the server
+  (`POST /v1/auth/derive`), keeps them in memory, and allows the full
+  Boolean algebra in a scope because `U` is finite.
+- The three route answers (full, partial, none) combine by Kleene's
+  strong three-valued logic.
 
 ## Related documents
 

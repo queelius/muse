@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from muse.admin.auth import is_trusted_lan_request
 from muse.core.auth import (
+    MAX_REQUEST_SCOPE_CHARS,
     AuthPolicy,
     Endpoint,
     Principal,
@@ -57,13 +58,17 @@ def _caller_principal(request: Request, policy: AuthPolicy) -> Principal:
     )
 
 
-def _endpoint_dict(ep: Endpoint) -> dict[str, Any]:
-    return {
+def _endpoint_dict(ep: Endpoint, *, partial: bool = False) -> dict[str, Any]:
+    out: dict[str, Any] = {
         "method": ep.method,
         "path": ep.path,
         "group": ep.group,
         "modality": ep.modality,
     }
+    if partial:
+        # The scope names only some paths of this templated route.
+        out["partial"] = True
+    return out
 
 
 def _principal_dict(principal: Principal) -> dict[str, Any]:
@@ -116,7 +121,9 @@ def build_auth_router(
             return error_response(403, "invalid_token", "Invalid bearer token")
 
         universe = endpoint_universe()
-        matched = [ep for ep in universe if principal.allows(ep)]
+        reachable = principal.scope.evaluate(universe)
+        partial = principal.scope.partial(universe)
+        matched = [ep for ep in universe if ep in reachable]
         modalities = sorted({ep.modality for ep in matched if ep.modality is not None})
         groups = sorted({ep.group for ep in matched})
 
@@ -128,7 +135,9 @@ def build_auth_router(
                 "universal": principal.is_universal(universe),
                 "modalities": modalities,
                 "groups": groups,
-                "endpoints": [_endpoint_dict(ep) for ep in matched],
+                "endpoints": [
+                    _endpoint_dict(ep, partial=ep in partial) for ep in matched
+                ],
             },
         )
 
@@ -143,6 +152,15 @@ def build_auth_router(
         if rejected is not None:
             return rejected
 
+        scope_chars = (
+            len(body.scope) if isinstance(body.scope, str)
+            else sum(len(item) + 1 for item in body.scope)
+        )
+        if scope_chars > MAX_REQUEST_SCOPE_CHARS:
+            return error_response(
+                400, "invalid_scope",
+                f"scope is longer than {MAX_REQUEST_SCOPE_CHARS} characters",
+            )
         try:
             requested_scope = parse_scope(body.scope, named_sets=policy.named_sets)
         except ScopeSyntaxError as exc:

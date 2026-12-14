@@ -267,6 +267,9 @@ SETTINGS: list[Setting] = [
             "opt_str", None, "auth",
             "Optional YAML policy file defining named endpoint sets and scoped Bearer tokens "
             "(defaults to <catalog_dir>/tokens.yaml when present)."),
+    Setting("auth.token", "MUSE_TOKEN",
+            "opt_str", None, "auth",
+            "Bearer token that grants every endpoint (scope *); unset adds none.", sensitive=True),
     Setting("admin.token", "MUSE_ADMIN_TOKEN",
             "opt_str", None, "admin",
             "Bearer token that unlocks /v1/admin/*; unset keeps admin closed.", sensitive=True),

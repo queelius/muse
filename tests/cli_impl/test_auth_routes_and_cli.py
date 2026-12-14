@@ -164,6 +164,24 @@ class TestAuthWhoami:
         assert isolated_policy["admin_raw"] not in raw_text
         assert "sha256:" not in raw_text
 
+    def test_derive_refuses_an_oversized_scope_before_parsing(self, isolated_policy) -> None:
+        from muse.core.auth import MAX_REQUEST_SCOPE_CHARS
+
+        client = isolated_policy["client"]
+        headers = _bearer(isolated_policy["admin_raw"])
+        atom = "/v1/audio/speech/voices/" + "*a" * 100
+        too_long = " | ".join([atom] * (MAX_REQUEST_SCOPE_CHARS // len(atom) + 1))
+        for scope in (too_long, too_long.split(" | ")):
+            resp = client.post("/v1/auth/derive", headers=headers, json={"scope": scope})
+            assert resp.status_code == 400
+            assert resp.json()["error"]["code"] == "invalid_scope"
+            assert str(MAX_REQUEST_SCOPE_CHARS) in resp.json()["error"]["message"]
+        # Every route of U spelled out fits comfortably.
+        everything = " | ".join(f"{ep.method} {ep.path}" for ep in endpoint_universe())
+        assert len(everything) < MAX_REQUEST_SCOPE_CHARS
+        resp = client.post("/v1/auth/derive", headers=headers, json={"scope": everything})
+        assert resp.status_code == 201
+
     def test_whoami_scoped_token(self, isolated_policy) -> None:
         client = isolated_policy["client"]
         resp = client.get("/v1/auth/whoami", headers=_bearer(isolated_policy["audio_raw"]))
