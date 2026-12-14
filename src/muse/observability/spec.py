@@ -268,7 +268,9 @@ TELEMETRY_PROFILES_OP = OperationSpec(
     description=(
         "Durable per-model, per-pool performance metadata combining probe "
         "measurements and observed live request traces (retained beyond the "
-        "rolling telemetry window)."
+        "rolling telemetry window). Each profile carries `measured_under` and "
+        "`stale`; a stale profile lists `stale_reasons`. `muse models probe <id>` "
+        "re-measures."
     ),
     params=(
         ParamSpec(

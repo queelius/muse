@@ -372,14 +372,19 @@ def _render_profiles(payload: dict[str, Any]) -> None:
                 _fmt_gb(p.get("peak_vram_gb")),
                 p.get("samples", 0),
                 p.get("source") or "--",
+                "yes" if p.get("stale") else "no",
             ])
     if not rows:
         print("No model profiles recorded yet. Run inference or `muse models probe`.")
         return
     _print_table(
-        ["Model", "Pool", "Cold load", "Hot p50 ms", "Hot p95 ms", "VRAM GB", "Peak GB", "Samples", "Source"],
+        ["Model", "Pool", "Cold load", "Hot p50 ms", "Hot p95 ms", "VRAM GB", "Peak GB", "Samples", "Source",
+         "Stale"],
         rows,
     )
+    if any(row[-1] == "yes" for row in rows):
+        print("Stale profiles were measured under another muse version, model revision or device pin "
+              "(see --json stale_reasons). Re-measure with `muse models probe <id>`.")
 
 
 def _render_logs(payload: dict[str, Any]) -> None:

@@ -11,6 +11,17 @@ Surfaced to agents and operators via:
   - ``GET /v1/capabilities``        (``models[].profile``)
   - ``GET /status``                 (``models[].profile``)
   - ``GET /llms.txt``               (concise cold/hot/VRAM annotations)
+
+Each entry records ``measured_under``: the muse version, the model's revision
+and artifacts digest (as served in ``X-Muse-Model-Revision`` /
+``X-Muse-Model-Artifacts``), the pool, and the operator pins
+``device_override`` and ``gpu_layers_override``. ``measured_under()`` computes
+it, for recording and for comparison alike. On read, an entry whose stamp
+differs from the present one is published with ``stale: true`` and
+``stale_reasons``; an entry without a stamp is stale with reason
+``"unstamped"``. The numbers are kept. A new observation under a different
+stamp (or into an unstamped entry) restarts that entry's samples, so means
+never mix measurement conditions. ``muse models probe <id>`` re-measures.
 """
 from __future__ import annotations
 
@@ -19,7 +30,6 @@ import logging
 import math
 import statistics
 import threading
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -72,8 +82,84 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
     return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
-def _public_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the clean agent-facing projection (omitting internal rolling buffers)."""
+STAMP_KEYS = (
+    "muse_version", "revision", "artifacts", "pool",
+    "device_override", "gpu_layers_override",
+)
+
+
+def _profile_pool(pool: Any) -> str | None:
+    """Profiles are keyed by memory pool; MPS shares host RAM (``cpu``)."""
+    p = str(pool or "").strip().lower()
+    if not p:
+        return None
+    return "cuda" if p in ("cuda", "gpu") or p.startswith("cuda:") else "cpu"
+
+
+def measured_under(
+    model_id: str, pool: str, *, catalog: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """What a measurement of ``(model_id, pool)`` taken now is taken under.
+
+    The single place the stamp is computed, for recording and for the
+    staleness comparison. Cheap: ``lookup_revision`` and the catalog
+    snapshot are both cached against catalog.json's file identity, and no
+    weights are hashed. Never raises.
+    """
+    import muse
+    from muse.core.provenance import lookup_revision
+
+    rev = lookup_revision(model_id)
+    row: Any = None
+    try:
+        if catalog is None:
+            from muse.core.catalog_store import read_catalog_snapshot
+            catalog = read_catalog_snapshot()
+        row = catalog.get(model_id)
+    except Exception:  # noqa: BLE001
+        row = None
+    row = row if isinstance(row, Mapping) else {}
+    gpu_layers = row.get("gpu_layers_override")
+    return {
+        "muse_version": str(muse.__version__),
+        "revision": rev.revision,
+        "artifacts": rev.artifacts_digest,
+        "pool": pool,
+        "device_override": row.get("device_override") or None,
+        "gpu_layers_override": (
+            gpu_layers if isinstance(gpu_layers, int) and not isinstance(gpu_layers, bool) else None
+        ),
+    }
+
+
+def stale_reasons(stamp: Any, present: Mapping[str, Any]) -> list[str]:
+    """Short reasons a stored stamp no longer matches ``present``; [] if fresh."""
+    if not isinstance(stamp, Mapping):
+        return ["unstamped"]
+    def fmt(v: Any) -> str:
+        return "none" if v is None else str(v)
+    return [
+        f"{k}: {fmt(stamp.get(k))} -> {fmt(present.get(k))}"
+        for k in STAMP_KEYS if stamp.get(k) != present.get(k)
+    ]
+
+
+def _restamp(entry: dict[str, Any], stamp: dict[str, Any]) -> dict[str, Any]:
+    """Return the entry to record into: emptied if its stamp differs from ``stamp``."""
+    if entry.get("measured_under") != stamp:
+        entry.clear()
+        entry["measured_under"] = dict(stamp)
+    return entry
+
+
+def _public_profile(
+    raw: Mapping[str, Any], present: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the clean agent-facing projection (omitting internal rolling buffers).
+
+    With ``present`` (the current stamp), adds ``stale`` and, when stale,
+    ``stale_reasons``.
+    """
     out: dict[str, Any] = {}
     for key in (
         "cold_load_ms",
@@ -89,11 +175,34 @@ def _public_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
         "hot_samples",
         "source",
         "updated_at",
+        "measured_under",
     ):
         val = raw.get(key)
         if val is not None:
             out[key] = val
+    if present is not None:
+        reasons = stale_reasons(raw.get("measured_under"), present)
+        out["stale"] = bool(reasons)
+        if reasons:
+            out["stale_reasons"] = reasons
     return out
+
+
+def _publish(
+    raw: Mapping[str, Mapping[str, Mapping[str, Any]]],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    try:
+        from muse.core.catalog_store import read_catalog_snapshot
+        catalog: Mapping[str, Any] | None = read_catalog_snapshot()
+    except Exception:  # noqa: BLE001
+        catalog = {}
+    return {
+        mid: {
+            p: _public_profile(v, measured_under(mid, p, catalog=catalog))
+            for p, v in pools.items()
+        }
+        for mid, pools in sorted(raw.items())
+    }
 
 
 def _read_raw_locked(path: Path) -> dict[str, dict[str, dict[str, Any]]]:
@@ -151,13 +260,8 @@ def load_profiles(
         raw = _read_raw_locked(target)
         if model is not None:
             pools = raw.get(model)
-            if not pools:
-                return {}
-            return {model: {p: _public_profile(v) for p, v in pools.items()}}
-        return {
-            mid: {p: _public_profile(v) for p, v in pools.items()}
-            for mid, pools in sorted(raw.items())
-        }
+            return _publish({model: pools}) if pools else {}
+        return _publish(raw)
 
 
 def profile_for_model(
@@ -166,17 +270,26 @@ def profile_for_model(
     *,
     all_profiles: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any] | None:
-    """Return the best matching public profile dict for ``(model_id, pool)``."""
+    """Return the public profile for ``(model_id, pool)``, or None.
+
+    A known pool (``mps`` counts as ``cpu``) returns only that pool's
+    profile, never another pool's. An unknown pool returns the profile only
+    when the model has exactly one, so the choice is unambiguous; the
+    result always carries its ``pool``.
+    """
     source = all_profiles if all_profiles is not None else load_profiles(model=model_id)
     by_pool = source.get(model_id)
     if not by_pool:
         return None
-    if pool and pool in by_pool:
-        chosen_pool = pool
-    elif "cuda" in by_pool:
-        chosen_pool = "cuda"
-    else:
+    wanted = _profile_pool(pool)
+    if wanted is not None:
+        if wanted not in by_pool:
+            return None
+        chosen_pool = wanted
+    elif len(by_pool) == 1:
         chosen_pool = next(iter(by_pool))
+    else:
+        return None
     prof = dict(by_pool[chosen_pool])
     prof["pool"] = chosen_pool
     return prof
@@ -206,11 +319,16 @@ def record_probe_profile(
     hot_latency_ms: float | None = None,
     path: Path | None = None,
 ) -> dict[str, Any]:
-    """Persist a probe measurement into ``model-profiles.json`` without discarding live hot stats."""
+    """Persist a probe measurement into ``model-profiles.json``.
+
+    Live hot stats taken under the same ``measured_under`` stamp are kept;
+    an entry with a different (or no) stamp is restarted first.
+    """
     target = path or profiles_path()
+    stamp = measured_under(model_id, pool)
     with _LOCK:
         data = {m: {p: dict(v) for p, v in ps.items()} for m, ps in _read_raw_locked(target).items()}
-        entry = data.setdefault(model_id, {}).setdefault(pool, {})
+        entry = _restamp(data.setdefault(model_id, {}).setdefault(pool, {}), stamp)
         if (ls := _finite_pos(load_seconds)) is not None:
             entry["cold_load_ms"] = round(ls * 1000.0, 1)
         if (wb := _finite_pos(weights_bytes)) is not None:
@@ -229,7 +347,7 @@ def record_probe_profile(
         entry["source"] = "probe+live" if entry.get("hot_samples") else "probe"
         entry["updated_at"] = _iso_now()
         _write_raw_locked(target, data)
-        return _public_profile(entry)
+        return _public_profile(entry, stamp)
 
 
 def record_request_observation(
@@ -249,9 +367,10 @@ def record_request_observation(
     if not model_id or not pool or not (200 <= int(status) < 300):
         return
     target = path or profiles_path()
+    stamp = measured_under(model_id, pool)
     with _LOCK:
         data = {m: {p: dict(v) for p, v in ps.items()} for m, ps in _read_raw_locked(target).items()}
-        entry = data.setdefault(model_id, {}).setdefault(pool, {})
+        entry = _restamp(data.setdefault(model_id, {}).setdefault(pool, {}), stamp)
         entry["samples"] = int(entry.get("samples") or 0) + 1
         if cold is True:
             entry["cold_samples"] = int(entry.get("cold_samples") or 0) + 1
@@ -287,7 +406,10 @@ def sync_profiles_from_sources(
     """Merge catalog probe measurements + telemetry.db traces into durable model-profiles.json.
 
     Preserves existing historical profiles for models whose telemetry has since
-    been pruned, while updating entries with fresh probe / telemetry observations.
+    been pruned. Catalog measurements and telemetry rows carry no
+    ``measured_under`` stamp, so they only fill entries that have none
+    (new or pre-stamp entries, published as stale ``"unstamped"``); a
+    stamped entry is never mixed with them.
     """
     target = path or profiles_path()
     with _LOCK:
@@ -306,6 +428,8 @@ def sync_profiles_from_sources(
                         continue
                     pool = "cuda" if dev == "cuda" else "cpu"
                     entry = data.setdefault(mid, {}).setdefault(pool, {})
+                    if "measured_under" in entry:
+                        continue
                     if (wb := _finite_pos(meas.get("weights_bytes"))) is not None:
                         entry["weights_gb"] = round(wb / _GIB, 2)
                     if (pb := _finite_pos(meas.get("peak_bytes"))) is not None:
@@ -338,6 +462,8 @@ def sync_profiles_from_sources(
 
             for (mid, pool), group in grouped.items():
                 entry = data.setdefault(mid, {}).setdefault(pool, {})
+                if "measured_under" in entry:
+                    continue
                 cold_rows = [r for r in group if r.get("cold") in (1, True)]
                 hot_rows = [r for r in group if r.get("cold") in (0, False)]
                 if cold_rows:
@@ -376,7 +502,4 @@ def sync_profiles_from_sources(
                 )
 
         _write_raw_locked(target, data)
-        return {
-            mid: {p: _public_profile(v) for p, v in pools.items()}
-            for mid, pools in sorted(data.items())
-        }
+        return _publish(data)

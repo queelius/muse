@@ -491,7 +491,7 @@ def _model_line(entry: dict, *, loading: bool = False) -> str:
         if isinstance(actual_gb, (int, float)) and actual_gb > 0:
             perf_parts.append(f"measured {actual_gb:g} GiB")
         if perf_parts:
-            bits.append(", ".join(perf_parts))
+            bits.append(", ".join(perf_parts) + (" (stale)" if prof.get("stale") else ""))
     summary = _one_line(entry.get("summary"))
     return f"{entry['id']} ({'; '.join(bits)})" + (f": {summary}" if summary else "")
 
@@ -716,7 +716,9 @@ def render_llms_txt(
             "Status reads and warmup of a resident model preserve it. A new Muse load can evict "
             "idle models sooner. A busy worker protects its colocated models.",
             f"- [Measured profiles]({profiles_link}) keeps durable per-model cold/hot latency and "
-            f"actual/peak VRAM from probes and live runs. "
+            f"actual/peak VRAM from probes and live runs. A profile is `stale` when muse, the model "
+            f"revision or a device pin changed since it was measured (see `stale_reasons`); "
+            f"`muse models probe <id>` re-measures. "
             f"[Latency & eviction report]({report_link}?window=24h) compares rolling 24h runs; "
             f"[Time series]({series_link}?metric=vram&window=1h) returns bucketed metrics (`vram`, `ram`, "
             "`latency`, `request_rate`, `load_evict`). Duration windows accept `1h`, `24h`, `7d` or seconds.",

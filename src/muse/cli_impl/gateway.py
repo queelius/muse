@@ -1519,6 +1519,7 @@ def _capabilities_document(
             entry["profile"] = prof
             if (
                 entry.get("last_cold_load_seconds") is None
+                and prof.get("pool") == entry.get("pool") and not prof.get("stale")
                 and isinstance(prof.get("cold_load_ms"), (int, float))
             ):
                 entry["last_cold_load_seconds"] = round(prof["cold_load_ms"] / 1000.0, 2)

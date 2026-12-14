@@ -89,6 +89,20 @@ all diagnostic links and caller `auth`. The data routes share the
   performance profiles (`cold_load_ms`, `hot_p50_ms`, `hot_p95_ms`,
   `actual_vram_gb`, `peak_vram_gb`, `samples`) persisted in
   `<catalog_dir>/model-profiles.json` beyond the rolling telemetry window.
+  Each profile records `measured_under`: the muse version, the model
+  `revision` and `artifacts` digest (the `X-Muse-Model-Revision` and
+  `X-Muse-Model-Artifacts` values), the `pool`, and the operator pins
+  `device_override` and `gpu_layers_override`. On read, each profile gets
+  `stale`. When any of these differs from the present, `stale` is true and
+  `stale_reasons` lists each change, such as `muse_version: 0.70.1 -> 0.71.0`.
+  A profile written before stamps existed is stale with reason `unstamped`.
+  Stale numbers stay published. `/llms.txt` marks them `(stale)`.
+  A new probe or live request under a different stamp starts that profile's
+  samples over, so averages never mix conditions. Boot sync from catalog
+  measurements and `telemetry.db` fills only unstamped profiles.
+  Run `muse models probe <id>` to re-measure.
+  A model's profile is published only for its own pool. A model with an
+  unknown pool shows a profile only when it has exactly one.
 - `GET /v1/telemetry/traces?window=24h&limit=100&model=<id>&modality=<m>`
   — newest recorded requests. Add `errors_only=true` to find recorded HTTP
   statuses of 400 or above, or `request_id=<X-Muse-Request-Id>` for an exact
