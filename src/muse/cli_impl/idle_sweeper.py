@@ -160,6 +160,41 @@ class IdleSweeper:
 
         return evicted_ids
 
+    def release_idle(self) -> tuple[list[str], list[tuple[str, str]]]:
+        """Unload every loaded model with no request in flight, now.
+
+        The same claim, unload and settle path as `tick`, with a zero idle
+        threshold and no per-model timeout. A model with requests in
+        flight, a model whose worker serves one (colocated), and a model
+        mid-transition are skipped. Returns ``(released, skipped)`` where
+        ``skipped`` pairs each model id with its reason: ``in_use``,
+        ``colocated_in_use``, ``transitioning`` or ``busy`` (it changed
+        between the snapshot and the claim).
+        """
+        director = self.director
+        with director.lock:
+            entries = list(director.loaded.values())
+            busy_ports = director._busy_worker_ports_locked()
+            moving = (
+                set(director._blocked_models)
+                | set(director._evicting)
+                | set(director._worker_transitions)
+            )
+        released: list[str] = []
+        skipped: list[tuple[str, str]] = []
+        for entry in sorted(entries, key=lambda e: e.model_id):
+            if entry.refcount > 0:
+                skipped.append((entry.model_id, "in_use"))
+            elif entry.model_id in moving:
+                skipped.append((entry.model_id, "transitioning"))
+            elif entry.worker_port in busy_ports:
+                skipped.append((entry.model_id, "colocated_in_use"))
+            elif self._evict_candidate(entry, 0.0, reason="release_idle") is not None:
+                released.append(entry.model_id)
+            else:
+                skipped.append((entry.model_id, "busy"))
+        return released, skipped
+
     def start(self) -> threading.Thread:
         """Start the sweeper thread (daemon=True). Returns the Thread."""
         thread = threading.Thread(
@@ -179,7 +214,7 @@ class IdleSweeper:
     # ------------------------------------------------------------------
 
     def _evict_candidate(
-        self, candidate: "LoadEntry", idle_timeout_f: float,
+        self, candidate: "LoadEntry", idle_timeout_f: float, *, reason: str | None = None,
     ) -> str | None:
         """Claim, unload, and settle one exact idle entry generation."""
         try:
@@ -198,7 +233,7 @@ class IdleSweeper:
             candidate.model_id,
             expected_entry=candidate,
             idle_before=time.monotonic() - idle_timeout_f,
-            reason=f"idle_timeout:{int(idle_timeout_f)}s",
+            reason=reason or f"idle_timeout:{int(idle_timeout_f)}s",
         )
         if claim is None:
             return None

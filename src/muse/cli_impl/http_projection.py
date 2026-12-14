@@ -1,15 +1,25 @@
-"""Automatic 1-to-1 HTTP-to-CLI projection for Muse's observability surface.
+"""The `muse` management CLI, generated from the operation table.
 
-Every command under `muse status` and `muse telemetry {report,traces,series,
-logs,snapshot}` is generated directly from `muse.observability.spec` — the
-exact same declarative operation specs that back FastAPI's HTTP routes.
-Adding or changing a parameter on the HTTP spec automatically updates the
-CLI flags, validation, and OpenAPI schema together.
+Every command except `serve`, `mcp`, `auth` and the hidden worker commands
+is a deterministic projection of one `OperationSpec` row
+(`muse.observability.spec.OBSERVABILITY_OPS` and
+`muse.admin.spec.ADMIN_OPS`): path parameters become arguments, other
+parameters become options (or arguments when the row says `positional`),
+and running the command sends exactly one HTTP request to the server at
+`client.server_url` (`MUSE_SERVER`) with the admin bearer from
+`admin.token` (`MUSE_ADMIN_TOKEN`) when set. A job row's command follows
+the job's log until it ends. One renderer, driven by the row, prints the
+result; `--json` prints the response body unchanged.
 
-Offline-capable store operations (`report`, `traces`, `series`) hit the live
-HTTP server by default and automatically fall back to local `telemetry.db`
-when `--offline` is passed or the default local server is unreachable, returning
-the identical JSON wire shape in both modes.
+There is no in-process fallback: when the server cannot be reached the
+command prints the URL it tried and exits 1. The telemetry read commands
+keep an explicit `--offline` flag that reads the local telemetry.db.
+
+Exit codes: 0 success; 1 failure (server error, unreachable server, a
+failed job without its own code); 2 the server refused the request (any
+4xx); 3 a job was still running when `--timeout` ran out; a job's own
+`returncode` when it reports one; a row's `exit_code` rule for bodies
+that carry an outcome (doctor, prune).
 """
 from __future__ import annotations
 
@@ -19,6 +29,7 @@ import os
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, Optional
@@ -26,381 +37,120 @@ from urllib.parse import quote
 
 import typer
 
-from muse.cli_impl.telemetry import (
-    _downsample,
-    _existing_store,
-    _fmt_gb,
-    _fmt_ms,
-    _fmt_utc,
-    _print_table,
-    _request_name,
-)
-from muse.observability.events import decode_evicted_models
-from muse.observability.spec import (
-    OBSERVABILITY_OPS,
-    OperationSpec,
-    ParamSpec,
-    parse_duration,
-)
+from muse.core.opspec import OperationSpec, ParamSpec, RenderSpec, TableSpec, parse_duration
 
 _TARGET_BUCKET_COUNT = 60
+_JOB_POLL_SECONDS = 0.5
 
 
-def _resolve_server_and_token(
-    server: str | None, token: str | None,
-) -> tuple[str, str | None, bool]:
-    """Return ``(base_url, bearer_token, explicit_server)``."""
+class _Unreachable(Exception):
+    """The server did not accept a connection."""
+
+
+# ---------------------------------------------------------------------------
+# Request building
+# ---------------------------------------------------------------------------
+
+
+def _resolve_server_and_token(server: str | None, token: str | None) -> tuple[str, str | None]:
     from muse.core import config
 
-    explicit = server is not None
     base = (server or config.get("client.server_url")).rstrip("/")
     raw_token = token if token is not None else config.get("admin.token")
-    cleaned = (raw_token or "").strip() or None
-    return base, cleaned, explicit
+    return base, (raw_token or "").strip() or None
 
 
-def _auth_headers(token: str | None) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"} if token else {}
-
-
-def _build_request_parts(
+def build_request(
     op: OperationSpec, values: dict[str, Any],
-) -> tuple[str, dict[str, Any]]:
-    """Interpolate path parameters and collect non-None query parameters."""
+) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    """Return ``(path, query, json_body)`` for one call of ``op``."""
     path = op.path
     query: dict[str, Any] = {}
+    body: dict[str, Any] = {}
     for p in op.params:
         val = values.get(p.name)
         if p.location == "path":
             if val is None or not str(val).strip():
-                raise ValueError(f"missing required path parameter {p.name!r}")
+                raise ValueError(f"missing required argument {p.name!r}")
             path = path.replace("{" + p.name + "}", quote(str(val), safe=""))
-        else:
-            if val is None:
-                continue
-            if p.kind == "duration":
-                # Validate locally for immediate feedback, then send the exact value.
-                parse_duration(val)
+            continue
+        if val is None:
+            continue
+        if p.kind == "duration":
+            parse_duration(val)  # immediate feedback; the exact text is sent
+        if p.location == "query":
             if p.kind == "bool":
                 if val:
                     query[p.name] = "true"
             else:
                 query[p.name] = val
-    return path, query
+        else:
+            body[p.name] = val
+    has_body = any(p.location == "body" for p in op.params)
+    return path, query, (body if has_body else None)
 
 
-def _extract_http_error(resp) -> str:
+def _error_message(resp) -> str:
     try:
         body = resp.json()
     except Exception:  # noqa: BLE001
         return f"HTTP {resp.status_code}: {resp.text.strip() or 'request failed'}"
     if isinstance(body, dict):
         err = body.get("error")
+        if not isinstance(err, dict) and isinstance(body.get("detail"), dict):
+            err = body["detail"].get("error")
         if isinstance(err, dict):
-            code = err.get("code", "error")
-            msg = err.get("message", "")
-            return f"HTTP {resp.status_code} ({code}): {msg}"
-        detail = body.get("detail")
-        if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
-            err = detail["error"]
             return f"HTTP {resp.status_code} ({err.get('code', 'error')}): {err.get('message', '')}"
-        if isinstance(detail, str):
-            return f"HTTP {resp.status_code}: {detail}"
+        if isinstance(body.get("detail"), str):
+            return f"HTTP {resp.status_code}: {body['detail']}"
     return f"HTTP {resp.status_code}: {resp.text.strip() or 'request failed'}"
 
 
-def _run_offline_operation(op: OperationSpec, values: dict[str, Any]) -> dict[str, Any]:
-    """Execute an offline-capable observability op directly against local telemetry.db."""
-    if op.operation_id == "telemetry_report":
-        seconds = parse_duration(values.get("window") or op.param("window").default)
-        with _existing_store() as store:
-            rows = (
-                store.request_report(since_ts=time.time() - seconds)
-                if store is not None else []
-            )
-        for row in rows:
-            row["evicted_models"] = decode_evicted_models(row.get("evicted_models"))
-        return {"window_seconds": seconds, "rows": rows}
-
-    if op.operation_id == "telemetry_traces":
-        seconds = parse_duration(values.get("window") or op.param("window").default)
-        limit = int(values.get("limit") or op.param("limit").default)
-        with _existing_store() as store:
-            rows = (
-                store.recent_requests(
-                    since_ts=time.time() - seconds,
-                    limit=limit,
-                    model_id=values.get("model"),
-                    modality=values.get("modality"),
-                    request_id=values.get("request_id"),
-                    errors_only=bool(values.get("errors_only", False)),
-                )
-                if store is not None else []
-            )
-        for row in rows:
-            row["evicted_models"] = decode_evicted_models(row.get("evicted_models"))
-            if row.get("cold") is not None:
-                row["cold"] = bool(row["cold"])
-        return {"window_seconds": seconds, "rows": rows}
-
-    if op.operation_id == "telemetry_series":
-        seconds = parse_duration(values.get("window") or op.param("window").default)
-        metric = str(values.get("metric") or op.param("metric").default)
-        width = int(values.get("width") or _TARGET_BUCKET_COUNT)
-        bucket_seconds = max(seconds / max(width, 1), 1.0)
-        with _existing_store() as store:
-            if store is None:
-                data: dict[str, Any] = {
-                    "metric": metric,
-                    "bucket_seconds": bucket_seconds,
-                    "points": [],
-                }
-            else:
-                data = store.series(
-                    metric,
-                    since_ts=time.time() - seconds,
-                    bucket_seconds=bucket_seconds,
-                )
-        return {"window_seconds": seconds, **data}
-
-    if op.operation_id == "telemetry_profiles":
-        from muse.observability.profiles import load_profiles
-
-        return {"profiles": load_profiles(model=values.get("model"))}
-
-    raise ValueError(f"operation {op.operation_id!r} requires a live Muse server")
+def _status_exit(status: int) -> int:
+    return 2 if 400 <= status < 500 else 1
 
 
-# ---------------------------------------------------------------------------
-# Terminal renderers (human view; `--json` always prints the raw HTTP payload)
-# ---------------------------------------------------------------------------
-
-def _render_status(payload: dict[str, Any]) -> None:
-    node = payload.get("node") or "?"
-    policy = payload.get("eviction_policy") or "?"
-    active = payload.get("active", 0)
-    waiting = payload.get("waiting", 0)
-    loading = payload.get("loading") or []
-    dropped = payload.get("dropped_events", 0)
-    print(
-        f"Node: {node}  policy={policy}  active={active}  waiting={waiting}"
-        + (f"  loading={','.join(loading)}" if loading else "")
-        + (f"  dropped_events={dropped}" if dropped else "")
-    )
-    pools = payload.get("pools") or {}
-    if pools:
-        print("\nPools (GiB):")
-        pool_rows = [
-            [
-                name,
-                _fmt_gb(info.get("free_gb")),
-                _fmt_gb(info.get("total_gb")),
-                _fmt_gb(info.get("loadable_gb")),
-                _fmt_gb(info.get("reserved_gb")),
-                _fmt_gb(info.get("headroom_gb")),
-            ]
-            for name, info in pools.items()
-        ]
-        _print_table(["Pool", "Free", "Total", "Loadable", "Reserved", "Headroom"], pool_rows)
-
-    workers = payload.get("workers") or []
-    if workers:
-        print("\nWorkers:")
-        worker_rows = [
-            [
-                w.get("port"),
-                w.get("pid"),
-                w.get("status"),
-                f"{w['uptime_seconds']:.0f}s" if isinstance(w.get("uptime_seconds"), (int, float)) else "--",
-                w.get("restart_count", 0),
-                ", ".join(w.get("models") or ()) or "--",
-            ]
-            for w in workers
-        ]
-        _print_table(["Port", "PID", "Status", "Uptime", "Restarts", "Models"], worker_rows)
-
-    models = payload.get("models") or []
-    if models:
-        print("\nModels:")
-        model_rows = [
-            [
-                m.get("id"),
-                m.get("modality") or "--",
-                m.get("pool") or "--",
-                "yes" if m.get("loaded") else "no",
-                _fmt_gb(m.get("memory_gb")),
-                m.get("active", 0),
-                m.get("queue_depth", 0),
-                f"{m['idle_remaining_seconds']:.0f}s"
-                if isinstance(m.get("idle_remaining_seconds"), (int, float)) else "--",
-                m.get("unservable_reason") or m.get("operator_note") or "--",
-            ]
-            for m in models
-        ]
-        _print_table(
-            ["Model", "Modality", "Pool", "Loaded", "Mem GB", "Active", "Queue", "Idle rem", "Note / Issue"],
-            model_rows,
-        )
-
-    recent = payload.get("recent") or []
-    if recent:
-        print("\nRecent events:")
-        recent_rows = [
-            [
-                _fmt_utc(e.get("ts")),
-                e.get("type") or "--",
-                e.get("model_id") or "--",
-                e.get("status") if e.get("status") is not None else "--",
-                _fmt_ms(e.get("latency_ms")),
-                e.get("reason") or "--",
-            ]
-            for e in recent
-        ]
-        _print_table(["UTC", "Type", "Model", "Status", "Latency ms", "Reason"], recent_rows)
-
-
-def _render_report(payload: dict[str, Any], values: dict[str, Any]) -> None:
-    rows = payload.get("rows") or []
-    window = values.get("window") or "24h"
-    if not rows:
-        print(f"No request traces in the last {window}.")
-        return
-    table = [
-        [
-            _request_name(row.get("modality")),
-            row.get("model_id"),
-            _fmt_ms(row.get("cold_latency_ms")),
-            _fmt_ms(row.get("hot_latency_ms")),
-            _fmt_gb(row.get("peak_vram_gb")),
-            ", ".join(row.get("evicted_models") or ()) or "--",
-            row.get("request_count"),
-            row.get("basis", "measured"),
-        ]
-        for row in rows
-    ]
-    _print_table(
-        ["Request", "Model", "Cold ms", "Hot ms", "Peak VRAM GB", "Evicted model", "Samples", "Basis"],
-        table,
+def _unreachable_message(base: str, exc: Exception) -> str:
+    return (
+        f"error: cannot reach the muse server at {base} ({exc}). "
+        "Start it with `muse serve`, or point MUSE_SERVER at a running server."
     )
 
 
-def _render_traces(payload: dict[str, Any], values: dict[str, Any]) -> None:
-    rows = payload.get("rows") or []
-    window = values.get("window") or "24h"
-    if not rows:
-        print(f"No request traces in the last {window}.")
-        return
-    table = []
-    for row in rows:
-        state = "cold" if row.get("cold") else "hot" if row.get("cold") is not None else "legacy"
-        table.append([
-            _fmt_utc(row.get("ts")),
-            _request_name(row.get("modality")),
-            row.get("model_id"),
-            state,
-            _fmt_ms(row.get("latency_ms")),
-            _fmt_ms(row.get("load_ms")),
-            _fmt_ms(row.get("forward_ms")),
-            _fmt_ms(row.get("queued_ms")),
-            _fmt_gb(row.get("peak_vram_gb")),
-            ", ".join(row.get("evicted_models") or ()) or "--",
-            row.get("status"),
-        ])
-    _print_table(
-        [
-            "UTC", "Request", "Model", "State", "Total ms", "Load ms",
-            "Forward ms", "Queue ms", "Peak GB", "Evicted", "Status",
-        ],
-        table,
-    )
+class _Http:
+    """One httpx client bound to a base URL and bearer token."""
 
+    def __init__(self, base: str, token: str | None, timeout: float | None) -> None:
+        import logging
 
-def _render_series(payload: dict[str, Any], values: dict[str, Any]) -> None:
-    metric = str(payload.get("metric") or values.get("metric") or "vram")
-    window = values.get("window") or "1h"
-    width = int(values.get("width") or 72)
-    points = payload.get("points") or []
-    if metric in ("vram", "ram"):
-        key_primary = "peak" if metric == "vram" else "free"
-        values_list = [
-            float(row[key_primary] if row.get(key_primary) is not None else row.get("used"))
-            for row in points
-            if row.get(key_primary) is not None or row.get("used") is not None
-        ]
-        if not values_list:
-            print(f"No {metric.upper()} samples in the last {window}.")
-            return
-        values_list = _downsample(values_list, width)
-        high = max(values_list)
-        scale = high if high > 0 else 1.0
-        rows = 10
-        label = "GPU working set" if metric == "vram" else "Host RAM free"
-        print(f"{label} over {window} (peak {high:.2f} GB)")
-        for level in range(rows, 0, -1):
-            threshold = scale * level / rows
-            line = "".join("#" if v > 0 and v >= threshold else " " for v in values_list)
-            print(f"{threshold:7.2f} |{line}")
-        print("        +" + "-" * len(values_list))
-        print(f"         oldest{' ' * max(1, len(values_list) - 12)}newest")
-        return
+        import httpx
 
-    if not points:
-        print(f"No {metric} samples in the last {window}.")
-        return
-    keys = [k for k in points[0].keys() if k != "ts"]
-    table = [
-        [_fmt_utc(row.get("ts")), *[row.get(k) for k in keys]]
-        for row in points
-    ]
-    _print_table(["UTC", *keys], table)
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
+        self.base = base
+        self._httpx = httpx
+        self._headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self._client = httpx.Client(timeout=timeout)
 
+    def close(self) -> None:
+        self._client.close()
 
-def _render_profiles(payload: dict[str, Any]) -> None:
-    profiles = payload.get("profiles") or {}
-    rows: list[list[Any]] = []
-    for mid, by_pool in sorted(profiles.items()):
-        for pool, p in sorted(by_pool.items()):
-            cold_ms = p.get("cold_load_ms")
-            cold_s = f"{cold_ms / 1000.0:.1f}s" if isinstance(cold_ms, (int, float)) else "--"
-            rows.append([
-                mid,
-                pool,
-                cold_s,
-                _fmt_ms(p.get("hot_p50_ms") or p.get("hot_latency_ms")),
-                _fmt_ms(p.get("hot_p95_ms")),
-                _fmt_gb(p.get("actual_vram_gb")),
-                _fmt_gb(p.get("peak_vram_gb")),
-                p.get("samples", 0),
-                p.get("source") or "--",
-                "yes" if p.get("stale") else "no",
-            ])
-    if not rows:
-        print("No model profiles recorded yet. Run inference or `muse models probe`.")
-        return
-    _print_table(
-        ["Model", "Pool", "Cold load", "Hot p50 ms", "Hot p95 ms", "VRAM GB", "Peak GB", "Samples", "Source",
-         "Stale"],
-        rows,
-    )
-    if any(row[-1] == "yes" for row in rows):
-        print("Stale profiles were measured under another muse version, model revision or device pin "
-              "(see --json stale_reasons). Re-measure with `muse models probe <id>`.")
+    def request(self, method: str, path: str, **kwargs: Any):
+        headers = {**self._headers, **kwargs.pop("headers", {})}
+        try:
+            return self._client.request(method, f"{self.base}{path}", headers=headers, **kwargs)
+        except (self._httpx.ConnectError, self._httpx.ConnectTimeout) as exc:
+            raise _Unreachable(str(exc)) from exc
 
-
-def _render_logs(payload: dict[str, Any]) -> None:
-    lines = payload.get("lines") or []
-    if not lines:
-        print(f"No buffered logs for {payload.get('model') or payload.get('log_key')}.")
-        return
-    for line in lines:
-        print(line)
-    if payload.get("truncated"):
-        print("... (older buffered lines truncated; pass --limit to show more)", file=sys.stderr)
+    def stream(self, method: str, path: str, **kwargs: Any):
+        headers = {**self._headers, **kwargs.pop("headers", {})}
+        return self._client.stream(method, f"{self.base}{path}", headers=headers, **kwargs)
 
 
 # ---------------------------------------------------------------------------
-# Projected execution engine
+# Execution
 # ---------------------------------------------------------------------------
+
 
 def execute_operation(
     op: OperationSpec,
@@ -412,149 +162,366 @@ def execute_operation(
     offline: bool = False,
     output: Path | None = None,
     force: bool = False,
+    timeout: float | None = None,
 ) -> int:
-    """Execute one projected OperationSpec against HTTP (or offline store fallback)."""
-    path, query = _build_request_parts(op, values)
-
+    """Run one row against the server and print its result. Returns the exit code."""
+    path, query, body = build_request(op, values)
     if offline:
         if not op.offline_capable:
-            typer.echo(f"error: {op.operation_id} requires a live server (cannot use --offline)", err=True)
+            typer.echo(f"error: {op.operation_id} requires a live server (cannot use --offline)",
+                       err=True)
             return 2
-        payload = _run_offline_operation(op, values)
-        _emit_result(op, payload, values, as_json=as_json)
+        emit_result(op, _run_offline_operation(op, values), as_json=as_json)
         return 0
 
-    base_url, bearer, explicit_server = _resolve_server_and_token(server, token)
-    url = f"{base_url}{path}"
-    headers = _auth_headers(bearer)
+    base, bearer = _resolve_server_and_token(server, token)
+    wait = op.timeout if timeout is None else timeout
+    http = _Http(base, bearer, 30.0 if op.job else wait)
+    import httpx
 
-    import logging  # noqa: PLC0415
-    import httpx  # noqa: PLC0415
-
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-
-    # SSE streaming logs (`muse telemetry logs <model> --follow`)
-    if op.response_kind == "stream_or_json" and values.get("follow"):
-        try:
-            with httpx.Client(timeout=None) as client:
-                with client.stream(
-                    op.method,
-                    url,
-                    params=query,
-                    headers={**headers, "Accept": "text/event-stream"},
-                ) as resp:
-                    if resp.status_code >= 400:
-                        resp.read()
-                        typer.echo(f"error: {_extract_http_error(resp)}", err=True)
-                        return 1
-                    for line in resp.iter_lines():
-                        if line.startswith("data:"):
-                            print(line[5:].lstrip(" "), flush=True)
-        except KeyboardInterrupt:
-            return 0
-        except httpx.HTTPError as exc:
-            typer.echo(f"error: could not stream from {url}: {exc}", err=True)
-            return 1
-        return 0
-
-    # Binary snapshot download (`muse telemetry snapshot [OUTPUT]`)
-    if op.response_kind == "binary":
-        target = (output or Path("snapshot.sqlite")).expanduser()
-        if target.is_dir():
-            raise ValueError(f"output path {target} is a directory")
-        if target.exists() and not force:
-            raise ValueError(f"refusing to overwrite {target}; pass --force")
-        try:
-            with httpx.Client(timeout=30.0) as client:
-                resp = client.request(op.method, url, params=query, headers=headers)
-        except httpx.HTTPError as exc:
-            typer.echo(f"error: could not reach {url}: {exc}", err=True)
-            return 1
-        if resp.status_code >= 400:
-            typer.echo(f"error: {_extract_http_error(resp)}", err=True)
-            return 1
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=target.parent,
-                prefix=f".{target.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as fh:
-                tmp_path = fh.name
-                fh.write(resp.content)
-            os.replace(tmp_path, target)
-            tmp_path = None
-        finally:
-            if tmp_path is not None:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-        age = resp.headers.get("X-Muse-Snapshot-Age", "?")
-        if as_json:
-            print(json.dumps({
-                "path": str(target),
-                "bytes": len(resp.content),
-                "snapshot_age_seconds": int(age) if age.isdigit() else age,
-                "etag": resp.headers.get("ETag"),
-            }, indent=2))
-        else:
-            print(f"Saved snapshot ({len(resp.content)} bytes, age {age}s) to {target}")
-        return 0
-
-    # Standard JSON request (with automatic offline fallback for store-backed ops)
     try:
-        with httpx.Client(timeout=30.0) as client:
-            resp = client.request(op.method, url, params=query, headers=headers)
-    except httpx.ConnectError as exc:
-        if op.offline_capable and not explicit_server:
-            payload = _run_offline_operation(op, values)
-            _emit_result(op, payload, values, as_json=as_json)
-            return 0
-        typer.echo(f"error: could not connect to {url}: {exc}", err=True)
+        if op.response_kind == "stream_or_json" and values.get("follow"):
+            return _follow_stream(http, op, path, query)
+        resp = http.request(op.method, path, params=query, json=body)
+        if resp.status_code >= 400:
+            typer.echo(f"error: {_error_message(resp)}", err=True)
+            return _status_exit(resp.status_code)
+        if op.response_kind == "binary":
+            return _save_download(resp, output, op, force=force, as_json=as_json)
+        payload = resp.json()
+        if op.job:
+            return _follow_job(http, payload["job_id"], as_json=as_json, timeout=wait)
+        emit_result(op, payload, as_json=as_json)
+        return op.exit_code(payload) if op.exit_code is not None else 0
+    except _Unreachable as exc:
+        typer.echo(_unreachable_message(base, exc), err=True)
+        return 1
+    except httpx.TimeoutException as exc:
+        typer.echo(f"error: request to {base}{path} timed out ({exc}); "
+                   "raise --timeout for slow operations", err=True)
         return 1
     except httpx.HTTPError as exc:
-        typer.echo(f"error: request to {url} failed: {exc}", err=True)
+        typer.echo(f"error: request to {base}{path} failed: {exc}", err=True)
         return 1
+    finally:
+        http.close()
 
-    if resp.status_code >= 400:
-        typer.echo(f"error: {_extract_http_error(resp)}", err=True)
-        return 1
 
-    payload = resp.json()
-    _emit_result(op, payload, values, as_json=as_json)
+def _follow_job(http: _Http, job_id: str, *, as_json: bool, timeout: float | None) -> int:
+    """Print a job's log lines as they arrive; exit with the job's status."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    printed = 0
+    out = sys.stderr if as_json else sys.stdout
+    job: dict[str, Any] = {}
+    try:
+        while True:
+            resp = http.request("GET", f"/v1/admin/jobs/{quote(job_id, safe='')}")
+            if resp.status_code >= 400:
+                typer.echo(f"error: job {job_id}: {_error_message(resp)}", err=True)
+                return 1
+            job = resp.json()
+            offset = int(job.get("log_offset") or 0)
+            for index, line in enumerate(job.get("log_lines") or []):
+                if offset + index >= printed:
+                    print(line, file=out, flush=True)
+            printed = max(printed, offset + len(job.get("log_lines") or []))
+            if job.get("state") in ("done", "failed"):
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                typer.echo(f"job {job_id} is still running; follow it with "
+                           f"`muse jobs get {job_id}`", err=True)
+                return 3
+            time.sleep(_JOB_POLL_SECONDS)
+    except KeyboardInterrupt:
+        typer.echo(f"\ndetached; job {job_id} keeps running (`muse jobs get {job_id}`)", err=True)
+        return 130
+    if as_json:
+        print(json.dumps(job, indent=2))
+    rc = (job.get("result") or {}).get("returncode")
+    if job.get("state") == "done":
+        return 0
+    if not as_json and job.get("error"):
+        typer.echo(f"error: {job['error'].splitlines()[0]}", err=True)
+    return rc if isinstance(rc, int) and not isinstance(rc, bool) and rc else 1
+
+
+def _follow_stream(http: _Http, op: OperationSpec, path: str, query: dict) -> int:
+    try:
+        with http.stream(op.method, path, params=query,
+                         headers={"Accept": "text/event-stream"}) as resp:
+            if resp.status_code >= 400:
+                resp.read()
+                typer.echo(f"error: {_error_message(resp)}", err=True)
+                return _status_exit(resp.status_code)
+            for line in resp.iter_lines():
+                if line.startswith("data:"):
+                    print(line[5:].lstrip(" "), flush=True)
+    except KeyboardInterrupt:
+        return 0
     return 0
 
 
-def _emit_result(
-    op: OperationSpec, payload: dict[str, Any], values: dict[str, Any], *, as_json: bool,
-) -> None:
+def _save_download(resp, output: Path | None, op: OperationSpec, *, force: bool,
+                   as_json: bool) -> int:
+    target = (output or Path(op.output_default or "download")).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=target.parent, prefix=f".{target.name}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(resp.content)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    info = {"path": str(target), "bytes": len(resp.content)}
+    if resp.headers.get("ETag"):
+        info["etag"] = resp.headers["ETag"]
+    if resp.headers.get("X-Muse-Snapshot-Age"):
+        info["snapshot_age_seconds"] = resp.headers["X-Muse-Snapshot-Age"]
+    if as_json:
+        print(json.dumps(info, indent=2))
+    else:
+        print(f"saved {info['bytes']} bytes to {target}")
+    return 0
+
+
+def _check_output(output: Path | None, op: OperationSpec, force: bool) -> None:
+    target = (output or Path(op.output_default or "download")).expanduser()
+    if target.is_dir():
+        raise ValueError(f"output path {target} is a directory")
+    if target.exists() and not force:
+        raise ValueError(f"refusing to overwrite {target}; pass --force")
+
+
+def _run_offline_operation(op: OperationSpec, values: dict[str, Any]) -> dict[str, Any]:
+    """Run an offline-capable telemetry read against the local telemetry.db."""
+    from muse.cli_impl.telemetry import _existing_store
+    from muse.observability.events import decode_evicted_models
+
+    seconds = parse_duration(values.get("window") or op.param("window").default) \
+        if any(p.name == "window" for p in op.params) else 0.0
+    if op.operation_id in ("telemetry_report", "telemetry_traces"):
+        with _existing_store() as store:
+            if store is None:
+                rows: list[dict] = []
+            elif op.operation_id == "telemetry_report":
+                rows = store.request_report(since_ts=time.time() - seconds)
+            else:
+                rows = store.recent_requests(
+                    since_ts=time.time() - seconds,
+                    limit=int(values.get("limit") or op.param("limit").default),
+                    model_id=values.get("model"),
+                    modality=values.get("modality"),
+                    request_id=values.get("request_id"),
+                    errors_only=bool(values.get("errors_only", False)),
+                )
+        for row in rows:
+            row["evicted_models"] = decode_evicted_models(row.get("evicted_models"))
+            if row.get("cold") is not None:
+                row["cold"] = bool(row["cold"])
+        return {"window_seconds": seconds, "rows": rows}
+    if op.operation_id == "telemetry_series":
+        metric = str(values.get("metric") or op.param("metric").default)
+        bucket_seconds = max(seconds / _TARGET_BUCKET_COUNT, 1.0)
+        with _existing_store() as store:
+            data: dict[str, Any] = (
+                {"metric": metric, "bucket_seconds": bucket_seconds, "points": []}
+                if store is None
+                else store.series(metric, since_ts=time.time() - seconds,
+                                  bucket_seconds=bucket_seconds)
+            )
+        return {"window_seconds": seconds, **data}
+    if op.operation_id == "telemetry_profiles":
+        from muse.observability.profiles import load_profiles
+
+        return {"profiles": load_profiles(model=values.get("model"))}
+    raise ValueError(f"operation {op.operation_id!r} requires a live Muse server")
+
+
+# ---------------------------------------------------------------------------
+# Rendering (one renderer, driven by the row's RenderSpec)
+# ---------------------------------------------------------------------------
+
+
+def _get(body: Any, path: str) -> Any:
+    if not path:
+        return body
+    value = body
+    for part in path.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
+
+
+def _human_bytes(value: float) -> str:
+    size = float(max(0, value))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024.0 or unit == "TiB":
+            return f"{size:.0f} {unit}" if unit in ("B", "KiB") else f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{size:.1f} TiB"
+
+
+def format_value(value: Any, fmt: str | None = None) -> str:
+    """One cell or field as text. ``fmt`` is utc, gb, ms or bytes."""
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    number = isinstance(value, (int, float))
+    if fmt == "utc" and number:
+        return datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    if fmt == "bytes" and number:
+        return _human_bytes(value)
+    if fmt in ("gb", "ms") and number:
+        return f"{value:.2f}" if fmt == "gb" else f"{value:.1f}"
+    if isinstance(value, float):
+        return f"{value:.2f}"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(format_value(v) for v in value) or "-"
+    if isinstance(value, dict):
+        return json.dumps(value, sort_keys=True)
+    return str(value)
+
+
+def _split(column: str) -> tuple[str, str | None]:
+    path, _, fmt = column.partition(":")
+    return path, fmt or None
+
+
+def _table_rows(data: Any) -> list[dict]:
+    if isinstance(data, dict):
+        return [
+            {"name": key, **value} if isinstance(value, dict) else {"name": key, "value": value}
+            for key, value in data.items()
+        ]
+    if isinstance(data, list):
+        return [row if isinstance(row, dict) else {"value": row} for row in data]
+    return []
+
+
+def print_table(headers: list[str], rows: list[list[str]]) -> None:
+    """A table on a terminal; plain aligned text (no ANSI, no truncation) otherwise."""
+    if sys.stdout.isatty():
+        from rich import box
+        from rich.console import Console
+        from rich.table import Table
+
+        table = Table(box=box.SIMPLE, header_style="bold", pad_edge=False)
+        for header in headers:
+            table.add_column(header, overflow="fold")
+        for row in rows:
+            table.add_row(*row)
+        Console().print(table)
+        return
+    widths = [max([len(h), *(len(r[i]) for r in rows)]) for i, h in enumerate(headers)]
+    print("  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)).rstrip())
+    for row in rows:
+        print("  ".join(v.ljust(widths[i]) for i, v in enumerate(row)).rstrip())
+
+
+def _render_table(spec: TableSpec, body: Any) -> None:
+    rows = _table_rows(_get(body, spec.key))
+    if spec.title:
+        print(f"{spec.title}:")
+    if not rows:
+        print(spec.empty)
+        return
+    split: list[tuple[str, str | None]] = []
+    for column in spec.columns or ("*",):
+        if column == "*":
+            named = {path for path, _ in (_split(c) for c in spec.columns if c != "*")}
+            split.extend((key, None) for key in rows[0] if key not in named)
+        else:
+            split.append(_split(column))
+    print_table(
+        [path.rsplit(".", 1)[-1] for path, _ in split],
+        [[format_value(_get(row, path), fmt) for path, fmt in split] for row in rows],
+    )
+
+
+def _print_tree(value: Any, indent: int = 0) -> None:
+    pad = "  " * indent
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(item, dict) and item:
+                print(f"{pad}{key}:")
+                _print_tree(item, indent + 1)
+            elif isinstance(item, list) and item and all(isinstance(i, dict) for i in item):
+                print(f"{pad}{key}:")
+                for entry in item:
+                    print(f"{pad}  - {format_value(entry)}")
+            else:
+                print(f"{pad}{key}: {format_value(item)}")
+    elif isinstance(value, list):
+        for item in value:
+            print(f"{pad}- {format_value(item)}")
+    else:
+        print(f"{pad}{format_value(value)}")
+
+
+class _Fields(dict):
+    def __missing__(self, key: str) -> str:
+        return "-"
+
+
+def render(spec: RenderSpec, body: Any) -> None:
+    """Print ``body`` the way ``spec`` says."""
+    if spec.is_default:
+        _print_tree(body)
+        return
+    if spec.message:
+        fields = _Fields(
+            {k: format_value(v) for k, v in body.items()} if isinstance(body, dict) else {}
+        )
+        print(spec.message.format_map(fields))
+    for column in spec.fields:
+        path, fmt = _split(column)
+        value = _get(body, path)
+        if value in (None, "", [], {}):
+            continue
+        if isinstance(value, dict):
+            print(f"{path}:")
+            _print_tree(value, 1)
+        else:
+            print(f"{path}: {format_value(value, fmt)}")
+    for index, table in enumerate(spec.tables):
+        if index or spec.fields or spec.message:
+            print()
+        _render_table(table, body)
+    if spec.lines:
+        for line in _get(body, spec.lines) or []:
+            print(line)
+    if spec.footer and isinstance(body, dict):
+        try:
+            text = spec.footer.format_map(body)
+        except (KeyError, IndexError, TypeError, ValueError):
+            text = None  # a body without the footer's fields
+        if text is not None:
+            print()
+            print(text)
+
+
+def emit_result(op: OperationSpec, payload: Any, *, as_json: bool) -> None:
     if as_json:
         print(json.dumps(payload, indent=2))
-        return
-    if op.operation_id == "status":
-        _render_status(payload)
-    elif op.operation_id == "telemetry_report":
-        _render_report(payload, values)
-    elif op.operation_id == "telemetry_traces":
-        _render_traces(payload, values)
-    elif op.operation_id == "telemetry_series":
-        _render_series(payload, values)
-    elif op.operation_id == "telemetry_profiles":
-        _render_profiles(payload)
-    elif op.operation_id == "telemetry_logs":
-        _render_logs(payload)
     else:
-        print(json.dumps(payload, indent=2))
+        render(op.render, payload)
 
 
 # ---------------------------------------------------------------------------
-# Native Typer command synthesizer from OperationSpec
+# Typer command synthesis
 # ---------------------------------------------------------------------------
+
 
 def _choice_enum(op_id: str, param: ParamSpec) -> type[Enum]:
     assert param.choices is not None
@@ -562,174 +529,132 @@ def _choice_enum(op_id: str, param: ParamSpec) -> type[Enum]:
     return Enum(f"_{op_id}_{param.name}_Choice", members, type=str)
 
 
+_PY_TYPES: dict[str, Any] = {"str": str, "duration": str, "int": int, "float": float}
+
+
 def _typer_parameter_for(op_id: str, param: ParamSpec) -> inspect.Parameter:
-    if param.location == "path":
-        ann = Annotated[str, typer.Argument(help=param.description)]
+    """One typer argument or option mirroring ``param``."""
+    base: Any = _choice_enum(op_id, param) if param.choices else _PY_TYPES.get(param.kind, bool)
+    default: Any = param.default
+    if param.choices and default is not None:
+        default = base(default)
+    extra: dict[str, Any] = {"help": param.description}
+    if param.kind in ("int", "float"):
+        if param.minimum is not None:
+            extra["min"] = param.minimum
+        if param.maximum is not None:
+            extra["max"] = param.maximum
+    if param.cli_positional:
+        required = param.location == "path" or param.required
+        ann = Annotated[base if required else Optional[base], typer.Argument(**extra)]
         return inspect.Parameter(
-            param.name,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            annotation=ann,
+            param.name, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            default=inspect.Parameter.empty if required else None, annotation=ann,
         )
     if param.kind == "bool":
-        ann = Annotated[
-            bool,
-            typer.Option(param.cli_flag, help=param.description),
-        ]
-        return inspect.Parameter(
-            param.name,
-            inspect.Parameter.KEYWORD_ONLY,
-            default=bool(param.default),
-            annotation=ann,
-        )
-    if param.kind == "int":
-        opt_kwargs: dict[str, Any] = {"help": param.description}
-        if param.minimum is not None:
-            opt_kwargs["min"] = param.minimum
-        if param.maximum is not None:
-            opt_kwargs["max"] = param.maximum
-        base_type: Any = int if param.default is not None else Optional[int]
-        ann = Annotated[base_type, typer.Option(param.cli_flag, **opt_kwargs)]
-        return inspect.Parameter(
-            param.name,
-            inspect.Parameter.KEYWORD_ONLY,
-            default=param.default,
-            annotation=ann,
-        )
-    if param.choices:
-        enum_cls = _choice_enum(op_id, param)
-        default_val = enum_cls(param.default) if param.default is not None else None
-        base_type = enum_cls if param.default is not None else Optional[enum_cls]
-        ann = Annotated[base_type, typer.Option(param.cli_flag, help=param.description)]
-        return inspect.Parameter(
-            param.name,
-            inspect.Parameter.KEYWORD_ONLY,
-            default=default_val,
-            annotation=ann,
-        )
-    base_type = str if param.default is not None else Optional[str]
-    ann = Annotated[base_type, typer.Option(param.cli_flag, help=param.description)]
-    return inspect.Parameter(
-        param.name,
-        inspect.Parameter.KEYWORD_ONLY,
-        default=param.default,
-        annotation=ann,
-    )
+        ann = Annotated[bool, typer.Option(param.cli_flag, **extra)]
+        return inspect.Parameter(param.name, inspect.Parameter.KEYWORD_ONLY,
+                                 default=bool(default), annotation=ann)
+    if param.required:
+        ann = Annotated[base, typer.Option(param.cli_flag, **extra)]
+        return inspect.Parameter(param.name, inspect.Parameter.KEYWORD_ONLY, annotation=ann)
+    ann = Annotated[base if default is not None else Optional[base],
+                    typer.Option(param.cli_flag, **extra)]
+    return inspect.Parameter(param.name, inspect.Parameter.KEYWORD_ONLY,
+                             default=default, annotation=ann)
+
+
+def _option(name: str, default: Any, ann: Any) -> inspect.Parameter:
+    return inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default,
+                             annotation=ann)
+
+
+def _signature(op: OperationSpec) -> inspect.Signature:
+    ordered = sorted(op.params, key=lambda p: not p.cli_positional)
+    params = [_typer_parameter_for(op.operation_id, p) for p in ordered]
+    # Optional positional arguments must follow the required ones.
+    positional = [p for p in params if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD]
+    positional.sort(key=lambda p: p.default is not inspect.Parameter.empty)
+    params = positional + [p for p in params if p.kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD]
+    if op.response_kind == "binary":
+        required = op.output_default is None
+        params.insert(len(positional), inspect.Parameter(
+            "cli_output", inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            default=inspect.Parameter.empty if required else None,
+            annotation=Annotated[
+                Path if required else Optional[Path],
+                typer.Argument(help="Destination file" + (
+                    "." if required else f" (default: ./{op.output_default})."
+                )),
+            ],
+        ))
+        params.append(_option("cli_force", False, Annotated[
+            bool, typer.Option("--force", help="Overwrite an existing output file.")]))
+    if op.offline_capable:
+        params.append(_option("cli_offline", False, Annotated[bool, typer.Option(
+            "--offline", help="Read the local telemetry SQLite store instead of the server.")]))
+    params.extend([
+        _option("cli_server", None, Annotated[Optional[str], typer.Option(
+            "--server", help="Muse server base URL (default: MUSE_SERVER / config).")]),
+        _option("cli_token", None, Annotated[Optional[str], typer.Option(
+            "--token", help="Bearer token (default: MUSE_ADMIN_TOKEN / config).")]),
+        _option("cli_timeout", op.timeout, Annotated[float, typer.Option(
+            "--timeout", min=0.1,
+            help="Seconds to wait for the server (for a job: for the job to finish).")]),
+        _option("cli_json", False, Annotated[bool, typer.Option(
+            "--json", help="Print the response body unchanged.")]),
+    ])
+    return inspect.Signature(parameters=params)
 
 
 def register_projected_command(target_app: typer.Typer, op: OperationSpec) -> None:
-    """Register a Typer command whose signature mirrors ``op`` 1-to-1."""
-    sig_params: list[inspect.Parameter] = [
-        _typer_parameter_for(op.operation_id, p) for p in op.params
-    ]
-
-    if op.operation_id == "telemetry_series":
-        sig_params.append(inspect.Parameter(
-            "width",
-            inspect.Parameter.KEYWORD_ONLY,
-            default=72,
-            annotation=Annotated[
-                int,
-                typer.Option("--width", min=10, max=200, help="Terminal graph width for vram/ram series."),
-            ],
-        ))
-    if op.response_kind == "binary":
-        sig_params.append(inspect.Parameter(
-            "output",
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            default=None,
-            annotation=Annotated[
-                Optional[Path],
-                typer.Argument(help="Destination .sqlite file (default: ./snapshot.sqlite)."),
-            ],
-        ))
-        sig_params.append(inspect.Parameter(
-            "force",
-            inspect.Parameter.KEYWORD_ONLY,
-            default=False,
-            annotation=Annotated[
-                bool,
-                typer.Option("--force", help="Overwrite an existing output file."),
-            ],
-        ))
-    if op.offline_capable:
-        sig_params.append(inspect.Parameter(
-            "offline",
-            inspect.Parameter.KEYWORD_ONLY,
-            default=False,
-            annotation=Annotated[
-                bool,
-                typer.Option(
-                    "--offline",
-                    help="Query the local telemetry SQLite store directly instead of HTTP.",
-                ),
-            ],
-        ))
-    sig_params.extend([
-        inspect.Parameter(
-            "server",
-            inspect.Parameter.KEYWORD_ONLY,
-            default=None,
-            annotation=Annotated[
-                Optional[str],
-                typer.Option("--server", help="Muse server base URL (defaults to MUSE_SERVER / config)."),
-            ],
-        ),
-        inspect.Parameter(
-            "token",
-            inspect.Parameter.KEYWORD_ONLY,
-            default=None,
-            annotation=Annotated[
-                Optional[str],
-                typer.Option("--token", help="Bearer token (defaults to MUSE_ADMIN_TOKEN / config)."),
-            ],
-        ),
-        inspect.Parameter(
-            "as_json",
-            inspect.Parameter.KEYWORD_ONLY,
-            default=False,
-            annotation=Annotated[
-                bool,
-                typer.Option("--json", help="Print the raw HTTP JSON payload."),
-            ],
-        ),
-    ])
+    """Register a typer command whose signature mirrors ``op``."""
 
     def _command(**kwargs: Any) -> None:
-        server = kwargs.pop("server", None)
-        token = kwargs.pop("token", None)
-        as_json = bool(kwargs.pop("as_json", False))
-        offline = bool(kwargs.pop("offline", False))
-        output = kwargs.pop("output", None)
-        force = bool(kwargs.pop("force", False))
-        normalized = {
-            k: (v.value if isinstance(v, Enum) else v)
-            for k, v in kwargs.items()
-        }
+        local = {k: kwargs.pop(k) for k in list(kwargs) if k.startswith("cli_")}
+        values = {k: (v.value if isinstance(v, Enum) else v) for k, v in kwargs.items()}
+        output = local.get("cli_output")
+        force = bool(local.get("cli_force", False))
         try:
+            if op.response_kind == "binary":
+                _check_output(output, op, force)
             code = execute_operation(
                 op,
-                normalized,
-                server=server,
-                token=token,
-                as_json=as_json,
-                offline=offline,
+                values,
+                server=local.get("cli_server"),
+                token=local.get("cli_token"),
+                as_json=bool(local.get("cli_json")),
+                offline=bool(local.get("cli_offline", False)),
                 output=output,
                 force=force,
+                timeout=local.get("cli_timeout"),
             )
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
         raise typer.Exit(code)
 
     _command.__name__ = op.operation_id
-    _command.__doc__ = f"{op.summary}\n\nProjects `{op.method} {op.path}` 1-to-1."
-    _command.__signature__ = inspect.Signature(parameters=sig_params)  # type: ignore[attr-defined]
-    target_app.command(name=op.cli_path[-1], help=_command.__doc__)(_command)
+    doc = f"{op.summary}.\n\n{op.description}\n\nSends `{op.method} {op.path}`."
+    _command.__doc__ = doc
+    # The app renders help as rich markup; keep literal brackets (museq[server]).
+    doc = doc.replace("[", "\\[")
+    _command.__signature__ = _signature(op)  # type: ignore[attr-defined]
+    target_app.command(name=op.cli_path[-1], help=doc)(_command)
 
 
-def install_projected_cli(root_app: typer.Typer, telemetry_app: typer.Typer) -> None:
-    """Attach every projected observability command onto the Typer apps."""
-    for op in OBSERVABILITY_OPS:
-        if op.cli_path == ("status",):
+def all_operations() -> tuple[OperationSpec, ...]:
+    from muse.admin.spec import ADMIN_OPS
+    from muse.observability.spec import OBSERVABILITY_OPS
+
+    return OBSERVABILITY_OPS + ADMIN_OPS
+
+
+def install_projected_cli(
+    root_app: typer.Typer, groups: dict[str, typer.Typer],
+) -> None:
+    """Attach one command per operation row to the root app or its group."""
+    for op in all_operations():
+        if len(op.cli_path) == 1:
             register_projected_command(root_app, op)
-        elif len(op.cli_path) == 2 and op.cli_path[0] == "telemetry":
-            register_projected_command(telemetry_app, op)
+        else:
+            register_projected_command(groups[op.cli_path[0]], op)

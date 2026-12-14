@@ -153,17 +153,18 @@ class TestEndpointUniverse:
         ):
             assert expected in auth_eps
 
-        # Admin
+        # Admin: exactly the rows of the admin operation table
+        from muse.admin.spec import ADMIN_OPS
+
         adm = {(ep.method, ep.path) for ep in by_group["admin"]}
+        assert adm == {(op.method, op.path) for op in ADMIN_OPS}
         for expected in (
             ("POST", "/v1/admin/models/{model_id}/enable"),
-            ("POST", "/v1/admin/models/{model_id}/disable"),
-            ("POST", "/v1/admin/models/{model_id}/warmup"),
-            ("POST", "/v1/admin/models/{model_id}/probe"),
-            ("POST", "/v1/admin/models/{model_id}/pull"),
+            ("POST", "/v1/admin/models/probe"),
+            ("POST", "/v1/admin/models/pull"),
+            ("POST", "/v1/admin/models/release-idle"),
             ("DELETE", "/v1/admin/models/{model_id}"),
             ("POST", "/v1/admin/workers/{port}/restart"),
-            ("GET", "/v1/admin/jobs"),
             ("GET", "/v1/admin/jobs/{job_id}"),
         ):
             assert expected in adm

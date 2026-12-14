@@ -1,6 +1,8 @@
 # muse configuration
 
 Use `muse config show` to see effective values and where they came from.
+Every `muse config` command is a client of a running `muse serve`: it reads
+and writes the server's file, as the server sees it.
 The registry in `src/muse/core/config.py` defines the settings, environment
 names, defaults and validation rules.
 
@@ -69,12 +71,12 @@ prefer them: `MUSE_GPUS=1,0` or `MUSE_GPUS=GPU-5b1e...`. In
   UUID, so inside the worker that card is the only `cuda` device.
   Workers for CPU models keep Muse's environment. Models pinned to the CPU
   still hide every GPU from llama.cpp, as before.
-- `muse models probe` runs outside the server and measures on the first
-  listed card. Run it as `MUSE_GPUS=<card> muse models probe <id>` to
-  measure on another. Sizes are stored under `measurements.cuda` whatever
-  the card.
-- Commands that read GPU memory (`muse models probe`, and `muse models
-  list` or `info` for models on `auto` or `cuda`) stop with the same error
+- `muse models probe` runs as a job on the server, in the model's venv,
+  and measures on the first card in `server.gpus`. Sizes are stored under
+  `measurements.cuda` whatever the card. The probe uses the server's
+  setting, so `MUSE_GPUS` in the client's shell has no effect.
+- Operations that read GPU memory (`muse models probe`, and `muse models
+  list` or `info` for models on `auto` or `cuda`) fail with the same error
   when `server.gpus` names a missing card. Commands that do not (`pull`
   without a probe, `search`, `config`) are unaffected; `muse config show`
   prints the cards the setting resolves to, or the error.
@@ -142,10 +144,14 @@ lists.
 
 ## `muse config` CLI
 
+Each command sends one request to the server's admin API (`/v1/admin/config*`),
+so it needs `MUSE_SERVER` and the admin token like every management command.
+`--json` prints the response body unchanged.
+
 | Command | Effect |
 |---|---|
 | `muse config generate [--force]` | Write a fully-commented `config.yaml` from the registry (every setting, default, env name). Every leaf is commented out at its default, so the file overrides nothing until you uncomment a group header and a leaf. Refuses to overwrite without `--force`. |
-| `muse config show [--json]` | Every setting's effective value AND source (default / file / env). Both bearer tokens are shown as `set` or `unset`. |
+| `muse config show` | Every setting's effective value AND source (default / file / env). Both bearer tokens are shown as `set` or `unset`. |
 | `muse config path` | Print the resolved config-file path. |
 | `muse config get <key>` | Print one effective value with the same token redaction. |
 | `muse config set <key> <value>` | Validate and atomically write one value into the file (preserves other keys). |
@@ -157,7 +163,7 @@ Examples:
 muse config generate                       # write ~/.muse/config.yaml
 muse config set server.idle_timeout_seconds 0   # disable idle eviction
 muse config set limits.upscale_max_input_side 2048
-muse config show --json | jq '.[] | select(.source != "default")'
+muse config show --json | jq '.settings[] | select(.source != "default")'
 ```
 
 ## Scope boundary: config.yaml vs catalog.json vs curated.yaml
@@ -263,7 +269,9 @@ interface is unavailable to this caller.
 - `server.inference_token` applies to proxied inference. Discovery and
   gateway-mounted light routes, including saved-voice metadata operations,
   are separate. Restrict access to the whole gateway if these are private.
-- `admin.token` controls `/v1/admin/*`. Dashboard data uses the same token
+- `admin.token` controls `/v1/admin/*`, and so every management command
+  (`muse pull`, `muse models ...`, `muse config ...`): the CLI sends it as
+  the bearer. Dashboard data uses the same token
   when `telemetry.require_auth` is true. Without a token those protected
   APIs are closed by default.
 - `admin.trusted_cidrs` grants matching direct clients passwordless access

@@ -1,30 +1,25 @@
 """Orchestrate admin operations against the supervisor.
 
 Each operation reads/mutates SupervisorState (workers, device) under the
-state's RLock. Async operations (enable, pull, probe) spawn a daemon
-thread tracked by the JobStore; the thread updates the Job as it
-progresses. Sync operations (disable, remove) return their result
-directly and raise OperationError on user-facing failures.
-
-Subprocess-based ops (pull, probe) shell out to `muse pull <id>` and
-`muse models probe <id>` respectively. This keeps clean isolation: the
-gateway never imports torch / diffusers / llama-cpp; per-model venvs do.
+state's RLock. `enable_model` is a job body (see `muse.admin.jobs`);
+`launch_job` runs any job body in a daemon thread tracked by the JobStore.
+Sync operations (disable, warmup, remove) return their result directly and
+raise OperationError on user-facing failures.
 """
 from __future__ import annotations
 
 import logging
-import subprocess
-import sys
 import threading
-import time
 from dataclasses import dataclass
-from typing import Any, BinaryIO, Callable, Literal
+from typing import Any, Callable, Literal
 
 from muse.admin.jobs import (
     Job,
+    JobContext,
     JobStore,
     JobStoreFullError,
     JobStoreShuttingDownError,
+    run_job,
 )
 from muse.cli_impl.worker_identity import GENERATION_HEADER, generation_id
 from muse.cli_impl.supervisor import (
@@ -36,6 +31,7 @@ from muse.cli_impl.supervisor import (
     backfill_manifest_memory,
     claim_worker_operation,
     finish_worker_operation,
+    get_supervisor_state,
     spawn_worker,
     wait_for_ready,
 )
@@ -49,7 +45,6 @@ from muse.core.catalog import (
     set_enabled,
 )
 from muse.core.catalog_store import read_catalog_snapshot as _read_catalog
-from muse.core.owned_process import BoundedTail, drain_stream_into
 from muse.core.ports import find_free_port
 
 logger = logging.getLogger(__name__)
@@ -848,42 +843,30 @@ def _enable_model_accounted(
     return _LoadOutcome(result["worker_port"], spawned_new, coalesced_owner)
 
 
-def enable_model(
-    model_id: str,
-    *,
-    state: SupervisorState,
-    store: JobStore,
-    job: Job,
-) -> None:
-    """Async operation: load ``model_id`` or await its current owner."""
-    store.update(job.job_id, state="running")
-    try:
-        if _director_method(state, "warmup") is not None:
-            outcome = _enable_model_accounted(
-                model_id, state=state, owner=job.job_id,
-            )
-        else:
-            # Preserve bare-state/legacy callers without a running director.
-            outcome = _load_model_with_ownership(
-                model_id,
-                state=state,
-                owner=job.job_id,
-                enable_in_catalog=True,
-            )
-        result: dict[str, Any] = {
-            "model_id": model_id,
-            "worker_port": outcome.port,
-            "loaded": True,
-            "spawned_new": outcome.spawned_new,
-        }
-        if outcome.coalesced_owner is not None:
-            result["coalesced_job_id"] = outcome.coalesced_owner
-        store.update(job.job_id, state="done", result=result)
-    except OperationError as e:
-        store.update(job.job_id, state="failed", error=e.message)
-    except Exception as e:  # noqa: BLE001
-        logger.exception("enable_model failed")
-        store.update(job.job_id, state="failed", error=str(e))
+def enable_model(ctx: JobContext, *, model_id: str) -> dict:
+    """Job body: enable ``model_id`` in the catalog and load it (or await its owner)."""
+    state = get_supervisor_state()
+    if _director_method(state, "warmup") is not None:
+        outcome = _enable_model_accounted(
+            model_id, state=state, owner=ctx.job.job_id,
+        )
+    else:
+        outcome = _load_model_with_ownership(
+            model_id,
+            state=state,
+            owner=ctx.job.job_id,
+            enable_in_catalog=True,
+        )
+    result: dict[str, Any] = {
+        "model_id": model_id,
+        "worker_port": outcome.port,
+        "loaded": True,
+        "spawned_new": outcome.spawned_new,
+    }
+    if outcome.coalesced_owner is not None:
+        result["coalesced_job_id"] = outcome.coalesced_owner
+    ctx.emit(f"enabled {model_id} (worker port {outcome.port})")
+    return result
 
 
 def load_model_into_worker(model_id: str, *, state: SupervisorState) -> int:
@@ -1481,372 +1464,6 @@ def remove_model(model_id: str, *, state: SupervisorState, purge: bool) -> dict:
             finish_worker_operation(state, operation)
 
 
-def probe_model(
-    model_id: str,
-    *,
-    no_inference: bool,
-    device: str | None,
-    store: JobStore,
-    job: Job,
-) -> None:
-    """Async wrapper around `muse models probe <id>`.
-
-    Spawns a subprocess in the supervisor's interpreter (which dispatches
-    into the model's per-model venv via the existing probe machinery).
-    Captures stdout/stderr into job.log_lines.
-    """
-    store.update(job.job_id, state="running")
-    # "--" terminates option parsing so a caller-influenced model_id that
-    # begins with "-" (e.g. "--evil-id") is always treated as the
-    # positional identifier, never mis-parsed as a click option. Verified
-    # against the real CLI: `muse models probe --no-inference -- --x`
-    # correctly reports "unknown model '--x'" rather than choking on an
-    # unrecognized option. Options must precede "--" so they still parse
-    # as options; only the identifier goes after it.
-    cmd = [sys.executable, "-m", "muse.cli", "models", "probe"]
-    if no_inference:
-        cmd.append("--no-inference")
-    if device is not None:
-        cmd.extend(["--device", device])
-    cmd.append("--json")
-    cmd.extend(["--", model_id])
-    _run_subprocess_into_job(
-        cmd, store=store, job=job, success_op="probe",
-        timeout=_probe_job_timeout(model_id),
-    )
-
-
-def pull_model(
-    identifier: str,
-    *,
-    store: JobStore,
-    job: Job,
-    modality: str | None = None,
-    catalog_id: str | None = None,
-    base: str | None = None,
-    revision: str | None = None,
-    no_probe: bool = False,
-) -> None:
-    """Async wrapper around `muse pull <identifier>`.
-
-    `identifier` may be a curated alias, a bundled model id, or a
-    resolver URI. `modality`, `catalog_id`, `base`, `revision` and
-    `no_probe` map to `muse pull --modality/--id/--base/--revision/--no-probe`
-    (validated by the
-    route; `catalog_id` is not named `model_id` because launch_async
-    already passes the identifier under that name). The subprocess
-    persists the resulting catalog entry
-    directly (catalog.json is written under MUSE_CATALOG_DIR); the next
-    `enable` call sees it because `known_models()` re-merges whenever
-    the catalog file's mtime changes. (It did NOT before that mtime
-    keying existed: this process's known_models cache froze at first
-    call, the subprocess's own cache resets were invisible here, and
-    enable 404'd "unknown model" for anything pulled after the freeze.)
-    """
-    store.update(job.job_id, state="running")
-    # Options use the `--name=value` form so a value can never be read as
-    # another option. "--" terminates option parsing (see probe_model's
-    # comment) so an identifier beginning with "-" is always positional.
-    cmd = [sys.executable, "-m", "muse.cli", "pull"]
-    if modality is not None:
-        cmd.append(f"--modality={modality}")
-    if catalog_id is not None:
-        cmd.append(f"--id={catalog_id}")
-    if base is not None:
-        cmd.append(f"--base={base}")
-    if revision is not None:
-        cmd.append(f"--revision={revision}")
-    if no_probe:
-        cmd.append("--no-probe")
-    cmd.extend(["--", identifier])
-    _run_subprocess_into_job(
-        cmd, store=store, job=job, success_op="pull",
-        timeout=_pull_job_timeout(),
-    )
-
-
-_SUBPROCESS_TIMEOUT_SECONDS = 1800
-# Headroom over the CLI's own probe deadline (interpreter startup, catalog
-# reads, persisting the measurement), so the child's probe timeout and its
-# clearer error always fire before the admin job kills the subprocess.
-_PROBE_JOB_MARGIN_SECONDS = 120.0
-
-
-def _probe_job_timeout(model_id: str) -> float:
-    """Wait at least as long as `muse models probe` gives this model."""
-    from muse.cli_impl.probe import _probe_timeout
-
-    entry = known_models().get(model_id)
-    modality = entry.modality if entry is not None else ""
-    return _probe_timeout(modality) + _PROBE_JOB_MARGIN_SECONDS
-
-
-def _pull_job_timeout() -> float:
-    """Install budget plus the longest probe any modality may run.
-
-    The pulled model's modality is unknown until the child resolves the
-    identifier, so the post-pull probe is budgeted at the largest declared
-    PROBE_TIMEOUT_SECONDS (video/generation's 2700s exceeds the old flat
-    1800s, which killed admin pulls mid-probe).
-    """
-    from muse.cli_impl.probe import DEFAULT_PROBE_TIMEOUT_SECONDS
-    from muse.core.discovery import probe_timeouts
-
-    longest_probe = max(
-        [DEFAULT_PROBE_TIMEOUT_SECONDS, *probe_timeouts().values()],
-    )
-    return (
-        _SUBPROCESS_TIMEOUT_SECONDS + longest_probe + _PROBE_JOB_MARGIN_SECONDS
-    )
-_SUBPROCESS_STREAM_TAIL_BYTES = 256 * 1024
-_SUBPROCESS_READ_CHUNK_BYTES = 64 * 1024
-_SUBPROCESS_OUTPUT_DRAIN_SECONDS = 5.0
-_SUBPROCESS_FINAL_DRAIN_SECONDS = 1.0
-_SUBPROCESS_LOG_MAX_LINES = 2000
-
-
-class _BoundedByteTail(BoundedTail):
-    """Thread-safe fixed-size tail of one subprocess byte stream.
-
-    Admin job output is decoded as UTF-8 and a read failure is rendered
-    inline, so a job record shows that its captured log is incomplete.
-    """
-
-    def __init__(self, *, limit: int, label: str) -> None:
-        super().__init__(limit)
-        self._label = label
-
-    def render(self) -> str:
-        data, omitted, read_error = self.snapshot()
-
-        parts: list[str] = []
-        if omitted:
-            parts.append(
-                f"[... {self._label} truncated; {omitted} byte(s) omitted ...]\n"
-            )
-        parts.append(data.decode("utf-8", errors="replace"))
-        if read_error:
-            if parts[-1] and not parts[-1].endswith("\n"):
-                parts.append("\n")
-            parts.append(
-                f"[... {self._label} capture failed: {read_error} ...]"
-            )
-        return "".join(parts)
-
-
-class _ProcessOutputCapture:
-    """Continuously drain two child pipes while retaining bounded tails.
-
-    `Popen.communicate()` accumulates each complete stream in memory. Pulls
-    and probes can be noisy and long-running, so two daemon readers drain the
-    pipes concurrently (avoiding a full-stderr/full-stdout deadlock) while
-    `_BoundedByteTail` keeps memory independent of total child output.
-    """
-
-    def __init__(self, stdout: BinaryIO | None, stderr: BinaryIO | None) -> None:
-        self._streams = {"stdout": stdout, "stderr": stderr}
-        self._tails = {
-            label: _BoundedByteTail(
-                limit=_SUBPROCESS_STREAM_TAIL_BYTES,
-                label=label,
-            )
-            for label in self._streams
-        }
-        self._threads = {
-            label: threading.Thread(
-                target=self._drain,
-                args=(label, stream),
-                name=f"muse-admin-{label}-drain",
-                daemon=True,
-            )
-            for label, stream in self._streams.items()
-        }
-        self._started: set[str] = set()
-
-    def start(self) -> None:
-        for label, thread in self._threads.items():
-            thread.start()
-            self._started.add(label)
-
-    def finish(self, timeout: float) -> bool:
-        """Boundedly drain, then close owned pipes and join their readers."""
-        timeout = max(0.0, timeout)
-        started_at = time.monotonic()
-        deadline = started_at + timeout
-        # Preserve most of the budget for natural EOF, while reserving time
-        # to close our read descriptors and let blocked readers unwind when a
-        # descendant inherited a write descriptor after the leader exited.
-        natural_deadline = started_at + timeout * 0.8
-        for label in self._started:
-            thread = self._threads[label]
-            thread.join(timeout=max(0.0, natural_deadline - time.monotonic()))
-
-        complete = len(self._started) == len(self._threads)
-        for label, thread in self._threads.items():
-            if label in self._started and thread.is_alive():
-                complete = False
-            stream = self._streams[label]
-            if stream is not None:
-                try:
-                    stream.close()
-                except Exception:  # noqa: BLE001
-                    logger.debug("could not close owned %s capture pipe", label)
-
-        for label in self._started:
-            thread = self._threads[label]
-            if thread.is_alive():
-                thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        return complete
-
-    def snapshot(self) -> tuple[str, str]:
-        return self._tails["stdout"].render(), self._tails["stderr"].render()
-
-    def _drain(self, label: str, stream: BinaryIO | None) -> None:
-        if stream is None:
-            self._tails[label].record_read_error(RuntimeError("missing pipe"))
-            return
-        try:
-            drain_stream_into(
-                stream,
-                self._tails[label],
-                read_bytes=_SUBPROCESS_READ_CHUNK_BYTES,
-                encoding="utf-8",
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.warning("could not capture admin subprocess %s: %s", label, e)
-            self._tails[label].record_read_error(e)
-
-
-def _bounded_subprocess_log_lines(stdout: str, stderr: str) -> list[str]:
-    """Combine stream tails while bounding pathological one-byte lines."""
-    lines = stdout.splitlines() + stderr.splitlines()
-    if len(lines) <= _SUBPROCESS_LOG_MAX_LINES:
-        return lines
-    retained = _SUBPROCESS_LOG_MAX_LINES - 1
-    omitted = len(lines) - retained
-    return [
-        f"[... {omitted} earlier combined log line(s) omitted ...]",
-        *lines[-retained:],
-    ]
-
-
-def _run_subprocess_into_job(
-    cmd: list[str],
-    *,
-    store: JobStore,
-    job: Job,
-    success_op: str,
-    timeout: float = _SUBPROCESS_TIMEOUT_SECONDS,
-) -> None:
-    """Run `cmd` to completion; retain bounded stdout/stderr tails.
-
-    The child is killed after `timeout` seconds.
-
-    On success: state=done, log_lines populated (stdout then stderr), result
-    contains the op name + return code. On failure: state=failed, error has the
-    return code + stderr. Pipes are drained concurrently throughout the run,
-    so neither a noisy child nor the serialized Job payload can grow memory
-    without bound.
-    """
-    proc: subprocess.Popen | None = None
-    capture: _ProcessOutputCapture | None = None
-    try:
-        proc = store.spawn_process(
-            job.job_id,
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
-        capture = _ProcessOutputCapture(proc.stdout, proc.stderr)
-        capture.start()
-        store.wait_process(
-            job.job_id,
-            proc,
-            timeout=timeout,
-        )
-
-        output_closed = capture.finish(_SUBPROCESS_OUTPUT_DRAIN_SECONDS)
-        if not output_closed:
-            # The direct child exited but a descendant may still hold an
-            # inherited pipe FD. The exact leader has already been reaped, so
-            # its numeric PGID is no longer a safe identity. `finish` closes
-            # Muse's owned read descriptors and boundedly joins the readers.
-            capture.finish(_SUBPROCESS_FINAL_DRAIN_SECONDS)
-
-        stdout, stderr = capture.snapshot()
-        log_lines = _bounded_subprocess_log_lines(stdout, stderr)
-        if store.process_cancel_requested(job.job_id, proc):
-            store.update(
-                job.job_id,
-                state="failed",
-                log_lines=log_lines,
-                error="subprocess cancelled during server shutdown",
-            )
-            return
-        if not output_closed:
-            store.update(
-                job.job_id,
-                state="failed",
-                log_lines=log_lines,
-                error="subprocess output streams did not close",
-            )
-            return
-        if proc.returncode == 0:
-            store.update(
-                job.job_id, state="done",
-                log_lines=log_lines,
-                # stdout is already in log_lines; repeating it here doubled
-                # every job record (GET /v1/admin/jobs returns them all).
-                result={"op": success_op, "returncode": 0},
-            )
-        else:
-            store.update(
-                job.job_id, state="failed",
-                log_lines=log_lines,
-                error=f"exit {proc.returncode}: {stderr.strip() or 'subprocess failed'}",
-            )
-    except subprocess.TimeoutExpired:
-        if proc is not None:
-            store.terminate_process(job.job_id, proc, timeout=5.0)
-        if capture is not None:
-            capture.finish(_SUBPROCESS_FINAL_DRAIN_SECONDS)
-            timeout_stdout, timeout_stderr = capture.snapshot()
-        else:
-            timeout_stdout, timeout_stderr = "", ""
-        cancelled = bool(
-            proc is not None
-            and store.process_cancel_requested(job.job_id, proc)
-        )
-        store.update(
-            job.job_id,
-            state="failed",
-            error=(
-                "subprocess cancelled during server shutdown"
-                if cancelled else "subprocess timed out"
-            ),
-            log_lines=_bounded_subprocess_log_lines(
-                timeout_stdout, timeout_stderr,
-            ),
-        )
-    except JobStoreShuttingDownError:
-        store.update(
-            job.job_id,
-            state="failed",
-            error="subprocess cancelled during server shutdown",
-        )
-    except Exception as e:  # noqa: BLE001
-        if proc is not None:
-            store.terminate_process(job.job_id, proc, timeout=5.0)
-        if capture is not None:
-            capture.finish(_SUBPROCESS_FINAL_DRAIN_SECONDS)
-        logger.exception("subprocess job failed")
-        store.update(job.job_id, state="failed", error=str(e))
-    finally:
-        if proc is not None:
-            store.release_process(job.job_id, proc)
-
-
 def _restart_worker_inplace(
     spec: WorkerSpec,
     *,
@@ -1920,27 +1537,21 @@ def _spawn_and_wait(
     )
 
 
-def launch_async(
-    op_fn: Callable[..., None],
+def launch_job(
+    body: Callable[..., Any],
     *,
     op_name: str,
-    model_id: str,
+    label: str,
     store: JobStore,
-    **kwargs: Any,
+    **params: Any,
 ) -> Job:
-    """Create a Job + spawn a daemon thread that runs op_fn(...).
+    """Create a Job and run ``body(ctx, **params)`` in a daemon thread.
 
-    `op_fn` must accept (model_id, keyword args `job=Job`,
-    `store=JobStore`, **kwargs). The thread is daemonized so a Ctrl+C on
-    the supervisor takes it down with the process; JobStore.shutdown
-    joins them with a timeout on graceful exit.
-
-    `model_id` is both the JobStore label (for /v1/admin/jobs/{id}
-    display) and op_fn's first positional argument (enable_model /
-    probe_model's model id, pull_model's identifier).
+    ``label`` is the job's model_id field (the model or identifier it acts
+    on). JobStore.shutdown joins the thread with a timeout on exit.
     """
     try:
-        job = store.create(op_name, model_id)
+        job = store.create(op_name, label)
     except JobStoreFullError as e:
         raise OperationError(
             "admin_job_capacity", str(e), status=503, retryable=True,
@@ -1950,9 +1561,9 @@ def launch_async(
             "server_shutting_down", str(e), status=503, retryable=True,
         ) from e
     thread = threading.Thread(
-        target=op_fn,
-        args=(model_id,),
-        kwargs={"job": job, "store": store, **kwargs},
+        target=run_job,
+        args=(store, job, body),
+        kwargs=params,
         daemon=True,
         name=f"muse-admin-{op_name}-{job.job_id}",
     )

@@ -11,7 +11,6 @@ from muse.cli_impl.refresh import (
     RefreshResult,
     _select_targets,
     refresh_one,
-    run_refresh,
 )
 from muse.core.catalog_pull import _muse_repo_root
 
@@ -597,29 +596,45 @@ class TestSelectTargets:
         assert targets is None
 
 
-class TestRunRefresh:
-    def test_no_targets_prints_usage_returns_2(self, tmp_catalog, capsys):
-        _seed_catalog({})
-        rc = run_refresh()
-        assert rc == 2
-        captured = capsys.readouterr()
-        assert "error" in captured.err.lower()
+class _Ctx:
+    def __init__(self):
+        self.lines: list[str] = []
 
-    def test_empty_catalog_with_all_returns_0(self, tmp_catalog, capsys):
+    def emit(self, line: str = "") -> None:
+        self.lines.append(line)
+
+
+def run_refresh(**kwargs):
+    """The refresh job body (POST /v1/admin/models/refresh) with a recording context."""
+    from muse.admin.manage import models_refresh
+
+    ctx = _Ctx()
+    result = models_refresh(ctx, **kwargs)
+    return result, ctx.lines
+
+
+class TestRefreshJob:
+    def test_precheck_needs_exactly_one_target(self):
+        from muse.admin.manage import refresh_precheck
+        from muse.admin.operations import OperationError
+
+        with pytest.raises(OperationError):
+            refresh_precheck()
+        with pytest.raises(OperationError):
+            refresh_precheck(model_id="x", all=True)
+        refresh_precheck(enabled=True)
+
+    def test_empty_catalog_with_all_returns_0(self, tmp_catalog):
         _seed_catalog({})
-        rc = run_refresh(all_=True)
-        assert rc == 0
-        captured = capsys.readouterr()
-        assert "no targets" in captured.out.lower()
+        result, lines = run_refresh(all=True)
+        assert result["returncode"] == 0
+        assert "no targets selected" in lines
 
     def test_all_iterates_alphabetically(self, tmp_catalog, tmp_path):
-        py_a = _make_python_path(tmp_path, "alpha")
-        py_z = _make_python_path(tmp_path, "zebra")
         _seed_catalog({
-            "zebra": {"python_path": py_z, "enabled": True},
-            "alpha": {"python_path": py_a, "enabled": True},
+            "zebra": {"python_path": _make_python_path(tmp_path, "zebra"), "enabled": True},
+            "alpha": {"python_path": _make_python_path(tmp_path, "alpha"), "enabled": True},
         })
-        manifest = {"modality": "", "pip_extras": ()}
         called: list[str] = []
 
         def fake_refresh_one(mid, **kw):
@@ -627,90 +642,42 @@ class TestRunRefresh:
             return RefreshResult(mid, "ok")
 
         with patch("muse.cli_impl.refresh.refresh_one", side_effect=fake_refresh_one):
-            rc = run_refresh(all_=True)
-        assert rc == 0
+            result, _ = run_refresh(all=True)
+        assert result["returncode"] == 0
         assert called == ["alpha", "zebra"]
 
     def test_enabled_only_filters(self, tmp_catalog, tmp_path):
-        py = _make_python_path(tmp_path, "yes")
-        py2 = _make_python_path(tmp_path, "no")
         _seed_catalog({
-            "yes-id": {"python_path": py, "enabled": True},
-            "no-id": {"python_path": py2, "enabled": False},
+            "yes-id": {"python_path": _make_python_path(tmp_path, "yes"), "enabled": True},
+            "no-id": {"python_path": _make_python_path(tmp_path, "no"), "enabled": False},
         })
         called: list[str] = []
         with patch(
             "muse.cli_impl.refresh.refresh_one",
             side_effect=lambda mid, **kw: (called.append(mid), RefreshResult(mid, "ok"))[1],
         ):
-            rc = run_refresh(enabled_only=True)
-        assert rc == 0
+            result, _ = run_refresh(enabled=True)
+        assert result["returncode"] == 0
         assert called == ["yes-id"]
 
-    def test_continues_past_failures(self, tmp_catalog, tmp_path):
-        py_a = _make_python_path(tmp_path, "a")
-        py_b = _make_python_path(tmp_path, "b")
-        py_c = _make_python_path(tmp_path, "c")
+    def test_continues_past_failures_and_reports_results(self, tmp_catalog, tmp_path):
         _seed_catalog({
-            "a": {"python_path": py_a, "enabled": True},
-            "b": {"python_path": py_b, "enabled": True},
-            "c": {"python_path": py_c, "enabled": True},
+            mid: {"python_path": _make_python_path(tmp_path, mid), "enabled": True}
+            for mid in ("a", "b", "c")
         })
 
         def fake(mid, **kw):
             if mid == "b":
-                return RefreshResult(mid, "failed", "boom", "boom output")
-            return RefreshResult(mid, "ok")
+                return RefreshResult(mid, "failed", "boom", "line1\nline2")
+            return RefreshResult(mid, "ok", extras=["audio"])
 
-        called: list[str] = []
-        with patch("muse.cli_impl.refresh.refresh_one",
-                   side_effect=lambda mid, **kw: (called.append(mid), fake(mid))[1]):
-            rc = run_refresh(all_=True)
-        # All three were attempted
-        assert called == ["a", "b", "c"]
-        # Exit code is 1 because one failed
-        assert rc == 1
-
-    def test_json_output_is_parseable(self, tmp_catalog, tmp_path, capsys):
-        py = _make_python_path(tmp_path, "x")
-        _seed_catalog({"x": {"python_path": py, "enabled": True}})
-        with patch(
-            "muse.cli_impl.refresh.refresh_one",
-            return_value=RefreshResult("x", "ok", extras=["audio"]),
-        ):
-            run_refresh(model_id="x", as_json=True)
-        captured = capsys.readouterr()
-        parsed = json.loads(captured.out)
-        assert isinstance(parsed, list)
-        assert len(parsed) == 1
-        assert parsed[0]["model_id"] == "x"
-        assert parsed[0]["state"] == "ok"
-        assert parsed[0]["extras"] == ["audio"]
-
-    def test_human_output_includes_per_target_and_summary(self, tmp_catalog, tmp_path, capsys):
-        py = _make_python_path(tmp_path, "x")
-        _seed_catalog({"x": {"python_path": py, "enabled": True}})
-        with patch(
-            "muse.cli_impl.refresh.refresh_one",
-            return_value=RefreshResult("x", "ok"),
-        ):
-            run_refresh(model_id="x")
-        captured = capsys.readouterr()
-        assert "x" in captured.out
-        assert "ok" in captured.out
-        assert "1 ok" in captured.out
-
-    def test_failed_result_includes_pip_tail_in_human_output(self, tmp_catalog, tmp_path, capsys):
-        py = _make_python_path(tmp_path, "x")
-        _seed_catalog({"x": {"python_path": py, "enabled": True}})
-        bad = RefreshResult("x", "failed", "boom", "line1\nline2\nline3\nline4\nline5\nline6")
-        with patch("muse.cli_impl.refresh.refresh_one", return_value=bad):
-            run_refresh(model_id="x")
-        captured = capsys.readouterr()
-        assert "failed" in captured.out
-        assert "line6" in captured.out
-        # First line was clipped (only last 5 shown)
-        assert "line1" not in captured.out
+        with patch("muse.cli_impl.refresh.refresh_one", side_effect=fake):
+            result, lines = run_refresh(all=True)
+        assert [r["model_id"] for r in result["results"]] == ["a", "b", "c"]
+        assert result["results"][0]["extras"] == ["audio"]
+        assert result["returncode"] == 1
+        assert "    line2" in lines
+        assert lines[-1] == "2 ok, 1 failed, 0 skipped"
 
 
 def test_muse_repo_root_finds_pyproject():

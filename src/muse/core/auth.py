@@ -33,6 +33,7 @@ from typing import Any
 
 import yaml
 
+from muse.admin.spec import ADMIN_OPS
 from muse.core import config, securefs
 from muse.core.discovery import modality_routes
 
@@ -132,16 +133,8 @@ _STATIC_ENDPOINTS: tuple[Endpoint, ...] = (
     Endpoint("POST", "/v1/auth/derive", "auth"),
     Endpoint("GET", "/v1/auth/tokens", "auth"),
     Endpoint("DELETE", "/v1/auth/tokens/{token_id}", "auth"),
-    # admin
-    Endpoint("POST", "/v1/admin/models/{model_id}/enable", "admin"),
-    Endpoint("POST", "/v1/admin/models/{model_id}/disable", "admin"),
-    Endpoint("POST", "/v1/admin/models/{model_id}/warmup", "admin"),
-    Endpoint("POST", "/v1/admin/models/{model_id}/probe", "admin"),
-    Endpoint("POST", "/v1/admin/models/{model_id}/pull", "admin"),
-    Endpoint("DELETE", "/v1/admin/models/{model_id}", "admin"),
-    Endpoint("POST", "/v1/admin/workers/{port}/restart", "admin"),
-    Endpoint("GET", "/v1/admin/jobs", "admin"),
-    Endpoint("GET", "/v1/admin/jobs/{job_id}", "admin"),
+    # admin: one endpoint per row of the admin operation table
+    *(Endpoint(op.method, op.path, op.privilege) for op in ADMIN_OPS),
 )
 
 

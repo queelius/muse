@@ -22,9 +22,11 @@ path hierarchy mirrors the OpenAI shape where possible (`/v1/audio/speech`,
 
 In addition to the per-modality routes, muse also exposes an admin
 REST API under `/v1/admin/*` (v0.28.0+) for runtime model control
-without restarting `muse serve`: enable, disable, probe, pull, remove,
-plus worker introspection and async-job tracking. Closed-by-default
-behind `MUSE_ADMIN_TOKEN` unless the direct peer is trusted. See "Admin REST API" below.
+without restarting `muse serve`: pull, search, enable, disable, probe,
+remove, config, storage, diagnostics, worker restart and job tracking.
+Closed-by-default behind `MUSE_ADMIN_TOKEN` unless the direct peer is
+trusted. The management CLI is generated from the same table and is a
+client of a running server. See "Admin REST API" below.
 
 The package is organized around three plugin surfaces:
 
@@ -137,7 +139,7 @@ Modality backends implementing modality-specific protocols
 - `muse.cli_impl.worker`: single-worker mode (runs one uvicorn in one venv). Invoked via `muse _worker` (hidden subcommand).
 - `muse.cli_impl.gateway`: FastAPI proxy app. Routes by `model` field in request body/query; aggregates `/v1/models` and `/health` across workers.
 - `muse.cli_impl.supervisor`: orchestrates workers + gateway. `spawn_worker` + `wait_for_ready` manage subprocess lifecycle (readiness bounded by `server.worker_ready_timeout_seconds`, default 300 s, for lazy load, admin enable/restart and monitor restart); the monitor restarts crashed workers; `run_supervisor` is the entrypoint `muse serve` delegates to.
-- `muse.cli_impl.search`: `run_search()` for `muse search`. Thin wrapper over `resolvers.search()` plus log-level quieting so httpx's per-request debug lines don't interleave with the table output.
+- `muse.core.opspec`: the operation table's row types (`OperationSpec`, `ParamSpec`, `RenderSpec`, `TableSpec`). `muse.admin.spec.ADMIN_OPS` and `muse.observability.spec.OBSERVABILITY_OPS` hold the rows. `muse.admin.routes` builds one FastAPI route per admin row and binds it to a plain function in `muse.admin.manage.HANDLERS`; `muse.cli_impl.http_projection` builds one typer command per row; `muse.core.auth` lists every admin row in the endpoint universe.
 
 ### Modality conventions
 
@@ -348,12 +350,12 @@ on each tick, so admin-driven loads and evictions show up immediately.
 
 Use `muse models disable <id>` to mark a pulled model as inactive in
 the catalog (the supervisor refuses to lazy-load it on request).
-`muse models enable <id>` re-enables it. These flip the catalog
-`enabled` bit; whether a model is *actually* in memory is a separate
-runtime question handled by the LoadDirector (see "Lazy loading
-and eviction" below). When the supervisor is running and `MUSE_ADMIN_TOKEN`
-is set, the same CLI commands route through the admin API; otherwise
-they edit the catalog only and take effect on the next request.
+`muse models enable <id>` re-enables it and loads it. Both go through
+the admin API of the running server. The `enabled` bit is catalog state;
+whether a model is *actually* in memory is a separate runtime question
+handled by the LoadDirector (see "Lazy loading and eviction" below).
+`muse models release-idle` unloads every model with no request in flight
+at once, so another program can have the GPU.
 
 ## Lazy loading and eviction
 
@@ -447,26 +449,59 @@ By default requests return 503 `admin_disabled` until `admin.token`
 Direct peers in explicitly trusted networks can bypass authentication.
 See [access settings](docs/CONFIG.md#access-to-the-gateway).
 `muse.admin.auth.check_bearer` is the one fastapi-free
-bearer check; the dashboard uses it too. Bad bodies or path params are 400
-`invalid_parameter` envelopes, never a 202 job that fails later (pull with
-`{"identifier": ""}` is now a 400; omit it to use the path id).
+bearer check; the dashboard uses it too.
 
-Endpoints:
+Every admin route comes from one row of `muse.admin.spec.ADMIN_OPS`
+(`muse.core.opspec.OperationSpec`: method, path, typed `ParamSpec`s for
+path, query and body, `job`, `privilege`, `render`, `exit_code`). From each
+row, `muse.admin.routes.build_admin_router` builds the FastAPI route and
+binds it to the plain function of the same name in `muse.admin.manage`
+(`HANDLERS`); `muse.cli_impl.http_projection` builds the CLI command;
+`muse.core.auth` lists the row in the endpoint universe. Parameters are
+validated from the row before any handler runs: a bad, missing or unknown
+parameter is a 400 `invalid_parameter`. A job row runs its `PRECHECKS`
+entry first (a bad pull option or unknown model is a 400 or 404, never a
+202 job that fails later), then answers 202 `{job_id, status}`. Handlers
+call Python directly and never re-enter the `muse` CLI
+(`tests/admin/test_generated_routes.py::test_no_handler_reenters_the_cli`).
+Only work that must run inside a model's venv is a subprocess (the probe
+worker, pip installs).
 
-| Endpoint | Sync/async | Effect |
+Routes (the README's admin table pairs each with its CLI command):
+
+| Endpoint | Kind | Effect |
 |---|---|---|
-| `POST /v1/admin/models/{id}/enable` | async (202+job_id) | enable and load, or join an existing load |
-| `POST /v1/admin/models/{id}/disable` | sync | unload + catalog flip |
-| `POST /v1/admin/models/{id}/warmup` | sync (blocks on the load) | load via the director without a refcount |
-| `POST /v1/admin/models/{id}/probe` | async | run `muse models probe` in venv |
-| `POST /v1/admin/models/_/pull` | async | run `muse pull <body.identifier>`; optional `modality`, `id`, `base`, `revision`, `no_probe` (unknown modality, or a revision the source cannot take, is a 400) |
-| `DELETE /v1/admin/models/{id}?purge=bool` | sync | refuses 409 if loaded |
-| `GET /v1/admin/models/{id}/status` | sync | merged catalog + worker view |
-| `GET /v1/admin/workers` | sync | list workers + pid/uptime/restarts |
+| `GET /v1/admin/models` | sync | bundled, curated and pulled models with status and memory |
+| `GET /v1/admin/models/{model_id}` | sync | catalog entry, manifest, memory and live load state |
+| `DELETE /v1/admin/models/{model_id}?purge=bool` | sync | refuses 409 if loaded |
+| `POST /v1/admin/models/{model_id}/enable` | job | enable and load, or join an existing load |
+| `POST /v1/admin/models/{model_id}/disable` | sync | unload + catalog flip |
+| `POST /v1/admin/models/{model_id}/warmup` | sync (blocks on the load) | load via the director without a refcount |
+| `POST /v1/admin/models/{model_id}/device` | sync | `device_override` (`device` or `clear`) |
+| `POST /v1/admin/models/{model_id}/gpu-layers` | sync | `gpu_layers_override` (`n`, `all` or `clear`) |
+| `POST /v1/admin/models/probe` | job | probe `model_id`, or every enabled model when omitted |
+| `POST /v1/admin/models/refresh` | job | re-install into one, `all` or `enabled` venvs |
+| `POST /v1/admin/models/release-idle` | sync | unload every model with no request in flight |
+| `POST /v1/admin/models/pull` | job | pull `identifier`; optional `modality`, `id`, `base`, `revision`, `no_probe` |
+| `GET /v1/admin/search` | sync | resolver search |
+| `GET /v1/admin/config`, `GET /v1/admin/config/path`, `GET/PUT/DELETE /v1/admin/config/{key}`, `POST /v1/admin/config/generate` | sync | the server's config.yaml |
+| `GET /v1/admin/storage`, `POST /v1/admin/storage/prune`, `POST /v1/admin/storage/dedupe` | sync | storage report, prune, dedupe |
+| `POST /v1/admin/doctor/resources` | sync | process registry; `repair` stops verified orphans |
+| `GET /v1/admin/telemetry/db`, `GET /v1/admin/telemetry/export`, `POST /v1/admin/telemetry/prune` | sync | the telemetry store |
 | `POST /v1/admin/workers/{port}/restart` | sync | SIGTERM; monitor handles bringup; revives a dead or process-less worker via `supervisor.revive_worker` (status unhealthy, restart budget reset; with a director bound, only one the monitor gave up on), else 409 `worker_not_revivable` |
-| `GET /v1/admin/memory` | sync | psutil + pynvml + per-model breakdown (incl. live `refcount` when a director is bound) |
-| `GET /v1/admin/jobs/{job_id}` | sync | one job; 404 once reaped |
+| `GET /v1/admin/jobs/{job_id}` | sync | one job and its log; 404 once reaped |
 | `GET /v1/admin/jobs` | sync | recent jobs newest-first |
+
+Live read-only state (pools, workers, per-model residency and memory) is on
+`GET /status`, not under `/v1/admin`.
+
+`release-idle` reuses the idle sweeper's eviction path
+(`IdleSweeper.release_idle`, a zero threshold through `_evict_candidate`).
+It answers `{released: [{model_id}], skipped: [{model_id, reason}]}`;
+reasons are `in_use` (requests in flight), `colocated_in_use` (shares a
+worker with a busy model), `transitioning` (being disabled, evicted or
+restarted) and `busy` (it changed between the snapshot and the claim).
+Without a running director it is a 503 `no_director`.
 
 State management:
 - `SupervisorState` (in `muse.cli_impl.supervisor`) is a module-level
@@ -474,12 +509,14 @@ State management:
   `run_supervisor` registers it on boot; admin endpoints reach it via
   `get_supervisor_state()`. The auto-restart monitor reads
   `state.workers` directly so admin mutations show up on the next tick.
-- `JobStore` (in `muse.admin.jobs`) is an in-memory map of async jobs
-  with 10-minute retention (lazy reap on every list call). Job children
-  never inherit `MUSE_ADMIN_TOKEN`; subprocess output is kept once, in
-  `log_lines` (`result` is `{op, returncode}`). Each
-  enable/pull/probe spawns a daemon thread tracked by the JobStore;
-  `get_default_store().shutdown()` joins them on gateway exit.
+- `JobStore` (in `muse.admin.jobs`) is an in-memory map of jobs with
+  10-minute retention (lazy reap on every list call). A job body is a
+  plain function `body(ctx, **params) -> dict` run by `run_job` in a
+  daemon thread; `ctx.emit` and the thread's own INFO+ log records fill
+  `log_lines` (`log_offset` counts lines dropped from the front). A
+  nonzero `returncode` in the result fails the job.
+  `get_default_store().shutdown()` joins the threads on gateway exit.
+  Probe children never inherit `MUSE_ADMIN_TOKEN` (`config.SENSITIVE_ENV`).
 - One global RLock guards SupervisorState mutations; per-model locks
   are deferred until contention becomes measurable.
 
@@ -502,11 +539,10 @@ details elsewhere keep their `{"detail": ...}` shape). Safe-degrading: an
 includer that forgets the handler still gets a valid (if double-wrapped)
 error, never a 500. `AdminClient` parses both shapes (v0.47.4).
 
-`muse.admin.client.AdminClient` wraps every endpoint. `wait(job_id)`
-polls `/jobs/{id}` until done/failed for "fire and block" usage. The
-CLI's `muse models enable/disable` falls back to AdminClient when
-`MUSE_ADMIN_TOKEN` is set and the supervisor is reachable, otherwise
-to the legacy catalog-only mutation with a warning.
+`muse.admin.client.AdminClient` wraps the endpoints the MCP admin tools
+use. `wait(job_id)` polls `/jobs/{id}` until done/failed for "fire and
+block" usage. The CLI does not use it: each generated command sends its
+one request itself (see "Development commands").
 
 ## Observability
 
@@ -554,8 +590,10 @@ same `mcp`):
 
 It lists `muse_describe` (the server's capabilities document), the inference
 tools generated from the server's `/openapi.json` and `/v1/capabilities`
-(`muse.mcp.generated`; cached 30 s), and the 11 unchanged admin tools
-(`muse.mcp.tools.admin`, wrapping `/v1/admin/*`, gated by `MUSE_ADMIN_TOKEN` for protected operations).
+(`muse.mcp.generated`; cached 30 s), and the 10 hand-written admin tools
+(`muse.mcp.tools.admin`, wrapping `/status`, `/v1/models` and `/v1/admin/*`,
+gated by `MUSE_ADMIN_TOKEN` for protected operations; `muse_release_idle`
+is the newest).
 If the server is unreachable, only `muse_describe` and the admin tools are
 listed, never stale generated tools. Tool counts are deliberately not
 documented; they follow the server. The server advertises `tools.listChanged`
@@ -573,7 +611,7 @@ src/muse/mcp/
   client.py     MuseClient (httpx + AdminClient delegation)
   generated.py  tools generated from the discovery document; request building and result rendering
   files.py      local file inputs (allowed prefixes) and hardened content-named outputs
-  tools/admin.py   the 11 admin tools
+  tools/admin.py   the 10 admin tools
 src/muse/cli_impl/mcp_server.py  CLI entry (stdio or Streamable HTTP transport)
 ```
 
@@ -691,25 +729,25 @@ pytest tests/core/test_resolvers.py::test_register_and_get_resolver -v
 # Coverage
 pytest tests/ -m "not slow" --cov=muse
 
-# CLI: admin surface (no per-modality verbs; generation is HTTP).
-# Built on typer + rich since v0.39.0; `muse --help` and the per-
-# subcommand help are auto-generated, color-coded, and respect
-# NO_COLOR env. The list / search / refresh outputs auto-detect TTY:
-# pretty rich.Table when interactive; plain text (no ANSI, no
-# truncation) when piped or redirected, so `muse models list | grep`
-# always sees full content. `--json` flag on list / probe / refresh
-# emits machine-readable output.
+# Server first: every management command below is a client of it.
+export MUSE_ADMIN_TOKEN="$(openssl rand -hex 32)"
+muse serve --host 127.0.0.1 --port 8000
+
+# In another shell with the same MUSE_ADMIN_TOKEN (and MUSE_SERVER when
+# the server is not at the default URL). Commands are generated from the
+# operation table; shared options: --server, --token, --timeout, --json.
 muse --help                                    # top-level help (typer-styled)
 muse models list                               # bundled + curated + pulled
 muse models list --available --modality chat/completion
-muse models list --json                        # deterministic JSON output
+muse models list --json                        # the response body unchanged
 muse search qwen3 --modality chat/completion --max-size-gb 10
-muse pull qwen3.5-4b-q4                        # curated alias
+muse pull qwen3.5-4b-q4                        # curated alias (a job: streams its log)
 muse pull hf://unsloth/Qwen3.5-9B-GGUF@q4_k_m  # resolver URI
 muse pull kokoro-82m                           # bundled bare id
 muse models info "$MODEL_ID"
-muse models enable "$MODEL_ID"
+muse models enable "$MODEL_ID"                        # job: enable and load
 muse models disable "$MODEL_ID"
+muse models release-idle                       # unload every idle model now
 muse models set-device "$MODEL_ID" cuda               # operator device pin (overrides manifest device)
 muse models set-device "$MODEL_ID" --clear            # remove the pin
 muse models remove "$MODEL_ID"
@@ -717,8 +755,7 @@ muse models refresh "$MODEL_ID"                       # re-install museq[server]
 muse models refresh --all                      # all pulled venvs, alphabetical
 muse models refresh --enabled                  # only enabled venvs
 muse models refresh "$MODEL_ID" --no-extras           # skip the model's pip_extras (only refresh museq[server])
-muse models refresh --all --json               # machine-readable output
-muse serve --host 127.0.0.1 --port 8000
+muse jobs list                                 # recent jobs; `muse jobs get <id>` for one log
 muse mcp                                       # MCP server for LLM clients (stdio mode)
 muse mcp --http --port 8088                    # Streamable HTTP requires MUSE_ADMIN_TOKEN
 muse mcp --filter admin                        # only the admin tools
@@ -792,9 +829,9 @@ Commits follow Conventional Commits with a scope (`feat(pixelart): ...`,
 - **Auto-restart is always on.** No --no-autorestart flag in this iteration. Workers that can't stay up through 10 restart attempts are marked dead; `POST /v1/admin/workers/{port}/restart` revives one (or restart `muse serve`).
 - **Enable/disable is catalog state; loaded/unloaded is runtime state (v0.40.0+).** The two are decoupled. `enabled: true` means "in service; allowed to lazy-load." `loaded` (visible via `/v1/models` and `muse models list`'s `enabled_loaded` glyph) means "currently resident on a worker." LRU eviction unloads without disabling; `muse models warmup` loads without bumping refcount. Operator-driven `muse models enable/disable` flips the catalog bit and (when the supervisor is running with `MUSE_ADMIN_TOKEN`) syncs runtime state via `enable_model` / `disable_model`; lazy-load and eviction paths use `load_model_into_worker` / `unload_model_from_worker` which skip the catalog flip.
 - **The `model` field in chat responses is the catalog id**, not the GGUF filesystem path. Backends return OpenAI (or native llama-server) response dicts; the route's `codec.stamp` sets `model` to the catalog id and `system_fingerprint` to muse's provenance value (removed when muse has none) on every response and streaming chunk, and passes every other field (usage, timings) through unchanged.
-- **CLI is typer + rich (v0.39.0+).** Per-subcommand parameter binding lives in `src/muse/cli.py` as typer command functions; the heavy logic lives in `src/muse/cli_impl/<command>.py`. New subcommands add a `@app.command(...)` plus a sibling `cli_impl/*.py` module; do not put logic in `cli.py`. Long-form output that goes to a TTY is rendered via `rich.Table` from `cli_impl/console.py`'s shared `Console`; non-TTY output (subprocess, pipe, redirect) is plain text with no ANSI and no truncation, so `muse models list | grep` always sees full content. Status encoding for `models list` and `refresh --all` uses single colored glyphs (`STATUS_STYLE` in `cli_impl/console.py`): `●` enabled, `○` disabled, `★` recommended, `·` available; `✓` ok, `✗` failed for refresh outcomes. `--json` is the canonical machine-readable output across `list` / `probe` / `refresh`.
+- **The CLI is generated from the operation table.** `src/muse/cli.py` hand-writes only `serve`, `mcp`, `auth` (local token tooling over `tokens.yaml`) and the hidden `_worker` / `_probe_worker`. Every other command is `muse.cli_impl.http_projection.register_projected_command` applied to one `OperationSpec` row (`muse.admin.spec.ADMIN_OPS` + `muse.observability.spec.OBSERVABILITY_OPS`): a path parameter is an argument, other parameters are options unless the row marks them `positional`, and the command sends exactly one request to `client.server_url` (`MUSE_SERVER`) with `admin.token` (`MUSE_ADMIN_TOKEN`) as the bearer. A job row's command polls `GET /v1/admin/jobs/{id}`, prints new log lines, and exits with the job's status. There is no in-process fallback: an unreachable server prints the URL it tried and exits 1. One renderer reads the row's `RenderSpec` (message, fields, tables, lines; default an indented tree): a `rich` table on a TTY, plain aligned text with no ANSI and no truncation otherwise; `--json` prints the response body unchanged. To add a command, add a row and a handler in `muse.admin.manage`; never a hand-written typer function.
 - **CLI exit codes propagate through `main` (v0.48.0).** Commands signal errors with `raise typer.Exit(<code>)`. `muse.cli:main` runs the app with `standalone_mode=False`, where click handles `typer.Exit` itself and *returns* the code as `app()`'s value rather than raising; `main` now returns that int (None -> 0) so the shipped `muse` binary actually exits nonzero on error. Before v0.48.0 `main` discarded the return and always exited 0; the `python -m muse.cli` subprocess tests hit `app()` in standalone mode (correct exit), so they never caught it. New `main()`-level exit-code regressions belong in `tests/cli_impl/test_set_device_cli.py`.
-- **CLI runtime state reads the PUBLIC `/v1/models`, not admin endpoints (v0.47.4).** `muse models list`'s `enabled_loaded` glyph and `muse models info`'s header + worker-status block derive "is this model loaded right now?" from the public `GET /v1/models` `loaded` flag (no `MUSE_ADMIN_TOKEN` required). The shared `muse.cli_impl.runtime_state` module (`fetch_public_models` + `loaded_ids`) centralizes the fetch, failure policy (None = unreachable; both `list` and the `info` "loaded?" predicate treat it identically via `loaded_ids`), and httpx-log quieting. `muse models info` still prefers the admin API first for rich worker pid/uptime/restart detail and falls back to the public loaded state, rendering `loaded (set MUSE_ADMIN_TOKEN for worker pid / uptime / restarts)` instead of faking detail or falsely claiming the supervisor is unreachable. Before v0.47.4 these read admin-only endpoints, so anyone without a token saw every model as `enabled_unloaded` and "supervisor unreachable" even against a live server.
+- **Exit codes of generated commands:** 0 success; 1 server error, unreachable server or timeout of a plain request; 2 a 4xx refusal or a bad argument; 3 a job still running at `--timeout`; 130 detached with Ctrl+C (the job keeps running); a failed job's own `returncode`; and a row's `exit_code` rule for bodies that carry an outcome (`doctor storage` exits 1 when actionable, `doctor resources` 1 unhealthy / 2 refused repair, `storage prune` 2 on failures). Tests: `tests/cli_impl/test_http_projection.py`.
 - **Shared image preprocessing** (`muse.core.image_preprocessing`, v0.42.1+): four-tier dispatch ladder for image-side preprocessor selection. Public API: `read_encoder_hints(src)` (read encoder hyperparams from config.json), `DerivedImageProcessor` (synthesize a minimal preprocessor from explicit num_channels / image_size / image_mean / image_std), `build_image_processor(src, *, overrides, model_id)` (the orchestrator: override-first, then AutoImageProcessor, then encoder-hints-derived, then fail loud), and `ImageProcessorError` (structured exception pointing at the override hatch). Manifest hatch: `capabilities.image_processor_overrides: {num_channels, image_size, image_mean?, image_std?}` lets curated entries declare ground-truth preprocessing when AutoImageProcessor's sniff would be wrong (TexTeller is the canonical example: 1-channel grayscale at 448x448). Tier 3 (ViT defaults) was dropped in v0.42.1 because it produced silently wrong output for the very class of repos this fallback targets; failures now raise `ImageProcessorError` pointing at the override hatch. Currently consumed by `image_ocr`; other modalities can adopt as needed.
 
 ## Continuous integration
@@ -849,8 +886,8 @@ Three sources of truth, in order of fidelity:
 (`supervisor.memory_estimate`): the larger of the annotation and the
 measurement for the pool the model loads into (a `set-device` pin
 included), tagged GPU or CPU by that pool, so an `auto` model on a
-CPU-only host is CPU. The footer aggregates GPU and CPU separately across
-enabled models.
+CPU-only host is CPU. The response's `enabled` block sums GPU and CPU
+separately across the listed enabled models; the CLI prints it as a footer.
 
 `muse models info <id>` shows annotation and probe measurement
 side-by-side, including the inference shape that produced the peak
@@ -969,7 +1006,7 @@ tests/
 ├── core/                 # resolvers, catalog, curated, discovery, registry, server
 ├── modalities/<name>/    # protocol + codec + routes + client for each modality
 ├── models/               # one test per bundled model script (fully mocked)
-├── cli_impl/             # worker, search, supervisor (in-process e2e marked @pytest.mark.slow)
+├── cli_impl/             # worker, supervisor, the generated CLI (in-process e2e marked @pytest.mark.slow)
 ├── integration/          # opt-in; hits a real muse server via OpenAI SDK
 └── test_cli.py           # subprocess-level CLI smoke
 ```

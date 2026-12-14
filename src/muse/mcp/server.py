@@ -82,7 +82,8 @@ muse_search_models. Pull, enable and probe are long-running and return \
 a job_id; poll muse_get_jobs. Enabled models load on demand, so enabling is \
 not needed before a call. muse_remove_model, muse_disable_model and \
 muse_pull_model (a re-pull replaces weights; a failed probe disables the \
-model) can take a model out of service: confirm with the user first.
+model) can take a model out of service: confirm with the user first. \
+muse_release_idle unloads every idle model at once to free the GPU.
 """
 INSTRUCTIONS = _INFERENCE_INSTRUCTIONS + _ADMIN_INSTRUCTIONS
 

@@ -240,7 +240,14 @@ def test_curated_pull_may_replace_its_own_entry_from_a_new_uri(
 
 
 class TestPullCli:
-    """`muse pull` surfaces conflicts as a one-line error and threads --id."""
+    """`muse pull` surfaces conflicts as a one-line error and threads --id.
+
+    The pull runs as a job on the `admin_server` fixture, in this process.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _server(self, admin_server):
+        yield
 
     def test_conflict_exits_2_without_traceback(self, monkeypatch):
         from typer.testing import CliRunner
@@ -275,6 +282,7 @@ class TestPullCli:
 
         assert result.exit_code == 0, result.output
         assert calls == [("hf://bob/foo", {"base_override": None, "model_id": "bob-foo"})]
+        assert "pulled hf://bob/foo" in result.output
 
     def test_id_with_non_uri_exits_2(self, monkeypatch):
         from typer.testing import CliRunner

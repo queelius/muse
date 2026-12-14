@@ -60,7 +60,7 @@ class TestServerStdioBasics:
         result = asyncio.run(run_handler())
         out = result.root if hasattr(result, "root") else result
         names = [t.name for t in out.tools]
-        assert names[0] == "muse_describe" and len(names) == 10
+        assert names[0] == "muse_describe" and len(names) == 11
 
     def test_call_tool_dispatches(self, server, monkeypatch):
         # Drive the call_tool handler with a fake list_models response.

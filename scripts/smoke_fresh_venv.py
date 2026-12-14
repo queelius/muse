@@ -5,13 +5,15 @@ Catches the production failure mode where a bundled script's
 transitive deps that `from_pretrained` (or sentence-transformers, or
 diffusers) pulls in at load time.
 
-The host harness installs Muse's dev and server extras so `muse pull`
-can discover bundled models and execute its CLI path. A fresh per-model
-venv created by that pull does NOT inherit host packages: it installs
+The host harness installs Muse's dev and server extras so the pull can
+discover bundled models. The script runs the server's pull function
+(`muse.core.catalog.pull`) in a child process with an isolated catalog,
+so no `muse serve` is needed. A fresh per-model venv created by that
+pull does NOT inherit host packages: it installs
 ONLY `museq[server]` plus the model's declared `pip_extras`. Transitive
 holes therefore show up in the in-venv probe.
 
-This script reproduces the `muse pull` install path against a clean
+This script reproduces the pull install path against a clean
 venv and then runs the in-venv probe worker. Most models use load-only
 coverage; curated audio-analysis models run their short inference probe
 as well so decoder dependencies are exercised. A failure surfaces the
@@ -179,6 +181,15 @@ def _log_failed_subprocess_output(stage: str, captured: str) -> None:
     logger.error("%s subprocess output%s:\n%s", stage, marker, output)
 
 
+_PULL_CODE = (
+    "import sys\n"
+    "from muse.core.resolvers import builtin_providers\n"
+    "from muse.core.catalog import pull\n"
+    "builtin_providers()\n"
+    "print('pulled', pull(sys.argv[1]))\n"
+)
+
+
 def _smoke_pulled_model(model_id: str, venv_root: Path) -> SmokeResult:
     """Pull and probe any model inside a fresh isolated Muse catalog.
 
@@ -195,9 +206,9 @@ def _smoke_pulled_model(model_id: str, venv_root: Path) -> SmokeResult:
     env["MUSE_CATALOG_DIR"] = str(catalog_dir)
 
     repo_root = _repo_root()
-    cmd = [
-        sys.executable, "-m", "muse.cli", "pull", model_id, "--no-probe",
-    ]
+    # The same function the server's pull job calls, without the post-pull
+    # probe; the in-venv probe below replaces it.
+    cmd = [sys.executable, "-c", _PULL_CODE, model_id]
     logger.info("pulling model in isolated catalog: %s", " ".join(cmd))
     proc = subprocess.run(
         cmd, capture_output=True, text=True, env=env, cwd=str(repo_root),
@@ -210,7 +221,7 @@ def _smoke_pulled_model(model_id: str, venv_root: Path) -> SmokeResult:
         return SmokeResult(
             model_id=model_id,
             ok=False,
-            error=f"muse pull failed: {reason}",
+            error=f"pull failed: {reason}",
             duration_s=duration,
             label=f"{model_id}: FAIL (pull: {reason})",
         )

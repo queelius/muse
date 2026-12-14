@@ -7,6 +7,8 @@ SERVICE_TOOL = "$(PYTHON)" scripts/muse_service.py "$(SERVICE)"
 # Only explicit make arguments may change the saved configuration.
 BIND_ARGS = $(foreach v,HOST PORT,$(if $(filter command,$(origin $(v))),$(v)))
 URL ?= $$($(SERVICE_TOOL) url)
+# Management commands are clients of the running server at $(URL).
+MUSE_CLIENT = MUSE_SERVER="$(URL)" $(MUSE)
 
 .DEFAULT_GOAL := help
 
@@ -67,7 +69,7 @@ health: ## Check gateway and worker health
 	@curl -fsS "$(URL)/health" | "$(PYTHON)" -m json.tool
 
 models: ## List the local model catalog
-	@$(MUSE) models list
+	@$(MUSE_CLIENT) models list
 
 llms: ## Print the live /llms.txt guide
 	@curl -fsS "$(URL)/llms.txt"
@@ -86,18 +88,18 @@ gpu-stability-undo: ## Undo pcie_aspm=off and remove nvidia-stability.service (u
 	bash scripts/setup_nvidia_stability.sh --undo
 
 doctor: ## Run resource and storage health checks
-	$(MUSE) doctor resources
-	$(MUSE) doctor storage
+	$(MUSE_CLIENT) doctor resources
+	$(MUSE_CLIENT) doctor storage
 
 storage: ## Show owned storage usage
-	$(MUSE) doctor storage
+	$(MUSE_CLIENT) doctor storage
 
 dedupe: ## Deduplicate installed packages and model weights
-	$(MUSE) storage dedupe
+	$(MUSE_CLIENT) storage dedupe
 
 telemetry: ## Show live status and 24h telemetry report
-	$(MUSE) status
-	$(MUSE) telemetry report --window 24h
+	$(MUSE_CLIENT) status
+	$(MUSE_CLIENT) telemetry report --window 24h
 
 test: ## Run fast tests
 	"$(PYTHON)" -m pytest -m "not slow" -q

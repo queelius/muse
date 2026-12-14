@@ -195,7 +195,7 @@ def _pull_line(server: Mapping[str, Any]) -> list[str]:
         parts.append(f"`{p.get('scheme')}://` ({opts})")
     common = ", ".join(f"`{o}`" for o in pull.get("common_options") or [])
     return [
-        "- Pull providers (admin `POST /v1/admin/models/_/pull` with `identifier`): "
+        "- Pull providers (admin `POST /v1/admin/models/pull` with `identifier`): "
         + "; ".join(parts) + (f"; every provider also takes {common}." if common else ".")
         + " `revision` is a commit, tag or branch, installed as the commit it resolves to."
     ]

@@ -142,19 +142,20 @@ def test_after_install_hook_respects_the_setting_and_never_raises(tmp_path, monk
     run.assert_called_once_with(tmp_path, only=a, cache=tmp_path.parent / "venv-digests.json")
 
 
-def test_cli_reports_and_links(tmp_path, monkeypatch, capsys):
+def test_cli_reports_and_links(tmp_path, monkeypatch, capsys, admin_server):
     import json
 
-    from muse.cli_impl.storage import run_storage_dedupe
+    from muse.cli import main
 
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
     a, b = _venv(tmp_path / "venvs", "a"), _venv(tmp_path / "venvs", "b")
     x, y = _put(a, "lib.so", b"payload"), _put(b, "lib.so", b"payload")
-    assert run_storage_dedupe(dry_run=True, json_output=True) == 0
+    assert main(["storage", "dedupe", "--dry-run", "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["dry_run"] and report["linked_files"] == 1 and not _same(x, y)
-    assert run_storage_dedupe() == 0
-    assert "linked 1 of 2" in capsys.readouterr().out and _same(x, y)
+    assert report["dry_run"] and report["venvs"]["linked_files"] == 1
+    assert not _same(x, y)
+    assert main(["storage", "dedupe"]) == 0
+    assert "  linked_files: 1" in capsys.readouterr().out and _same(x, y)
 
 
 def test_digest_cache_skips_rehashing_unchanged_inodes(tmp_path):

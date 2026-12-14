@@ -339,15 +339,12 @@ def test_weightless_hf_repo_none_is_accepted(models_dir, no_install):
 
 
 def test_models_info_reports_weightless(pulled):
-    from muse.cli_impl.models_info_display import format_info
+    from muse.admin.manage import models_info
 
-    text = format_info(
-        "toy-tools",
-        catalog_known=known_models(),
-        catalog_data=_read_catalog()["toy-tools"],
-    )
-    assert "hf_repo:         (none: weightless)" in text
-    assert "weights:         none" in text
+    info = models_info(model_id="toy-tools")
+    assert info["hf_repo"] is None
+    assert info["weights"] == "none"
+    assert info["revision"] is None
 
 
 def test_weightless_script_must_declare_memory_gb(models_dir, no_install):

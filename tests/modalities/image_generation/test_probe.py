@@ -215,5 +215,8 @@ def test_probe_failure_fails_the_probe_record(tmp_path, monkeypatch, capsys):
     done = MagicMock(returncode=0, stdout=json.dumps(record) + "\n", stderr="")
     with patch("muse.cli_impl.probe.run_owned_command", return_value=done), \
          patch("muse.cli_impl.probe.known_models", return_value={"noisy-lora": entry}):
-        rc = run_probe(model_id="noisy-lora", no_inference=False, device=None, as_json=True)
+        rc, persisted = run_probe(
+            model_id="noisy-lora", no_inference=False, device=None, emit=lambda _line: None,
+        )
     assert rc == 6
+    assert persisted["inference_error"] == record["inference_error"]

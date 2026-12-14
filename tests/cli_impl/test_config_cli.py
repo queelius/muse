@@ -1,12 +1,14 @@
 """Tests for the `muse config` CLI group (generate/show/path/get/set).
 
-Mirrors the existing `muse models` CLI test conventions: invoked
-in-process via typer's CliRunner against the real `app`, with
-MUSE_CATALOG_DIR pointed at a tmp_path so nothing touches ~/.muse.
+Invoked in-process via typer's CliRunner against the real `app`, with
+MUSE_CATALOG_DIR pointed at a tmp_path so nothing touches ~/.muse. The
+commands are clients of the admin API, served by the `admin_server`
+fixture from a thread in this process (so it sees the same environment).
 """
 import json
 import stat
 
+import pytest
 import yaml
 from typer.testing import CliRunner
 
@@ -14,6 +16,22 @@ from muse.core import config as cfg
 from muse.cli import app
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _server(admin_server):
+    yield admin_server
+
+
+def _settings(stdout: str) -> list[dict]:
+    return json.loads(stdout)["settings"]
+
+
+def _get_directly(key: str) -> str:
+    """The `config get` handler, for states the API cannot serve (no token)."""
+    from muse.admin.manage import config_get
+
+    return config_get(key=key)["value"]
 
 
 def test_config_path(monkeypatch, tmp_path):
@@ -77,7 +95,7 @@ def test_config_set_then_show_json(monkeypatch, tmp_path):
     cfg.reset_config()
     r2 = runner.invoke(app, ["config", "show", "--json"])
     assert r2.exit_code == 0
-    rows = json.loads(r2.stdout)
+    rows = _settings(r2.stdout)
     row = next(x for x in rows if x["key"] == "server.gpu_headroom_gb")
     assert row["value"] == 2.5 and row["source"] == "file"
 
@@ -114,7 +132,7 @@ def test_config_redacts_inference_token(monkeypatch, tmp_path):
         result = runner.invoke(app, ["config", *args])
         assert result.exit_code == 0
         assert "local-inference-value" not in result.stdout
-    assert next(r for r in json.loads(result.stdout) if r["key"] == key)["value"] == "set"
+    assert next(r for r in _settings(result.stdout) if r["key"] == key)["value"] == "set"
 
 
 def test_config_show_redacts_admin_token(monkeypatch, tmp_path):
@@ -137,20 +155,19 @@ def test_config_show_redacts_admin_token_table(monkeypatch, tmp_path):
 
 def test_config_show_admin_token_set_unset(monkeypatch, tmp_path):
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
-    cfg.reset_config()
-    r = runner.invoke(app, ["config", "show", "--json"])
-    assert r.exit_code == 0
-    rows = json.loads(r.stdout)
-    row = next(x for x in rows if x["key"] == "admin.token")
-    assert row["value"] == "unset"
-
     monkeypatch.setenv("MUSE_ADMIN_TOKEN", "abc123")
     cfg.reset_config()
     r2 = runner.invoke(app, ["config", "show", "--json"])
-    rows2 = json.loads(r2.stdout)
+    rows2 = _settings(r2.stdout)
     row2 = next(x for x in rows2 if x["key"] == "admin.token")
     assert row2["value"] == "set"
+
+    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+    cfg.reset_config()
+    from muse.admin.manage import config_show
+
+    row = next(x for x in config_show()["settings"] if x["key"] == "admin.token")
+    assert row["value"] == "unset"
 
 
 def test_config_get_admin_token_redacted(monkeypatch, tmp_path):
@@ -165,9 +182,7 @@ def test_config_get_admin_token_redacted(monkeypatch, tmp_path):
 
     monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
     cfg.reset_config()
-    r2 = runner.invoke(app, ["config", "get", "admin.token"])
-    assert r2.exit_code == 0
-    assert r2.stdout.strip() == "unset"
+    assert _get_directly("admin.token") == "unset"
 
 
 def test_config_show_and_get_agree_on_token_redaction(monkeypatch, tmp_path):
@@ -180,7 +195,7 @@ def test_config_show_and_get_agree_on_token_redaction(monkeypatch, tmp_path):
 
     r_show = runner.invoke(app, ["config", "show", "--json"])
     assert r_show.exit_code == 0
-    rows = json.loads(r_show.stdout)
+    rows = _settings(r_show.stdout)
     row = next(x for x in rows if x["key"] == "admin.token")
     assert row["value"] == "set"
     assert "another-secret-xyz" not in r_show.stdout

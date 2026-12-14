@@ -2,23 +2,23 @@
 
 Regression for the 2026-10-18 install audit: the CLI ignored the probe's
 return code, so a model that could not load or run inference still pulled
-with exit 0 and `enabled: true`.
+with exit 0 and `enabled: true`. The pull runs as a server job (the
+`admin_server` fixture serves it from this process); the CLI streams the
+job log and exits with the job's status.
 """
 import json
 from unittest.mock import patch
 
 import pytest
-from typer.testing import CliRunner
 
 import muse.cli_impl.probe as probe_mod
 import muse.core.catalog as catalog
-from muse.cli import app
+from muse.cli import main
 from muse.core.catalog import (
     _read_catalog,
     _reset_known_models_cache,
     _reset_read_catalog_cache,
 )
-from tests import darwin_process_semantics
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +40,17 @@ def _fake_pull(tmp_path, model_id="m1"):
     return _pull
 
 
+class _Result:
+    def __init__(self, exit_code, output):
+        self.exit_code = exit_code
+        self.output = output
+
+
+@pytest.fixture
+def _server(admin_server):
+    return admin_server
+
+
 def _run(monkeypatch, tmp_path, probe_rc=None, probe_exc=None, args=("pull", "hf://o/m1")):
     monkeypatch.setattr(catalog, "pull", _fake_pull(tmp_path))
     calls = []
@@ -48,12 +59,25 @@ def _run(monkeypatch, tmp_path, probe_rc=None, probe_exc=None, args=("pull", "hf
         calls.append(model_id)
         if probe_exc is not None:
             raise probe_exc
-        return probe_rc
+        return probe_rc, None
 
     monkeypatch.setattr(probe_mod, "run_probe", _probe)
-    result = CliRunner().invoke(app, list(args))
+    capsys = _CAPSYS[-1]
+    capsys.readouterr()
+    rc = main(list(args))
+    out = capsys.readouterr()
     _reset_read_catalog_cache()
-    return result, calls
+    return _Result(rc, out.out + out.err), calls
+
+
+_CAPSYS: list = []
+
+
+@pytest.fixture(autouse=True)
+def _capture(capsys, _server):
+    _CAPSYS.append(capsys)
+    yield
+    _CAPSYS.pop()
 
 
 def test_failed_probe_exits_nonzero_and_disables(monkeypatch, tmp_catalog):
@@ -103,31 +127,18 @@ def test_pull_returns_the_installed_id_for_a_bundled_model(tmp_catalog):
         assert catalog.pull("kokoro-82m") == "kokoro-82m"
 
 
-@pytest.mark.parametrize("platform", darwin_process_semantics.PLATFORMS)
-def test_admin_pull_job_fails_when_the_cli_exits_nonzero(platform, monkeypatch):
-    """The admin pull job runs `muse pull` as a subprocess, so the new
-    nonzero exit marks the job failed with the CLI's stderr.
+def test_admin_pull_job_records_the_failure(monkeypatch, tmp_catalog):
+    """The job itself, as `GET /v1/admin/jobs/{id}` reports it, is failed
+    with the probe error, so any API client (not just the CLI) sees it."""
+    from muse.admin.jobs import JobStore, run_job
+    from muse.admin.manage import pull
 
-    ``no-waitid`` is the macOS path (CPython before 3.13 does not build
-    ``os.waitid`` there), which used to fail every admin job as "subprocess
-    identity is ambiguous".
-    """
-    import sys
-
-    darwin_process_semantics.apply_platform(platform, monkeypatch)
-
-    from muse.admin import operations
-    from muse.admin.jobs import JobStore
-
+    monkeypatch.setattr(catalog, "pull", _fake_pull(tmp_catalog))
+    monkeypatch.setattr(probe_mod, "run_probe", lambda **_: (2, None))
     store = JobStore()
-    job = store.create("pull", "m1")
-    cmd = [
-        sys.executable, "-c",
-        "import sys; sys.stderr.write('error: m1 was installed but failed "
-        "its post-pull probe'); sys.exit(1)",
-    ]
-    operations._run_subprocess_into_job(cmd, store=store, job=job, success_op="pull")
+    job = store.create("pull", "hf://o/m1")
+    run_job(store, job, pull, identifier="hf://o/m1")
 
-    final = store.get(job.job_id)
-    assert final.state == "failed"
-    assert "failed its post-pull probe" in final.error
+    assert job.state == "failed"
+    assert "failed its post-pull probe" in job.error
+    assert job.result["returncode"] == 1

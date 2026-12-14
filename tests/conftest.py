@@ -127,3 +127,22 @@ def _is_ip_literal(name: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+@pytest.fixture
+def admin_server(monkeypatch):
+    """A live admin server for the generated CLI; sets MUSE_SERVER and the token.
+
+    See ``tests/admin_server.py``. Subprocesses inherit both variables.
+    """
+    from muse.admin.jobs import reset_default_store
+    from muse.cli_impl import http_projection
+    from tests.admin_server import TOKEN, serve_admin
+
+    monkeypatch.setattr(http_projection, "_JOB_POLL_SECONDS", 0.02)
+    monkeypatch.setenv("MUSE_ADMIN_TOKEN", TOKEN)
+    reset_default_store()
+    with serve_admin() as url:
+        monkeypatch.setenv("MUSE_SERVER", url)
+        yield url
+    reset_default_store()

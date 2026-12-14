@@ -54,7 +54,8 @@ def test_every_precedence_site_agrees(override, cap, requested, monkeypatch):
     must place the model the same way."""
     from types import SimpleNamespace
 
-    from muse.cli_impl import models_list, probe_worker, supervisor
+    from muse.admin import model_rows as models_list
+    from muse.cli_impl import probe_worker, supervisor
 
     expected = effective_device(override, cap, requested)
 

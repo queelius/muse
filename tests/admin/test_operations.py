@@ -6,13 +6,9 @@ test (never the singleton) so tests don't bleed into each other.
 """
 from __future__ import annotations
 
-import io
 import json
-import signal
-import subprocess
 import sys
 import threading
-from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -21,15 +17,12 @@ import pytest
 from muse.admin.jobs import JobStore
 from muse.admin.operations import (
     OperationError,
-    _ProcessOutputCapture,
     disable_model,
-    enable_model,
     find_worker_for_model,
-    launch_async,
-    probe_model,
-    pull_model,
+    launch_job,
     remove_model,
 )
+from muse.admin.operations import enable_model as _enable_job
 from muse.cli_impl.supervisor import SupervisorState, WorkerSpec
 
 
@@ -47,6 +40,14 @@ def _seed_catalog(data: dict) -> None:
     _reset_known_models_cache()
 
 
+@pytest.fixture(autouse=True)
+def _clear_supervisor_state():
+    from muse.cli_impl.supervisor import clear_supervisor_state
+
+    yield
+    clear_supervisor_state()
+
+
 @pytest.fixture
 def state():
     return SupervisorState(workers=[], device="cpu")
@@ -57,27 +58,13 @@ def store():
     return JobStore()
 
 
-def _fake_admin_process(*, returncode=0, stdout="", stderr=""):
-    process = MagicMock()
-    process.pid = 4242
-    process.returncode = returncode
-    process.stdout = io.BytesIO(stdout.encode("utf-8"))
-    process.stderr = io.BytesIO(stderr.encode("utf-8"))
-    process.wait.return_value = returncode
-    process.poll.return_value = returncode
-    return process
+def enable_model(model_id, *, state, store, job):
+    """Run the enable job body against ``state`` the way the job thread does."""
+    from muse.admin.jobs import run_job
+    from muse.cli_impl.supervisor import set_supervisor_state
 
-
-@contextmanager
-def _mock_admin_popen(process):
-    """Mock child creation and all identity reads; never touch host PIDs."""
-    with patch("muse.admin.jobs.subprocess.Popen", return_value=process) as popen, \
-         patch("muse.admin.jobs.os.getpgid", return_value=process.pid), \
-         patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-         patch("muse.admin.jobs.register_process", return_value="resource-1"), \
-         patch("muse.admin.jobs.os.killpg", side_effect=ProcessLookupError), \
-         patch("muse.admin.jobs.unregister_process"):
-        yield popen
+    set_supervisor_state(state)
+    run_job(store, job, _enable_job, model_id=model_id)
 
 
 class TestFindWorkerForModel:
@@ -2109,330 +2096,30 @@ class TestRemoveModel:
         assert exc.value.status == 409
 
 
-class TestProbeAndPull:
-    def test_probe_runs_subprocess(self, tmp_catalog, store):
-        job = store.create("probe", "kokoro-82m")
-        process = _fake_admin_process(stdout="ok")
-        with _mock_admin_popen(process) as mock_popen:
-            probe_model(
-                "kokoro-82m", no_inference=True, device=None,
-                store=store, job=job,
-            )
-        assert job.state == "done"
-        assert job.result["op"] == "probe"
-        assert "--no-inference" in mock_popen.call_args.args[0]
-        assert mock_popen.call_args.kwargs["start_new_session"] is True
-
-    def test_probe_failure_marks_failed(self, tmp_catalog, store):
-        job = store.create("probe", "kokoro-82m")
-        process = _fake_admin_process(returncode=1, stderr="boom")
-        with _mock_admin_popen(process):
-            probe_model(
-                "kokoro-82m", no_inference=False, device="cpu",
-                store=store, job=job,
-            )
-        assert job.state == "failed"
-        assert "boom" in job.error
-
-    def test_pull_runs_subprocess(self, tmp_catalog, store):
-        job = store.create("pull", "qwen3-9b-q4")
-        process = _fake_admin_process(stdout="pulled")
-        with _mock_admin_popen(process) as mock_popen:
-            pull_model("qwen3-9b-q4", store=store, job=job)
-        assert job.state == "done"
-        cmd = mock_popen.call_args.args[0]
-        assert "pull" in cmd
-        assert "qwen3-9b-q4" in cmd
-        assert job.process is None
-
-    @staticmethod
-    def _job_timeout(store, run):
-        """Run an admin op with fake Popen and return its wait deadline."""
-        process = _fake_admin_process(stdout="ok")
-        with _mock_admin_popen(process), \
-             patch.object(store, "wait_process", return_value=0) as wait:
-            run()
-        return wait.call_args.kwargs["timeout"]
-
-    def test_probe_job_outlasts_the_models_probe_timeout(self, tmp_catalog, store):
-        """Regression: the flat 1800s admin deadline killed video probes,
-        which the CLI itself allows 2700s."""
-        from muse.cli_impl.probe import _probe_timeout
-
-        job = store.create("probe", "wan2-1-t2v-1-3b")
-        timeout = self._job_timeout(store, lambda: probe_model(
-            "wan2-1-t2v-1-3b", no_inference=False, device=None,
-            store=store, job=job,
-        ))
-        assert _probe_timeout("video/generation") >= 2700
-        assert timeout > _probe_timeout("video/generation")
-
-    def test_probe_job_for_unknown_model_uses_default_budget(self, tmp_catalog, store):
-        from muse.cli_impl.probe import DEFAULT_PROBE_TIMEOUT_SECONDS
-
-        job = store.create("probe", "no-such-model")
-        timeout = self._job_timeout(store, lambda: probe_model(
-            "no-such-model", no_inference=False, device=None,
-            store=store, job=job,
-        ))
-        assert timeout > DEFAULT_PROBE_TIMEOUT_SECONDS
-
-    def test_pull_job_budgets_install_plus_longest_probe(self, tmp_catalog, store):
-        from muse.core.discovery import probe_timeouts
-
-        job = store.create("pull", "hf://o/r")
-        timeout = self._job_timeout(
-            store, lambda: pull_model("hf://o/r", store=store, job=job),
-        )
-        assert timeout >= 1800 + max(probe_timeouts().values())
-
-    def test_pull_timeout_marks_failed(self, tmp_catalog, store):
-        job = store.create("pull", "qwen3-9b-q4")
-        process = _fake_admin_process(stdout="partial", stderr="waiting")
-        with _mock_admin_popen(process), \
-             patch.object(
-                 store,
-                 "wait_process",
-                 side_effect=subprocess.TimeoutExpired(cmd="x", timeout=1),
-             ), \
-             patch.object(store, "terminate_process") as terminate:
-            pull_model("qwen3-9b-q4", store=store, job=job)
-        assert job.state == "failed"
-        assert "timed out" in job.error
-        assert job.log_lines == ["partial", "waiting"]
-        terminate.assert_called_once_with(job.job_id, process, timeout=5.0)
-        assert job.process is None
-
-    def test_large_dual_stream_output_is_bounded_and_preserves_tails(
-        self, tmp_catalog, store,
-    ):
-        job = store.create("pull", "qwen3-9b-q4")
-        process = _fake_admin_process(
-            stdout="stdout-head\n" + ("o" * 400_000) + "\nstdout-tail",
-            stderr="stderr-head\n" + ("e" * 400_000) + "\nstderr-tail",
-        )
-
-        with _mock_admin_popen(process):
-            pull_model("qwen3-9b-q4", store=store, job=job)
-
-        assert job.state == "done"
-        assert any("stdout truncated" in line for line in job.log_lines)
-        assert not any("stdout-head" in line for line in job.log_lines)
-        assert "stdout-tail" in job.log_lines
-        assert any("stderr truncated" in line for line in job.log_lines)
-        assert job.log_lines[-1] == "stderr-tail"
-        assert len(job.log_lines) <= 2000
-        process.communicate.assert_not_called()
-        process.wait.assert_not_called()
-
-    def test_stdout_and_stderr_are_drained_concurrently(
-        self, tmp_catalog, store,
-    ):
-        class PeerGatedStream(io.BytesIO):
-            def __init__(self, payload, own_started, peer_started):
-                super().__init__(payload)
-                self._own_started = own_started
-                self._peer_started = peer_started
-                self._first_read = True
-
-            def read(self, size=-1):
-                if self._first_read:
-                    self._first_read = False
-                    self._own_started.set()
-                    assert self._peer_started.wait(timeout=1.0)
-                return super().read(size)
-
-        stdout_started = threading.Event()
-        stderr_started = threading.Event()
-        process = _fake_admin_process()
-        process.stdout = PeerGatedStream(
-            b"stdout-tail", stdout_started, stderr_started,
-        )
-        process.stderr = PeerGatedStream(
-            b"stderr-tail", stderr_started, stdout_started,
-        )
-        job = store.create("pull", "qwen3-9b-q4")
-
-        with _mock_admin_popen(process):
-            pull_model("qwen3-9b-q4", store=store, job=job)
-
-        assert job.state == "done"
-        # stdout lives only in log_lines; result is not a second copy.
-        assert job.result == {"op": "pull", "returncode": 0}
-        assert job.log_lines == ["stdout-tail", "stderr-tail"]
-
-    def test_pathological_line_count_is_bounded_with_marker(
-        self, tmp_catalog, store,
-    ):
-        job = store.create("probe", "kokoro-82m")
-        process = _fake_admin_process(
-            stdout="".join(f"stdout-{i}\n" for i in range(2500)),
-            stderr="".join(f"stderr-{i}\n" for i in range(2500)),
-        )
-
-        with _mock_admin_popen(process):
-            probe_model(
-                "kokoro-82m", no_inference=True, device=None,
-                store=store, job=job,
-            )
-
-        assert job.state == "done"
-        assert len(job.log_lines) == 2000
-        assert "earlier combined log line(s) omitted" in job.log_lines[0]
-        assert job.log_lines[-1] == "stderr-2499"
-
-    def test_reader_start_failure_is_terminal_without_joining_unstarted_thread(
-        self, tmp_catalog, store,
-    ):
-        job = store.create("pull", "qwen3-9b-q4")
-        process = _fake_admin_process(stdout="partial", stderr="not-read")
-        real_start = threading.Thread.start
-
-        def start_reader(thread):
-            if thread.name == "muse-admin-stderr-drain":
-                raise RuntimeError("cannot start stderr reader")
-            return real_start(thread)
-
-        with _mock_admin_popen(process), patch(
-            "muse.admin.operations.threading.Thread.start",
-            new=start_reader,
-        ), patch.object(store, "terminate_process") as terminate:
-            pull_model("qwen3-9b-q4", store=store, job=job)
-
-        assert job.state == "failed"
-        assert job.error == "cannot start stderr reader"
-        terminate.assert_called_once_with(job.job_id, process, timeout=5.0)
-        assert job.process is None
-
-    def test_capture_closes_blocked_owned_stream_after_leader_exit(self):
-        class CloseReleasedStream:
-            def __init__(self):
-                self.read_started = threading.Event()
-                self.closed = threading.Event()
-
-            def read(self, _size=-1):
-                self.read_started.set()
-                assert self.closed.wait(timeout=1.0)
-                return b""
-
-            def close(self):
-                self.closed.set()
-
-        stdout = CloseReleasedStream()
-        capture = _ProcessOutputCapture(stdout, io.BytesIO(b""))
-        capture.start()
-        assert stdout.read_started.wait(timeout=1.0)
-
-        assert capture.finish(timeout=0.2) is False
-        assert stdout.closed.is_set()
-        # Production performs this bounded final-drain pass after a forced
-        # close. Mirror that contract before asserting scheduler settlement.
-        capture.finish(timeout=1.0)
-        assert all(not thread.is_alive() for thread in capture._threads.values())
-
-    def test_inherited_output_fd_never_resignals_reaped_leader(
-        self, tmp_catalog, store,
-    ):
-        class CloseReleasedStream:
-            def __init__(self):
-                self.closed = threading.Event()
-
-            def read(self, _size=-1):
-                assert self.closed.wait(timeout=1.0)
-                return b""
-
-            def close(self):
-                self.closed.set()
-
-        job = store.create("pull", "qwen3-9b-q4")
-        process = _fake_admin_process(stdout="")
-        process.stdout = CloseReleasedStream()
-
-        with _mock_admin_popen(process), patch(
-            "muse.admin.operations._SUBPROCESS_OUTPUT_DRAIN_SECONDS", 0.05,
-        ), patch(
-            "muse.admin.operations._SUBPROCESS_FINAL_DRAIN_SECONDS", 0.05,
-        ), patch.object(store, "terminate_process") as terminate:
-            pull_model("qwen3-9b-q4", store=store, job=job)
-
-        assert job.state == "failed"
-        assert job.error == "subprocess output streams did not close"
-        assert process.stdout.closed.is_set()
-        terminate.assert_not_called()
-
-    def test_pull_cmd_has_dashdash_terminator_before_identifier(
-        self, tmp_catalog, store,
-    ):
-        """A caller-influenced identifier beginning with '-' must not be
-        parseable as a click option: '--' must appear immediately before
-        the positional identifier."""
-        job = store.create("pull", "--evil-id")
-        process = _fake_admin_process(stdout="pulled")
-        with _mock_admin_popen(process) as mock_popen:
-            pull_model("--evil-id", store=store, job=job)
-        cmd = mock_popen.call_args.args[0]
-        assert cmd[-2:] == ["--", "--evil-id"], cmd
-
-    def test_pull_cmd_passes_options_before_terminator(self, tmp_catalog, store):
-        job = store.create("pull", "hf://org/t5-translator")
-        process = _fake_admin_process(stdout="pulled")
-        with _mock_admin_popen(process) as mock_popen:
-            pull_model(
-                "hf://org/t5-translator", store=store, job=job, modality="text/translation",
-                catalog_id="my-t5", base="b", no_probe=True,
-            )
-        cmd = mock_popen.call_args.args[0]
-        head = cmd[:cmd.index("--")]
-        assert "--modality=text/translation" in head
-        assert "--id=my-t5" in head
-        assert "--base=b" in head
-        assert "--no-probe" in head
-        assert cmd[-2:] == ["--", "hf://org/t5-translator"]
-
-    def test_probe_cmd_has_dashdash_terminator_before_identifier(
-        self, tmp_catalog, store,
-    ):
-        job = store.create("probe", "--evil-id")
-        process = _fake_admin_process(stdout="ok")
-        with _mock_admin_popen(process) as mock_popen:
-            probe_model(
-                "--evil-id", no_inference=True, device="cpu",
-                store=store, job=job,
-            )
-        cmd = mock_popen.call_args.args[0]
-        assert cmd[-2:] == ["--", "--evil-id"], cmd
-        # options must still precede the terminator so they parse as options
-        assert "--no-inference" in cmd[:cmd.index("--")]
-        assert "--device" in cmd[:cmd.index("--")]
-
-
-class TestLaunchAsync:
-    def test_creates_job_and_thread(self, store):
+class TestLaunchJob:
+    def test_creates_job_and_runs_body_with_params(self, store):
         ran = {}
 
-        def op(model_id, *, job, store, **_kwargs):  # noqa: ARG001
-            ran["job_id"] = job.job_id
+        def body(ctx, *, model_id):
+            ran["job_id"] = ctx.job.job_id
             ran["model_id"] = model_id
+            ctx.emit("hello")
+            return {"ok": True}
 
-        job = launch_async(
-            op, op_name="enable", model_id="m", store=store,
-        )
+        job = launch_job(body, op_name="enable", label="m", store=store, model_id="m")
         job.thread.join(timeout=2.0)
-        assert ran["job_id"] == job.job_id
-        assert ran["model_id"] == "m"
-        assert job.thread is not None
+        assert ran == {"job_id": job.job_id, "model_id": "m"}
+        assert job.state == "done"
+        assert job.log_lines == ["hello"]
+        assert job.result == {"ok": True, "returncode": 0}
+        assert job.thread.daemon is True
 
     def test_full_store_becomes_retryable_operation_error(self):
         bounded_store = JobStore(max_jobs=1)
         bounded_store.create("pull", "already-running")
 
         with pytest.raises(OperationError) as exc:
-            launch_async(
-                lambda *_args, **_kwargs: None,
-                op_name="probe",
-                model_id="new",
-                store=bounded_store,
-            )
+            launch_job(lambda ctx: {}, op_name="probe", label="new", store=bounded_store)
 
         assert exc.value.code == "admin_job_capacity"
         assert exc.value.status == 503
@@ -2444,9 +2131,7 @@ class TestLaunchAsync:
         ran = MagicMock()
 
         with pytest.raises(OperationError) as exc:
-            launch_async(
-                ran, op_name="pull", model_id="m", store=closed_store,
-            )
+            launch_job(ran, op_name="pull", label="m", store=closed_store)
 
         assert exc.value.code == "server_shutting_down"
         ran.assert_not_called()
@@ -2458,12 +2143,7 @@ class TestLaunchAsync:
             "muse.admin.operations.threading.Thread.start",
             side_effect=RuntimeError("can't start new thread"),
         ), pytest.raises(OperationError) as exc:
-            launch_async(
-                lambda *_args, **_kwargs: None,
-                op_name="pull",
-                model_id="m",
-                store=bounded_store,
-            )
+            launch_job(lambda ctx: {}, op_name="pull", label="m", store=bounded_store)
 
         assert exc.value.code == "admin_job_start_failed"
         assert exc.value.status == 503
@@ -2473,75 +2153,3 @@ class TestLaunchAsync:
         assert failed.thread is None
         replacement = bounded_store.create("probe", "replacement")
         assert bounded_store.get(replacement.job_id) is replacement
-
-    def test_shutdown_cancels_owned_pull_and_releases_registry_record(self):
-        owned_store = JobStore()
-        process = MagicMock()
-        process.pid = 4242
-        process.returncode = None
-        poll_started = threading.Event()
-        alive = {"value": True}
-        signals = []
-
-        def poll():
-            poll_started.set()
-            return None if alive["value"] else -signal.SIGTERM
-
-        def killpg(pgid, sig):
-            signals.append((pgid, sig))
-            if sig == signal.SIGTERM:
-                alive["value"] = False
-
-        process.stdout = io.BytesIO(b"")
-        process.stderr = io.BytesIO(b"terminated")
-        process.poll.side_effect = poll
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch(
-                 "muse.admin.jobs.register_process", return_value="resource-1",
-             ), \
-             patch("muse.admin.jobs.unregister_process") as unregister, \
-             patch("muse.admin.jobs.os.killpg", side_effect=killpg):
-            job = launch_async(
-                pull_model,
-                op_name="pull",
-                model_id="m",
-                store=owned_store,
-            )
-            assert poll_started.wait(timeout=1.0)
-            owned_store.shutdown(timeout=0.5)
-
-        assert (4242, signal.SIGTERM) in signals
-        assert (4242, signal.SIGKILL) not in signals
-        assert job.thread.is_alive() is False
-        assert job.state == "failed"
-        assert job.error == "subprocess cancelled during server shutdown"
-        assert job.process is None
-        assert job.resource_id is None
-        process.wait.assert_not_called()
-        unregister.assert_called_once_with("resource-1")
-
-    def test_thread_is_daemon(self, store):
-        def op(model_id, *, job, store, **_kwargs):  # noqa: ARG001
-            pass
-
-        job = launch_async(op, op_name="enable", model_id="m", store=store)
-        job.thread.join(timeout=2.0)
-        assert job.thread.daemon is True
-
-
-class TestBoundedByteTail:
-    def test_render_reports_omitted_bytes_and_read_error(self):
-        from muse.admin.operations import _BoundedByteTail
-
-        tail = _BoundedByteTail(limit=4, label="stdout")
-        tail.append(b"abcdef")
-        tail.append("é", encoding="utf-8")
-        tail.record_read_error(OSError("gone"))
-
-        assert tail.render() == (
-            "[... stdout truncated; 4 byte(s) omitted ...]\n"
-            "efé\n[... stdout capture failed: OSError ...]"
-        )

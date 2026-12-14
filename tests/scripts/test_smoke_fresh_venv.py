@@ -270,7 +270,9 @@ def test_smoke_curated_resolver_success(tmp_path):
     assert result.model_id == "opus-mt-en-es"
     assert "OK" in result.label
     pull_cmd = pull_run.call_args.args[0]
-    assert pull_cmd[-3:] == ["pull", "opus-mt-en-es", "--no-probe"]
+    assert pull_cmd[1] == "-c" and "muse.core.catalog import pull" in pull_cmd[2]
+    assert pull_cmd[-1] == "opus-mt-en-es"
+    assert "muse.cli" not in pull_cmd
     probe_env = probe.call_args.kwargs["env"]
     catalog_dir = Path(probe_env["MUSE_CATALOG_DIR"])
     assert catalog_dir.parent == tmp_path

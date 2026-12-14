@@ -65,11 +65,11 @@ class TestEnableDisable:
 
 
 class TestPullProbe:
-    def test_pull_uses_underscore_path_with_body(self, client, mock_httpx_client):
+    def test_pull_posts_the_identifier_in_the_body(self, client, mock_httpx_client):
         mock_httpx_client.request.return_value = _ok(202, {"job_id": "j2", "status": "pending"})
         client.pull("hf://Qwen/Qwen3-9B-GGUF@q4_k_m")
         call = mock_httpx_client.request.call_args
-        assert call.args[1].endswith("/v1/admin/models/_/pull")
+        assert call.args[1].endswith("/v1/admin/models/pull")
         assert call.kwargs["json"] == {"identifier": "hf://Qwen/Qwen3-9B-GGUF@q4_k_m"}
 
     def test_pull_sends_only_set_options(self, client, mock_httpx_client):
@@ -85,9 +85,20 @@ class TestPullProbe:
         mock_httpx_client.request.return_value = _ok(202, {"job_id": "j3", "status": "pending"})
         client.probe("kokoro-82m", no_inference=True, device="cpu")
         call = mock_httpx_client.request.call_args
+        assert call.args[1].endswith("/v1/admin/models/probe")
         body = call.kwargs["json"]
+        assert body["model_id"] == "kokoro-82m"
         assert body["no_inference"] is True
         assert body["device"] == "cpu"
+
+
+class TestReleaseIdle:
+    def test_release_idle_posts(self, client, mock_httpx_client):
+        mock_httpx_client.request.return_value = _ok(200, {"released": [], "skipped": []})
+        assert client.release_idle() == {"released": [], "skipped": []}
+        call = mock_httpx_client.request.call_args
+        assert call.args[0] == "POST"
+        assert call.args[1].endswith("/v1/admin/models/release-idle")
 
 
 class TestStatusAndViews:

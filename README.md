@@ -18,8 +18,8 @@ See the [endpoint index](#http-endpoints) for the bundled routes and
 
 ## Add a model or modality
 
-- **Use an existing backend.** Pick a curated ID with `muse models list`,
-  then run `muse pull qwen3.5-4b-q4`, for example. To search the Hub, try
+- **Use an existing backend.** With `muse serve` running, pick a curated ID
+  with `muse models list`, then run `muse pull qwen3.5-4b-q4`, for example. To search the Hub, try
   `muse search qwen3 --modality chat/completion --max-size-gb 10`.
   [Resolvers](docs/RESOLVERS.md) also accept Hugging Face URIs and local GGUF files.
 - **Bring your own model.** Add a trusted [model script](docs/MODEL_SCRIPTS.md)
@@ -29,7 +29,8 @@ See the [endpoint index](#http-endpoints) for the bundled routes and
   [Hugging Face plugin](docs/HF_PLUGINS.md) adds search and pull support.
 
 Use the CLI for installation, serving, configuration, diagnostics and the MCP
-bridge. Send inference requests over HTTP or use the generated MCP tools.
+bridge. Every management command is a client of a running `muse serve`.
+Send inference requests over HTTP or use the generated MCP tools.
 
 ## Install
 
@@ -54,13 +55,23 @@ Choose additional extras when you need them in your current environment.
 
 ## Quick start
 
-Install the system dependency `espeak-ng` for Kokoro, then pull the
-model and start a local server.
+Install the system dependency `espeak-ng` for Kokoro. Start a local
+server with an admin token, then pull the model through it from a second
+terminal. The CLI reads the same `MUSE_ADMIN_TOKEN`, and `MUSE_SERVER`
+when the server is not at `http://127.0.0.1:8000`.
 
 ```bash
-muse pull kokoro-82m
+export MUSE_ADMIN_TOKEN="$(openssl rand -hex 32)"
 muse serve --host 127.0.0.1 --port 8000
 ```
+
+```bash
+export MUSE_ADMIN_TOKEN=...  # the same value
+muse pull kokoro-82m
+```
+
+`muse pull` runs as a job on the server and prints its log as it goes.
+Without a running server, it says which URL it tried and exits 1.
 
 From this checkout, `make start-dev` runs Muse on loopback with debug
 logs in your terminal. Press Ctrl+C to stop. If a service already uses
@@ -408,35 +419,54 @@ for diagnosis. A null reason is not a dependency or inference smoke test.
 
 ## CLI
 
+Three commands run locally: `muse serve`, `muse mcp` and `muse auth`
+(token tooling). Every other command is generated from the admin API table
+and sends one request to a running server. The [admin endpoints](#admin-endpoints)
+table pairs each command with its route.
+
+Each generated command shares the same options. `--server` and `--token`
+override `MUSE_SERVER` and `MUSE_ADMIN_TOKEN`. `--json` prints the response
+body unchanged. `--timeout` bounds the wait; for a job, the wait for it to
+finish. Output is a table on a terminal and plain text when piped. Exit
+codes: 0 success, 1 server error or unreachable server, 2 refused request or
+bad arguments, 3 job still running at `--timeout`. A failed job exits with
+its own return code. The telemetry read views also accept `--offline` to
+read the local SQLite store.
+
 | Command | Description |
 |---|---|
 | `muse serve` | start the HTTP gateway and load models on demand |
-| `muse pull <model-id-or-uri>` | download weights + install deps + run probe (accepts bundled id OR resolver URI like `hf://org/repo@variant`; a failed probe exits 1 and leaves the model disabled; `--no-probe` opts out; `--id` names the catalog entry for a URI; `--revision <commit, tag or branch>` installs the commit it resolves to (hf:// only); `--modality <tag>` picks the modality when the repo's Hub metadata does not decide it, since muse never guesses from repo names) |
+| `muse pull <model-id-or-uri>` | download weights, install deps and run the probe (accepts a bundled id or a resolver URI like `hf://org/repo@variant`; a failed probe exits 1 and leaves the model disabled; `--no-probe` opts out; `--id` names the catalog entry for a URI; `--revision <commit, tag or branch>` installs the commit it resolves to (hf:// only); `--modality <tag>` picks the modality when the repo's Hub metadata does not decide it, since muse never guesses from repo names) |
 | `muse search <query> [--modality M]` | search Hugging Face via the available modality plugins |
-| `muse models list [--modality X]` | list known/pulled models with five-state status (enabled_loaded / enabled_unloaded / disabled / recommended / available) |
-| `muse models info <model-id>` | show catalog entry |
+| `muse models list [--modality X]` | list known and pulled models with five-state status (enabled_loaded / enabled_unloaded / disabled / recommended / available) |
+| `muse models info <model-id>` | show the catalog entry, memory and live state |
 | `muse models remove <model-id> [--purge]` | unregister; optionally delete its unshared Muse-owned venv and weights |
-| `muse models enable <model-id>` | mark a pulled model active in the catalog (allowed to lazy-load) |
-| `muse models disable <model-id>` | mark a pulled model inactive in the catalog (refuses to lazy-load) |
+| `muse models enable <model-id>` | enable a pulled model and load it |
+| `muse models disable <model-id>` | disable a model and unload it |
 | `muse models warmup <model-id>` | load a model ahead of traffic without reserving it against eviction |
-| `muse models probe <id>` | measure resource use with a test inference |
+| `muse models release-idle` | unload every model with no request in flight; lists what it released and skipped |
+| `muse models probe [<id>]` | measure resource use with a test inference (every enabled model without an id) |
 | `muse models set-device <id> <device>` | override device placement for one model |
 | `muse models set-gpu-layers <id> <n>` | set the GGUF layer split, with `--all` and `--clear` alternatives |
 | `muse models refresh <id> \| --all \| --enabled` | re-install exactly what `muse pull` installs (museq[server] plus the model's pip_extras) into per-model venv(s) (after `pip install -U museq`) |
-| `muse config generate \| show \| path \| get \| set \| unset` | manage `~/.muse/config.yaml` (see Configuration below) |
-| `muse doctor resources [--repair]` | inspect Muse's owned-resource registry; optionally clean verified stale/orphan records after an unclean exit |
-| `muse doctor storage [--json]` | report Muse-owned storage, shared caches, broken references, and reclaimable space without changing files |
-| `muse storage prune [--dry-run] [--include-unreferenced]` | reclaim old partial/staging data; optionally include unregistered retained model files |
+| `muse config generate \| show \| path \| get \| set \| unset` | manage the server's `config.yaml` (see Configuration below) |
+| `muse doctor resources [--repair]` | inspect Muse's owned-resource registry; optionally clean verified stale or orphan records |
+| `muse doctor storage` | report Muse-owned storage, shared caches, broken references, and reclaimable space without changing files |
+| `muse storage prune [--dry-run] [--include-unreferenced]` | reclaim old partial and staging data; optionally include unregistered retained model files |
 | `muse storage dedupe [--dry-run]` | find or hardlink duplicate packages and weight blobs |
-| `muse telemetry status \| summary \| traces \| vram \| export \| prune` | inspect, graph, export, and prune local request traces and VRAM telemetry |
+| `muse telemetry db \| export \| prune` | show, export and prune the telemetry database |
+| `muse status`, `muse telemetry report \| traces \| series \| profiles \| logs \| snapshot` | live status and telemetry views |
+| `muse workers restart <port>` | restart or revive a worker |
+| `muse jobs list \| get <id>` | inspect admin jobs |
 | `muse mcp [--http]` | run an MCP server bridging muse to LLM clients |
 
 Use `muse --help` or `muse models --help` for the full command list.
 Send inference requests via HTTP or MCP.
 
 `muse doctor resources` is read-only by default and does not scan unrelated
-host processes. Use `--repair` after a crash or forced shutdown to remove stale
-records and terminate only orphan Muse process leaders whose recorded identity
+host processes. After a crash or forced shutdown, start `muse serve` again and
+run it with `--repair` to remove stale records and terminate only orphan Muse
+process leaders whose recorded identity
 can still be verified; unverifiable or changed identities are refused and
 reported for manual investigation. Normal `Ctrl+C` shutdown should release the
 same resources without needing repair.
@@ -563,17 +593,41 @@ By default, configure `MUSE_ADMIN_TOKEN` and send `Authorization: Bearer <token>
 A direct client in a configured trusted network can also use the admin API.
 See [access settings](docs/CONFIG.md#access-to-the-gateway).
 
-| Endpoint | Purpose |
-|---|---|
-| `POST /v1/admin/models/{model_id}/enable` | enable the model and load it or join a pending load, returning 202 with a job ID |
-| `POST /v1/admin/models/{model_id}/disable` | disable the model and unload it synchronously |
-| `POST /v1/admin/models/{model_id}/warmup` | load the model and return its worker port synchronously |
-| `POST /v1/admin/models/{model_id}/probe` | run `muse models probe` in the model's venv; returns 202 + job_id |
-| `POST /v1/admin/models/{model_id}/pull` | pull by ID, or use `_` with a body containing `identifier` for a URI. Returns 202 with a job ID |
-| `DELETE /v1/admin/models/{model_id}` | remove from the catalog (409 if loaded). Add `?purge=true` to remove unshared Muse-owned files |
-| `POST /v1/admin/workers/{port}/restart` | SIGTERM by port; auto-restart monitor handles bringup |
-| `GET /v1/admin/jobs/{job_id}` | one async-job record (404 if reaped) |
-| `GET /v1/admin/jobs` | recent jobs newest-first |
+Every admin route has one generated CLI command. Both come from one table,
+`muse.admin.spec.ADMIN_OPS`. A job route returns 202 with a `job_id`. The CLI
+follows the job's log and exits with its status.
+
+| Endpoint | CLI | Purpose |
+|---|---|---|
+| `GET /v1/admin/models` | `muse models list` | List bundled, recommended and pulled models with status and memory |
+| `GET /v1/admin/models/{model_id}` | `muse models info` | Show one model's catalog entry, manifest, memory and live state |
+| `DELETE /v1/admin/models/{model_id}` | `muse models remove` | Unregister a model from the catalog |
+| `POST /v1/admin/models/{model_id}/enable` | `muse models enable` | Enable a pulled model and load it into a worker, as a job |
+| `POST /v1/admin/models/{model_id}/disable` | `muse models disable` | Disable a model and unload it from its worker |
+| `POST /v1/admin/models/{model_id}/warmup` | `muse models warmup` | Load a model now without serving a request |
+| `POST /v1/admin/models/{model_id}/device` | `muse models set-device` | Pin a model's load device, overriding its manifest and the --device flag |
+| `POST /v1/admin/models/{model_id}/gpu-layers` | `muse models set-gpu-layers` | Pin a GGUF model's llama.cpp GPU layer count |
+| `POST /v1/admin/models/probe` | `muse models probe` | Measure VRAM/RAM by loading a model and running representative inference, as a job |
+| `POST /v1/admin/models/refresh` | `muse models refresh` | Re-install museq[server] and the model's pip_extras into per-model venvs, as a job |
+| `POST /v1/admin/models/release-idle` | `muse models release-idle` | Unload every model that has no request in flight, now |
+| `POST /v1/admin/models/pull` | `muse pull` | Download weights and install dependencies for a model, as a job |
+| `GET /v1/admin/search` | `muse search` | Search resolvers (Hugging Face or a local GGUF dir) for pullable models |
+| `GET /v1/admin/config/path` | `muse config path` | Print the server's config.yaml path |
+| `GET /v1/admin/config` | `muse config show` | Show every setting's value and source (env, file or default) |
+| `POST /v1/admin/config/generate` | `muse config generate` | Write a fully commented config.yaml template to the config path |
+| `GET /v1/admin/config/{key}` | `muse config get` | Print one setting's value |
+| `PUT /v1/admin/config/{key}` | `muse config set` | Write one setting into config.yaml (strict validation) |
+| `DELETE /v1/admin/config/{key}` | `muse config unset` | Remove one setting from config.yaml so it falls back to env or default |
+| `GET /v1/admin/storage` | `muse doctor storage` | Inspect owned and adjacent shared storage without changing it |
+| `POST /v1/admin/storage/prune` | `muse storage prune` | Delete old partial and staging data; unreferenced models need opt-in |
+| `POST /v1/admin/storage/dedupe` | `muse storage dedupe` | Hardlink duplicate package files and weight blobs of at least 64 KiB |
+| `POST /v1/admin/doctor/resources` | `muse doctor resources` | Inspect Muse's process registry; optionally repair verified orphans |
+| `GET /v1/admin/telemetry/db` | `muse telemetry db` | Show the telemetry SQLite database location, bounds and event counts |
+| `GET /v1/admin/telemetry/export` | `muse telemetry export` | Download raw telemetry events as JSON or CSV |
+| `POST /v1/admin/telemetry/prune` | `muse telemetry prune` | Delete telemetry events older than a duration |
+| `POST /v1/admin/workers/{port}/restart` | `muse workers restart` | Restart (or revive) the worker on a port |
+| `GET /v1/admin/jobs` | `muse jobs list` | List recent admin jobs, newest first |
+| `GET /v1/admin/jobs/{job_id}` | `muse jobs get` | Show one admin job and its log |
 
 Use `warmup` for a cold model. It does not prevent eviction or reset the
 idle timer of an already loaded model. This gateway has no `pin` or
@@ -626,7 +680,9 @@ print(admin.status("kokoro-82m"))
 print(admin.status())
 ```
 
-The `muse models enable/disable` CLI commands route through this admin API automatically when `MUSE_ADMIN_TOKEN` is set and the supervisor is reachable, falling back to a catalog-only mutation (effective on next `muse serve`) otherwise.
+The management CLI is a client of this API. It reads the server from
+`MUSE_SERVER` and the bearer from `MUSE_ADMIN_TOKEN`. When no server answers,
+it names the URL it tried and exits 1. It never edits the catalog itself.
 
 Online enable warms the model through the same memory admission and eviction
 policy used by inference requests. If a shared worker must restart, an active

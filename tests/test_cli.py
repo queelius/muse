@@ -3,6 +3,10 @@
 The CLI surface is deliberately modality-agnostic:
     muse serve / pull / models {list,info,remove}
 
+Management commands are clients of a running server; tests that run one
+take the `admin_server` fixture (tests/admin_server.py), which the
+subprocess reaches through the inherited MUSE_SERVER and MUSE_ADMIN_TOKEN.
+
 No per-modality subcommands — those would be hardcoded modality→verb
 mappings (the anti-pattern this CLI design rejects).
 """
@@ -157,15 +161,29 @@ def test_telemetry_summary_and_vram_render_recorded_data(tmp_path):
         ])
 
     report = _run("telemetry", "report", "--window", "1h", "--offline")
-    graph = _run("telemetry", "series", "--metric", "vram", "--window", "1h", "--width", "20", "--offline")
+    graph = _run("telemetry", "series", "--metric", "vram", "--window", "1h", "--offline")
 
     assert report.returncode == 0, report.stdout + report.stderr
-    assert "Generate speech" in report.stdout
+    assert "audio/speech" in report.stdout
     assert "whisper" in report.stdout
     assert "ancient" not in report.stdout
     assert graph.returncode == 0, graph.stdout + graph.stderr
-    assert "GPU working set" in graph.stdout
-    assert "4.50 GB" in graph.stdout
+    assert "4.50" in graph.stdout
+
+
+def test_telemetry_export_writes_and_refuses_to_overwrite(tmp_path, admin_server):
+    import time
+
+    from muse.observability.events import event_to_row
+    from muse.observability.store import TelemetryStore
+
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    with TelemetryStore(catalog / "telemetry.db") as store:
+        store.insert_many([event_to_row(
+            "request", time.time() - 10.0, model_id="tts", modality="audio/speech",
+            cold=True, latency_ms=1234.0, status=200,
+        )])
 
     export_path = tmp_path / "trace.json"
     exported = _run(
@@ -177,14 +195,14 @@ def test_telemetry_summary_and_vram_render_recorded_data(tmp_path):
     forced = _run(
         "telemetry", "export", str(export_path), "--since", "1h", "--force",
     )
-    assert exported.returncode == 0
+    assert exported.returncode == 0, exported.stdout + exported.stderr
     assert json.loads(export_path.read_text())[0]["model_id"] == "tts"
     assert refused.returncode != 0
     assert "refusing to overwrite" in (refused.stdout + refused.stderr)
     assert forced.returncode == 0
 
 
-def test_doctor_storage_json_is_read_only_on_empty_state(tmp_path):
+def test_doctor_storage_json_is_read_only_on_empty_state(tmp_path, admin_server):
     catalog = tmp_path / "catalog"
     assert not catalog.exists()
 
@@ -199,7 +217,7 @@ def test_doctor_storage_json_is_read_only_on_empty_state(tmp_path):
     assert not catalog.exists()
 
 
-def test_storage_prune_empty_dry_run_is_success():
+def test_storage_prune_empty_dry_run_is_success(admin_server):
     r = _run("storage", "prune", "--dry-run", "--json")
 
     assert r.returncode == 0, r.stdout + r.stderr
@@ -209,21 +227,21 @@ def test_storage_prune_empty_dry_run_is_success():
     assert payload["outcomes"] == []
 
 
-def test_models_remove_reports_catalog_safety_error_without_traceback(tmp_path):
+def test_models_remove_reports_catalog_safety_error_without_traceback(tmp_path, admin_server):
     catalog = tmp_path / "catalog"
     catalog.mkdir()
     (catalog / "catalog.json").write_text(
-        json.dumps({"../escape": {"enabled": True}}),
+        json.dumps({"bad id!": {"enabled": True}}),
     )
 
-    r = _run("models", "remove", "../escape", "--purge")
+    r = _run("models", "remove", "bad id!", "--purge")
 
     assert r.returncode == 2
     assert "invalid model id" in r.stderr
     assert "Traceback" not in r.stderr
 
 
-def test_models_list_shows_entries_across_all_modalities():
+def test_models_list_shows_entries_across_all_modalities(admin_server):
     """Without filter, list shows audio/speech AND images.generations models."""
     r = _run("models", "list")
     assert r.returncode == 0
@@ -233,7 +251,7 @@ def test_models_list_shows_entries_across_all_modalities():
     assert "sd-turbo" in combined
 
 
-def test_models_list_shows_modality_column():
+def test_models_list_shows_modality_column(admin_server):
     """Each listed model must include its modality so the output is self-describing."""
     r = _run("models", "list")
     assert r.returncode == 0
@@ -242,7 +260,7 @@ def test_models_list_shows_modality_column():
     assert "image/generation" in combined
 
 
-def test_models_list_modality_filter():
+def test_models_list_modality_filter(admin_server):
     r = _run("models", "list", "--modality", "image/generation")
     assert r.returncode == 0
     assert "sd-turbo" in r.stdout
@@ -251,52 +269,42 @@ def test_models_list_modality_filter():
         assert m not in r.stdout
 
 
-def test_models_list_empty_filter_reports_empty():
+def test_models_list_empty_filter_reports_empty(admin_server):
     r = _run("models", "list", "--modality", "video.generations")
     assert r.returncode == 0
     combined = (r.stdout + r.stderr).lower()
     assert "no models" in combined
 
 
-def test_models_info_on_known_model():
+def test_models_info_on_known_model(admin_server):
     r = _run("models", "info", "bark-small")
     assert r.returncode == 0
     assert "bark" in r.stdout.lower()
     assert "audio/speech" in r.stdout
 
 
-def test_models_info_unknown_nonzero():
+def test_models_info_unknown_nonzero(admin_server):
     r = _run("models", "info", "no-such-model")
     assert r.returncode != 0
     combined = (r.stdout + r.stderr).lower()
     assert "unknown" in combined
 
 
-def test_models_info_curated_only_renders_card(tmp_path):
+def test_models_info_curated_only_renders_card(admin_server):
     """Regression for v0.40.2: a curated-only id (in curated.yaml but
     not bundled and not pulled) must render an info card with the
     description / uri / install hint, not 'unknown model'.
-
-    Scope to a fresh empty catalog via MUSE_CATALOG_DIR so the test
-    is hermetic regardless of what the dev box has pulled.
     """
-    import os
-    import subprocess
-    import sys
-    env = os.environ.copy()
-    env["MUSE_CATALOG_DIR"] = str(tmp_path)
-    r = subprocess.run(
-        [sys.executable, "-m", "muse.cli", "models", "info", "flux-schnell"],
-        capture_output=True, text=True, timeout=30, env=env,
-    )
+    r = _run("models", "info", "flux-schnell")
     assert r.returncode == 0, r.stdout + r.stderr
     out = r.stdout
-    assert "recommended, not pulled" in out
+    assert "source: curated" in out
+    assert "pulled: no" in out
     assert "image/generation" in out
     assert "muse pull flux-schnell" in out
 
 
-def test_pull_unknown_model_nonzero_exit():
+def test_pull_unknown_model_nonzero_exit(admin_server):
     r = _run("pull", "no-such-model-12345")
     assert r.returncode != 0
     combined = r.stdout + r.stderr
@@ -323,7 +331,7 @@ def test_pull_help_documents_no_probe_flag():
     assert "--no-probe" in opts
 
 
-def test_pull_curated_alias_registers_hf_resolver():
+def test_pull_curated_alias_registers_hf_resolver(admin_server):
     """Regression (v0.11.1): pulling a curated id that expands to an hf://
     URI must register the HF resolver before pull() dispatches. v0.11.0
     only registered on URIs typed directly, so curated aliases crashed
@@ -340,22 +348,16 @@ def test_pull_curated_alias_registers_hf_resolver():
     # before resolve() touches the network, so the resolver-not-registered
     # error must NOT appear, while the offline error is an acceptable
     # post-registration failure.
-    import tempfile
-    import os
-    with tempfile.TemporaryDirectory() as tmp:
-        env = os.environ.copy()
-        env["MUSE_CATALOG_DIR"] = tmp
-        env["HF_HUB_OFFLINE"] = "1"
-        import subprocess
-        r = subprocess.run(
-            ["muse", "pull", "qwen3.5-4b-q4"],
-            capture_output=True, text=True, timeout=60, env=env,
-        )
-        # Must NOT fail with "no resolver for scheme 'hf'"
-        combined = r.stdout + r.stderr
-        assert "no resolver for scheme 'hf'" not in combined, (
-            f"HF resolver not registered when pulling curated alias:\n{combined}"
-        )
+    # The server runs the pull job in this process, where the suite blocks
+    # external network: registration happens before resolve() touches the
+    # network, so the resolver-not-registered error must NOT appear, while
+    # the network error is an acceptable post-registration failure.
+    r = _run("pull", "qwen3.5-4b-q4", "--no-probe", timeout=60)
+    combined = r.stdout + r.stderr
+    assert "cannot reach the muse server" not in combined
+    assert "no resolver for scheme 'hf'" not in combined, (
+        f"HF resolver not registered when pulling curated alias:\n{combined}"
+    )
 
 
 def test_help_is_fast(tmp_path):
@@ -416,28 +418,26 @@ def test_models_help_lists_warmup_subcommand():
     assert "warmup" in combined.lower()
 
 
-def test_models_warmup_without_admin_token_emits_clear_error(tmp_path):
-    """Warmup is a runtime operation and has no offline equivalent.
-
-    When `MUSE_ADMIN_TOKEN` is unset, the CLI must emit a clear
-    "warmup requires a running `muse serve`" error rather than silently
-    falling through to a catalog mutation.
-    """
+def test_models_warmup_without_a_server_emits_clear_error(tmp_path):
+    """Every management command needs a running `muse serve`; without one
+    the CLI names the server it tried and exits 1, never mutating state."""
     import os
     env = os.environ.copy()
     # Strip the admin token to exercise the error path.
     env.pop("MUSE_ADMIN_TOKEN", None)
     env["MUSE_CATALOG_DIR"] = str(tmp_path)
+    env["MUSE_SERVER"] = "http://127.0.0.1:9"
     r = subprocess.run(
         [sys.executable, "-m", "muse.cli", "models", "warmup", "kokoro-82m"],
         capture_output=True, text=True, timeout=15, env=env,
     )
-    assert r.returncode != 0
-    combined = (r.stdout + r.stderr).lower()
-    assert "muse serve" in combined or "admin_token" in combined or "admin token" in combined
+    assert r.returncode == 1
+    assert "http://127.0.0.1:9" in r.stderr
+    assert "muse serve" in r.stderr
+    assert not (tmp_path / "catalog.json").exists()
 
 
-def test_models_enable_unknown_model_nonzero_exit():
+def test_models_enable_unknown_model_nonzero_exit(admin_server):
     """enable on a non-pulled model should nonzero with a clear message."""
     r = _run("models", "enable", "bogus-model-xyz")
     assert r.returncode != 0
@@ -445,12 +445,12 @@ def test_models_enable_unknown_model_nonzero_exit():
     assert "not pulled" in combined or "error" in combined
 
 
-def test_models_disable_unknown_model_nonzero_exit():
+def test_models_disable_unknown_model_nonzero_exit(admin_server):
     r = _run("models", "disable", "bogus-model-xyz")
     assert r.returncode != 0
 
 
-def test_models_list_shows_known_model_regardless_of_pull_status():
+def test_models_list_shows_known_model_regardless_of_pull_status(admin_server):
     """List includes bark-small with whatever status it has."""
     r = _run("models", "list")
     assert r.returncode == 0
@@ -461,7 +461,7 @@ def test_models_list_shows_known_model_regardless_of_pull_status():
 # --- v0.11.0: curated recommendations + filters in `muse models list` ------
 
 
-def test_models_list_shows_recommended_status_for_curated_unpulled():
+def test_models_list_shows_recommended_status_for_curated_unpulled(admin_server):
     """A curated model that hasn't been pulled shows up as [recommended]."""
     r = _run("models", "list")
     assert r.returncode == 0
@@ -471,7 +471,7 @@ def test_models_list_shows_recommended_status_for_curated_unpulled():
     assert "recommended" in combined.lower()
 
 
-def test_models_list_filter_modality_chat_completion():
+def test_models_list_filter_modality_chat_completion(admin_server):
     r = _run("models", "list", "--modality", "chat/completion")
     assert r.returncode == 0
     combined = r.stdout + r.stderr
@@ -481,7 +481,7 @@ def test_models_list_filter_modality_chat_completion():
     assert "kokoro" not in combined.lower() or "no models" in combined.lower()
 
 
-def test_models_list_filter_available_excludes_disabled_and_enabled():
+def test_models_list_filter_available_excludes_disabled_and_enabled(admin_server):
     """--available shows only models you could install."""
     r = _run("models", "list", "--available")
     assert r.returncode == 0
@@ -491,7 +491,7 @@ def test_models_list_filter_available_excludes_disabled_and_enabled():
     assert "[disabled" not in combined
 
 
-def test_models_list_filter_installed_only():
+def test_models_list_filter_installed_only(admin_server):
     """--installed shows only catalog entries (none in fresh test env -> empty)."""
     r = _run("models", "list", "--installed")
     assert r.returncode == 0

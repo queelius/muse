@@ -35,7 +35,7 @@ def _parse(blocks):
 
 
 class TestRegistry:
-    def test_nine_admin_tools(self, server):
+    def test_ten_admin_tools(self, server):
         names = {t.name for t in server.tools}
         expected = {
             "muse_list_models",
@@ -46,10 +46,11 @@ class TestRegistry:
             "muse_enable_model",
             "muse_disable_model",
             "muse_probe_model",
+            "muse_release_idle",
             "muse_get_jobs",
         }
         assert names == expected
-        assert len(server.tools) == 9
+        assert len(server.tools) == 10
 
     def test_each_tool_has_description(self, server):
         for t in server.tools:
@@ -253,6 +254,16 @@ class TestProbeModel:
         server.client.admin.probe.return_value = {"job_id": "j", "status": "pending"}
         out = _parse(server.call_handler("muse_probe_model", {"model_id": "x"}))
         assert "muse_get_jobs" in out["poll_with"]
+
+
+class TestReleaseIdle:
+    def test_returns_released_and_skipped(self, server):
+        body = {"released": [{"model_id": "a"}],
+                "skipped": [{"model_id": "b", "reason": "in_use"}]}
+        server.client.admin.release_idle.return_value = body
+        out = _parse(server.call_handler("muse_release_idle", {}))
+        assert out == body
+        server.client.admin.release_idle.assert_called_once_with()
 
 
 class TestGetJobs:

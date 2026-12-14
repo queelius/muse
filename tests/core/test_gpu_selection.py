@@ -334,7 +334,7 @@ def test_logistics_and_llms_txt_name_the_cards(nvml):
     ) in lines
 
 
-def test_config_show_reports_resolved_cards(nvml, monkeypatch):
+def test_config_show_reports_resolved_cards(nvml, monkeypatch, admin_server):
     from typer.testing import CliRunner
 
     from muse.cli import app
@@ -343,10 +343,12 @@ def test_config_show_reports_resolved_cards(nvml, monkeypatch):
     _gpus(monkeypatch, "1")
     r = CliRunner().invoke(app, ["config", "show", "--json"])
     assert r.exit_code == 0
-    row = next(x for x in json.loads(r.stdout) if x["key"] == "server.gpus")
+    body = json.loads(r.stdout)
+    row = next(x for x in body["settings"] if x["key"] == "server.gpus")
     assert row["value"] == "1"
     assert row["source"] == "env"
-    assert [c["uuid"] for c in row["resolved"]] == ["GPU-bbbb2222"]
+    assert [c["uuid"] for c in body["gpus"]] == ["GPU-bbbb2222"]
+    assert body["gpu_error"] is None
 
     _gpus(monkeypatch, "9")
     r = CliRunner().invoke(app, ["config", "show"])

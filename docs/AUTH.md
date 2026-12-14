@@ -30,7 +30,13 @@ where `U` (`endpoint_universe()`) is the finite, deterministic tuple of
 every HTTP endpoint Muse serves:
 
 - **Static routes** across five groups (`discovery`, `telemetry`,
-  `submit`, `auth`, `admin`), and
+  `submit`, `auth`, `admin`). The `admin` endpoints are the rows of the
+  admin operation table (`muse.admin.spec.ADMIN_OPS`), the same table that
+  builds the routes and the management CLI, so a new admin route is in `U`
+  without a second edit. Every management command (`muse pull`,
+  `muse models ...`, `muse config ...`) calls one of these endpoints, so a
+  token for it needs the matching `admin` scope. The `muse auth` commands
+  run locally against `tokens.yaml` and need no server. And
 - **Dynamic inference routes** discovered via AST from
   `muse.core.discovery.modality_discovery()` (each tagged
   `group="inference"` and `modality="<tag>"`).

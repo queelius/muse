@@ -305,8 +305,9 @@ def test_admin_warmup_refuses_stale_provenance_before_admission(entry):
 
 
 def test_admin_enable_refuses_stale_provenance_before_admission(entry):
-    from muse.admin.jobs import JobStore
+    from muse.admin.jobs import JobStore, run_job
     from muse.admin.operations import enable_model
+    from muse.cli_impl.supervisor import clear_supervisor_state, set_supervisor_state
 
     entry["revision"] = "2" * 40
     catalog._write_catalog({MODEL: entry})
@@ -315,7 +316,11 @@ def test_admin_enable_refuses_stale_provenance_before_admission(entry):
     state.director.enable_fn = lambda model_id: calls.append(model_id) or 9001
     store = JobStore()
     job = store.create("enable", MODEL)
-    enable_model(MODEL, state=state, store=store, job=job)
+    set_supervisor_state(state)
+    try:
+        run_job(store, job, enable_model, model_id=MODEL)
+    finally:
+        clear_supervisor_state()
     assert job.state == "failed"
     assert "provenance" in job.error
     assert calls == []

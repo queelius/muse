@@ -19,13 +19,13 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from muse.admin.auth import ADMIN_TOKEN_ENV, verify_admin_token
+from muse.admin.auth import ADMIN_TOKEN_ENV
 from muse.admin.client import AdminClient, AdminClientError
 from muse.admin.operations import OperationError, warmup_model
-from muse.admin.routes.models import build_models_router
+from muse.admin.routes import build_admin_router
 from muse.cli_impl.supervisor import (
     SupervisorState,
     clear_supervisor_state,
@@ -226,11 +226,7 @@ def auth_app():
     from muse.admin.errors import install_admin_error_handler
 
     app = FastAPI()
-    app.include_router(
-        build_models_router(),
-        prefix="/v1/admin",
-        dependencies=[Depends(verify_admin_token)],
-    )
+    app.include_router(build_admin_router())
     install_admin_error_handler(app)
     return app
 
@@ -266,7 +262,7 @@ class TestWarmupRoute:
             return {"model_id": model_id, "worker_port": 9123}
 
         monkeypatch.setattr(
-            "muse.admin.routes.models.warmup_model", fake_warmup,
+            "muse.admin.manage.warmup_model", fake_warmup,
         )
         state = SupervisorState(workers=[], device="cpu")
         set_supervisor_state(state)
@@ -288,7 +284,7 @@ class TestWarmupRoute:
             )
 
         monkeypatch.setattr(
-            "muse.admin.routes.models.warmup_model", fake_warmup,
+            "muse.admin.manage.warmup_model", fake_warmup,
         )
         state = SupervisorState(workers=[], device="cpu")
         set_supervisor_state(state)
@@ -308,7 +304,7 @@ class TestWarmupRoute:
             )
 
         monkeypatch.setattr(
-            "muse.admin.routes.models.warmup_model", fake_warmup,
+            "muse.admin.manage.warmup_model", fake_warmup,
         )
         state = SupervisorState(workers=[], device="cpu")
         set_supervisor_state(state)

@@ -218,9 +218,12 @@ def test_supervisor_signal_releases_worker_ports_and_registry(tmp_path, shutdown
                 response = client.post("/v1/embeddings", json={"model": "signal-test-model", "input": "hello"})
                 assert response.status_code == 200, f"{response.text}\n{log.read_text()}"
                 assert response.json()["data"][0]["embedding"] == [0.25, 0.75]
-                response = client.get("/v1/admin/workers", headers={"Authorization": "Bearer signal-test-token"})
-                response.raise_for_status()
-                spec, = response.json()["workers"]
+            # The resource registry records each worker's pid and port.
+            spec, = [
+                {"pid": record.pid, "port": record.port}
+                for record in list_resources(catalog_dir=catalog_dir)
+                if record.pid != proc.pid
+            ]
             worker = psutil.Process(spec["pid"])
             assert worker.ppid() == proc.pid
             assert {record.pid for record in list_resources(catalog_dir=catalog_dir)} == {proc.pid, worker.pid}

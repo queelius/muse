@@ -450,19 +450,16 @@ def test_revision_on_file_uri_is_refused_before_work(catalog):
 # --- CLI ------------------------------------------------------------------
 
 
-def test_cli_reports_an_update_between_commits(catalog, capsys):
-    from muse.cli_impl.pull_cmd import run_pull
+def test_cli_reports_an_update_between_commits(catalog, capsys, admin_server):
+    from muse.cli import main
 
     fake = _CatalogFake({None: COMMIT_A, COMMIT_A: COMMIT_A, "main": COMMIT_B})
     R.register_resolver(fake)
-    assert run_pull("hf://org/Thing", no_probe=True, verbose=False, base=None,
-                    model_id=None) == 0
+    assert main(["pull", "hf://org/Thing", "--no-probe"]) == 0
     assert f"thing installed at revision {COMMIT_A}" in capsys.readouterr().out
-    assert run_pull("thing", no_probe=True, verbose=False, base=None,
-                    model_id=None) == 0
+    assert main(["pull", "thing", "--no-probe"]) == 0
     assert f"thing stays at revision {COMMIT_A}" in capsys.readouterr().out
-    assert run_pull("thing", no_probe=True, verbose=False, base=None,
-                    model_id=None, revision="main") == 0
+    assert main(["pull", "thing", "--no-probe", "--revision", "main"]) == 0
     assert (f"thing updated from revision {COMMIT_A} to {COMMIT_B}"
             in capsys.readouterr().out)
 
@@ -471,31 +468,31 @@ def test_cli_reports_an_update_between_commits(catalog, capsys):
     ("file:///tmp/x.gguf", "main", "SHA-256"),
     ("hf://org/Thing", "a b", "revision must be"),
 ])
-def test_cli_revision_errors_exit_2(catalog, capsys, identifier, revision, needle):
-    from muse.cli_impl.pull_cmd import run_pull
+def test_cli_revision_errors_exit_2(catalog, capsys, admin_server, identifier, revision,
+                                    needle):
+    """Refused by the pull route before any job starts."""
+    from muse.cli import main
     from muse.core.resolvers_file import FileResolver
 
     R.register_resolver(FileResolver())
     R.register_resolver(_CatalogFake({}))
 
-    rc = run_pull(identifier, no_probe=True, verbose=False, base=None,
-                  model_id=None, revision=revision)
-    assert rc == 2
-    assert needle in capsys.readouterr().err
+    assert main(["pull", identifier, "--no-probe", "--revision", revision]) == 2
+    err = capsys.readouterr().err
+    assert "invalid_parameter" in err and needle in err
 
 
-def test_cli_unknown_revision_exits_2(catalog, capsys):
-    from muse.cli_impl.pull_cmd import run_pull
+def test_cli_unknown_revision_exits_2(catalog, capsys, admin_server):
+    """Found only when the job resolves the repo: the job fails with rc 2."""
+    from muse.cli import main
 
     class _Unknown(_CatalogFake):
         def resolve(self, uri, **options):
             raise RevisionError("'org/Thing' has no revision 'nope'")
 
     R.register_resolver(_Unknown({}))
-    rc = run_pull("hf://org/Thing", no_probe=True, verbose=False, base=None,
-                  model_id=None, revision="nope")
-    assert rc == 2
-    assert "has no revision 'nope'" in capsys.readouterr().err
+    assert main(["pull", "hf://org/Thing", "--no-probe", "--revision", "nope"]) == 2
+    assert "has no revision 'nope'" in capsys.readouterr().out
 
 
 # --- published facts --------------------------------------------------------
@@ -521,7 +518,7 @@ def test_capabilities_and_llms_txt_name_the_providers():
 
 
 def test_models_list_json_includes_the_installed_revision(monkeypatch):
-    from muse.cli_impl import models_list as ml
+    from muse.admin import model_rows as ml
 
     entry = SimpleNamespace(modality="x/y", description="d", extra={})
     monkeypatch.setattr(ml, "_load_known_models", lambda: {"m": entry, "n": entry})
@@ -538,27 +535,28 @@ def test_models_list_json_includes_the_installed_revision(monkeypatch):
 
 
 def test_admin_route_validates_revision(tmp_path, monkeypatch):
-    from muse.admin.routes.models import _pull_options
+    from muse.admin.manage import pull_precheck
+    from muse.admin.operations import OperationError
 
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
-    assert _pull_options({"revision": "v1"}, "hf://o/r") == {"revision": "v1"}
-    for body, ident in (({"revision": "main"}, "file:///tmp/x.gguf"),
-                        ({"revision": "a b"}, "hf://o/r"),
-                        ({"revision": ""}, "hf://o/r")):
-        out = _pull_options(body, ident)
-        assert not isinstance(out, dict) and out.status_code == 400
+    pull_precheck(identifier="hf://o/r", revision="v1")
+    for revision, ident in (("main", "file:///tmp/x.gguf"), ("a b", "hf://o/r"),
+                            ("", "hf://o/r")):
+        with pytest.raises(OperationError) as exc:
+            pull_precheck(identifier=ident, revision=revision)
+        assert exc.value.status == 400
 
 
-def test_admin_job_passes_revision_to_the_cli(tmp_path):
-    from muse.admin.jobs import JobStore
-    from muse.admin.operations import pull_model
+def test_admin_job_passes_revision_to_the_pull(tmp_path):
+    from muse.admin.jobs import JobStore, run_job
+    from muse.admin.manage import pull
 
     store = JobStore()
     job = store.create("pull", "hf://o/r")
-    with patch("muse.admin.operations._run_subprocess_into_job") as run:
-        pull_model("hf://o/r", store=store, job=job, revision="v1")
-    cmd = run.call_args.args[0]
-    assert "--revision=v1" in cmd and cmd[-2:] == ["--", "hf://o/r"]
+    with patch("muse.core.catalog.pull", return_value="r") as catalog_pull:
+        run_job(store, job, pull, identifier="hf://o/r", revision="v1", no_probe=True)
+    assert job.state == "done"
+    assert catalog_pull.call_args.kwargs["revision"] == "v1"
 
 
 def test_admin_client_and_mcp_send_revision():
@@ -579,15 +577,10 @@ def test_admin_client_and_mcp_send_revision():
     assert mcp_client.admin.pull.call_args.kwargs["revision"] == "v1"
 
 
-def test_models_info_shows_the_revision(monkeypatch):
-    from muse.cli_impl.models_info_display import format_info
-    from muse.core.catalog import CatalogEntry
+def test_models_info_shows_the_revision(catalog):
+    from muse.admin.manage import models_info
+    from muse.core.catalog import pull
 
-    monkeypatch.setattr("muse.cli_impl.supervisor._host_auto_uses_cuda", lambda: False)
-    entry = CatalogEntry(
-        model_id="m", modality="audio/speech", backend_path="a.b:C",
-        hf_repo="o/r", description="d", pip_extras=(), system_packages=(), extra={},
-    )
-    out = format_info("m", catalog_known={"m": entry},
-                      catalog_data={"enabled": True, "revision": COMMIT_A})
-    assert f"revision:        {COMMIT_A}" in out
+    R.register_resolver(_CatalogFake({None: COMMIT_A}))
+    pull("hf://org/Thing")
+    assert models_info(model_id="thing")["revision"] == COMMIT_A

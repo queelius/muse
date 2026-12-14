@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from muse.cli_impl.pull_errors import friendly_pull_error
+from muse.admin.manage import friendly_pull_error
 
 
 def _make(cls, message, status=401):
@@ -90,16 +90,22 @@ class TestUnrecognized:
         assert friendly_pull_error("x", KeyError("unknown id")) is None
 
 
-class TestPullCommandWiring:
-    """The `muse pull` command turns a gated-repo error into a clean
-    non-zero exit + message, not a ~200-line traceback."""
+class _Ctx:
+    def __init__(self):
+        self.lines: list[str] = []
 
-    def test_gated_pull_exits_1_with_clean_message(self, monkeypatch):
-        from typer.testing import CliRunner
+    def emit(self, line: str = "") -> None:
+        self.lines.append(line)
 
+
+class TestPullJobWiring:
+    """The pull job turns a gated-repo error into a clean failed result and
+    message, not a ~200-line traceback."""
+
+    def test_gated_pull_fails_with_clean_message(self, monkeypatch):
         import muse.core.catalog as catalog
         from huggingface_hub.errors import GatedRepoError
-        from muse.cli import app
+        from muse.admin.manage import pull
 
         exc = _make(GatedRepoError, "Access to model X is restricted", status=401)
         exc.repo_id = "black-forest-labs/FLUX.1-schnell"
@@ -108,31 +114,25 @@ class TestPullCommandWiring:
             raise exc
 
         monkeypatch.setattr(catalog, "pull", _boom)
+        ctx = _Ctx()
+        result = pull(ctx, identifier="flux-schnell")
 
-        result = CliRunner().invoke(app, ["pull", "flux-schnell"])
-
-        assert result.exit_code == 1
-        assert "Traceback" not in result.output
-        assert "gated" in result.output.lower()
-        assert "https://huggingface.co/black-forest-labs/FLUX.1-schnell" in result.output
+        assert result["returncode"] == 1
+        output = "\n".join(ctx.lines)
+        assert "Traceback" not in output
+        assert "gated" in output.lower()
+        assert "https://huggingface.co/black-forest-labs/FLUX.1-schnell" in output
 
     def test_unrecognized_pull_error_still_raises(self, monkeypatch):
-        from typer.testing import CliRunner
-
         import muse.core.catalog as catalog
-        from muse.cli import app
+        from muse.admin.manage import pull
 
         def _boom(identifier, *, base_override=None, model_id=None):
             raise RuntimeError("some genuinely unexpected bug")
 
         monkeypatch.setattr(catalog, "pull", _boom)
-
-        result = CliRunner().invoke(app, ["pull", "whatever"])
-
-        # Not swallowed: non-zero exit, and the real exception surfaced.
-        assert result.exit_code != 0
-        assert result.exception is not None
-        assert isinstance(result.exception, RuntimeError)
+        with pytest.raises(RuntimeError):
+            pull(_Ctx(), identifier="whatever")
 
 
 class TestResolverErrors:

@@ -1,4 +1,4 @@
-"""Unit tests for cli_impl/models_list row-builder + filters.
+"""Unit tests for admin/model_rows (GET /v1/admin/models) row-builder + filters.
 
 Distinct from tests/test_cli.py which subprocesses `python -m muse.cli`
 end-to-end. These tests poke the row-building logic directly: faster,
@@ -6,18 +6,13 @@ more precise, and don't need a full venv to run.
 """
 from __future__ import annotations
 
-import json
-from io import StringIO
-from unittest.mock import patch
 
 import pytest
 
-from muse.cli_impl.models_list import (
+from muse.admin.model_rows import (
     _ListRow,
     _model_memory_display,
-    build_rows,
     filter_rows,
-    run_models_list,
 )
 
 
@@ -168,7 +163,7 @@ def test_build_rows_probes_the_host_once_per_listing(monkeypatch):
     with many auto rows must ask once, not once per row."""
     from types import SimpleNamespace
 
-    import muse.cli_impl.models_list as ml
+    import muse.admin.model_rows as ml
 
     calls = []
     monkeypatch.setattr(
@@ -229,40 +224,6 @@ def test_memory_display_mps_device_pin_reads_mps_bucket():
 # JSON output -------------------------------------------------------------
 
 
-def test_json_output_shape(sample_rows):
-    """run_models_list --json emits a list of dicts with stable schema."""
-    captured = StringIO()
-    with patch("muse.cli_impl.models_list.build_rows", return_value=sample_rows):
-        with patch("sys.stdout", captured):
-            rc = run_models_list(
-                modality=None, installed=False, available=False,
-                as_json=True, no_color=False,
-            )
-    assert rc == 0
-    parsed = json.loads(captured.getvalue())
-    assert len(parsed) == 4
-    keys = set(parsed[0])
-    assert {"id", "modality", "status", "description", "memory"} <= keys
-
-
-def test_json_output_filter_excludes_correct_rows(sample_rows):
-    """Negative assertions are precise via JSON: --available excludes
-    enabled and disabled rows, no exceptions."""
-    captured = StringIO()
-    with patch("muse.cli_impl.models_list.build_rows", return_value=sample_rows):
-        with patch("sys.stdout", captured):
-            run_models_list(
-                modality=None, installed=False, available=True,
-                as_json=True, no_color=False,
-            )
-    parsed = json.loads(captured.getvalue())
-    statuses = {r["status"] for r in parsed}
-    assert statuses == {"recommended", "available"}
-    assert "enabled_loaded" not in statuses
-    assert "enabled_unloaded" not in statuses
-    assert "disabled" not in statuses
-
-
 # v0.40.0 lazy-load: enabled_unloaded state ---------------------------------
 
 
@@ -270,7 +231,7 @@ def test_build_rows_classifies_loaded_vs_unloaded(monkeypatch, tmp_path):
     """When the director reports a model as currently loaded, it
     classifies as enabled_loaded. Catalog-enabled but not in director
     state -> enabled_unloaded."""
-    from muse.cli_impl import models_list as ml
+    from muse.admin import model_rows as ml
 
     # Two pulled+enabled models: one is in director.loaded, the other isn't.
     # Stub catalog/curated/known so build_rows returns deterministic shape.
@@ -300,7 +261,7 @@ def test_build_rows_classifies_loaded_vs_unloaded(monkeypatch, tmp_path):
 def test_build_rows_director_unreachable_treats_all_as_unloaded(monkeypatch):
     """When the director isn't reachable (CLI used outside a running
     supervisor), every catalog-enabled row falls back to enabled_unloaded."""
-    from muse.cli_impl import models_list as ml
+    from muse.admin import model_rows as ml
 
     fake_known = {
         "a": _FakeKnown("a", "audio/speech", "a"),
@@ -333,147 +294,31 @@ class _FakeKnown:
         self.extra = {}
 
 
-# v0.47.4: read loaded ids from the PUBLIC /v1/models endpoint ------------
+def test_director_loaded_ids_reads_this_servers_director():
+    from muse.admin import model_rows as ml
+    import threading
+    from types import SimpleNamespace
 
-
-class _FakeResp:
-    def __init__(self, status_code, payload):
-        self.status_code = status_code
-        self._payload = payload
-
-    def json(self):
-        return self._payload
-
-
-def _fake_httpx_client(*, captured_urls, resp=None, raise_exc=None):
-    """Build a fake httpx.Client class recording GET urls."""
-
-    class _FakeClient:
-        def __init__(self, *a, **kw):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def get(self, url):
-            captured_urls.append(url)
-            if raise_exc is not None:
-                raise raise_exc
-            return resp
-
-    return _FakeClient
-
-
-def test_director_loaded_ids_uses_public_v1_models(monkeypatch):
-    """`_director_loaded_ids` reads the PUBLIC GET /v1/models endpoint
-    (no admin token), returning the ids of entries with loaded == True.
-    /v1/models carries `loaded: bool` per entry since v0.47.3."""
-    from muse.cli_impl import models_list as ml
-
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
-    monkeypatch.setenv("MUSE_SERVER", "http://server:8000")
-
-    urls: list[str] = []
-    payload = {"object": "list", "data": [
-        {"id": "hot-a", "loaded": True},
-        {"id": "hot-b", "loaded": True},
-        {"id": "cold-c", "loaded": False},
-    ]}
-    monkeypatch.setattr(
-        "httpx.Client",
-        _fake_httpx_client(captured_urls=urls, resp=_FakeResp(200, payload)),
+    from muse.cli_impl.supervisor import (
+        SupervisorState, clear_supervisor_state, set_supervisor_state,
     )
 
-    loaded = ml._director_loaded_ids()
-    assert loaded == {"hot-a", "hot-b"}
-    assert urls == ["http://server:8000/v1/models"]
-
-
-def test_director_loaded_ids_works_without_token(monkeypatch):
-    """The endpoint is public: a loaded set is returned even with no
-    MUSE_ADMIN_TOKEN set (the old admin-only path returned empty here)."""
-    from muse.cli_impl import models_list as ml
-
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
-    monkeypatch.delenv("MUSE_SERVER", raising=False)
-
-    urls: list[str] = []
-    payload = {"data": [{"id": "loaded-one", "loaded": True}]}
-    monkeypatch.setattr(
-        "httpx.Client",
-        _fake_httpx_client(captured_urls=urls, resp=_FakeResp(200, payload)),
-    )
-
-    assert ml._director_loaded_ids() == {"loaded-one"}
-    # Default base URL when MUSE_SERVER is unset.
-    assert urls == ["http://localhost:8000/v1/models"]
-
-
-def test_director_loaded_ids_server_unreachable_returns_empty(monkeypatch):
-    """When /v1/models is unreachable, return an empty set so every
-    catalog-enabled row falls back to enabled_unloaded."""
-    import httpx
-
-    from muse.cli_impl import models_list as ml
-
-    monkeypatch.setattr(
-        "httpx.Client",
-        _fake_httpx_client(
-            captured_urls=[],
-            raise_exc=httpx.ConnectError("down", request=None),
-        ),
-    )
+    state = SupervisorState(workers=[], device="cpu")
+    state.director = SimpleNamespace(lock=threading.Lock(), loaded={"a": object()})
+    set_supervisor_state(state)
+    try:
+        assert ml._director_loaded_ids() == {"a"}
+    finally:
+        clear_supervisor_state()
     assert ml._director_loaded_ids() == set()
 
 
-def test_director_loaded_ids_non_200_returns_empty(monkeypatch):
-    """A non-200 /v1/models response yields an empty loaded set."""
-    from muse.cli_impl import models_list as ml
-
-    monkeypatch.setattr(
-        "httpx.Client",
-        _fake_httpx_client(
-            captured_urls=[], resp=_FakeResp(503, {"data": []}),
-        ),
-    )
-    assert ml._director_loaded_ids() == set()
-
-
-def test_director_loaded_ids_ignores_unloaded_and_malformed(monkeypatch):
-    """Entries that are unloaded, malformed, or missing an id do not
-    contribute to the loaded set."""
-    from muse.cli_impl import models_list as ml
-
-    payload = {"data": [
-        {"id": "good", "loaded": True},
-        {"id": "unloaded", "loaded": False},
-        {"loaded": True},          # no id
-        {"id": "", "loaded": True},  # empty id
-        "not-a-dict",
-        {"id": "no-loaded-key"},   # absent loaded -> treated as not loaded
-    ]}
-    monkeypatch.setattr(
-        "httpx.Client",
-        _fake_httpx_client(captured_urls=[], resp=_FakeResp(200, payload)),
-    )
-    assert ml._director_loaded_ids() == {"good"}
-
-
-def test_json_output_no_memory_for_unprobed_unannotated():
-    """Rows with no memory data emit memory: null, not a fake key."""
-    rows = [_ListRow(
+def test_row_json_shape():
+    row = _ListRow(
         id="x", modality="m", status="available", description="d",
         mem_str="-", mem_gb=None, mem_device="GPU",
-    )]
-    captured = StringIO()
-    with patch("muse.cli_impl.models_list.build_rows", return_value=rows):
-        with patch("sys.stdout", captured):
-            run_models_list(
-                modality=None, installed=False, available=False,
-                as_json=True, no_color=False,
-            )
-    parsed = json.loads(captured.getvalue())
-    assert parsed[0]["memory"] is None
+    )
+    assert row.as_json() == {
+        "id": "x", "modality": "m", "status": "available", "description": "d",
+        "memory": None, "memory_display": "-", "revision": None,
+    }

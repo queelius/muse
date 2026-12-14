@@ -355,8 +355,9 @@ appear on the speech tool and be absent from the saved-voice tools.
 - Use `--filter inference` to omit admin tools or `--filter admin` for
   administration only. `muse_list_models` and `muse_search_models` work
   without an admin token. Poll `muse_get_jobs` with the `job_id` returned by
-  pull, enable and probe.
-- `muse_pull_model` (and `POST /v1/admin/models/_/pull`) takes
+  pull, enable and probe. `muse_release_idle` unloads every model with no
+  request in flight and lists what it released and skipped.
+- `muse_pull_model` (and `POST /v1/admin/models/pull`) takes
   `identifier` plus `modality`, `revision`, `id`, `base` and `no_probe`.
   `revision` is a commit, tag or branch; the pull installs the commit it
   resolves to. `server.pull` in `GET /v1/capabilities` lists the installed

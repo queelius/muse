@@ -139,12 +139,12 @@ def test_curated_entry_and_contradicting_modality(tmp_path, monkeypatch):
         cp.pull(entry.uri, modality="audio/speech")
 
 
-def test_cli_pull_modality_errors_exit_2(capsys):
-    from muse.cli_impl.pull_cmd import run_pull
+def test_cli_pull_modality_errors_exit_2(capsys, admin_server):
+    """Refused before any job starts: 400 from the pull route, exit 2."""
+    from muse.cli import main
 
-    common = dict(no_probe=True, verbose=False, base=None, model_id=None)
-    assert run_pull("kokoro-82m", modality="audio/speech", **common) == 2
-    assert run_pull("hf://org/x", modality="audio/nope", **common) == 2
+    assert main(["pull", "kokoro-82m", "--modality", "audio/speech", "--no-probe"]) == 2
+    assert main(["pull", "hf://org/x", "--modality", "audio/nope", "--no-probe"]) == 2
     err = capsys.readouterr().err
     assert "resolver URIs" in err
     assert "audio/nope" in err

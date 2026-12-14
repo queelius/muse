@@ -111,22 +111,9 @@ def test_projected_cli_roundtrips_against_live_http(tmp_path, monkeypatch):
     transport = httpx.ASGITransport(app=app)
     real_client = httpx.Client
 
-    # Route projected CLI httpx calls through ASGI TestClient.
-    test_client = TestClient(app)
-
-    class _PatchedClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def request(self, method, url, params=None, headers=None):
-            rel = url.replace("http://frodo:8000", "")
-            return test_client.request(method, rel, params=params, headers=headers)
+    # Route projected CLI httpx calls through an ASGI TestClient.
+    def _PatchedClient(*args, **kwargs):
+        return TestClient(app, base_url="http://frodo:8000")
 
     try:
         with patch("httpx.Client", _PatchedClient):
@@ -166,7 +153,10 @@ def test_projected_cli_roundtrips_against_live_http(tmp_path, monkeypatch):
                 ["telemetry", "series", "--metric", "vram", "--window", "1h", "--server", "http://frodo:8000"],
             )
             assert r.exit_code == 0, r.output
-            assert "GPU working set" in r.output
+            assert "metric: vram" in r.output
+            header = next(ln for ln in r.output.splitlines() if ln.startswith("t "))
+            assert header.split() == ["t", "avg", "free", "used", "peak"]
+            assert " UTC" in r.output or "-" in r.output.splitlines()[-1].split()[0]
 
             # 5. muse telemetry logs kokoro-82m --limit 1 --json
             r = runner.invoke(

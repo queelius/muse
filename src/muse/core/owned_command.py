@@ -25,7 +25,6 @@ from dataclasses import dataclass
 from typing import Any, BinaryIO, Sequence
 
 from muse.core.owned_process import (
-    MANAGED_JOB_GROUP_ENV,
     REAL_POPEN_TYPE,
     BoundedTail,
     cleanup_deadlines,
@@ -55,7 +54,6 @@ _CAPTURE_JOIN_TIMEOUT = 1.0
 _CLEANUP_TIMEOUT = 5.0
 _OS_NAME = os.name
 _REAL_POPEN_TYPE = REAL_POPEN_TYPE
-_MANAGED_JOB_GROUP_ENV = MANAGED_JOB_GROUP_ENV
 
 
 @dataclass
@@ -123,15 +121,7 @@ def _spawn_owned(
     env: Mapping[str, str] | None = None,
 ) -> _OwnedProcess:
     """Start one installer in an isolated group and retain its exact handle."""
-    popen_kwargs: dict[str, Any] = {}
-    # Inside an admin job the job's outer group is authoritative: a nested
-    # session would escape the group JobStore drains, so the installer stays
-    # in it and owns no group of its own (exact-handle fallback cleanup).
-    if not (
-        _OS_NAME == "posix"
-        and os.environ.get(_MANAGED_JOB_GROUP_ENV) == "1"
-    ):
-        popen_kwargs.update(new_process_group_kwargs(_OS_NAME))
+    popen_kwargs: dict[str, Any] = dict(new_process_group_kwargs(_OS_NAME))
     if capture_output:
         # Unbuffered FileIO lets cleanup close the stream object itself. A raw
         # os.close(fd) would leave a Python wrapper holding the old number and

@@ -364,21 +364,6 @@ class TestVenvPython:
 
 
 class TestCreateVenv:
-    def test_managed_job_child_does_not_escape_outer_process_group(self):
-        process = _mock_process()
-        with patch("muse.core.owned_command._OS_NAME", "posix"), \
-             patch.dict(
-                 os.environ,
-                 {"MUSE_MANAGED_JOB_PROCESS_GROUP": "1"},
-             ), \
-             patch("muse.core.venv.os.getpgid", return_value=31337), \
-             patch("muse.core.venv.os.getpgrp", return_value=31337), \
-             patch("muse.core.venv.subprocess.Popen", return_value=process) as popen:
-            owned = owned_command_module._spawn_owned(["mock-installer"], capture_output=False)
-
-        assert owned.process is process
-        assert "start_new_session" not in popen.call_args.kwargs
-
     def test_calls_python_venv_module_in_isolated_group(self, tmp_path):
         process = _mock_process()
         target = tmp_path / "myenv"

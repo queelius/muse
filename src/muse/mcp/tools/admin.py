@@ -1,6 +1,6 @@
 """Admin & observability tools wrapping muse.admin.client.AdminClient.
 
-Nine tools cover the admin + live status surface (`/status`, `/v1/admin/*`):
+Ten tools cover the admin + live status surface (`/status`, `/v1/admin/*`):
 
   - muse_list_models           public catalog overview (/v1/models)
   - muse_get_status            live pools, workers, queues, and models (/status)
@@ -10,6 +10,7 @@ Nine tools cover the admin + live status surface (`/status`, `/v1/admin/*`):
   - muse_enable_model          load into a worker
   - muse_disable_model         unload from a worker
   - muse_probe_model           measure VRAM / RAM
+  - muse_release_idle          unload every idle model now
   - muse_get_jobs              poll a single job or list recent jobs
 
 Long-running ops (pull, probe, enable) return a job_id to the LLM and
@@ -118,6 +119,10 @@ def _handle_probe_model(client: MuseClient, args: dict) -> list[dict]:
         ),
         "10 seconds to 5 minutes per model",
     )
+
+
+def _handle_release_idle(client: MuseClient, args: dict) -> list[dict]:
+    return [json_block(client.admin.release_idle())]
 
 
 def _handle_get_jobs(client: MuseClient, args: dict) -> list[dict]:
@@ -422,6 +427,23 @@ ADMIN_TOOLS.extend([
             },
         ),
         handler=_handle_probe_model,
+    ),
+    ToolEntry(
+        tool=Tool(
+            name="muse_release_idle",
+            title="Release idle models",
+            annotations=_CHANGE,
+            description=(
+                "Unload every model that has no request in flight, now, so "
+                "another program can use the GPU without waiting for idle "
+                "timeouts. Models in use, and models sharing a worker with "
+                "one, stay loaded. Returns `released` and `skipped` (with a "
+                "reason each). Released models reload on their next request. "
+                "Synchronous. Requires admin token."
+            ),
+            inputSchema={"type": "object", "properties": {}},
+        ),
+        handler=_handle_release_idle,
     ),
     ToolEntry(
         tool=Tool(

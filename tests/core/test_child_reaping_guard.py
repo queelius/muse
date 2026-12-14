@@ -40,7 +40,6 @@ _ALLOWED: dict[tuple[str, str], str] = {
     ("core/owned_process.py", "signal_live_fallback_leader"): "send_signal on "
         "an unpinnable child the caller just saw unreaped under its lock",
     # Exact-child signals by the owners, each under its owning lock.
-    ("admin/jobs.py", "_signal_target"): "under target.process_lock",
     ("cli_impl/supervisor.py", "_signal_worker_process"): "caller holds "
         "spec.process_lock",
     ("cli_impl/supervisor.py", "_signal_worker_target"): "under spec.process_lock",

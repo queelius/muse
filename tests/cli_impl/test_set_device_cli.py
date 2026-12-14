@@ -2,19 +2,21 @@
 
 The verb writes a per-model `device_override` into the catalog (operator
 knob), overriding the manifest device pin + --device flag at load time
-(see catalog.load_backend precedence). Catalog-only: takes effect on the
-model's next cold load.
+(see catalog.load_backend precedence). It takes effect on the model's next
+cold load. The command is a client of POST /v1/admin/models/{id}/device,
+served here by the `admin_server` fixture.
 """
 from __future__ import annotations
 
 from unittest.mock import patch
 
 import pytest
-import typer
+
+from muse.cli import main
 
 
 @pytest.fixture
-def tmp_catalog(tmp_path, monkeypatch):
+def tmp_catalog(tmp_path, monkeypatch, admin_server):
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
     yield tmp_path
 
@@ -28,60 +30,39 @@ def _pull_bark():
         pull("bark-small")
 
 
-def test_set_device_writes_override(tmp_catalog):
-    from muse.cli import models_set_device, Device
+def test_set_device_writes_override(tmp_catalog, capsys):
     from muse.core.catalog import _read_catalog
     _pull_bark()
 
-    models_set_device("bark-small", Device.cuda, clear=False)
+    assert main(["models", "set-device", "bark-small", "cuda"]) == 0
 
     assert _read_catalog()["bark-small"]["device_override"] == "cuda"
+    assert "next cold load" in capsys.readouterr().out
 
 
 def test_set_device_clear_removes_override(tmp_catalog):
-    from muse.cli import models_set_device, Device
     from muse.core.catalog import _read_catalog
     _pull_bark()
 
-    models_set_device("bark-small", Device.cuda, clear=False)
-    models_set_device("bark-small", None, clear=True)
+    assert main(["models", "set-device", "bark-small", "cuda"]) == 0
+    assert main(["models", "set-device", "bark-small", "--clear"]) == 0
 
     assert "device_override" not in _read_catalog()["bark-small"]
 
 
-def test_set_device_unknown_model_exits_2(tmp_catalog):
-    from muse.cli import models_set_device, Device
-    with pytest.raises(typer.Exit) as exc:
-        models_set_device("never-pulled-xyz", Device.cuda, clear=False)
-    assert exc.value.exit_code == 2
+def test_set_device_unknown_model_exits_2(tmp_catalog, capsys):
+    """The shipped `muse` binary (muse.cli:main) returns the nonzero exit
+    code instead of swallowing it to 0 (standalone_mode=False regression)."""
+    assert main(["models", "set-device", "never-pulled-xyz", "cuda"]) == 2
+    assert "model_not_found" in capsys.readouterr().err
 
 
-def test_set_device_no_device_and_no_clear_exits_2(tmp_catalog):
+def test_set_device_no_device_and_no_clear_exits_2(tmp_catalog, capsys):
     """Calling with neither a device nor --clear is a usage error."""
-    from muse.cli import models_set_device
     _pull_bark()
-    with pytest.raises(typer.Exit) as exc:
-        models_set_device("bark-small", None, clear=False)
-    assert exc.value.exit_code == 2
+    assert main(["models", "set-device", "bark-small"]) == 2
+    assert "exactly one" in capsys.readouterr().err
 
 
-def test_main_propagates_nonzero_exit_for_unknown_model(tmp_catalog):
-    """The shipped `muse` binary (muse.cli:main) must return the nonzero
-    exit code, not swallow it to 0.
-
-    Regression: with standalone_mode=False, click handles typer.Exit
-    internally and *returns* the exit code as app()'s return value; main
-    discarded that and hardcoded `return 0`, so every error path exited 0
-    on the real binary (the subprocess tests use `python -m muse.cli` ->
-    app() directly, so they never exercised main()).
-    """
-    from muse.cli import main
-    rc = main(["models", "set-device", "ghost-model-xyz", "cuda"])
-    assert rc == 2
-
-
-def test_main_returns_zero_on_success(tmp_catalog):
-    """A successful command still returns 0 through main()."""
-    from muse.cli import main
-    _pull_bark()
-    assert main(["models", "set-device", "bark-small", "cuda"]) == 0
+def test_set_device_rejects_an_unknown_device_before_any_request(tmp_catalog):
+    assert main(["models", "set-device", "bark-small", "tpu"]) == 2

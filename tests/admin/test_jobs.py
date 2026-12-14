@@ -1,24 +1,18 @@
 """Tests for the in-memory JobStore."""
 from __future__ import annotations
 
-import os
-import signal
 import threading
 import time
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import pytest
 
 from muse.admin.jobs import (
-    Job,
     JobStore,
     JobStoreFullError,
-    JobStoreShuttingDownError,
     get_default_store,
     reset_default_store,
+    run_job,
 )
-from tests import darwin_process_semantics
 
 
 class TestJobStore:
@@ -193,636 +187,83 @@ class TestJobStore:
             f"per-thread timeout regression?"
         )
 
-    def test_spawn_process_strips_the_admin_token_from_the_child_env(
-        self, monkeypatch,
-    ):
-        """R10: admin children (muse pull runs pip sdist builds and Hub
-        code) never inherit MUSE_ADMIN_TOKEN, even if a caller passes it."""
-        monkeypatch.setenv("MUSE_ADMIN_TOKEN", "do-not-leak")
+
+
+class TestRunJob:
+    def test_success_records_log_and_result(self):
         store = JobStore()
         job = store.create(op="pull", model_id="m")
-        process = MagicMock()
-        process.pid = 4242
-        process.poll.return_value = 0
 
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process) as popen, \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch("muse.admin.jobs.register_process", return_value="r"), \
-             patch("muse.admin.jobs.os.killpg"), \
-             patch("muse.admin.jobs.unregister_process"):
-            store.spawn_process(
-                job.job_id, ["muse", "pull", "m"],
-                env={"MUSE_ADMIN_TOKEN": "also-not"},
-            )
-            assert "MUSE_ADMIN_TOKEN" not in popen.call_args.kwargs["env"]
-            store.release_process(job.job_id, process)
+        def body(ctx, *, n):
+            ctx.emit("line one\nline two")
+            return {"n": n}
 
-    def test_spawn_process_registers_validated_isolated_group(self):
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock()
-        process.pid = 4242
-        process.poll.return_value = 0
+        run_job(store, job, body, n=3)
+        assert job.state == "done"
+        assert job.log_lines == ["line one", "line two"]
+        assert job.result == {"n": 3, "returncode": 0}
 
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process) as popen, \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch(
-                 "muse.admin.jobs.register_process", return_value="resource-1",
-             ) as register, \
-             patch("muse.admin.jobs.os.killpg") as killpg, \
-             patch("muse.admin.jobs.unregister_process") as unregister:
-            returned = store.spawn_process(
-                job.job_id,
-                ["muse", "pull", "m"],
-                env={"MUSE_MANAGED_JOB_PROCESS_GROUP": "0", "CUSTOM": "yes"},
-            )
-            assert returned is process
-            assert job.process is process
-            assert job.process_pid == 4242
-            assert job.process_group_id == 4242
-            assert job.resource_id == "resource-1"
-            assert popen.call_args.kwargs["start_new_session"] is True
-            assert (
-                popen.call_args.kwargs["env"]["MUSE_MANAGED_JOB_PROCESS_GROUP"]
-                == "1"
-            )
-            assert popen.call_args.kwargs["env"]["CUSTOM"] == "yes"
-            register.assert_called_once_with(
-                kind="admin_job",
-                pid=4242,
-                owner_pid=os.getpid(),
-                models=["m"],
-            )
-
-            store.release_process(job.job_id, process)
-            unregister.assert_called_once_with("resource-1")
-            killpg.assert_not_called()
-        assert job.process is None
-        assert job.process_pid is None
-        assert job.process_group_id is None
-        assert job.resource_id is None
-
-    def test_release_retains_live_child_and_registry_identity(self):
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock()
-        process.pid = 4242
-        process.poll.return_value = None
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch(
-                 "muse.admin.jobs.register_process", return_value="resource-1",
-             ), \
-             patch("muse.admin.jobs.os.killpg") as killpg, \
-             patch("muse.admin.jobs.unregister_process") as unregister:
-            store.spawn_process(job.job_id, ["muse", "pull", "m"])
-            store.release_process(job.job_id, process)
-
-        assert job.process is process
-        assert job.resource_id == "resource-1"
-        killpg.assert_not_called()
-        unregister.assert_not_called()
-
-    def test_exited_leader_never_probes_or_signals_stored_group(self):
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock()
-        process.pid = 4242
-        process.poll.return_value = 0
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch("muse.admin.jobs.register_process", return_value="resource-1"), \
-             patch("muse.admin.jobs.os.killpg") as killpg:
-            store.spawn_process(job.job_id, ["muse", "pull", "m"])
-            store.terminate_process(job.job_id, process, timeout=0.0)
-
-        killpg.assert_not_called()
-        process.terminate.assert_not_called()
-        process.kill.assert_not_called()
-
-    def test_ambiguous_leader_state_retains_registry_without_signaling(self):
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock()
-        process.pid = 4242
-        process.poll.side_effect = OSError("poll unavailable")
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch("muse.admin.jobs.register_process", return_value="resource-1"), \
-             patch("muse.admin.jobs.unregister_process") as unregister, \
-             patch("muse.admin.jobs.os.killpg") as killpg:
-            store.spawn_process(job.job_id, ["muse", "pull", "m"])
-            store.terminate_process(job.job_id, process, timeout=0.0)
-            store.release_process(job.job_id, process)
-
-        assert job.process is process
-        assert job.resource_id == "resource-1"
-        unregister.assert_not_called()
-        killpg.assert_not_called()
-
-    def test_signal_revalidates_current_group_for_live_leader(self):
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock()
-        process.pid = 4242
-        process.poll.return_value = None
-        group_reads = iter((4242, 7777, 7777))
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", side_effect=group_reads), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch("muse.admin.jobs.register_process", return_value="resource-1"), \
-             patch("muse.admin.jobs.os.killpg") as killpg:
-            store.spawn_process(job.job_id, ["muse", "pull", "m"])
-            store.terminate_process(job.job_id, process, timeout=0.0)
-
-        killpg.assert_not_called()
-
-    def test_wait_and_signal_checks_share_per_job_identity_lock(self):
-        class GuardLock:
-            def __init__(self):
-                self.held = False
-
-            def __enter__(self):
-                assert self.held is False
-                self.held = True
-                return self
-
-            def __exit__(self, *_exc):
-                self.held = False
-
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        guard = GuardLock()
-        job.process_lock = guard
-        process = MagicMock()
-        process.pid = 4242
-
-        observations = iter((None, 0))
-        def poll():
-            assert guard.held is True
-            return next(observations, 0)
-
-        process.returncode = None
-        process.poll.side_effect = poll
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch("muse.admin.jobs.register_process", return_value="resource-1"), \
-             patch("muse.admin.jobs.os.killpg") as killpg:
-            store.spawn_process(job.job_id, ["muse", "pull", "m"])
-            assert store.wait_process(job.job_id, process, timeout=1.0) == 0
-            store.terminate_process(job.job_id, process, timeout=0.0)
-
-        killpg.assert_not_called()
-        process.wait.assert_not_called()
-
-    def test_shutdown_terminates_only_registered_process_group(self):
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock()
-        process.pid = 4242
-        alive = {"value": True}
-        signals = []
-        process.poll.side_effect = lambda: None if alive["value"] else -signal.SIGTERM
-
-        def fake_killpg(pgid, sig):
-            signals.append((pgid, sig))
-            if sig == signal.SIGTERM:
-                alive["value"] = False
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch(
-                 "muse.admin.jobs.register_process", return_value="resource-1",
-             ), \
-             patch("muse.admin.jobs.os.killpg", side_effect=fake_killpg):
-            store.spawn_process(job.job_id, ["muse", "pull", "m"])
-            store.shutdown(timeout=0.1)
-
-        assert (4242, signal.SIGTERM) in signals
-        assert (4242, signal.SIGKILL) not in signals
-        assert job.process_cancel_requested is True
-        process.terminate.assert_not_called()
-        process.kill.assert_not_called()
-
-    def test_shutdown_escalates_owned_group_that_ignores_term(self):
+    def test_nonzero_returncode_fails_the_job(self):
         store = JobStore()
         job = store.create(op="probe", model_id="m")
-        process = MagicMock()
-        process.pid = 5252
-        alive = {"value": True}
-        signals = []
-        process.poll.side_effect = lambda: None if alive["value"] else -signal.SIGKILL
+        run_job(store, job, lambda ctx: {"returncode": 2})
+        assert job.state == "failed"
+        assert job.error == "exit 2"
+        assert job.result == {"returncode": 2}
 
-        def fake_killpg(pgid, sig):
-            signals.append((pgid, sig))
-            if sig == signal.SIGKILL:
-                alive["value"] = False
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=5252), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch(
-                 "muse.admin.jobs.register_process", return_value="resource-2",
-             ), \
-             patch("muse.admin.jobs.os.killpg", side_effect=fake_killpg):
-            store.spawn_process(job.job_id, ["muse", "models", "probe", "m"])
-            store.shutdown(timeout=0.05)
-
-        assert (5252, signal.SIGTERM) in signals
-        assert (5252, signal.SIGKILL) in signals
-
-    @pytest.mark.skipif(
-        not (
-            callable(getattr(os, "waitid", None))
-            and all(
-                getattr(os, name, None) is not None
-                for name in ("P_PID", "WEXITED", "WNOHANG", "WNOWAIT")
-            )
-        ),
-        reason="requires waitid with WNOWAIT",
-    )
-    def test_pinned_group_gets_final_kill_before_leader_reap(self):
+    def test_exception_fails_with_its_message(self):
         store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock()
-        process.pid = 4242
-        process.returncode = None
-        process.wait.return_value = 0
-        leader_exited = {"value": False}
-        signals: list[tuple[int, signal.Signals]] = []
+        job = store.create(op="enable", model_id="m")
 
-        def fake_waitid(*_args):
-            if leader_exited["value"]:
-                return SimpleNamespace(si_pid=4242)
-            return None
+        def body(ctx):
+            raise ValueError("bad thing")
 
-        def fake_killpg(pgid, sig):
-            signals.append((pgid, sig))
-            if sig == signal.SIGTERM:
-                leader_exited["value"] = True
+        run_job(store, job, body)
+        assert job.state == "failed"
+        assert job.error == "bad thing"
+        assert job.result == {"returncode": 1}
 
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch("muse.admin.jobs.register_process", return_value="resource-1"), \
-             patch("muse.admin.jobs.unregister_process"), \
-             patch("muse.admin.jobs._supports_pinned_target", return_value=True), \
-             patch("muse.admin.jobs.os.waitid", side_effect=fake_waitid), \
-             patch("muse.admin.jobs.os.killpg", side_effect=fake_killpg):
-            store.spawn_process(job.job_id, ["muse", "pull", "m"])
-            assert store.shutdown(timeout=0.1) is True
-
-        assert signals == [
-            (4242, signal.SIGTERM),
-            (4242, signal.SIGKILL),
-        ]
-        process.wait.assert_called_once_with(timeout=0.0)
-        assert job.process is None
-
-    def test_shutdown_retains_exact_handles_when_registry_release_fails(self):
-        from muse.core.resource_registry import ResourceRegistryError
-
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock()
-        process.pid = 4242
-        process.returncode = 0
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch("muse.admin.jobs.register_process", return_value="resource-1"), \
-             patch(
-                 "muse.admin.jobs.unregister_process",
-                 side_effect=ResourceRegistryError("registry busy"),
-             ), \
-             patch("muse.admin.jobs.os.killpg") as killpg:
-            store.spawn_process(job.job_id, ["muse", "pull", "m"])
-            job.process_group_released = True
-            assert store.shutdown(timeout=0.0) is False
-
-        assert job.process is process
-        assert job.process_pid == 4242
-        assert job.process_group_id == 4242
-        assert job.resource_id == "resource-1"
-        killpg.assert_not_called()
-
-    def test_shutdown_refuses_non_concrete_process_identity(self):
-        from muse.core.resource_registry import ResourceRegistryError
-
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock()
-        process.pid = MagicMock(name="unsafe-pid")
-        process.poll.return_value = None
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs._terminate_targets") as terminate, \
-             patch("muse.admin.jobs.register_process") as register, \
-             patch("muse.admin.jobs.os.killpg") as killpg:
-            with pytest.raises(ResourceRegistryError, match="unsafe process identity"):
-                store.spawn_process(job.job_id, ["muse", "pull", "m"])
-            store.shutdown(timeout=0.01)
-
-        terminate.assert_called()
-        register.assert_not_called()
-        assert job.process is process
-        killpg.assert_not_called()
-        process.terminate.assert_not_called()
-        process.kill.assert_not_called()
-
-    def test_registration_failure_rolls_back_exited_child_and_raises(self):
-        from muse.core.resource_registry import ResourceRegistryError
-
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock(pid=4242)
-        process.poll.return_value = 0
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch(
-                 "muse.admin.jobs.register_process",
-                 side_effect=ResourceRegistryError("disk unavailable"),
-             ):
-            with pytest.raises(ResourceRegistryError, match="child was rolled back"):
-                store.spawn_process(job.job_id, ["muse", "pull", "m"])
-
-        assert job.process is None
-        assert job.process_pid is None
-        assert job.process_group_id is None
-        assert job.resource_id is None
-
-    def test_registration_failure_retains_ambiguous_child_for_shutdown(self):
-        from muse.core.resource_registry import ResourceRegistryError
-
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock(pid=4242)
-        process.poll.side_effect = OSError("poll unavailable")
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch(
-                 "muse.admin.jobs.register_process",
-                 side_effect=ResourceRegistryError("disk unavailable"),
-             ), \
-             patch("muse.admin.jobs._terminate_targets") as terminate:
-            with pytest.raises(ResourceRegistryError, match="retained for shutdown"):
-                store.spawn_process(job.job_id, ["muse", "pull", "m"])
-
-        terminate.assert_called_once()
-        assert job.process is process
-        assert job.process_pid == 4242
-        assert job.process_group_id == 4242
-        assert job.resource_id is None
-
-    def test_shutdown_uses_owned_popen_when_group_cannot_be_verified(self):
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        process = MagicMock()
-        process.pid = 6262
-        alive = {"value": True}
-        process.poll.side_effect = lambda: None if alive["value"] else 0
-        process.terminate.side_effect = lambda: alive.update(value=False)
-
-        with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-             patch("muse.admin.jobs.os.getpgid", return_value=31337), \
-             patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-             patch(
-                 "muse.admin.jobs.register_process", return_value="resource-3",
-             ), \
-             patch("muse.admin.jobs.os.killpg") as killpg:
-            store.spawn_process(job.job_id, ["muse", "pull", "m"])
-            store.shutdown(timeout=0.1)
-
-        assert job.process_group_id is None
-        process.terminate.assert_called_once_with()
-        process.kill.assert_not_called()
-        killpg.assert_not_called()
-
-    def test_shutdown_closes_thread_and_process_registration_races(self):
-        store = JobStore()
-        job = store.create(op="pull", model_id="m")
-        thread = threading.Thread(target=lambda: None, daemon=True)
-        store.shutdown(timeout=0.0)
-
-        with pytest.raises(JobStoreShuttingDownError):
-            store.start_thread(job.job_id, thread)
-        with patch("muse.admin.jobs.subprocess.Popen") as popen:
-            with pytest.raises(JobStoreShuttingDownError):
-                store.spawn_process(job.job_id, ["muse", "pull", "m"])
-
-        assert not thread.is_alive()
-        popen.assert_not_called()
-
-
-def _process_gone(pid: int) -> bool:
-    """Whether a numeric pid has exited (absent, or a zombie awaiting reap)."""
-    import psutil
-
-    try:
-        return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
-    except psutil.NoSuchProcess:  # includes ZombieProcess
-        return True
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
-class TestNoWnowaitFallback:
-    """Real children on a POSIX platform without ``os.waitid`` (macOS).
-
-    CPython before 3.13 never builds ``os.waitid`` on macOS, so hiding it
-    here runs the exact code path the macOS py3.12 CI job takes.
-    """
-
-    @pytest.fixture(autouse=True, params=darwin_process_semantics.PLATFORMS)
-    def _platform(self, request, monkeypatch):
-        """``+darwin`` adds macOS's zombie killpg/getpgid rules."""
-        darwin_process_semantics.apply_platform(request.param, monkeypatch)
-
-    def _spawn(self, store, code):
+    def test_failed_command_output_lands_in_the_log(self):
         import subprocess
-        import sys
 
+        store = JobStore()
+        job = store.create(op="refresh", model_id="m")
+
+        def body(ctx):
+            raise subprocess.CalledProcessError(1, ["pip"], output="out tail", stderr="err tail")
+
+        run_job(store, job, body)
+        assert job.state == "failed"
+        assert "out tail" in job.log_lines and "err tail" in job.log_lines
+
+    def test_only_this_threads_log_records_are_captured(self):
+        import logging
+
+        store = JobStore()
         job = store.create(op="pull", model_id="m")
-        process = store.spawn_process(
-            job.job_id, [sys.executable, "-c", code],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        return job, process
+        log = logging.getLogger("muse.test.jobs")
+        other = threading.Thread(target=lambda: log.warning("other thread"))
 
-    def test_fast_nonzero_exit_reports_status_and_releases(self):
+        def body(ctx):
+            log.warning("job thread")
+            other.start()
+            other.join()
+            return {}
+
+        run_job(store, job, body)
+        assert job.log_lines == ["job thread"]
+
+    def test_log_is_bounded_and_offset_counts_dropped_lines(self, monkeypatch):
+        import muse.admin.jobs as jobs
+
+        monkeypatch.setattr(jobs, "_LOG_MAX_LINES", 3)
         store = JobStore()
-        job, process = self._spawn(store, "import sys; sys.exit(3)")
-        assert job.process_group_id == process.pid
-
-        signalled_while_unreaped: list[bool] = []
-
-        def record_killpg(pgid, _sig):
-            # The exited leader must still pin its PID==PGID (unreaped).
-            assert pgid == process.pid
-            signalled_while_unreaped.append(process.returncode is None)
-
-        with patch("muse.core.owned_process.os.killpg", side_effect=record_killpg):
-            assert store.wait_process(job.job_id, process, timeout=10.0) == 3
-            store.release_process(job.job_id, process)
-
-        assert signalled_while_unreaped and all(signalled_while_unreaped)
-        assert job.process is None
-        assert job.resource_id is None
-
-    def test_term_ignoring_descendant_is_killed_when_leader_exits_on_term(self, tmp_path):
-        store = JobStore()
-        pid_file = tmp_path / "grandchild.pid"
-        code = (
-            "import subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c', "
-            "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-            "time.sleep(60)'])\n"
-            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
-            "time.sleep(60)\n"
-        )
-        job, process = self._spawn(store, code)
-        deadline = time.monotonic() + 10.0
-        while not (pid_file.exists() and pid_file.read_text()):
-            assert time.monotonic() < deadline, "child never started its descendant"
-            time.sleep(0.02)
-        grandchild = int(pid_file.read_text())
-        time.sleep(0.2)  # let the grandchild install its SIGTERM handler
-
-        store.terminate_process(job.job_id, process, timeout=5.0)
-        store.release_process(job.job_id, process)
-
-        assert process.returncode == -signal.SIGTERM
-        assert job.process is None and job.resource_id is None
-        deadline = time.monotonic() + 5.0
-        while not _process_gone(grandchild):
-            assert time.monotonic() < deadline, "TERM-ignoring descendant survived"
-            time.sleep(0.02)
-
-    def test_terminate_signals_live_group_including_descendant(self, tmp_path):
-        store = JobStore()
-        pid_file = tmp_path / "grandchild.pid"
-        code = (
-            "import subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c', "
-            "'import time; time.sleep(60)'])\n"
-            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
-            "time.sleep(60)\n"
-        )
-        job, process = self._spawn(store, code)
-        deadline = time.monotonic() + 10.0
-        while not (pid_file.exists() and pid_file.read_text()):
-            assert time.monotonic() < deadline, "child never started its descendant"
-            time.sleep(0.02)
-        grandchild = int(pid_file.read_text())
-
-        store.terminate_process(job.job_id, process, timeout=5.0)
-        store.release_process(job.job_id, process)
-
-        assert process.returncode is not None
-        assert job.process is None and job.resource_id is None
-        deadline = time.monotonic() + 5.0
-        while not _process_gone(grandchild):
-            assert time.monotonic() < deadline, "descendant survived the group signal"
-            time.sleep(0.02)
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX zombie")
-@pytest.mark.parametrize("platform", darwin_process_semantics.PLATFORMS)
-def test_child_that_exits_before_registration_reports_its_status(platform, monkeypatch):
-    """A child can exit before its identity is read (seen under CI load):
-    the job must still report the child's own exit status, not a registry
-    failure, and leave no record behind."""
-    import subprocess
-    import sys
-
-    import psutil
-
-    from muse.admin import jobs as jobs_mod
-
-    darwin_process_semantics.apply_platform(platform, monkeypatch)
-    real_register = jobs_mod.register_process
-
-    def register_after_exit(**kwargs):
-        deadline = time.monotonic() + 10.0
-        while psutil.Process(kwargs["pid"]).status() != psutil.STATUS_ZOMBIE:
-            assert time.monotonic() < deadline, "child never exited"
-            time.sleep(0.01)
-        return real_register(**kwargs)
-
-    store = JobStore()
-    job = store.create(op="pull", model_id="m")
-    monkeypatch.setattr(jobs_mod, "register_process", register_after_exit)
-    process = store.spawn_process(
-        job.job_id, [sys.executable, "-c", "import sys; sys.exit(3)"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    assert job.resource_id is None
-    assert store.wait_process(job.job_id, process, timeout=10.0) == 3
-    store.release_process(job.job_id, process)
-    assert job.process is None
-
-
-def test_registration_of_a_live_child_still_fails_closed_when_it_reports_exited():
-    """ResourceProcessExited is only trusted once the owned handle agrees."""
-    from muse.core.resource_registry import ResourceProcessExited, ResourceRegistryError
-
-    store = JobStore()
-    job = store.create(op="pull", model_id="m")
-    process = MagicMock(pid=4242)
-    process.poll.return_value = None
-
-    with patch("muse.admin.jobs.subprocess.Popen", return_value=process), \
-         patch("muse.admin.jobs.os.getpgid", return_value=4242), \
-         patch("muse.admin.jobs.os.getpgrp", return_value=31337), \
-         patch("muse.admin.jobs.os.killpg"), \
-         patch(
-             "muse.admin.jobs.register_process",
-             side_effect=ResourceProcessExited("gone"),
-         ), \
-         patch("muse.admin.jobs._terminate_targets") as terminate:
-        with pytest.raises(ResourceRegistryError, match="persisted process identity"):
-            store.spawn_process(job.job_id, ["muse", "pull", "m"])
-    terminate.assert_called_once()
-
-
-@pytest.mark.skipif(
-    os.name != "posix" or not callable(getattr(os, "waitid", None)),
-    reason="requires a POSIX platform with waitid",
-)
-def test_wnowait_platform_still_fails_closed_for_unpinned_real_child():
-    """The exact-handle fallback is per platform: where waitid exists, a real
-    child whose group could not be validated stays ambiguous."""
-    import subprocess
-    import sys
-
-    store = JobStore()
-    job = store.create(op="pull", model_id="m")
-    with patch("muse.admin.jobs._validated_isolated_group", return_value=None):
-        process = store.spawn_process(
-            job.job_id, [sys.executable, "-c", "import time; time.sleep(60)"],
-        )
-    try:
-        with pytest.raises(RuntimeError, match="identity is ambiguous"):
-            store.wait_process(job.job_id, process, timeout=1.0)
-    finally:
-        process.kill()
-        process.wait(timeout=10.0)
+        job = store.create(op="pull", model_id="m")
+        for i in range(5):
+            store.append_log(job.job_id, str(i))
+        assert job.log_lines == ["2", "3", "4"]
+        assert job.log_offset == 2
+        assert job.to_dict()["log_offset"] == 2
 
 
 class TestDefaultStore:

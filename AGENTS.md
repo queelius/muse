@@ -20,7 +20,7 @@ The editable install matches CI’s CPU stack. Preflight checks dependency drift
 
 ## Coding Style & Naming Conventions
 
-Follow existing Python style: four-space indentation, type annotations on public interfaces, short docstrings for non-obvious contracts, `snake_case` for modules/functions, `PascalCase` for classes, and uppercase constants. Keep heavyweight ML imports deferred inside runtime loaders. Put CLI argument wiring in `src/muse/cli.py` and behavior in `src/muse/cli_impl/`. No mandatory formatter is configured; keep changes focused and consistent with neighboring code.
+Follow existing Python style: four-space indentation, type annotations on public interfaces, short docstrings for non-obvious contracts, `snake_case` for modules/functions, `PascalCase` for classes, and uppercase constants. Keep heavyweight ML imports deferred inside runtime loaders. Add a management command as a row in `src/muse/admin/spec.py` with its handler in `src/muse/admin/manage.py`; the route and the CLI command are generated from the row. Only `serve`, `mcp`, `auth` and the hidden worker commands are hand-written in `src/muse/cli.py`. No mandatory formatter is configured; keep changes focused and consistent with neighboring code.
 
 ## Testing Guidelines
 

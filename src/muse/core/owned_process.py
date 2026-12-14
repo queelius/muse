@@ -56,12 +56,6 @@ logger = logging.getLogger(__name__)
 # factory cannot make a mock look like a real, WNOWAIT-pinnable child.
 REAL_POPEN_TYPE = subprocess.Popen
 
-# Set in an admin-job child's environment. Muse helpers running inside that
-# job stay in the job's authoritative outer group instead of starting a
-# nested session the job store could not drain.
-MANAGED_JOB_GROUP_ENV = "MUSE_MANAGED_JOB_PROCESS_GROUP"
-
-
 def concrete_safe_id(value: Any) -> int | None:
     """Return a concrete signal-safe PID/PGID, rejecting bools, mocks and <= 1."""
     if type(value) is not int or value <= 1:

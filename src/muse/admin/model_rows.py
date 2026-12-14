@@ -1,28 +1,14 @@
-"""`muse models list` row builder + table renderer.
+"""Rows for `GET /v1/admin/models` (`muse models list`).
 
-The list command pulls from three sources (bundled scripts, curated
-recommendations, pulled-via-resolver entries) and displays them as a
-unified, status-tagged table.
-
-The row-building logic is its own function so it can be unit-tested
-without subprocess overhead. The table-rendering happens via
-rich.Table for color + glyph + truncation handling; --json bypasses
-rich and dumps the same row data as a JSON list.
-
-v0.40.0 introduced a five-state status enum: `enabled_loaded` (running
-on a worker), `enabled_unloaded` (catalog-enabled but not currently in
-the director's loaded set), `disabled`, `recommended`, `available`. The
-loaded-vs-unloaded split is computed by consulting the running
-supervisor's LoadDirector via the admin API. When the supervisor is
-unreachable from the CLI (admin token unset, or no `muse serve`
-running), every catalog-enabled row falls back to `enabled_unloaded`
-because the CLI cannot observe runtime state.
+Three sources (bundled scripts, curated recommendations, pulled-via-resolver
+entries) become one status-tagged row set. Status is one of
+`enabled_loaded` (resident on a worker), `enabled_unloaded`, `disabled`,
+`recommended` or `available`. Loaded state comes from this server's
+LoadDirector.
 """
 from __future__ import annotations
 
-import json
 import logging
-import sys
 from dataclasses import dataclass
 from typing import Optional
 
@@ -72,6 +58,7 @@ class _ListRow:
                 {"gb": self.mem_gb, "device": self.mem_device}
                 if self.mem_gb is not None else None
             ),
+            "memory_display": self.mem_str,
             "revision": self.revision,
         }
 
@@ -109,22 +96,14 @@ def _is_enabled_for_row(model_id: str) -> bool:
 
 
 def _director_loaded_ids() -> set[str]:
-    """Set of model ids the running server reports as currently loaded.
+    """Model ids this server's LoadDirector holds right now (empty without one)."""
+    from muse.cli_impl.supervisor import get_supervisor_state
 
-    Reads the PUBLIC `GET /v1/models` endpoint (no admin token needed):
-    each entry carries `loaded: bool` since v0.47.3. We return the ids
-    of entries whose `loaded` is True, so `muse models list` shows the
-    enabled_loaded glyph for anyone who can reach the server, not just
-    operators holding MUSE_ADMIN_TOKEN.
-
-    The CLI may run anywhere (no running `muse serve`, behind a firewall,
-    httpx not installed). On any failure (server unreachable, non-200,
-    malformed body, no httpx) -> empty set, so callers default-classify
-    every catalog-enabled row as `enabled_unloaded`.
-    """
-    from muse.cli_impl.runtime_state import fetch_public_models, loaded_ids
-    data = fetch_public_models()
-    return loaded_ids(data) if data is not None else set()
+    director = getattr(get_supervisor_state(), "director", None)
+    if director is None:
+        return set()
+    with director.lock:
+        return set(director.loaded)
 
 
 def _classify_pulled(
@@ -239,165 +218,6 @@ def filter_rows(
     if available:
         out = [r for r in out if r.status in _AVAILABLE_STATUSES]
     return out
-
-
-def run_models_list(
-    *,
-    modality: str | None,
-    installed: bool,
-    available: bool,
-    as_json: bool,
-    no_color: bool,
-) -> int:
-    """Entry point invoked by the cli.py command. Returns process rc."""
-    rows = build_rows()
-    rows = filter_rows(
-        rows, modality=modality, installed=installed, available=available,
-    )
-
-    if as_json:
-        json.dump([r.as_json() for r in rows], sys.stdout, indent=2)
-        sys.stdout.write("\n")
-        return 0
-
-    if not rows:
-        suffixes = []
-        if modality:
-            suffixes.append(f"modality {modality!r}")
-        if installed:
-            suffixes.append("--installed")
-        if available:
-            suffixes.append("--available")
-        suffix = (" matching " + ", ".join(suffixes)) if suffixes else ""
-        print(f"no models{suffix}")
-        return 0
-
-    _render_table(rows, no_color=no_color)
-    return 0
-
-
-def _render_table(rows: list[_ListRow], *, no_color: bool) -> None:
-    """Render rows. TTY -> rich.Table with color + truncation; non-TTY
-    (pipe / subprocess / redirect) -> plain text with no truncation so
-    scripts piping to grep get unambiguous full content.
-    """
-    rows = sorted(rows, key=lambda r: (r.modality, r.status, r.id))
-    if sys.stdout.isatty() and not no_color:
-        _render_rich_table(rows)
-    else:
-        _render_plain_table(rows)
-    _render_footer(rows, no_color=no_color)
-
-
-def _render_rich_table(rows: list[_ListRow]) -> None:
-    """Pretty interactive table. Auto-fits the current terminal."""
-    from rich import box
-    from rich.table import Table
-
-    from muse.cli_impl.console import get_console, status_glyph
-
-    console = get_console()
-    table = Table(
-        box=box.SIMPLE,
-        show_header=True,
-        header_style="bold",
-        pad_edge=False,
-        expand=True,
-    )
-    # The glyph column is always 1 char; model_id and modality must
-    # never truncate (they're the primary keys); description is the
-    # only auto-truncated column.
-    table.add_column("", width=1, no_wrap=True)
-    table.add_column("model_id", no_wrap=True, style="cyan")
-    table.add_column("modality", no_wrap=True)
-    table.add_column("memory", justify="right", no_wrap=True)
-    table.add_column("description", overflow="ellipsis", no_wrap=True, ratio=1)
-
-    for r in rows:
-        table.add_row(
-            status_glyph(r.status),
-            r.id,
-            r.modality,
-            r.mem_str,
-            r.description,
-        )
-    console.print(table)
-
-
-def _render_plain_table(rows: list[_ListRow]) -> None:
-    """Plain text format for piped / redirected / non-TTY output.
-
-    No ANSI escapes, no truncation. Each row is one line:
-        <glyph> <status_padded>  <id>  <modality>  <memory>  <description>
-
-    The status word appears verbatim per row, so `grep enabled` works
-    on real rows and the legend doesn't pollute negative assertions.
-    """
-    from muse.cli_impl.console import STATUS_STYLE
-
-    # Compute column widths from the longest content so columns line
-    # up without truncation. The status width pads to whichever known
-    # status name is longest (currently `enabled_unloaded` at 16 chars)
-    # so future renamings don't silently overflow the column.
-    id_w = max((len(r.id) for r in rows), default=0)
-    mod_w = max((len(r.modality) for r in rows), default=0)
-    mem_w = max((len(r.mem_str) for r in rows), default=0)
-    status_w = max(len(s) for s in STATUS_STYLE) if STATUS_STYLE else 11
-
-    for r in rows:
-        glyph, _ = STATUS_STYLE.get(r.status, ("?", ""))
-        line = (
-            f"  {glyph} {r.status:<{status_w}s}  "
-            f"{r.id:<{id_w}s}  "
-            f"{r.modality:<{mod_w}s}  "
-            f"{r.mem_str:>{mem_w}s}  "
-            f"{r.description}"
-        )
-        print(line)
-
-
-def _render_footer(rows: list[_ListRow], *, no_color: bool) -> None:
-    """Memory totals + legend. Same in both TTY and plain modes; rich
-    gracefully degrades to plain text when stdout isn't a TTY.
-
-    The "Enabled" tally counts every catalog-enabled row regardless of
-    whether the director currently has it loaded. Under lazy load the
-    enabled set is the operator's declared intent; runtime presence
-    fluctuates with traffic, so the static-state tally is the more
-    actionable footer for capacity planning.
-    """
-    from rich.text import Text
-
-    from muse.cli_impl.console import get_console, status_legend
-
-    console = get_console(force_no_color=no_color)
-    enabled_statuses = (STATUS_ENABLED_LOADED, STATUS_ENABLED_UNLOADED)
-    gpu_total = sum(
-        r.mem_gb for r in rows
-        if r.status in enabled_statuses and r.mem_gb is not None
-        and r.mem_device == "GPU"
-    )
-    cpu_total = sum(
-        r.mem_gb for r in rows
-        if r.status in enabled_statuses and r.mem_gb is not None
-        and r.mem_device == "CPU"
-    )
-    n_enabled = sum(1 for r in rows if r.status in enabled_statuses)
-    n_loaded = sum(1 for r in rows if r.status == STATUS_ENABLED_LOADED)
-
-    summary = Text()
-    summary.append("\nEnabled: ", style="bold")
-    summary.append(f"{gpu_total:.1f} GB GPU + {cpu_total:.1f} GB CPU ")
-    summary.append(f"({n_enabled} models, {n_loaded} loaded)", style="dim")
-    console.print(summary)
-    console.print(status_legend())
-    console.print(
-        Text(
-            "Measured values (from `muse models probe`) shown without prefix; "
-            "annotated estimates (peak inference) shown with ~ prefix.",
-            style="dim",
-        )
-    )
 
 
 def _host_auto_cuda_once():

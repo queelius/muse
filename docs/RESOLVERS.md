@@ -253,9 +253,10 @@ For another source, follow `src/muse/core/resolvers_file.py`.
 3. Implement `search(self, query, **filters)`. Yield a `SearchResult` per
    pullable URI with its `model_id` and `modality`. Supply `size_gb` when
    known so `--max-size-gb` can filter it.
-4. Call `register_resolver(YourResolver())` in the new module. Import
-   it alongside the built-ins in `run_pull` in `src/muse/cli_impl/pull_cmd.py`
-   and `search` in `src/muse/cli.py`. A later registration for the same
+4. Call `register_resolver(YourResolver())` in the new module. Register
+   it alongside the built-ins in `builtin_providers` in
+   `src/muse/core/resolvers.py`, which the pull and search handlers in
+   `src/muse/admin/manage.py` call. A later registration for the same
    scheme replaces the previous one.
 
 Check registration without downloading weights, then test that

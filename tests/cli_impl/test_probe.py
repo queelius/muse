@@ -1,6 +1,6 @@
 """Tests for `muse models probe` via run_probe().
 
-run_probe() is the parent-side dispatcher: it validates the model, finds
+run_probe() is the server-side job body behind POST /v1/admin/models/probe: it validates the model, finds
 its venv, spawns the in-venv probe worker via the owned command runner, parses the
 JSON record on the last line of stdout, and persists it under
 catalog['<id>']['measurements']['<device>'].
@@ -16,12 +16,39 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-from muse.cli_impl.probe import run_probe
+from muse.cli_impl import probe as _probe
 from muse.core.catalog import (
     _read_catalog,
     _reset_known_models_cache,
     _write_catalog,
 )
+
+
+_LINES: list[str] = []
+_RECORDS: list[dict | None] = []
+
+
+def _log() -> str:
+    """Everything the probe emitted into its job log in this test."""
+    return "\n".join(_LINES)
+
+
+def run_probe(*, as_json=False, **kwargs):  # noqa: ARG001 - kept for call-site symmetry
+    rc, record = _probe.run_probe(emit=_LINES.append, **kwargs)
+    _RECORDS.append(record)
+    return rc
+
+
+def run_probe_all(*, as_json=False, **kwargs):  # noqa: ARG001
+    rc, _results = _probe.run_probe_all(emit=_LINES.append, **kwargs)
+    return rc
+
+
+@pytest.fixture(autouse=True)
+def _reset_log():
+    _LINES.clear()
+    _RECORDS.clear()
+    yield
 
 
 @pytest.fixture(autouse=True)
@@ -60,7 +87,7 @@ def test_run_probe_unknown_model_returns_error(tmp_catalog, capsys):
         as_json=False,
     )
     assert rc == 2
-    err = capsys.readouterr().err
+    err = _log()
     assert "unknown model" in err
     assert "does-not-exist" in err
 
@@ -74,7 +101,7 @@ def test_run_probe_not_pulled_returns_error(tmp_catalog, capsys):
         as_json=False,
     )
     assert rc == 2
-    err = capsys.readouterr().err
+    err = _log()
     assert "not pulled" in err
     assert "muse pull kokoro-82m" in err
 
@@ -101,7 +128,7 @@ def test_run_probe_missing_venv_path_returns_clean_error(tmp_catalog, capsys):
         as_json=False,
     )
     assert rc == 2
-    err = capsys.readouterr().err
+    err = _log()
     assert "venv_path" in err
     assert "kokoro-82m" in err
     assert "re-pull" in err
@@ -121,7 +148,7 @@ def test_run_probe_subprocess_failure_returns_error(tmp_catalog, capsys):
             as_json=False,
         )
     assert rc == 7
-    err = capsys.readouterr().err
+    err = _log()
     assert "exited 7" in err
     assert "boom" in err
 
@@ -142,7 +169,7 @@ def test_run_probe_cleanup_failure_returns_clean_error(tmp_catalog, capsys):
         )
 
     assert rc == 3
-    err = capsys.readouterr().err
+    err = _log()
     assert "cleanup failed" in err
     assert "process group remained alive" in err
 
@@ -247,7 +274,7 @@ def test_failed_inference_probe_replaces_a_smaller_load_only_peak(tmp_catalog):
     assert persisted["peak_bytes"] == 500_000_000
 
 
-def test_run_probe_json_output_emits_record(tmp_catalog, capsys):
+def test_run_probe_returns_the_record(tmp_catalog, capsys):
     _seed_pulled_entry(tmp_catalog)
     record = {
         "model_id": "kokoro-82m",
@@ -270,9 +297,7 @@ def test_run_probe_json_output_emits_record(tmp_catalog, capsys):
             as_json=True,
         )
     assert rc == 0
-    out = capsys.readouterr().out
-    parsed = json.loads(out)
-    assert parsed["peak_bytes"] == 2048
+    assert _RECORDS[-1]["peak_bytes"] == 2048
 
 
 def test_run_probe_no_output_returns_error(tmp_catalog, capsys):
@@ -289,7 +314,7 @@ def test_run_probe_no_output_returns_error(tmp_catalog, capsys):
             as_json=False,
         )
     assert rc == 4
-    err = capsys.readouterr().err
+    err = _log()
     assert "no output" in err
 
 
@@ -307,7 +332,7 @@ def test_run_probe_non_json_output_returns_error(tmp_catalog, capsys):
             as_json=False,
         )
     assert rc == 4
-    err = capsys.readouterr().err
+    err = _log()
     assert "not JSON" in err
 
 
@@ -323,7 +348,7 @@ def test_run_probe_rejects_non_object_json(tmp_catalog, capsys, payload):
             as_json=False,
         )
     assert rc == 4
-    assert "not an object" in capsys.readouterr().err
+    assert "not an object" in _log()
 
 
 def test_run_probe_handles_missing_capture_text(tmp_catalog, capsys):
@@ -337,7 +362,7 @@ def test_run_probe_handles_missing_capture_text(tmp_catalog, capsys):
             as_json=False,
         )
     assert rc == 4
-    assert "no output" in capsys.readouterr().err
+    assert "no output" in _log()
 
 
 def test_run_probe_reports_stale_python_executable(tmp_catalog, capsys):
@@ -353,7 +378,7 @@ def test_run_probe_reports_stale_python_executable(tmp_catalog, capsys):
             as_json=False,
         )
     assert rc == 3
-    assert "could not start probe subprocess" in capsys.readouterr().err
+    assert "could not start probe subprocess" in _log()
 
 
 def test_run_probe_refuses_live_worker_lease(tmp_catalog, capsys):
@@ -372,7 +397,7 @@ def test_run_probe_refuses_live_worker_lease(tmp_catalog, capsys):
         )
 
     assert rc == 3
-    assert "is in use" in capsys.readouterr().err
+    assert "is in use" in _log()
     runner.assert_not_called()
 
 
@@ -433,27 +458,24 @@ def test_run_probe_timeout_returns_error(tmp_catalog, capsys):
             model_id="kokoro-82m", no_inference=False, device=None, as_json=False,
         )
     assert rc == 3
-    err = capsys.readouterr().err
+    err = _log()
     assert "timed out" in err
 
 
 def test_run_probe_all_with_no_enabled_models_returns_1(tmp_path, monkeypatch, capsys):
     """No enabled+pulled models -> error to stderr, return 1."""
-    from muse.cli_impl.probe import run_probe_all
-
+    
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
     with patch("muse.cli_impl.probe.known_models", return_value={}):
         rc = run_probe_all(no_inference=False, device=None, as_json=False)
     assert rc == 1
-    captured = capsys.readouterr()
-    assert "no enabled" in captured.err.lower()
+    assert "no enabled" in _log().lower()
 
 
 def test_run_probe_all_iterates_enabled_models(tmp_path, monkeypatch):
     """run_probe_all should call run_probe for each enabled+pulled model."""
     from muse.core.catalog import CatalogEntry
-    from muse.cli_impl.probe import run_probe_all
-
+    
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
 
     # Build fake catalog state with 3 models, 2 enabled
@@ -474,7 +496,7 @@ def test_run_probe_all_iterates_enabled_models(tmp_path, monkeypatch):
     call_log = []
     def fake_run_probe(*, model_id, **kwargs):
         call_log.append(model_id)
-        return 0
+        return 0, None
 
     with patch("muse.cli_impl.probe.known_models", return_value=fake_known), \
          patch("muse.cli_impl.probe.is_pulled", side_effect=fake_is_pulled), \
@@ -490,8 +512,7 @@ def test_run_probe_all_iterates_enabled_models(tmp_path, monkeypatch):
 def test_run_probe_all_continues_past_individual_failures(tmp_path, monkeypatch, capsys):
     """One probe failing must not abort the loop; final return is 1."""
     from muse.core.catalog import CatalogEntry
-    from muse.cli_impl.probe import run_probe_all
-
+    
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
 
     fake_known = {
@@ -505,7 +526,7 @@ def test_run_probe_all_continues_past_individual_failures(tmp_path, monkeypatch,
     call_log = []
     def fake_run_probe(*, model_id, **kwargs):
         call_log.append(model_id)
-        return 0 if model_id != "beta" else 2  # beta fails
+        return (0 if model_id != "beta" else 2), None  # beta fails
 
     with patch("muse.cli_impl.probe.known_models", return_value=fake_known), \
          patch("muse.cli_impl.probe.is_pulled", return_value=True), \
@@ -516,8 +537,7 @@ def test_run_probe_all_continues_past_individual_failures(tmp_path, monkeypatch,
     # All three got tried; only beta failed
     assert call_log == ["alpha", "beta", "gamma"]
     assert rc == 1
-    captured = capsys.readouterr()
-    assert "1 failed" in captured.out.lower() or "failed: beta" in captured.out.lower()
+    assert "1 failed" in _log().lower() or "failed: beta" in _log().lower()
 
 
 class TestPynvmlFallback:
@@ -593,7 +613,7 @@ def test_run_probe_inference_error_is_a_failure(tmp_catalog, capsys, as_json):
             model_id="kokoro-82m", no_inference=False, device=None, as_json=as_json,
         )
     assert rc != 0
-    assert "inference" in capsys.readouterr().err
+    assert "inference" in _log()
     # The load measurement is still recorded for diagnosis.
     persisted = _read_catalog()["kokoro-82m"]["measurements"]["cpu"]
     assert persisted["inference_error"] == "RuntimeError: espeak not found"

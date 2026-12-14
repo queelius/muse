@@ -161,10 +161,10 @@ class AdminClient:
         no_inference: bool = False,
         device: str | None = None,
     ) -> dict:
-        body = {"no_inference": no_inference}
+        body: dict[str, Any] = {"model_id": model_id, "no_inference": no_inference}
         if device is not None:
             body["device"] = device
-        return self._request("POST", f"/v1/admin/models/{_seg(model_id)}/probe", json=body)
+        return self._request("POST", "/v1/admin/models/probe", json=body)
 
     def pull(
         self,
@@ -176,10 +176,9 @@ class AdminClient:
         revision: str | None = None,
         no_probe: bool = False,
     ) -> dict:
-        # Use the documented `_` placeholder path; identifier in body
-        # avoids URL-encoding hf://... slashes. Options are sent only
-        # when set, matching `muse pull --modality/--id/--base/--revision/
-        # --no-probe`.
+        # The identifier travels in the body, so hf://... needs no path
+        # encoding. Options are sent only when set, matching `muse pull
+        # --modality/--id/--base/--revision/--no-probe`.
         body: dict[str, Any] = {"identifier": identifier}
         if modality is not None:
             body["modality"] = modality
@@ -191,7 +190,11 @@ class AdminClient:
             body["revision"] = revision
         if no_probe:
             body["no_probe"] = True
-        return self._request("POST", "/v1/admin/models/_/pull", json=body)
+        return self._request("POST", "/v1/admin/models/pull", json=body)
+
+    def release_idle(self) -> dict:
+        """Unload every model with no request in flight; returns released/skipped."""
+        return self._request("POST", "/v1/admin/models/release-idle", json={})
 
     def remove(self, model_id: str, *, purge: bool = False) -> dict:
         return self._request(

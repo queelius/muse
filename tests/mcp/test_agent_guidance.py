@@ -166,7 +166,8 @@ def test_admin_annotations_match_their_effect():
     # A re-pull replaces weights and a failed probe disables the model.
     for name in ("muse_remove_model", "muse_disable_model", "muse_pull_model"):
         assert ann[name].readOnlyHint is False and ann[name].destructiveHint is True
-    for name in ("muse_enable_model", "muse_probe_model"):
+    # Released models reload on their next request; nothing is lost.
+    for name in ("muse_enable_model", "muse_probe_model", "muse_release_idle"):
         assert ann[name].readOnlyHint is False and ann[name].destructiveHint is False
     assert ann["muse_search_models"].openWorldHint is True
     assert ann["muse_pull_model"].openWorldHint is True

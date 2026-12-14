@@ -1,58 +1,35 @@
-"""In-memory async-job tracker for admin operations.
+"""In-memory tracker for long-running admin operations (jobs).
 
-Each enable / pull / probe call returns a Job; the caller polls
-GET /v1/admin/jobs/{id} to observe progression. Jobs persist for ten
-minutes after `finished_at`; older jobs are reaped on every list call
-(lazy reap) to keep memory bounded without a dedicated reaper thread.
+A job row in the operation table (`muse.admin.spec`) answers 202 with a
+job id. Its body runs in a daemon thread inside the server: a plain
+function `body(ctx, **params) -> dict` that reports progress through
+`ctx.emit(line)`. Log records that the body's own thread produces at INFO
+or above are copied into the job log too, so library stage markers (pip,
+downloads) show up without extra plumbing. Clients poll
+GET /v1/admin/jobs/{id}; `log_offset` counts lines dropped from the front
+of a long log, so `log_offset + index` is a line's stable number.
 
-The job_id is a uuid4 hex string. Jobs go through:
-  pending -> running -> (done | failed)
+Jobs persist for ten minutes after they finish and are reaped lazily on
+every read. States: pending -> running -> (done | failed). A body whose
+result carries a nonzero `returncode` fails the job with that code.
 """
 from __future__ import annotations
 
 import logging
-import os
-import signal
 import subprocess
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
-
-from muse.core import config
-from muse.core.owned_process import (
-    MANAGED_JOB_GROUP_ENV,
-    REAL_POPEN_TYPE,
-    cleanup_deadlines,
-    concrete_safe_id,
-    kill_signal,
-    new_process_group_kwargs,
-    observe_leader,
-    reap_exited_leader,
-    signal_isolated_group,
-    signal_live_fallback_leader,
-    supports_pinned_leader,
-    uses_exact_handle_fallback,
-    validated_isolated_group,
-)
-from muse.core.resource_registry import (
-    ResourceProcessExited,
-    ResourceRegistryError,
-    register_process,
-    unregister_process,
-)
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
 _RETENTION_SECONDS = 600.0  # ten minutes
 _MAX_JOBS = 100
-_PROCESS_WAIT_SLICE_SECONDS = 0.1
-_REGISTRATION_ROLLBACK_SECONDS = 5.0
-_MANAGED_JOB_GROUP_ENV = MANAGED_JOB_GROUP_ENV
-_REAL_POPEN_TYPE = REAL_POPEN_TYPE
-_PROCESS_LABEL = "admin child"
+_LOG_MAX_LINES = 2000
+_FAILURE_OUTPUT_LINES = 40
 
 
 class JobStoreFullError(RuntimeError):
@@ -65,12 +42,8 @@ class JobStoreShuttingDownError(RuntimeError):
 
 @dataclass
 class Job:
-    """One async admin operation.
+    """One admin job. `thread` and `finished_at_monotonic` are not serialized."""
 
-    `thread` is the daemon worker that runs the operation; tracked so
-    the gateway can join it on shutdown. Not serialized into to_dict.
-    `finished_at_monotonic` is for lazy expiry; not serialized either.
-    """
     job_id: str
     op: str
     model_id: str
@@ -80,15 +53,9 @@ class Job:
     result: dict | None = None
     error: str | None = None
     log_lines: list[str] = field(default_factory=list)
+    log_offset: int = 0
     thread: Any = field(default=None, repr=False)
     finished_at_monotonic: float | None = field(default=None, repr=False)
-    process: Any = field(default=None, repr=False)
-    process_pid: int | None = field(default=None, repr=False)
-    process_group_id: int | None = field(default=None, repr=False)
-    process_group_released: bool = field(default=False, repr=False)
-    resource_id: str | None = field(default=None, repr=False)
-    process_cancel_requested: bool = field(default=False, repr=False)
-    process_lock: Any = field(default_factory=threading.RLock, repr=False)
 
     def to_dict(self) -> dict:
         return {
@@ -100,26 +67,16 @@ class Job:
             "finished_at": self.finished_at,
             "result": self.result,
             "error": self.error,
+            "log_offset": self.log_offset,
             "log_lines": list(self.log_lines),
         }
 
 
 class JobStore:
-    """Thread-safe in-memory job map with lazy expiry.
+    """Thread-safe in-memory job map with lazy expiry and a hard size bound.
 
-    `retention_seconds` controls how long a finished job stays
-    addressable via `get`/`list_recent`. The default is 10 minutes,
-    matching the spec.
-
-    `max_jobs` is a hard bound on the map.
-    Creating a job evicts the oldest terminal entry when necessary. If
-    every slot is still active, creation raises `JobStoreFullError`
-    rather than forgetting a live job (and any subprocess it owns).
-
-    Subprocess jobs are spawned through `spawn_process`, which registers
-    the Popen object while holding the same lock used by `shutdown`.
-    Shutdown first closes the store to new subprocesses, then signals only
-    those positively-owned children/process groups before joining threads.
+    Creating a job evicts the oldest finished entry when the map is full.
+    If every slot is still active, creation raises `JobStoreFullError`.
     """
 
     def __init__(self, retention_seconds: float = _RETENTION_SECONDS, max_jobs: int = _MAX_JOBS):
@@ -160,6 +117,18 @@ class JobStore:
                 job.finished_at_monotonic = time.monotonic()
             return job
 
+    def append_log(self, job_id: str, line: str) -> None:
+        """Append one log line, dropping the oldest past the bound."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            job.log_lines.append(line)
+            excess = len(job.log_lines) - _LOG_MAX_LINES
+            if excess > 0:
+                del job.log_lines[:excess]
+                job.log_offset += excess
+
     def get(self, job_id: str) -> Job | None:
         with self._lock:
             self._reap_expired()
@@ -170,19 +139,13 @@ class JobStore:
             return any(job.state in ("pending", "running") for job in self._jobs.values())
 
     def list_recent(self) -> list[Job]:
-        """Return jobs newest-first, capped at `max_jobs`."""
+        """Return jobs newest-first."""
         with self._lock:
             self._reap_expired()
-            # dict insertion order is creation order.
             return list(reversed(self._jobs.values()))
 
     def start_thread(self, job_id: str, thread: threading.Thread) -> None:
-        """Atomically attach and start a job thread unless shutdown won.
-
-        Starting while holding the store lock closes the create/attach race:
-        shutdown either sees the registered thread, or marks the store closed
-        first and this method refuses to start it.
-        """
+        """Atomically attach and start a job thread unless shutdown won."""
         with self._lock:
             if self._shutting_down:
                 raise JobStoreShuttingDownError("admin job store is shutting down")
@@ -198,305 +161,31 @@ class JobStore:
                 job.thread = None
                 raise
 
-    def spawn_process(
-        self,
-        job_id: str,
-        cmd: list[str],
-        **popen_kwargs: Any,
-    ) -> subprocess.Popen:
-        """Spawn and atomically register one subprocess owned by `job_id`.
-
-        POSIX children start a new session, making the child PID the process
-        group ID. The group is recorded only after validating that concrete
-        identity and ensuring it is not this process's own group. On other
-        platforms the Popen object remains the positive ownership token and
-        shutdown falls back to signalling that child directly.
-
-        The child environment never carries MUSE_ADMIN_TOKEN, even when
-        the caller's ``env`` names it.
-        """
-        with self._lock:
-            if self._shutting_down:
-                raise JobStoreShuttingDownError("admin job store is shutting down")
-            job = self._jobs.get(job_id)
-            if job is None:
-                raise KeyError(f"unknown admin job {job_id!r}")
-            if job.process is not None:
-                raise RuntimeError(f"admin job {job_id!r} already owns a subprocess")
-
-            supplied_env = popen_kwargs.pop("env", None)
-            child_env = os.environ.copy()
-            if supplied_env is not None:
-                child_env.update(supplied_env)
-            # Inner Muse helpers inherit this marker and stay inside this one
-            # authoritative outer process group instead of escaping into a
-            # nested session that JobStore cannot drain.
-            child_env[_MANAGED_JOB_GROUP_ENV] = "1"
-            # Admin children run pip builds and Hub code; none needs the
-            # admin token, which often also authenticates other nodes (R10).
-            for name in config.SENSITIVE_ENV:
-                child_env.pop(name, None)
-            popen_kwargs["env"] = child_env
-
-            popen_kwargs.update(new_process_group_kwargs(
-                os.name,
-                creationflags=int(popen_kwargs.get("creationflags", 0)),
-            ))
-
-            process = subprocess.Popen(cmd, **popen_kwargs)
-            pid = _concrete_safe_id(getattr(process, "pid", None))
-            pgid = _validated_isolated_group(
-                pid, new_session=popen_kwargs.get("start_new_session") is True,
-            )
-            job.process = process
-            job.process_pid = pid
-            job.process_group_id = pgid
-            job.process_group_released = False
-            registration_error: Exception | None = None
-            if pid is None:
-                registration_error = ResourceRegistryError(
-                    "child returned an unsafe process identity"
-                )
-            else:
-                try:
-                    resource_id = register_process(
-                        kind="admin_job",
-                        pid=pid,
-                        owner_pid=os.getpid(),
-                        models=[job.model_id],
-                    )
-                    if not isinstance(resource_id, str) or not resource_id:
-                        raise ResourceRegistryError(
-                            "resource registration returned an invalid identifier"
-                        )
-                    job.resource_id = resource_id
-                except ResourceProcessExited as exc:
-                    # A fast child can exit before its identity is read.
-                    # Only when its exit is positively observed through the
-                    # exact owned handle is there nothing left to persist:
-                    # wait_process then drains the group and reports the
-                    # child's own status and output.
-                    if _target_state(_ProcessTarget.for_job(job)) is not False:
-                        registration_error = exc
-                except (ResourceRegistryError, TypeError, ValueError) as exc:
-                    registration_error = exc
-
-            if registration_error is not None:
-                # Returning an unregistered child would recreate the exact
-                # post-crash leak this registry exists to prevent. Roll back
-                # through the concrete Popen ownership token. If exit cannot
-                # be proven, retain the target on the Job so supervisor
-                # shutdown can make another bounded cleanup attempt.
-                target = _ProcessTarget.for_job(job)
-                _terminate_targets(
-                    [target], timeout=_REGISTRATION_ROLLBACK_SECONDS,
-                )
-                if _target_cleanup_complete(target):
-                    job.process = None
-                    job.process_pid = None
-                    job.process_group_id = None
-                    job.process_group_released = False
-                    detail = "the child was rolled back"
-                else:
-                    detail = "the child remains retained for shutdown cleanup"
-                raise ResourceRegistryError(
-                    f"admin job {job_id} cannot run without a persisted "
-                    f"process identity; {detail}: {registration_error}"
-                ) from registration_error
-            return process
-
-    def release_process(self, job_id: str, process: subprocess.Popen) -> None:
-        """Release an exact child only after its full group and registry settle."""
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None or job.process is not process:
-                return
-            target = _ProcessTarget.for_job(job)
-        state = _target_state(target)
-        if state is False and not _target_cleanup_complete(target):
-            _terminate_targets([target], timeout=0.0)
-        if not _target_cleanup_complete(target):
-            logger.warning(
-                "admin job %s child/group is not positively released; "
-                "retaining ownership record",
-                job_id,
-            )
-            return
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None or job.process is not process:
-                return
-            resource_id = job.resource_id
-            if resource_id is not None:
-                try:
-                    unregister_process(resource_id)
-                except ResourceRegistryError as e:
-                    logger.warning(
-                        "admin job %s child resource record could not be removed: %s",
-                        job_id,
-                        e,
-                    )
-                    return
-            job.process = None
-            job.process_pid = None
-            job.process_group_id = None
-            job.process_group_released = False
-            job.resource_id = None
-
-    def process_cancel_requested(
-        self, job_id: str, process: subprocess.Popen,
-    ) -> bool:
-        """Return whether shutdown requested cancellation of this child."""
-        with self._lock:
-            job = self._jobs.get(job_id)
-            return bool(
-                self._shutting_down
-                or (
-                    job is not None
-                    and job.process is process
-                    and job.process_cancel_requested
-                )
-            )
-
-    def wait_process(
-        self,
-        job_id: str,
-        process: subprocess.Popen,
-        *,
-        timeout: float,
-    ) -> int:
-        """Wait for an exact child without racing shutdown's signal path.
-
-        Short non-reaping observations release the per-job identity lock so
-        shutdown can signal the still-pinned leader. Once exit is observable,
-        the stored group receives its final signal before this method reaps
-        and returns the exact leader status.
-        """
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None or job.process is not process:
-                raise RuntimeError(
-                    f"admin job {job_id!r} does not own the requested subprocess"
-                )
-            target = _ProcessTarget.for_job(job)
-
-        timeout = max(0.0, timeout)
-        deadline = time.monotonic() + timeout
-        while True:
-            state = _target_state(target)
-            if state is False:
-                _terminate_targets(
-                    [target], timeout=max(0.0, deadline - time.monotonic()),
-                )
-                if not _target_cleanup_complete(target):
-                    raise RuntimeError(
-                        f"admin job {job_id!r} subprocess group cleanup "
-                        "could not be proven"
-                    )
-                returncode = getattr(process, "returncode", None)
-                if type(returncode) is not int:
-                    raise RuntimeError(
-                        f"admin job {job_id!r} subprocess was not exactly reaped"
-                    )
-                return returncode
-            if state is None:
-                raise RuntimeError(
-                    f"admin job {job_id!r} subprocess identity is ambiguous"
-                )
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(
-                    cmd=getattr(process, "args", "admin subprocess"),
-                    timeout=timeout,
-                )
-            time.sleep(min(_PROCESS_WAIT_SLICE_SECONDS, remaining))
-
-    def terminate_process(
-        self,
-        job_id: str,
-        process: subprocess.Popen,
-        *,
-        timeout: float = 5.0,
-    ) -> None:
-        """TERM, bounded-wait, then KILL one positively-owned child."""
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None or job.process is not process:
-                return
-            target = _ProcessTarget.for_job(job)
-        _terminate_targets([target], timeout=max(0.0, timeout))
-
     def shutdown(self, timeout: float = 5.0) -> bool:
-        """Terminate owned subprocesses and join live worker threads.
+        """Close the store and join live job threads within one shared budget.
 
-        ``timeout`` is the TOTAL budget shared across all threads (a single
-        deadline), not a per-child or per-thread timeout. The store is marked
-        closed while holding its lock, so a child cannot be spawned after
-        shutdown snapshots the ownership set.
+        Returns True when every job thread has stopped. Threads are daemons,
+        so any left running end with the process.
         """
-        timeout = max(0.0, timeout)
-        started = time.monotonic()
-        deadline = started + timeout
+        deadline = time.monotonic() + max(0.0, timeout)
         with self._lock:
             self._shutting_down = True
-            targets: list[_ProcessTarget] = []
-            for job in self._jobs.values():
-                if job.process is None:
-                    continue
-                job.process_cancel_requested = True
-                targets.append(_ProcessTarget.for_job(job))
             threads = [j.thread for j in self._jobs.values() if j.thread is not None]
-
-        # Reserve some of the total budget for worker threads to consume the
-        # child's exit and publish a terminal Job state.
-        process_budget = max(0.0, (deadline - time.monotonic()) * 0.8)
-        _terminate_targets(targets, timeout=process_budget)
-
-        for i, t in enumerate(threads):
+        for t in threads:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                logger.warning(
-                    "job-thread join budget (%.1fs) exhausted; %d of %d "
-                    "thread(s) left unjoined (daemon, die with process)",
-                    timeout, len(threads) - i, len(threads),
-                )
                 break
             try:
                 t.join(timeout=remaining)
             except Exception as e:  # noqa: BLE001
                 logger.warning("error joining job thread: %s", e)
-
-        # Job threads normally release their exact child in ``finally``. If a
-        # thread exited early, make the same retry here; registry failures
-        # deliberately keep the Job non-evictable and make shutdown nonzero.
-        for target in targets:
-            if target.job is not None:
-                self.release_process(target.job.job_id, target.process)
-
-        with self._lock:
-            return all(
-                job.process is None
-                and job.process_pid is None
-                and job.process_group_id is None
-                and job.resource_id is None
-                and (
-                    job.thread is None
-                    or _thread_stopped(job.thread)
-                )
-                for job in self._jobs.values()
-            )
+        return all(_thread_stopped(t) for t in threads)
 
     def _make_room_for_job(self) -> None:
-        """Evict terminal history or reject when all bounded slots are live.
-
-        Caller must hold `self._lock`.
-        """
+        """Evict finished history or reject when all slots are live. Caller holds the lock."""
         while len(self._jobs) >= self._max_jobs:
             evict_id = next(
-                (
-                    jid for jid, job in self._jobs.items()
-                    if _job_is_evictable(job)
-                ),
+                (jid for jid, job in self._jobs.items() if _job_is_evictable(job)),
                 None,
             )
             if evict_id is None:
@@ -506,10 +195,7 @@ class JobStore:
             self._jobs.pop(evict_id, None)
 
     def _reap_expired(self) -> None:
-        """Drop jobs whose finished_at_monotonic is older than retention.
-
-        Caller must hold `self._lock`.
-        """
+        """Drop finished jobs older than the retention window. Caller holds the lock."""
         if self._retention <= 0:
             return
         cutoff = time.monotonic() - self._retention
@@ -523,43 +209,83 @@ class JobStore:
 
 
 @dataclass
-class _ProcessTarget:
-    """Validated identity metadata for one owned Popen object."""
+class JobContext:
+    """What a job body gets: its job and a way to log progress."""
 
-    process: subprocess.Popen
-    pid: int | None
-    pgid: int | None
-    process_lock: Any
-    job: Job | None = None
-    final_signal_delivered: bool = False
-    leader_reaped: bool = False
-    group_released: bool = False
+    job: Job
+    store: JobStore
 
-    @classmethod
-    def for_job(cls, job: Job) -> "_ProcessTarget":
-        """Snapshot the identity of the subprocess `job` currently owns."""
-        return cls(
-            process=job.process,
-            pid=job.process_pid,
-            pgid=job.process_group_id,
-            process_lock=job.process_lock,
-            job=job,
-        )
+    def emit(self, line: str = "") -> None:
+        for part in str(line).splitlines() or [""]:
+            self.store.append_log(self.job.job_id, part)
 
-    def __post_init__(self) -> None:
-        if self.job is not None and self.job.process_group_released:
-            self.group_released = True
-            self.final_signal_delivered = True
-        if type(getattr(self.process, "returncode", None)) is int:
-            self.leader_reaped = True
+
+class _ThreadLogHandler(logging.Handler):
+    """Copy INFO+ records from one thread into a job log."""
+
+    def __init__(self, thread_id: int, emit: Callable[[str], None]) -> None:
+        super().__init__(level=logging.INFO)
+        self._thread_id = thread_id
+        self._sink = emit
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.thread != self._thread_id:
+            return
+        try:
+            self._sink(record.getMessage())
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def run_job(store: JobStore, job: Job, body: Callable[..., Any], **params: Any) -> None:
+    """Run ``body(ctx, **params)`` and record its outcome on ``job``.
+
+    An exception fails the job with its message (an OperationError's
+    message, or a failed command's output tail). A result dict with a
+    nonzero ``returncode`` fails it with that code.
+    """
+    store.update(job.job_id, state="running")
+    ctx = JobContext(job, store)
+    handler = _ThreadLogHandler(threading.get_ident(), ctx.emit)
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        result = body(ctx, **params)
+    except subprocess.CalledProcessError as exc:
+        _emit_output_tail(ctx, exc)
+        store.update(job.job_id, state="failed", error=str(exc), result={"returncode": 1})
+    except Exception as exc:  # noqa: BLE001
+        message = getattr(exc, "message", None) or str(exc) or type(exc).__name__
+        if getattr(exc, "code", None) is None:
+            logger.exception("admin job %s (%s) failed", job.job_id, job.op)
+        store.update(job.job_id, state="failed", error=message, result={"returncode": 1})
+    else:
+        result = dict(result or {})
+        rc = result.setdefault("returncode", 0)
+        if rc:
+            store.update(
+                job.job_id, state="failed", result=result,
+                error=result.get("error") or f"exit {rc}",
+            )
+        else:
+            store.update(job.job_id, state="done", result=result)
+    finally:
+        root.removeHandler(handler)
+
+
+def _emit_output_tail(ctx: JobContext, exc: subprocess.CalledProcessError) -> None:
+    for stream in (exc.stdout, exc.stderr):
+        if not stream:
+            continue
+        text = stream.decode(errors="replace") if isinstance(stream, bytes) else str(stream)
+        for line in text.splitlines()[-_FAILURE_OUTPUT_LINES:]:
+            ctx.emit(line)
 
 
 def _job_is_evictable(job: Job) -> bool:
-    """Return whether forgetting this terminal job cannot lose ownership."""
+    """A finished job whose thread has stopped can be forgotten."""
     return bool(
         job.state in ("done", "failed")
-        and job.process is None
-        and job.resource_id is None
         and (job.thread is None or _thread_stopped(job.thread))
     )
 
@@ -573,257 +299,10 @@ def _thread_stopped(thread: Any) -> bool:
         return False
 
 
-_concrete_safe_id = concrete_safe_id
-
-
-def _validated_isolated_group(
-    pid: int | None, *, new_session: bool = False,
-) -> int | None:
-    """Return the child's isolated PGID, or None when it cannot be proven."""
-    return validated_isolated_group(
-        pid, os_name=os.name, label=_PROCESS_LABEL, new_session=new_session,
-    )
-
-
-def _supports_pinned_target(target: _ProcessTarget) -> bool:
-    """Whether this exact real POSIX PID==PGID leader can be pinned.
-
-    Pinned means its exit is observable without reaping: ``waitid(WNOWAIT)``,
-    or psutil zombie status where the interpreter lacks waitid.
-    """
-    return supports_pinned_leader(
-        target.process, target.pid, target.pgid, os_name=os.name,
-    )
-
-
-def _uses_exact_handle_fallback(target: _ProcessTarget) -> bool:
-    """Whether this unpinnable child is owned through its Popen handle alone."""
-    return uses_exact_handle_fallback(
-        target.process, target.pid, target.pgid, os_name=os.name,
-    )
-
-
-def _target_state_locked(target: _ProcessTarget) -> bool | None:
-    """Return True for alive, False for exited, or None when ambiguous."""
-    if target.job is not None and target.job.process is not target.process:
-        return None
-    if _concrete_safe_id(getattr(target.process, "pid", None)) != target.pid:
-        logger.error(
-            "refusing admin child operation after process identity changed: %r",
-            target.pid,
-        )
-        return None
-    if type(getattr(target.process, "returncode", None)) is int:
-        return False
-    # Pinned leaders are observed without reaping (WNOWAIT, else psutil
-    # zombie status); an unpinned real POSIX child fails closed, except
-    # without WNOWAIT, where its exact handle is polled; an ambiguous poll
-    # leaves the registry record.
-    return observe_leader(
-        target.process,
-        target.pid,
-        pinned=_supports_pinned_target(target),
-        os_name=os.name,
-        label=_PROCESS_LABEL,
-        process_group=target.pgid,
-    )
-
-
-def _target_state(target: _ProcessTarget) -> bool | None:
-    with target.process_lock:
-        return _target_state_locked(target)
-
-
-def _target_cleanup_complete(target: _ProcessTarget) -> bool:
-    return bool(target.leader_reaped and target.group_released)
-
-
-def _signal_target(
-    target: _ProcessTarget,
-    sig: signal.Signals,
-    *,
-    force: bool = False,
-) -> bool:
-    """Signal one exact target while retaining its pinned group identity."""
-    with target.process_lock:
-        if target.job is not None and target.job.process is not target.process:
-            return False
-        if target.group_released or (
-            target.job is not None and target.job.process_group_released
-        ):
-            target.group_released = True
-            target.final_signal_delivered = True
-            return True
-
-        state = _target_state_locked(target)
-
-        if _supports_pinned_target(target):
-            if type(getattr(target.process, "returncode", None)) is int:
-                logger.error(
-                    "refusing admin process-group signal after leader %r "
-                    "was already reaped",
-                    target.pid,
-                )
-                return False
-            if state is None:
-                return False
-            if not force and state is not True:
-                return state is False
-            # ESRCH/EPERM (macOS: every member is a zombie) while the
-            # PID==PGID leader is still pinned and exited proves the group
-            # has no signalable members left, which also counts as delivered.
-            delivered = signal_isolated_group(
-                target.pid, target.pgid, sig, label=_PROCESS_LABEL, pinned=True,
-            )
-            if delivered and force:
-                target.final_signal_delivered = True
-            return delivered
-
-        if state is False:
-            if force:
-                target.final_signal_delivered = True
-            return True
-        if state is not True:
-            return False
-
-        if _uses_exact_handle_fallback(target):
-            # Unpinnable without WNOWAIT: the poll() above returned None
-            # under process_lock, so the unreaped leader still holds any
-            # validated PID==PGID and no getpgid revalidation is needed.
-            delivered = signal_live_fallback_leader(
-                target.process, target.pid, target.pgid, sig,
-                label=_PROCESS_LABEL,
-            )
-            if delivered and force:
-                target.final_signal_delivered = True
-            return delivered
-
-        if target.pgid is not None and os.name == "posix":
-            # Not pinned (test doubles only: a real unpinned POSIX child is
-            # ambiguous or exact-handle above), so revalidate the group first.
-            try:
-                current_pgid = _concrete_safe_id(os.getpgid(target.pid))
-            except OSError as e:
-                logger.warning(
-                    "could not revalidate admin process group %r: %s",
-                    target.pgid, e,
-                )
-                return False
-            if current_pgid != target.pgid:
-                logger.error(
-                    "refusing unsafe admin process-group signal "
-                    "pid=%r pgid=%r current_pgid=%r",
-                    target.pid, target.pgid, current_pgid,
-                )
-                return False
-            delivered = signal_isolated_group(
-                target.pid, target.pgid, sig, label=_PROCESS_LABEL,
-            )
-            if delivered and force:
-                target.final_signal_delivered = True
-            return delivered
-
-        # A Popen object is itself a positive ownership token, but reject an
-        # unsafe/non-concrete pid before calling its signalling methods. This
-        # is especially important in tests: MagicMock pid values must never
-        # coerce to PID 1 or otherwise reach the OS.
-        if target.pid is None or target.pid <= 1:
-            logger.error("refusing admin child signal with unsafe pid=%r", target.pid)
-            return False
-        try:
-            if force:
-                target.process.kill()
-                target.final_signal_delivered = True
-            else:
-                target.process.terminate()
-        except ProcessLookupError:
-            return True
-        except Exception as e:  # noqa: BLE001
-            logger.warning("could not signal admin child %s: %s", target.pid, e)
-            return False
-        return True
-
-
-def _wait_for_targets(targets: list[_ProcessTarget], deadline: float) -> list[_ProcessTarget]:
-    """Return targets not positively exited at one shared deadline."""
-    remaining = list(targets)
-    while remaining:
-        remaining = [
-            target for target in remaining
-            if _target_state(target) is not False
-        ]
-        if not remaining:
-            break
-        delay = min(0.05, deadline - time.monotonic())
-        if delay <= 0:
-            break
-        time.sleep(delay)
-    return remaining
-
-
-def _reap_target(target: _ProcessTarget) -> bool:
-    """Reap the exact leader only after final group cleanup was delivered."""
-    with target.process_lock:
-        if target.job is not None and target.job.process is not target.process:
-            return False
-        returncode = getattr(target.process, "returncode", None)
-        if type(returncode) is int:
-            target.leader_reaped = True
-            if target.final_signal_delivered:
-                target.group_released = True
-                if target.job is not None:
-                    target.job.process_group_released = True
-            return _target_cleanup_complete(target)
-        if not target.final_signal_delivered:
-            return False
-        if _target_state_locked(target) is not False:
-            return False
-        if reap_exited_leader(
-            target.process, target.pid, label=_PROCESS_LABEL,
-        ) is None:
-            return False
-        target.leader_reaped = True
-        target.group_released = True
-        if target.job is not None:
-            target.job.process_group_released = True
-        return True
-
-
-def _terminate_targets(targets: list[_ProcessTarget], *, timeout: float) -> bool:
-    """TERM targets, final-KILL every pinned group, then reap exact leaders."""
-    if not targets:
-        return True
-    term_deadline, deadline = cleanup_deadlines(timeout)
-
-    live = [target for target in targets if _target_state(target) is True]
-    for target in live:
-        _signal_target(target, signal.SIGTERM)
-    survivors = _wait_for_targets(live, term_deadline)
-    final_signal = kill_signal()
-    survivor_ids = {id(target) for target in survivors}
-    for target in targets:
-        # Pinned groups are KILLed even when their leader honored TERM; exact
-        # child fallbacks simply mark an already-exited leader as releasable.
-        _signal_target(target, final_signal, force=True)
-        if id(target) in survivor_ids:
-            logger.warning(
-                "admin child %r did not exit after TERM; sent final kill",
-                target.pid,
-            )
-    remaining = _wait_for_targets(targets, deadline)
-    remaining_ids = {id(target) for target in remaining}
-    for target in targets:
-        if id(target) not in remaining_ids:
-            _reap_target(target)
-    return all(_target_cleanup_complete(target) for target in targets)
-
-
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-# Module-level default. Tests can build their own JobStore without
-# touching this; production code reaches it through get_default_store.
 _default_store: JobStore | None = None
 
 

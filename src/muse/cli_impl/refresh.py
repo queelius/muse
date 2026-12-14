@@ -1,4 +1,4 @@
-"""`muse models refresh`: re-install museq[server] + pip_extras into per-model venvs.
+"""Venv refresh (`POST /v1/admin/models/refresh`, `muse models refresh`): re-install museq[server] + pip_extras into per-model venvs.
 
 Use case: museq[server] gets a new dep (e.g. python-multipart in v0.13.1)
 and existing per-model venvs created by older `muse pull` calls are
@@ -17,17 +17,15 @@ Behavior:
     non-packaged Python sources.
   - Continue past failures; aggregate at the end.
 
-The supervisor is NOT restarted. To pick up a refreshed venv, the
-operator runs `Ctrl+C; muse serve` themselves. This is documented.
+Running workers are NOT restarted; a worker picks up a refreshed venv the
+next time it starts (eviction, disable/enable or a server restart).
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import subprocess
-import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from muse.core.catalog import get_manifest, is_enabled
@@ -296,115 +294,3 @@ def _select_targets(
     if model_id is not None:
         return [model_id]
     return None
-
-
-def run_refresh(
-    *,
-    model_id: str | None = None,
-    all_: bool = False,
-    enabled_only: bool = False,
-    no_extras: bool = False,
-    as_json: bool = False,
-) -> int:
-    """Entry point for `muse models refresh`.
-
-    Returns 0 if every selected target succeeded or was skipped, 1 if
-    any failed, 2 on usage error (no targets selected).
-    """
-    targets = _select_targets(
-        model_id=model_id, all_=all_, enabled_only=enabled_only,
-    )
-    if targets is None:
-        print(
-            "error: pass <model_id>, --all, or --enabled",
-            file=sys.stderr,
-        )
-        return 2
-
-    if not targets:
-        print("no targets selected")
-        return 0
-
-    results = [refresh_one(mid, no_extras=no_extras) for mid in targets]
-
-    if as_json:
-        print(json.dumps([asdict(r) for r in results], indent=2))
-    else:
-        _render_refresh_summary(results)
-
-    n_failed = sum(1 for r in results if r.state == "failed")
-    return 0 if n_failed == 0 else 1
-
-
-# Status glyphs for the refresh summary. Mirrors the encoding used in
-# `muse models list` (●/○/★/·) but maps to refresh outcomes
-# specifically. Single-cell narrow chars only.
-_REFRESH_GLYPHS = {
-    "ok": ("✓", "bold green"),
-    "failed": ("✗", "bold red"),
-    "skipped": ("·", "dim"),
-}
-
-
-def _render_refresh_summary(results: list) -> None:
-    """Render results: rich.Table on TTY, plain aligned text otherwise."""
-    if sys.stdout.isatty():
-        _render_rich_refresh(results)
-    else:
-        _render_plain_refresh(results)
-
-    n_ok = sum(1 for r in results if r.state == "ok")
-    n_failed = sum(1 for r in results if r.state == "failed")
-    n_skipped = sum(1 for r in results if r.state == "skipped")
-    print()
-    print(f"{n_ok} ok, {n_failed} failed, {n_skipped} skipped")
-
-
-def _render_rich_refresh(results: list) -> None:
-    from rich import box
-    from rich.table import Table
-    from rich.text import Text
-
-    from muse.cli_impl.console import get_console
-
-    console = get_console()
-    table = Table(box=box.SIMPLE, show_header=True, header_style="bold",
-                  pad_edge=False, expand=True)
-    table.add_column("", width=1, no_wrap=True)
-    table.add_column("model_id", no_wrap=True, style="cyan")
-    table.add_column("state", no_wrap=True)
-    table.add_column("message", overflow="fold", ratio=1)
-    for r in results:
-        glyph, style = _REFRESH_GLYPHS.get(r.state, ("?", "dim"))
-        table.add_row(
-            Text(glyph, style=style),
-            r.model_id,
-            r.state,
-            r.message,
-        )
-    console.print(table)
-    # Pip-output tails for failures (rich Panel-free since the content
-    # is shell output, not pretty-printable).
-    for r in results:
-        if r.state == "failed" and r.pip_output:
-            tail = "\n".join(r.pip_output.strip().splitlines()[-5:])
-            console.print(
-                Text(f"\n  {r.model_id} pip output (last 5 lines):", style="dim red")
-            )
-            console.print(Text(f"    {tail}", style="dim"))
-
-
-def _render_plain_refresh(results: list) -> None:
-    id_w = max((len(r.model_id) for r in results), default=0)
-    state_w = max((len(r.state) for r in results), default=0)
-    for r in results:
-        glyph, _ = _REFRESH_GLYPHS.get(r.state, ("?", ""))
-        print(
-            f"  {glyph} "
-            f"{r.model_id:<{id_w}s}  "
-            f"{r.state:<{state_w}s}  "
-            f"{r.message}"
-        )
-        if r.state == "failed" and r.pip_output:
-            tail = "\n".join(r.pip_output.strip().splitlines()[-5:])
-            print(f"    pip output (last 5 lines):\n    {tail}")

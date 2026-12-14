@@ -804,3 +804,57 @@ def test_idle_and_oom_eviction_skip_busy_sibling_on_another_pool():
     assert director.evict_one_idle_sibling("cpu") == "new"
     director.release("cpu")
     assert director.evict_one_idle_sibling("cpu") == "old"
+
+
+# ----------------------------------------------------------------------
+# release_idle: unload every idle model now (POST /v1/admin/models/release-idle)
+# ----------------------------------------------------------------------
+
+
+class TestReleaseIdle:
+    def _sweeper(self, director: LoadDirector) -> IdleSweeper:
+        # A per-model timeout far in the future: release_idle must ignore it.
+        return IdleSweeper(
+            director=director,
+            catalog_lookup=lambda mid: _manifest(idle_timeout_seconds=1e9),
+        )
+
+    def test_releases_idle_models_regardless_of_timeout(self):
+        disable_fn = MagicMock()
+        director = _director(disable_fn=disable_fn)
+        _preload(director, "a", worker_port=9001)
+        _preload(director, "b", worker_port=9002)
+
+        released, skipped = self._sweeper(director).release_idle()
+
+        assert released == ["a", "b"]
+        assert skipped == []
+        assert director.loaded == {}
+        assert sorted(c.args[0] for c in disable_fn.call_args_list) == ["a", "b"]
+
+    def test_in_use_and_colocated_models_are_untouched(self):
+        disable_fn = MagicMock()
+        director = _director(disable_fn=disable_fn)
+        _preload(director, "busy", refcount=1, worker_port=9001)
+        _preload(director, "sibling", worker_port=9001)  # same worker as busy
+        _preload(director, "idle", worker_port=9002)
+
+        released, skipped = self._sweeper(director).release_idle()
+
+        assert released == ["idle"]
+        assert dict(skipped) == {"busy": "in_use", "sibling": "colocated_in_use"}
+        assert set(director.loaded) == {"busy", "sibling"}
+        disable_fn.assert_called_once_with("idle")
+
+    def test_failed_unload_is_reported_and_accounting_restored(self):
+        director = _director(disable_fn=MagicMock(side_effect=RuntimeError("boom")))
+        _preload(director, "a")
+
+        released, skipped = self._sweeper(director).release_idle()
+
+        assert released == []
+        assert skipped == [("a", "busy")]
+        assert "a" in director.loaded
+
+    def test_nothing_loaded(self):
+        assert self._sweeper(_director()).release_idle() == ([], [])
