@@ -258,6 +258,12 @@ appear on the speech tool and be absent from the saved-voice tools.
   administration only. `muse_list_models` and `muse_search_models` work
   without an admin token. Poll `muse_get_jobs` with the `job_id` returned by
   pull, enable and probe.
+- `muse_pull_model` (and `POST /v1/admin/models/_/pull`) takes
+  `identifier` plus `modality`, `revision`, `id`, `base` and `no_probe`.
+  `revision` is a commit, tag or branch; the pull installs the commit it
+  resolves to. `server.pull` in `GET /v1/capabilities` lists the installed
+  providers and the options each accepts. An option a provider cannot
+  honour is refused, never ignored.
 - Review changes before deleting a voice, removing or disabling a model,
   or replacing weights with a pull. Inference tools can write files.
   Tools accepting URLs and Hub search or pull can contact external hosts.

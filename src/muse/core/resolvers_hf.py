@@ -22,15 +22,18 @@ import time
 from typing import Iterable
 
 from huggingface_hub import HfApi
-from huggingface_hub.utils import RepositoryNotFoundError
+from huggingface_hub.utils import RepositoryNotFoundError, RevisionNotFoundError
 
 from muse.core.discovery import discover_hf_plugins, modality_dirs
 from muse.core.hf_receipt import ReceiptError, validate_patterns, validate_receipt_item
 from muse.core.resolvers import (
+    COMMIT_RE,
     Resolver,
     ResolvedModel,
     ResolverError,
+    RevisionError,
     SearchResult,
+    UnsupportedOptionError,
     hf_commit_revision,
     parse_uri,
     register_resolver,
@@ -141,6 +144,32 @@ def _undecided_message(repo_id: str, info, plugins: list[dict]) -> str:
     )
 
 
+def _plugin_pin(repo_id: str, plugins: list[dict]) -> str | None:
+    """The reviewed commit a plugin pins ``repo_id`` to, if any.
+
+    A plugin that supports a repo only at one commit exports
+    ``pinned_revision(repo_id) -> str | None``. Without a ``--revision``
+    the pull fetches that commit, so a moved main branch changes nothing.
+    """
+    pins = set()
+    for plugin in plugins:
+        pinned = plugin.get("pinned_revision")
+        value = pinned(repo_id) if callable(pinned) else None
+        if value is None:
+            continue
+        if not isinstance(value, str) or COMMIT_RE.fullmatch(value) is None:
+            raise ResolverError(
+                f"HF plugin {plugin.get('modality')!r} pins {repo_id!r} to a "
+                f"value that is not a 40-character commit: {value!r}"
+            )
+        pins.add(value)
+    if len(pins) > 1:
+        raise ResolverError(
+            f"HF plugins pin {repo_id!r} to different commits: {sorted(pins)}"
+        )
+    return next(iter(pins), None)
+
+
 # Transient-failure retry for Hub metadata fetches. repo_info() can fail
 # under rapid calls (rate-limit 429, 5xx, flaky socket) or return a
 # partial/malformed response that makes huggingface_hub itself raise an
@@ -162,6 +191,7 @@ class HFResolver(Resolver):
     """
 
     scheme = "hf"
+    options = frozenset({"modality", "revision", "base_override"})
 
     def __init__(self, plugins: list[dict] | None = None) -> None:
         self._api = HfApi()
@@ -189,6 +219,12 @@ class HFResolver(Resolver):
                 if revision is None:
                     return self._api.repo_info(repo_id)
                 return self._api.repo_info(repo_id, revision=revision)
+            except RevisionNotFoundError as exc:
+                # Subclasses neither of the cases below; never retried.
+                raise RevisionError(
+                    f"{repo_id!r} has no revision {revision!r} on Hugging Face "
+                    f"(expected a commit, tag or branch); nothing was downloaded"
+                ) from exc
             except RepositoryNotFoundError:
                 raise  # missing/gated: meaningful, deterministic, do not mask
             except Exception as exc:  # noqa: BLE001 - transient/unexpected
@@ -222,8 +258,13 @@ class HFResolver(Resolver):
         selects that modality's plugin directly, bypassing sniff. Without
         one, the repo's metadata must identify a plugin; otherwise this
         raises a ResolverError that asks for ``--modality`` and lists the
-        candidates. ``base_override`` is forwarded only to plugin resolve
-        callables that accept it.
+        candidates. ``base_override`` is forwarded to plugin resolve
+        callables that accept it; any other plugin refuses it.
+
+        ``revision`` may be a commit, tag or branch; the Hub resolves it to
+        one commit, which the manifest records. A full commit must come back
+        unchanged. A plugin's ``pinned_revision`` is fetched when no
+        revision is given, and a revision that resolves elsewhere raises.
         """
         scheme, repo_id, variant = parse_uri(uri)
         if scheme != "hf":
@@ -239,17 +280,29 @@ class HFResolver(Resolver):
                 f"registered: {supported}"
             )
 
-        info = self._repo_info(repo_id, revision=revision)
+        pin = _plugin_pin(repo_id, candidates)
+        info = self._repo_info(repo_id, revision=revision or pin)
         resolved_revision = hf_commit_revision(info)
         if resolved_revision is None:
             raise ResolverError(
                 f"Hugging Face did not return an immutable 40-character "
                 f"commit for {repo_id!r}"
             )
-        if revision is not None and resolved_revision != revision:
+        if (
+            revision is not None
+            and COMMIT_RE.fullmatch(revision)
+            and resolved_revision != revision
+        ):
             raise ResolverError(
                 f"Hugging Face resolved {repo_id!r} to an unexpected commit; "
                 f"requested {revision}, got {resolved_revision!r}"
+            )
+        if pin is not None and resolved_revision != pin:
+            asked = f"--revision {revision}" if revision is not None else "the pull"
+            raise RevisionError(
+                f"{asked} resolves {repo_id!r} to commit "
+                f"{resolved_revision}, but muse supports this repo only at its "
+                f"reviewed commit {pin}"
             )
         plugin = next(
             (p for p in candidates if modality is not None or p["sniff"](info)),
@@ -259,10 +312,15 @@ class HFResolver(Resolver):
             raise ResolverError(_undecided_message(repo_id, info, candidates))
 
         resolve_fn = plugin["resolve"]
-        if base_override is not None and _accepts_kwarg(resolve_fn, "base_override"):
+        if base_override is None:
+            resolved = resolve_fn(repo_id, variant, info)
+        elif _accepts_kwarg(resolve_fn, "base_override"):
             resolved = resolve_fn(repo_id, variant, info, base_override=base_override)
         else:
-            resolved = resolve_fn(repo_id, variant, info)
+            raise UnsupportedOptionError(
+                f"--base applies only to LoRA adapters; {repo_id!r} resolves "
+                f"as {plugin['modality']}, which takes no base model"
+            )
         return _validated_hf_result(
             resolved,
             repo_id=repo_id,

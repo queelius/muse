@@ -58,6 +58,9 @@ class _ListRow:
     mem_str: str
     mem_gb: Optional[float]
     mem_device: str  # "GPU" or "CPU"
+    # Installed immutable commit (catalog `revision`); None when not pulled
+    # or when the model has no weights revision (local files, weightless).
+    revision: Optional[str] = None
 
     def as_json(self) -> dict:
         return {
@@ -69,6 +72,7 @@ class _ListRow:
                 {"gb": self.mem_gb, "device": self.mem_device}
                 if self.mem_gb is not None else None
             ),
+            "revision": self.revision,
         }
 
 
@@ -141,6 +145,15 @@ def _classify_pulled(
     return STATUS_ENABLED_UNLOADED
 
 
+def _installed_revision(catalog_data: dict, model_id: str, status: str) -> str | None:
+    """The commit a pulled model is installed at, else None."""
+    if status not in _INSTALLED_STATUSES:
+        return None
+    entry = catalog_data.get(model_id)
+    revision = entry.get("revision") if isinstance(entry, dict) else None
+    return revision if isinstance(revision, str) else None
+
+
 def build_rows() -> list[_ListRow]:
     """Build the unified row set for `muse models list`.
 
@@ -179,6 +192,7 @@ def build_rows() -> list[_ListRow]:
             mem_str=mem_str,
             mem_gb=mem_gb,
             mem_device=mem_device,
+            revision=_installed_revision(catalog_data, model_id, status),
         ))
 
     # 2. Curated entries not already covered above (resolver-pulled
@@ -203,6 +217,7 @@ def build_rows() -> list[_ListRow]:
             mem_str=mem_str,
             mem_gb=mem_gb,
             mem_device=mem_device,
+            revision=_installed_revision(catalog_data, cid, status),
         ))
 
     return rows

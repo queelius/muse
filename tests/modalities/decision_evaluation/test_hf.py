@@ -174,7 +174,7 @@ def test_capabilities_are_copies_not_the_shared_table():
 def test_only_the_pinned_revision_resolves(info):
     with pytest.raises(ResolverError) as exc:
         HF_PLUGIN["resolve"](info.id, None, info)
-    assert SOURCES[info.id]["model_id"] in str(exc.value)  # points at the curated id
+    assert SOURCES[info.id]["revision"] in str(exc.value)  # names the reviewed commit
 
 
 def test_variants_are_refused():

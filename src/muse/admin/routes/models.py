@@ -51,7 +51,7 @@ def _pull_options(body: dict, identifier: str) -> dict[str, Any] | JSONResponse:
     from muse.core.catalog_store import _validate_model_id_for_fs
 
     options: dict[str, Any] = {}
-    for key in ("modality", "id", "base"):
+    for key in ("modality", "id", "base", "revision"):
         value = body.get(key)
         if value is None:
             continue
@@ -79,6 +79,15 @@ def _pull_options(body: dict, identifier: str) -> dict[str, Any] | JSONResponse:
             _validate_model_id_for_fs(options["catalog_id"])
         except ValueError as e:
             return _invalid(f"`id`: {e}")
+    if "revision" in options:
+        from muse.core.catalog_pull import validate_pull_revision
+        from muse.core.resolvers import ResolverError, builtin_providers
+
+        builtin_providers()  # registers hf:// and file://
+        try:
+            validate_pull_revision(identifier, options["revision"])
+        except (PullOptionError, ResolverError) as e:
+            return _invalid(f"`revision`: {e}")
     return options
 
 
@@ -177,8 +186,10 @@ def build_models_router() -> APIRouter:
 
         Optional body fields mirror `muse pull`'s options: `modality`
         (an installed modality tag; resolver URIs only), `id` (catalog id
-        for a resolver URI), `base` (LoRA base) and `no_probe` (bool).
-        Each is validated here, so a bad value is a 400, not a failed job.
+        for a resolver URI), `base` (LoRA base), `revision` (commit, tag or
+        branch) and `no_probe` (bool). Each is validated here, so a bad
+        value is a 400, not a failed job. Whether a revision exists is known
+        only once the job resolves it; an unknown one fails the job.
         """
         store = get_default_store()
         body = body or {}

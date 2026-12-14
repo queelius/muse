@@ -9,6 +9,58 @@ Use a [model script](MODEL_SCRIPTS.md) when a backend needs custom code.
 Use a resolver for a family of models sharing a runtime. Muse ships
 resolvers for Hugging Face and local GGUF files.
 
+## Providers
+
+A provider is a resolver registered under one URI scheme. Muse ships two:
+`hf://` (Hugging Face Hub) and `file://` (local GGUF files). Every
+provider follows one contract, written in `muse.core.resolvers.Resolver`:
+
+1. **Options.** A provider lists the shared options it honours:
+   `modality`, `revision` and `base` (`base_override` in code). A set
+   option the provider does not honour is an error with the reason. It is
+   never ignored. `--id` and `--no-probe` apply to every resolver pull.
+2. **Revisions.** `--revision` takes a commit, a tag or a branch. The
+   provider resolves it to one immutable commit before anything is
+   downloaded. That commit is installed, stored in the catalog and
+   reported in `X-Muse-Model-Revision`. An unknown revision is an error
+   (exit 2) and nothing is downloaded.
+3. **Identity.** `resolve` returns an immutable identity: a 40-character
+   commit for the Hub, or a SHA-256 for every local file.
+
+| Provider | Options | Identity |
+|---|---|---|
+| `hf://` | `modality`, `revision`, `base` | Hub commit |
+| `file://` | `modality` | SHA-256 of each shard |
+
+`file://` refuses `--revision`. A local file has no revisions; muse
+identifies it by the hashes of its contents, recorded at pull time.
+
+### Reviewed pins
+
+Some repos are supported only at one reviewed commit. A curated entry pins
+one with `revision:`, and an HF plugin pins one with `pinned_revision`
+(the decision models do this). The pull fetches the pinned commit, even
+after the repo's main branch has moved. A `--revision` that resolves to a
+different commit is an error naming both commits.
+
+### Re-pulls
+
+- `muse pull <id>` for a model pulled from an uncurated URI reinstalls the
+  commit it is installed at. Pass `--revision` to move it.
+- `muse pull <curated-id>` uses the entry's pin. Without a pin it uses the
+  source's default branch.
+- `muse pull <uri>` uses the default branch, or a plugin pin.
+
+The CLI says which happened: `<id> installed at revision <commit>`,
+`<id> stays at revision <commit>`, or
+`<id> updated from revision <old> to <new>`.
+
+The installed providers and their options are published in
+`GET /v1/capabilities` (`server.pull`) and in one line of `/llms.txt`.
+
+A `github://` provider, for model scripts and modality packages kept in a
+GitHub repository at a commit, is planned. It is not part of this release.
+
 ## URI format
 
 ```
@@ -146,7 +198,8 @@ row per repo (no variants).
 ## Pulling
 
 ```
-muse pull <uri> [--modality <tag>] [--id <new-id>] [--base <base>] [--no-probe]
+muse pull <uri> [--modality <tag>] [--revision <rev>] [--id <new-id>]
+                [--base <base>] [--no-probe]
 ```
 
 The resolver builds a manifest, selects a backend and stages the chosen
@@ -184,9 +237,11 @@ For another source, follow `src/muse/core/resolvers_file.py`.
    It splits at the last `@`.
 2. Implement `resolve(self, uri, **options)`. Return a `ResolvedModel`
    with a manifest, a `module:Class` backend path and a downloader that
-   accepts a cache directory and returns the weights path. Honor explicit
-   `modality`, `base_override` and `revision` options or reject unsupported
-   ones. Record the provenance of every downloaded artifact.
+   accepts a cache directory and returns the weights path. List the shared
+   options you honour in `options` and give a reason for the others in
+   `unsupported_reasons`; dispatch refuses the rest. Return a commit or
+   per-file hashes (see [Providers](#providers)). Record the provenance of
+   every downloaded artifact.
 3. Implement `search(self, query, **filters)`. Yield a `SearchResult` per
    pullable URI with its `model_id` and `modality`. Supply `size_gb` when
    known so `--max-size-gb` can filter it.

@@ -415,6 +415,17 @@ def pull(
             ),
         ),
     ] = None,
+    revision: Annotated[
+        str | None,
+        typer.Option(
+            "--revision",
+            help=(
+                "(resolver URIs and models pulled from one) a commit, tag or "
+                "branch. Resolved to one commit, which is installed and "
+                "recorded. Refused if a reviewed pin disagrees."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Download weights + install deps for a model.
 
@@ -434,7 +445,7 @@ def pull(
     from muse.cli_impl.pull_cmd import run_pull
     rc = run_pull(
         identifier, no_probe=no_probe, verbose=verbose, base=base,
-        model_id=model_id, modality=modality,
+        model_id=model_id, modality=modality, revision=revision,
     )
     if rc:
         raise typer.Exit(rc)

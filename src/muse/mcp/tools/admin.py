@@ -85,6 +85,7 @@ def _handle_pull_model(client: MuseClient, args: dict) -> list[dict]:
             modality=args.get("modality"),
             model_id=args.get("id"),
             base=args.get("base"),
+            revision=args.get("revision"),
             no_probe=args.get("no_probe") is True,
         ),
         "30 seconds to 5 minutes depending on model size and download speed",
@@ -298,6 +299,15 @@ ADMIN_TOOLS.extend([
                         "description": (
                             "LoRA adapters: base model (a pulled muse id or "
                             "an org/name HF repo)."
+                        ),
+                    },
+                    "revision": {
+                        "type": "string",
+                        "description": (
+                            "hf:// sources: a commit, tag or branch. The pull "
+                            "installs the commit it resolves to. Refused for "
+                            "file:// and bundled models, and when it "
+                            "contradicts a reviewed pin."
                         ),
                     },
                     "no_probe": {

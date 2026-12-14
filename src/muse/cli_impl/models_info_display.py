@@ -209,7 +209,9 @@ def format_info(
         lines.append(f"  description:     {entry.description}")
     if catalog_data.get("source"):
         lines.append(f"  source:          {catalog_data['source']}")
-    override = catalog_data.get("device_override") if is_pulled else None
+    if is_pulled and isinstance(catalog_data.get("revision"), str):
+        lines.append(f"  revision:        {catalog_data['revision']}")
+    override =catalog_data.get("device_override") if is_pulled else None
     if override:
         lines.append(
             f"  device override: {override} "

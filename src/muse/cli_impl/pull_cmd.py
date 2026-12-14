@@ -17,6 +17,7 @@ def run_pull(
     base: str | None,
     model_id: str | None,
     modality: str | None = None,
+    revision: str | None = None,
 ) -> int:
     """Pull, then probe (unless `no_probe`); a failed probe disables it.
 
@@ -24,6 +25,8 @@ def run_pull(
     """
     from muse.core.catalog import pull as _pull
     from muse.core.catalog_pull import PullOptionError
+    from muse.core.catalog import _read_catalog
+    from muse.core.resolvers import ResolverError, RevisionError, UnsupportedOptionError
     from muse.core.catalog_store import (
         ModelIdConflictError,
         ModelInUseError,
@@ -67,11 +70,22 @@ def run_pull(
             typer.echo(f"error: {e}", err=True)
             return 2
 
+    if revision is not None:
+        from muse.core.catalog_pull import validate_pull_revision
+
+        try:
+            validate_pull_revision(identifier, revision)
+        except (PullOptionError, ResolverError) as e:
+            typer.echo(f"error: {e}", err=True)
+            return 2
+
+    previous = _installed_revisions(_read_catalog)
     with install_output_mode(verbose=verbose):
         try:
             pulled_id = _pull(
                 identifier, base_override=base, model_id=model_id,
                 **({"modality": modality} if modality is not None else {}),
+                **({"revision": revision} if revision is not None else {}),
             )
         except KeyError as e:
             typer.echo(f"error: {e}", err=True)
@@ -79,9 +93,10 @@ def run_pull(
         except (ModelIdConflictError, ModelInUseError) as e:
             typer.echo(f"error: {e}", err=True)
             return 2
-        except PullOptionError as e:
+        except (PullOptionError, RevisionError, UnsupportedOptionError) as e:
             # Option conflicts found while dispatching, e.g. a --modality
-            # that contradicts the curated entry for the same URI.
+            # that contradicts the curated entry for the same URI, an
+            # unknown --revision, or one a reviewed pin contradicts.
             typer.echo(f"error: {e}", err=True)
             return 2
         except Exception as e:  # noqa: BLE001
@@ -97,6 +112,11 @@ def run_pull(
             typer.echo(msg, err=True)
             return 1
         typer.echo(f"pulled {identifier}")
+        for line in _revision_lines(
+            pulled_id, previous.get(pulled_id),
+            _installed_revisions(_read_catalog).get(pulled_id),
+        ):
+            typer.echo(line)
 
         if no_probe:
             return 0
@@ -116,6 +136,30 @@ def run_pull(
             fail_pull_probe(pulled_id)
             return 1
     return 0
+
+
+def _installed_revisions(read_catalog) -> dict[str, str]:
+    """{model_id: installed commit} for every catalog entry that has one."""
+    try:
+        catalog = read_catalog()
+    except Exception:  # noqa: BLE001 - a missing catalog has no revisions
+        return {}
+    return {
+        model_id: entry["revision"]
+        for model_id, entry in catalog.items()
+        if isinstance(entry, dict) and isinstance(entry.get("revision"), str)
+    }
+
+
+def _revision_lines(model_id: str, old: str | None, new: str | None) -> list[str]:
+    """What a pull did to the installed commit, said plainly."""
+    if new is None:
+        return []
+    if old is None:
+        return [f"{model_id} installed at revision {new}"]
+    if old == new:
+        return [f"{model_id} stays at revision {new}"]
+    return [f"{model_id} updated from revision {old} to {new}"]
 
 
 def fail_pull_probe(model_id: str) -> None:

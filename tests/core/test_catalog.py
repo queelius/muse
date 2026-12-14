@@ -2125,6 +2125,7 @@ def test_pull_dispatches_to_resolver_for_uri(tmp_catalog):
             return ResolvedModel(
                 manifest={
                     "model_id": "pulled-from-resolver",
+                    "revision": "c" * 40,
                     "modality": "chat/completion",
                     "hf_repo": "fake/repo",
                     "backend_path": "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel",
@@ -2263,6 +2264,7 @@ def test_pull_invalidates_known_models_cache_on_resolver_pull(tmp_catalog):
             return ResolvedModel(
                 manifest={
                     "model_id": "freshly-resolved",
+                    "revision": "c" * 40,
                     "modality": "chat/completion",
                     "hf_repo": "x/y",
                     "backend_path": "x.y:Z",
@@ -2653,10 +2655,12 @@ def test_pull_curated_resolver_id_uses_curated_id_in_catalog(tmp_catalog):
 
     class _FakeResolver(Resolver):
         scheme = "fake"
+        options = frozenset({"modality", "revision", "base_override"})
         def resolve(self, uri, **_options):
             return ResolvedModel(
                 manifest={
                     "model_id": "long-ugly-synthesized-id",
+                    "revision": "c" * 40,
                     "modality": "chat/completion",
                     "hf_repo": "fake/repo",
                     "backend_path": "x.y:Z",
@@ -3724,17 +3728,15 @@ class TestPullBaseOverrideDispatch:
         assert calls["base_override"] == "sdxl-turbo"
         assert calls["model_id_override"] == "pixel-art-xl"
 
-    def test_bundled_bare_id_with_base_override_warns_and_ignores(
-        self, tmp_catalog, monkeypatch, caplog,
+    def test_bundled_bare_id_with_base_override_is_refused(
+        self, tmp_catalog, monkeypatch,
     ):
         """A true bundled-script pull (no curated alias, no resolver
-        source) has no LoRA base to set; --base is warned-and-ignored,
-        unchanged from before."""
-        import logging
+        source) has no LoRA base to set; --base is refused, not dropped."""
         from muse.core.catalog import pull, known_models
+        from muse.core.catalog_pull import PullOptionError
         from muse.core.curated import find_curated
 
-        caplog.set_level(logging.WARNING)
         # Pick a bundled id with no curated alias, so dispatch falls all
         # the way through to the bare-id / no-source-uri warning branch
         # rather than short-circuiting via the curated-bundled path.
@@ -3742,9 +3744,9 @@ class TestPullBaseOverrideDispatch:
             mid for mid in known_models() if find_curated(mid) is None
         )
         with patch("muse.core.catalog_pull._pull_bundled") as mock_bundled:
-            pull(bundled_id, base_override="sdxl-turbo")
-        mock_bundled.assert_called_once_with(bundled_id)
-        assert "--base only applies" in caplog.text
+            with pytest.raises(PullOptionError, match="--base only applies"):
+                pull(bundled_id, base_override="sdxl-turbo")
+        mock_bundled.assert_not_called()
 
 
 class TestBaseOverrideDurability:

@@ -410,17 +410,19 @@ def test_resolve_lora_base_override_satisfies_tagless_repo():
     assert caps["base_model"] == "flux-schnell"
 
 
-def test_resolve_non_lora_ignores_base_override():
-    """A non-LoRA t2i repo has no base to override; base_override is a
-    silent no-op for it."""
+def test_resolve_non_lora_refuses_base_override():
+    """A non-LoRA t2i repo has no base to pair with; --base is refused,
+    never silently dropped."""
+    from muse.core.resolvers import UnsupportedOptionError
+
     info = _fake_info(
         siblings=["model_index.json", "unet/diffusion_pytorch_model.safetensors"],
         tags=["text-to-image", "diffusers"],
     )
-    result = HF_PLUGIN["resolve"](
-        "some/regular-t2i", None, info, base_override="sdxl-turbo",
-    )
-    assert "base_model" not in result.manifest["capabilities"]
+    with pytest.raises(UnsupportedOptionError, match="only to LoRA adapters"):
+        HF_PLUGIN["resolve"](
+            "some/regular-t2i", None, info, base_override="sdxl-turbo",
+        )
 
 
 def test_resolve_lora_download_patterns():

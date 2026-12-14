@@ -539,13 +539,14 @@ def test_resolve_forwards_base_override_when_plugin_resolve_accepts_it():
     assert out.manifest["base_override"] == "sdxl-turbo"
 
 
-def test_resolve_does_not_forward_base_override_to_plain_plugin_resolve():
+def test_resolve_refuses_base_override_for_plain_plugin_resolve():
     """A plugin with a plain resolve(repo_id, variant, info) signature
-    must not receive base_override (that would raise TypeError). Uses a
+    takes no base model, so --base is refused rather than dropped. Uses a
     real function (not a bare MagicMock) so inspect.signature sees a
     genuine 3-parameter signature, matching the real modality plugins'
     resolve callables.
     """
+    from muse.core.resolvers import UnsupportedOptionError
     from muse.core.resolvers_hf import HFResolver
 
     calls = []
@@ -564,9 +565,9 @@ def test_resolve_does_not_forward_base_override_to_plain_plugin_resolve():
         siblings=[], tags=[], id="org/repo", sha=_FAKE_REVISION,
     )
     with patch.object(resolver._api, "repo_info", return_value=info):
-        out = resolver.resolve("hf://org/repo", base_override="sdxl-turbo")
-    assert out.manifest["hf_repo"] == "org/repo"
-    assert calls == [("org/repo", None, info)]
+        with pytest.raises(UnsupportedOptionError, match="audio/speech"):
+            resolver.resolve("hf://org/repo", base_override="sdxl-turbo")
+    assert calls == []
 
 
 def test_resolve_with_modality_forwards_base_override_when_accepted():

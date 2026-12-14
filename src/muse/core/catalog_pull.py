@@ -50,7 +50,7 @@ from muse.core.hf_seed import drop_unused_seeds, seed_repo
 from muse.core.pip_install import install_into_venv
 from muse.core.python_sources import install_python_sources
 from muse.core.remote_code import validate_snapshot_code
-from muse.core.resolvers import COMMIT_RE, ResolverError, parse_uri
+from muse.core.resolvers import COMMIT_RE, ResolverError, RevisionError, parse_uri
 from muse.core.venv_dedupe import dedupe_after_install
 from muse.core.venv import (
     _is_verbose,
@@ -291,12 +291,72 @@ def _explicit_modality(uri_curated, modality: str | None) -> str | None:
     return modality
 
 
+def validate_pull_revision(identifier: str, revision: str) -> None:
+    """Refuse a `--revision` this identifier cannot take, before any work.
+
+    Checks the revision's shape and that the provider behind the identifier
+    accepts revisions. Bundled scripts pin their own weights. Whether the
+    revision exists is the provider's question, answered at resolve time.
+    Needs the providers registered (see `resolvers.builtin_providers`).
+    """
+    from muse.core.resolvers import get_resolver, validate_revision
+
+    validate_revision(revision)
+    uri = identifier if "://" in identifier else None
+    if uri is None:
+        curated = find_curated(identifier)
+        if curated is not None:
+            uri = curated.uri
+            if uri is None:
+                raise PullOptionError(_bundled_revision_message(identifier))
+        else:
+            entry = _read_catalog().get(identifier)
+            source = entry.get("source") if isinstance(entry, dict) else None
+            if isinstance(source, str) and source:
+                uri = source
+            elif identifier in _script_model_ids():
+                raise PullOptionError(_bundled_revision_message(identifier))
+    if uri is not None:
+        get_resolver(uri).check_options({"revision": revision})
+
+
+def _bundled_revision_message(model_id: str) -> str:
+    return (
+        f"--revision does not apply to {model_id!r}: a bundled model script "
+        f"pins its own weights revision. Use --revision with a resolver URI "
+        f"(hf://...) or a model pulled from one"
+    )
+
+
+def _check_reviewed_pin(entry, revision: str | None) -> None:
+    """Refuse a full-commit `--revision` that differs from a curated pin.
+
+    A tag or branch is checked after the provider resolves it (see
+    `_pull_via_resolver`), still before anything is downloaded.
+    """
+    pin = getattr(entry, "revision", None)
+    if revision is None or pin is None or revision == pin:
+        return
+    if COMMIT_RE.fullmatch(revision):
+        raise RevisionError(_pin_conflict_message(entry.id, revision, revision, pin))
+
+
+def _pin_conflict_message(entry_id: str, requested: str, resolved: str, pin: str) -> str:
+    target = requested if requested == resolved else f"{requested} (commit {resolved})"
+    return (
+        f"--revision {target} conflicts with the reviewed commit {pin} that "
+        f"curated entry {entry_id!r} pins; drop --revision to pull the "
+        f"reviewed commit"
+    )
+
+
 def pull(
     identifier: str,
     *,
     base_override: str | None = None,
     model_id: str | None = None,
     modality: str | None = None,
+    revision: str | None = None,
 ) -> str:
     """Pull a model and return the catalog id it was installed under.
 
@@ -334,7 +394,17 @@ def pull(
     resolver skips metadata sniffing and uses that modality's plugin. It
     must be an installed modality tag and applies only to resolver URIs; a
     curated entry for the same URI must agree with it.
+
+    `revision` (`muse pull --revision`) is a commit, tag or branch. The
+    provider resolves it to one immutable commit, which is installed and
+    recorded. It applies to resolver URIs and to models pulled from one; a
+    curated or plugin pin that it contradicts is an error naming both.
+    Without it, a bare-id re-pull of an uncurated resolver model stays at
+    its installed commit; a curated id uses its pin, else the source's
+    default branch; a URI uses the default branch (or a plugin pin).
     """
+    if revision is not None:
+        validate_pull_revision(identifier, revision)
     if modality is not None:
         validate_pull_modality(modality)
         if "://" not in identifier:
@@ -346,6 +416,7 @@ def pull(
     if model_id is not None:
         return _pull_uri_as(
             identifier, model_id, base_override=base_override, modality=modality,
+            revision=revision,
         )
 
     curated = find_curated(identifier)
@@ -360,7 +431,7 @@ def pull(
                     model_id_override=curated.id,
                     base_override=base_override,
                     allow_source_change=True,
-                    **_curated_resolver_kwargs(curated),
+                    **_curated_resolver_kwargs(curated, revision=revision),
                 )
         # Bundled curated entry: id equals an existing bundled script's
         # model_id. Fall through to the bundled path with that id.
@@ -400,13 +471,14 @@ def pull(
                     model_id_override=uri_curated.id,
                     base_override=base_override,
                     allow_source_change=True,
-                    **_curated_resolver_kwargs(uri_curated, modality),
+                    **_curated_resolver_kwargs(uri_curated, modality, revision),
                 )
             if modality is None and existing_source_id is not None:
                 # A re-pull keeps the modality the first pull settled on.
                 modality = _persisted_modality(existing_source_id)
             return _pull_via_resolver(
                 identifier, base_override=base_override, modality_override=modality,
+                revision_override=revision,
             )
 
     # Bare id: a bundled script OR a resolver-pulled model (whose persisted
@@ -433,21 +505,22 @@ def pull(
                     source_uri,
                     model_id_override=identifier,
                     base_override=base_override,
-                    **_curated_resolver_kwargs(uri_curated),
+                    **_curated_resolver_kwargs(uri_curated, revision=revision),
                 )
+            # Without --revision a re-pull reinstalls the installed commit.
             return _pull_via_resolver(
                 source_uri,
                 model_id_override=identifier,
                 base_override=base_override,
                 modality_override=_persisted_modality(identifier),
-                revision_override=existing.get("revision"),
+                revision_override=revision or existing.get("revision"),
                 code_revision_override=existing.get("code_revision"),
             )
 
     if base_override:
-        logger.warning(
-            "--base only applies to resolver-pulled LoRA adapters; "
-            "ignored for %s", identifier,
+        raise PullOptionError(
+            f"--base only applies to resolver-pulled LoRA adapters, not the "
+            f"bundled model {identifier!r}"
         )
 
     catalog_known = known_models()
@@ -471,6 +544,7 @@ def pull(
 def _pull_uri_as(
     uri: str, model_id: str, *, base_override: str | None,
     modality: str | None = None,
+    revision: str | None = None,
 ) -> str:
     """`pull(uri, model_id=...)`: install a resolver URI under an explicit id."""
     if "://" not in uri:
@@ -493,22 +567,34 @@ def _pull_uri_as(
             uri,
             model_id_override=model_id,
             base_override=base_override,
-            **_curated_resolver_kwargs(uri_curated, modality),
+            **_curated_resolver_kwargs(uri_curated, modality, revision),
         )
 
 
-def _curated_resolver_kwargs(entry, modality: str | None = None) -> dict[str, Any]:
-    """Resolver-pull options a curated entry contributes, plus `--modality`.
+def _curated_resolver_kwargs(
+    entry, modality: str | None = None, revision: str | None = None,
+) -> dict[str, Any]:
+    """Resolver-pull options a curated entry contributes, plus the caller's.
 
     The capabilities overlay carries runtime settings such as
-    trust_remote_code or parallel_slots into the persisted manifest.
+    trust_remote_code or parallel_slots into the persisted manifest. A curated
+    `revision` is a reviewed pin: the pull resolves it unless the caller
+    gave `--revision`, and the result must equal it either way.
     """
     if entry is None:
-        return {"modality_override": modality} if modality is not None else {}
+        out: dict[str, Any] = {}
+        if modality is not None:
+            out["modality_override"] = modality
+        if revision is not None:
+            out["revision_override"] = revision
+        return out
+    _check_reviewed_pin(entry, revision)
     return {
         "capabilities_overlay": dict(entry.capabilities or {}) or None,
         "modality_override": _explicit_modality(entry, modality),
-        "revision_override": entry.revision,
+        "revision_override": revision or entry.revision,
+        "reviewed_revision": entry.revision,
+        "reviewed_by": entry.id,
         "code_revision_override": entry.code_revision,
     }
 
@@ -983,6 +1069,8 @@ def _pull_via_resolver(
     modality_override: str | None = None,
     base_override: str | None = None,
     revision_override: str | None = None,
+    reviewed_revision: str | None = None,
+    reviewed_by: str | None = None,
     code_revision_override: str | None = None,
     allow_source_change: bool = False,
     _resolved: object | None = None,
@@ -998,9 +1086,12 @@ def _pull_via_resolver(
       `--modality`; it bypasses sniff dispatch.
     - `capabilities_overlay`: curated capabilities, shallow-merged over the
       synthesized ones (overlay wins) and passed to the runtime.
-    - `revision_override`: the curated, immutable Hugging Face snapshot.
-      `code_revision_override` pins a repo referenced by Transformers
-      `auto_map`, persisted as the `code_revision` capability.
+    - `revision_override`: the commit, tag or branch to resolve (the
+      caller's `--revision`, a curated pin, or the installed commit).
+      `reviewed_revision` is a curated pin (from entry `reviewed_by`) the
+      resolved commit must equal. `code_revision_override` pins a repo
+      referenced by Transformers `auto_map`, persisted as the
+      `code_revision` capability.
     - `allow_source_change`: curated pulls own their id, so a changed
       curated URI replaces the old source; other pulls refuse that (see
       `_check_resolver_target`).
@@ -1024,6 +1115,12 @@ def _pull_via_resolver(
             base_override=base_override,
             revision=revision_override,
         )
+        resolved_commit = resolved.manifest.get("revision")
+        if reviewed_revision is not None and resolved_commit != reviewed_revision:
+            raise RevisionError(_pin_conflict_message(
+                reviewed_by or "?", str(revision_override), str(resolved_commit),
+                reviewed_revision,
+            ))
     manifest = dict(resolved.manifest)
     # Resolver may put backend_path in the manifest itself, or only on
     # the ResolvedModel. Persist it consistently so load_backend can
@@ -1062,6 +1159,8 @@ def _pull_via_resolver(
                 modality_override=modality_override,
                 base_override=base_override,
                 revision_override=revision_override,
+                reviewed_revision=reviewed_revision,
+                reviewed_by=reviewed_by,
                 code_revision_override=code_revision_override,
                 allow_source_change=allow_source_change,
                 _resolved=resolved,
@@ -1091,9 +1190,9 @@ def _pull_via_resolver(
                 f"refusing to enable trust_remote_code for {model_id!r} "
                 "without an immutable Hugging Face commit"
             )
-        if revision_override is not None and resolved_revision != revision_override:
+        if reviewed_revision is not None and resolved_revision != reviewed_revision:
             raise ResolverError(
-                f"resolver did not honor reviewed revision {revision_override} "
+                f"resolver did not honor reviewed revision {reviewed_revision} "
                 f"for {model_id!r}; got {resolved_revision!r}"
             )
         code_revision = capabilities.get("code_revision")
@@ -1107,7 +1206,7 @@ def _pull_via_resolver(
             )
         approved = capabilities_overlay or {}
         if (
-            revision_override is None
+            reviewed_revision is None
             or approved.get("trust_remote_code") is not True
             or parse_uri(uri)[1] != manifest.get("hf_repo")
             or capabilities.get("code_repo") != approved.get("code_repo")

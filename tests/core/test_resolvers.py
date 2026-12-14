@@ -35,7 +35,8 @@ class _FakeResolver(Resolver):
 
     def resolve(self, uri):
         return ResolvedModel(
-            manifest={"model_id": "fake-model", "modality": "fake/type", "hf_repo": "x/y"},
+            manifest={"model_id": "fake-model", "modality": "fake/type", "hf_repo": "x/y",
+                      "revision": "a" * 40},
             backend_path="muse.fake:FakeModel",
             download=lambda cache: cache / "fake",
         )
@@ -128,6 +129,7 @@ class _BaseAwareResolver(Resolver):
     """A resolver whose resolve() accepts base_override."""
 
     scheme = "based"
+    options = frozenset({"base_override"})
 
     def resolve(self, uri, *, base_override=None):
         return ResolvedModel(
@@ -135,6 +137,7 @@ class _BaseAwareResolver(Resolver):
                 "model_id": "based-model",
                 "modality": "fake/type",
                 "hf_repo": "x/y",
+                "revision": "b" * 40,
                 "capabilities": {"base_model": base_override},
             },
             backend_path="muse.fake:FakeModel",
@@ -161,6 +164,7 @@ def test_resolve_base_override_none_is_harmless_for_plain_resolver():
 def test_resolve_forwards_reviewed_revision_to_opted_in_resolver():
     class _RevisionAwareResolver(_FakeResolver):
         scheme = "revisioned"
+        options = frozenset({"revision"})
 
         def resolve(self, uri, *, revision=None):
             result = super().resolve(uri)

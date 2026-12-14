@@ -28,6 +28,7 @@ from muse.core.resolvers import (
     ResolvedModel,
     ResolverError,
     SearchResult,
+    UnsupportedOptionError,
     hf_commit_revision,
 )
 from muse.core.hf_plugin_helpers import (
@@ -443,8 +444,12 @@ def _resolve(
     )
     if not has_pipeline_config and _is_lora_adapter(siblings, tags):
         return _resolve_lora(repo_id, info, base_override=base_override)
-    # Non-LoRA t2i repos have no base to override; base_override is a
-    # silent no-op below (falls through to the standard pipeline path).
+    if base_override is not None:
+        # A full pipeline has no base to pair with; never drop --base.
+        raise UnsupportedOptionError(
+            f"--base applies only to LoRA adapters; {repo_id!r} is a full "
+            f"text-to-image pipeline"
+        )
 
     is_klein = diffusers_pipeline_class(info) == _KLEIN_PIPELINE_CLASS
     if is_klein:

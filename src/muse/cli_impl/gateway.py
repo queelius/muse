@@ -1487,6 +1487,7 @@ def _capabilities_document(
             node=node_name(state),
             base_url=base_url,
             logistics=logistics,
+            providers=_pull_providers(),
         ),
         discovery=modality_discovery(),
         models=pairs,
@@ -1512,6 +1513,23 @@ def _capabilities_document(
             ):
                 entry["last_cold_load_seconds"] = round(prof["cold_load_ms"] / 1000.0, 2)
     return doc
+
+
+def _pull_providers() -> list[dict] | None:
+    """Installed pull providers for the capabilities document (cached)."""
+    global _PULL_PROVIDERS
+    if _PULL_PROVIDERS is None:
+        try:
+            from muse.core.resolvers import builtin_providers
+
+            _PULL_PROVIDERS = builtin_providers()
+        except Exception:  # noqa: BLE001 - discovery must never fail on this
+            logger.warning("could not list pull providers", exc_info=True)
+            _PULL_PROVIDERS = []
+    return _PULL_PROVIDERS or None
+
+
+_PULL_PROVIDERS: list[dict] | None = None
 
 
 def _build_server_logistics(

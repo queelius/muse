@@ -23,6 +23,7 @@ from muse.core.resolvers import (
     Resolver,
     ResolverError,
     SearchResult,
+    UnsupportedOptionError,
     register_resolver,
 )
 from muse.core.runtime_helpers import GGUF_DEFAULT_CONTEXT_LENGTH
@@ -187,16 +188,25 @@ class FileResolver(Resolver):
     """Resolver for local ``file://`` GGUF drop-ins."""
 
     scheme = "file"
+    options = frozenset({"modality"})
+    unsupported_reasons = {
+        "revision": (
+            "a local file has no revisions; muse identifies it by the SHA-256 "
+            "of its contents, recorded at pull time"
+        ),
+        "base_override": "local GGUF chat models are not LoRA adapters",
+    }
 
     def resolve(self, uri: str, **options: Any) -> ResolvedModel:
+        self.check_options(options)
         modality = options.pop("modality", None)
         if modality is not None and modality != "chat/completion":
-            raise ResolverError(
+            raise UnsupportedOptionError(
                 f"file:// resolver only supports 'chat/completion', not {modality!r}"
             )
         if options:
             unsupported = ", ".join(sorted(options))
-            raise ResolverError(
+            raise UnsupportedOptionError(
                 f"file:// resolver does not support option(s): {unsupported}"
             )
 

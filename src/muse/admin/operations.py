@@ -1514,13 +1514,15 @@ def pull_model(
     modality: str | None = None,
     catalog_id: str | None = None,
     base: str | None = None,
+    revision: str | None = None,
     no_probe: bool = False,
 ) -> None:
     """Async wrapper around `muse pull <identifier>`.
 
     `identifier` may be a curated alias, a bundled model id, or a
-    resolver URI. `modality`, `catalog_id`, `base` and `no_probe` map to
-    `muse pull --modality/--id/--base/--no-probe` (validated by the
+    resolver URI. `modality`, `catalog_id`, `base`, `revision` and
+    `no_probe` map to `muse pull --modality/--id/--base/--revision/--no-probe`
+    (validated by the
     route; `catalog_id` is not named `model_id` because launch_async
     already passes the identifier under that name). The subprocess
     persists the resulting catalog entry
@@ -1542,6 +1544,8 @@ def pull_model(
         cmd.append(f"--id={catalog_id}")
     if base is not None:
         cmd.append(f"--base={base}")
+    if revision is not None:
+        cmd.append(f"--revision={revision}")
     if no_probe:
         cmd.append("--no-probe")
     cmd.extend(["--", identifier])

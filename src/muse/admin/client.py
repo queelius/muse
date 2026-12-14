@@ -173,11 +173,13 @@ class AdminClient:
         modality: str | None = None,
         model_id: str | None = None,
         base: str | None = None,
+        revision: str | None = None,
         no_probe: bool = False,
     ) -> dict:
         # Use the documented `_` placeholder path; identifier in body
         # avoids URL-encoding hf://... slashes. Options are sent only
-        # when set, matching `muse pull --modality/--id/--base/--no-probe`.
+        # when set, matching `muse pull --modality/--id/--base/--revision/
+        # --no-probe`.
         body: dict[str, Any] = {"identifier": identifier}
         if modality is not None:
             body["modality"] = modality
@@ -185,6 +187,8 @@ class AdminClient:
             body["id"] = model_id
         if base is not None:
             body["base"] = base
+        if revision is not None:
+            body["revision"] = revision
         if no_probe:
             body["no_probe"] = True
         return self._request("POST", "/v1/admin/models/_/pull", json=body)

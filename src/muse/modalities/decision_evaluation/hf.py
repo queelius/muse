@@ -4,7 +4,9 @@ Exact-repo only. A decision model's prompt or head format cannot be
 inferred from tags (Decima's card says "zero-shot-classification", the
 Decision GGUF ships `.gguf` files a chat plugin would claim), so this
 plugin claims exactly the repositories in `SOURCES`, at a priority ahead
-of every other plugin, and refuses any revision but the pinned one.
+of every other plugin, and refuses any revision but the pinned one. It
+exports `pinned_revision`, so the HF resolver fetches the pinned commit
+even after the repo's main branch moves.
 
 Each source pins a commit, an exact download allow-list, the size (and
 for large files the SHA-256) of every required file, the runtime, its
@@ -140,6 +142,12 @@ def _source(repo_id: str) -> dict | None:
     return SOURCES.get((repo_id or "").lower())
 
 
+def _pinned_revision(repo_id: str) -> str | None:
+    """The reviewed commit for a supported repo; the resolver fetches it."""
+    source = _source(repo_id)
+    return source["revision"] if source is not None else None
+
+
 def _sniff(info) -> bool:
     # Exact repo only: tags and configs are not evidence of a decision
     # format. A claimed repo with the wrong shape fails in _resolve rather
@@ -179,9 +187,8 @@ def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
     revision = hf_commit_revision(info)
     if revision != source["revision"]:
         raise ResolverError(
-            f"{repo_id!r} is supported only at commit {source['revision']}; "
-            f"the Hub resolved {revision!r}. Pull the curated id "
-            f"{source['model_id']!r}, which pins that commit."
+            f"{repo_id!r} is supported only at its reviewed commit "
+            f"{source['revision']}; the Hub resolved {revision!r}"
         )
     siblings = {s.rfilename for s in (getattr(info, "siblings", None) or [])}
     missing = sorted(set(source["files"]) - siblings)
@@ -261,4 +268,5 @@ HF_PLUGIN = {
     "sniff": _sniff,
     "resolve": _resolve,
     "search": _search,
+    "pinned_revision": _pinned_revision,
 }

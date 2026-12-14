@@ -5,6 +5,10 @@ ResolvedModel (synthesized manifest + backend class path + downloader
 function). Resolvers also expose `search(query, **filters)` for model
 discovery across their backing source (e.g. HuggingFace Hub).
 
+Each resolver is a provider; the contract it follows (which options it
+honours, how revisions resolve, the immutable identity it returns) is on
+the `Resolver` class and enforced by the module-level `resolve()`.
+
 Design goals:
  - Pluggable: register_resolver(instance) at import time from submodules.
  - Dispatching: `resolve(uri)` / `search(query, backend=...)` find the
@@ -31,6 +35,50 @@ COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 
 class ResolverError(Exception):
     """Raised when resolution or dispatch fails."""
+
+
+class UnsupportedOptionError(ResolverError):
+    """A provider was given a pull option it cannot honour."""
+
+
+class RevisionError(ResolverError):
+    """A revision is malformed, unknown, or conflicts with a reviewed pin."""
+
+
+# The pull options a provider may receive, by resolver keyword. A provider
+# lists the ones it honours in `Resolver.options`; dispatch refuses any other
+# option that is set, so an option is never silently ignored.
+#   modality       the caller's (or a curated entry's) modality tag
+#   revision       a commit, tag or branch; resolved to an immutable commit
+#   base_override  `--base`: the base model of a LoRA adapter
+# `--id` is not a provider option: the pull applies it to the resolved
+# manifest for every provider.
+SHARED_OPTIONS: tuple[str, ...] = ("modality", "revision", "base_override")
+
+# How each option is spelled on the CLI, used in error messages.
+OPTION_FLAGS = {"modality": "--modality", "revision": "--revision", "base_override": "--base"}
+
+# Longer than any real branch, tag or commit; keeps error messages bounded.
+_MAX_REVISION_CHARS = 255
+
+
+def validate_revision(revision: object) -> str:
+    """Return ``revision`` if it is a plausible commit, tag or branch name.
+
+    Only the shape is checked here; the provider decides whether it exists.
+    """
+    if (
+        not isinstance(revision, str)
+        or not revision
+        or revision.startswith("-")
+        or len(revision) > _MAX_REVISION_CHARS
+        or any(ch.isspace() or not ch.isprintable() for ch in revision)
+    ):
+        raise RevisionError(
+            "revision must be a commit, tag or branch name: a non-empty "
+            "string without spaces that does not start with '-'"
+        )
+    return revision
 
 
 def hf_commit_revision(info: Any) -> str | None:
@@ -95,16 +143,66 @@ class SearchResult:
 
 
 class Resolver(ABC):
-    """Abstract resolver for a URI scheme."""
+    """A model provider: one URI scheme, resolved to an immutable model.
+
+    The contract every provider follows:
+
+    1. Options. `options` lists which of `SHARED_OPTIONS` the provider
+       honours. `resolve()` (the module function) passes only the options
+       that are set, and refuses any set option the provider does not list,
+       with the reason from `unsupported_reasons`. A provider never ignores
+       an option it was given; if one cannot apply to a particular URI (for
+       example `--base` on a repo that is not a LoRA adapter), it raises.
+    2. Revisions. A provider that lists `revision` accepts a commit, tag or
+       branch and resolves it to one immutable commit before anything is
+       downloaded. An unknown revision raises `RevisionError`. A repo the
+       provider supports only at a reviewed commit is fetched at that commit
+       when no revision is given; a revision resolving elsewhere raises.
+    3. Identity. `resolve` returns an immutable identity: a 40-character
+       commit in `manifest["revision"]` (Hub), or content hashes in
+       `artifact_provenance` (local files). The download fetches exactly
+       that identity. `resolve()` checks this before returning.
+    """
 
     scheme: str  # subclasses MUST set, e.g. "hf"
+    options: frozenset[str] = frozenset()
+    # Why an option is not supported, keyed by option name.
+    unsupported_reasons: dict[str, str] = {}
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        unknown = set(cls.options) - set(SHARED_OPTIONS)
+        if unknown:
+            raise TypeError(
+                f"{cls.__name__}.options names unknown option(s) {sorted(unknown)}; "
+                f"shared options are {list(SHARED_OPTIONS)}"
+            )
+
+    def check_options(self, options: dict[str, Any]) -> None:
+        """Refuse any set option this provider does not honour."""
+        for name in SHARED_OPTIONS:
+            if options.get(name) is None or name in self.options:
+                continue
+            reason = self.unsupported_reasons.get(name, "")
+            raise UnsupportedOptionError(
+                f"{self.scheme}:// does not accept {OPTION_FLAGS[name]}"
+                + (f": {reason}" if reason else "")
+            )
+
+    def describe(self) -> dict[str, Any]:
+        """Public facts for the capabilities document."""
+        return {
+            "scheme": self.scheme,
+            "options": [OPTION_FLAGS[name].lstrip("-") for name in SHARED_OPTIONS
+                        if name in self.options],
+        }
 
     @abstractmethod
     def resolve(self, uri: str, **options: Any) -> ResolvedModel:
         """Translate a URI into a ResolvedModel.
 
-        `options` are the keyword arguments `resolve()` forwards when set:
-        `modality`, `base_override`, `revision`.
+        `options` holds only the set options this provider lists in
+        `options`; see the class docstring for the contract.
         """
 
     @abstractmethod
@@ -168,21 +266,73 @@ def resolve(
     `modality` bypasses sniff dispatch and routes to the plugin claiming
     that modality (curated aliases with an explicit `modality:` field).
     `base_override` is the operator's `--base` pin for a LoRA adapter pull.
-    `revision` is an immutable repository commit selected by a curated
-    entry. Only the options that are set are forwarded, so a resolver that
-    cannot honor a reviewed pin fails instead of silently ignoring it.
+    `revision` is a commit, tag or branch (`--revision`, a curated pin, or
+    the installed commit on a bare-id re-pull). Only the options that are
+    set are forwarded; one the provider does not honour raises
+    `UnsupportedOptionError` (see `Resolver`).
 
     Raises ResolverError if no resolver matches the scheme, or if
     `modality` is set and no plugin claims that modality.
     """
+    if revision is not None:
+        validate_revision(revision)
     options = {
-        "modality": modality,
-        "base_override": base_override,
-        "revision": revision,
+        name: value
+        for name, value in (
+            ("modality", modality),
+            ("base_override", base_override),
+            ("revision", revision),
+        )
+        if value is not None
     }
-    return get_resolver(uri).resolve(
-        uri, **{name: value for name, value in options.items() if value is not None},
+    resolver = get_resolver(uri)
+    resolver.check_options(options)
+    resolved = resolver.resolve(uri, **options)
+    check_immutable_identity(resolved, scheme=resolver.scheme)
+    return resolved
+
+
+def check_immutable_identity(resolved: ResolvedModel, *, scheme: str) -> None:
+    """Enforce contract rule 3: a commit, or a content hash per artifact."""
+    manifest = getattr(resolved, "manifest", None)
+    revision = manifest.get("revision") if isinstance(manifest, dict) else None
+    if isinstance(revision, str) and COMMIT_RE.fullmatch(revision):
+        return
+    items = tuple(getattr(resolved, "artifact_provenance", ()) or ())
+    if items and all(
+        isinstance(item, dict)
+        and (
+            (isinstance(item.get("sha256"), str) and len(item["sha256"]) == 64)
+            or (isinstance(item.get("revision"), str)
+                and COMMIT_RE.fullmatch(item["revision"]))
+        )
+        for item in items
+    ):
+        return
+    raise ResolverError(
+        f"{scheme}:// resolver returned no immutable identity (a 40-character "
+        f"commit in manifest['revision'], or a sha256 for every artifact)"
     )
+
+
+def provider_descriptions() -> list[dict[str, Any]]:
+    """`describe()` of every registered provider, sorted by scheme."""
+    return [_RESOLVERS[scheme].describe() for scheme in sorted(_RESOLVERS)]
+
+
+def builtin_providers() -> list[dict[str, Any]]:
+    """Register the bundled providers, then describe every provider.
+
+    Importing a provider module registers it once; a registry cleared since
+    then (tests) gets a fresh instance for any bundled scheme it lacks.
+    """
+    from muse.core import resolvers_file, resolvers_hf
+
+    for scheme, cls in (("file", resolvers_file.FileResolver),
+                        ("hf", resolvers_hf.HFResolver)):
+        if scheme not in _RESOLVERS:
+            register_resolver(cls())
+    return provider_descriptions()
 
 
 def search(query: str, *, backend: str | None = None, **filters: Any) -> Iterable[SearchResult]:

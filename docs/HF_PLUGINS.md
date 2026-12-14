@@ -22,6 +22,7 @@ Top-level `HF_PLUGIN: dict` with these keys:
 | `sniff` | `Callable[[info], bool]` | True iff this plugin claims `info` |
 | `resolve` | `Callable[[repo_id, variant, info], ResolvedModel]` | build manifest + download closure |
 | `search` | `Callable[[api, query, *, sort, limit], Iterable[SearchResult]]` | yield rows for `muse search` |
+| `pinned_revision` (optional) | `Callable[[repo_id], str \| None]` | the reviewed 40-character commit for a repo the runtime supports only at that commit; the resolver fetches it when no `--revision` is given and refuses a revision that resolves elsewhere |
 
 ## Authoring rules
 

@@ -176,7 +176,7 @@ class TestPullModel:
         })
         server.client.admin.pull.assert_called_once_with(
             "hf://org/t5-translator", modality="text/translation", model_id="abc",
-            base="b", no_probe=True,
+            base="b", revision=None, no_probe=True,
         )
 
     def test_schema_offers_modality(self, server):

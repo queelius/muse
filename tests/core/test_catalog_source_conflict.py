@@ -44,6 +44,7 @@ class _BasenameResolver(Resolver):
     """Mimics the HF plugins: catalog id is the lowercased repo basename."""
 
     scheme = "hf"
+    options = frozenset({"modality", "revision", "base_override"})
 
     def __init__(self):
         self.downloads: list[str] = []
@@ -62,6 +63,7 @@ class _BasenameResolver(Resolver):
                 "model_id": model_id,
                 "modality": "chat/completion",
                 "hf_repo": repo,
+                "revision": "d" * 40,
                 "pip_extras": [],
                 "capabilities": {"variant": variant or None},
             },

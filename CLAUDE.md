@@ -107,7 +107,10 @@ Modality backends implementing modality-specific protocols
   `hf_plugin_helpers.read_repo_json`). When nothing decides, the pull fails
   and asks for `muse pull <uri> --modality <tag>` (also the admin pull body
   `modality` and the MCP pull tool, which also take `id`, `base`,
-  `no_probe`). Presets only a person knows (turbo steps, distilled-model CFG)
+  `revision`, `no_probe`). `--revision` takes a commit, tag or branch; the
+  provider resolves it to the commit it installs. The provider contract
+  (options, revisions, immutable identity) is in `Resolver` in
+  `muse.core.resolvers` and docs/RESOLVERS.md "Providers". Presets only a person knows (turbo steps, distilled-model CFG)
   are written in `curated.yaml`. Exact reviewed repo-id tables (3D
   families, audio alignment, decision sources) are allowed.
 - `muse.core.curated`: loads `src/muse/curated.yaml` (hand-edited
@@ -451,7 +454,7 @@ Endpoints:
 | `POST /v1/admin/models/{id}/disable` | sync | unload + catalog flip |
 | `POST /v1/admin/models/{id}/warmup` | sync (blocks on the load) | load via the director without a refcount |
 | `POST /v1/admin/models/{id}/probe` | async | run `muse models probe` in venv |
-| `POST /v1/admin/models/_/pull` | async | run `muse pull <body.identifier>`; optional `modality`, `id`, `base`, `no_probe` (unknown modality is a 400) |
+| `POST /v1/admin/models/_/pull` | async | run `muse pull <body.identifier>`; optional `modality`, `id`, `base`, `revision`, `no_probe` (unknown modality, or a revision the source cannot take, is a 400) |
 | `DELETE /v1/admin/models/{id}?purge=bool` | sync | refuses 409 if loaded |
 | `GET /v1/admin/models/{id}/status` | sync | merged catalog + worker view |
 | `GET /v1/admin/workers` | sync | list workers + pid/uptime/restarts |

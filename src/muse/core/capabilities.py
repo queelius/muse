@@ -3,7 +3,7 @@
 `GET /v1/capabilities` (gateway and worker) serves one JSON document:
 
     {"object": "muse.capabilities",
-     "server": {version, node, links, mcp, auth, logistics},
+     "server": {version, node, links, mcp, auth, logistics, pull?},
      "modalities": [{modality, summary, use_for, not_for, routes, models}],
      "models": [{id, modality, hf_repo, license, revision, components,
                  summary, strengths, limits, quality_tier, capabilities,
@@ -159,7 +159,11 @@ def server_block(
     node: str,
     base_url: str,
     logistics: Mapping[str, Any] | None = None,
+    providers: list[Mapping[str, Any]] | None = None,
 ) -> dict:
+    """Server-level facts. ``providers`` are the installed pull providers
+    (`resolvers.provider_descriptions()`): scheme plus the options each
+    accepts. Every resolver pull also takes `id` and `no_probe`."""
     out: dict[str, Any] = {
         "version": version,
         "node": node,
@@ -168,7 +172,33 @@ def server_block(
     }
     if logistics:
         out["logistics"] = copy.deepcopy(dict(logistics))
+    if providers:
+        out["pull"] = {
+            "providers": [copy.deepcopy(dict(p)) for p in providers],
+            "common_options": list(PULL_COMMON_OPTIONS),
+        }
     return out
+
+
+# Options every resolver pull accepts, whatever the provider.
+PULL_COMMON_OPTIONS = ("id", "no_probe")
+
+
+def _pull_line(server: Mapping[str, Any]) -> list[str]:
+    """One `/llms.txt` line naming the pull providers and their options."""
+    pull = server.get("pull")
+    if not isinstance(pull, Mapping) or not pull.get("providers"):
+        return []
+    parts = []
+    for p in pull["providers"]:
+        opts = ", ".join(f"`{o}`" for o in p.get("options") or []) or "no options"
+        parts.append(f"`{p.get('scheme')}://` ({opts})")
+    common = ", ".join(f"`{o}`" for o in pull.get("common_options") or [])
+    return [
+        "- Pull providers (admin `POST /v1/admin/models/_/pull` with `identifier`): "
+        + "; ".join(parts) + (f"; every provider also takes {common}." if common else ".")
+        + " `revision` is a commit, tag or branch, installed as the commit it resolves to."
+    ]
 
 
 OPTIONS_SAMPLE = 10
@@ -724,6 +754,7 @@ def render_llms_txt(
             f"exact allowed endpoint set (`GET {links['auth_whoami']}`), or mint an "
             f"attenuated child token with `POST {links.get('auth_derive', '/v1/auth/derive')}`."
         )
+    lines.extend(_pull_line(server))
     if links.get("health"):
         lines.append(f"- [Health]({links['health']}): Reports status and enabled models.")
     if links.get("status"):
