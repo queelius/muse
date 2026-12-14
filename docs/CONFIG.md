@@ -39,6 +39,45 @@ interfaces. Choose `127.0.0.1` for local access only.
   to that run. With telemetry enabled, debug logs include request IDs,
   model IDs, queue time, load time and total latency.
 
+### Sharing the machine with other services
+
+Muse needs no limits set to share a machine. It sizes each load against
+the memory that is free at that moment, minus `server.gpu_headroom_gb` or
+`server.cpu_headroom_gb`, so memory held by another service is not
+available to Muse. It unloads a model that has been idle for
+`server.idle_timeout_seconds`. The model's worker process ends, or
+restarts without that model when it also serves others, so the memory
+goes back to the system.
+
+To hold Muse to a fixed share, three limits are available:
+
+- `server.gpu_budget_gb` and `server.cpu_budget_gb` cap the total size of
+  the models Muse keeps loaded. Muse enforces these when it admits a load,
+  from each model's estimated or measured size. A model that uses more
+  than its estimate can exceed the cap.
+- Muse uses one GPU, the first one visible to it, and does not spread
+  models across several. Choose the card with `CUDA_VISIBLE_DEVICES`.
+- CPU time and host RAM are limited by the service manager. Muse has no
+  settings for them. The limits apply to the supervisor and every worker
+  together, and `MemoryMax` is a hard limit: the kernel ends a process in
+  the service when the total passes it.
+
+Run `systemctl --user edit muse-local.service`, add the lines you need,
+then `make restart`:
+
+```ini
+[Service]
+Environment=CUDA_VISIBLE_DEVICES=0
+CPUQuota=200%
+MemoryMax=24G
+```
+
+`CPUQuota=200%` allows two cores' worth of CPU time. These options are
+Linux and systemd only. Both need the `cpu` and `memory` controllers in
+the user session, which `cat
+/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers`
+lists.
+
 ## The config file
 
 - Location: `<catalog_dir>/config.yaml`, where `catalog_dir` is
