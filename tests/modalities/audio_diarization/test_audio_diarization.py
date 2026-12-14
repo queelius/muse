@@ -1,10 +1,9 @@
-"""Unit tests for the ``audio/diarization`` modality (protocol, codec, routes, runtime, client)."""
+"""Unit tests for the ``audio/diarization`` modality (protocol, codec, routes, runtime)."""
 from __future__ import annotations
 
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -14,7 +13,6 @@ from muse.core.registry import ModalityRegistry
 from muse.core.server import create_app
 from muse.modalities import audio_diarization
 from muse.modalities._common.audio_codec import pcm16_wav_bytes
-from muse.modalities.audio_diarization.client import AudioDiarizationClient
 from muse.modalities.audio_diarization.protocol import (
     AudioDiarizationModel,
     DiarizationOptions,
@@ -210,18 +208,3 @@ def test_wavlm_runtime_clustering_and_chronological_relabel(
     assert res.segments[1].end == pytest.approx(4.0)
 
 
-def test_diarization_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[dict[str, Any]] = []
-
-    def _fake_post(url: str, *, files: dict[str, Any], data: dict[str, Any], timeout: float) -> Any:
-        calls.append({"url": url, "data": data})
-        resp = MagicMock()
-        resp.json.return_value = {"num_speakers": 2, "speakers": ["SPEAKER_00", "SPEAKER_01"], "segments": []}
-        return resp
-
-    monkeypatch.setattr("muse.modalities.audio_diarization.client.requests.post", _fake_post)
-    cli = AudioDiarizationClient("http://127.0.0.1:8000")
-    out = cli.diarize(b"wav", num_speakers=2)
-    assert out["num_speakers"] == 2
-    assert calls[0]["url"] == "http://127.0.0.1:8000/v1/audio/diarize"
-    assert calls[0]["data"]["num_speakers"] == "2"

@@ -9,7 +9,6 @@ The bundled StarVector checkpoint is intentionally exact-only. Muse
 does not register a general Hugging Face resolver for this modality
 because StarVector-family repositories use custom executable model code.
 """
-from muse.modalities.image_vectorization.client import VectorizationClient
 from muse.modalities.image_vectorization.protocol import (
     ImageVectorizationModel,
     VectorizationOutputError,
@@ -76,7 +75,6 @@ __all__ = [
     "PROBE_DEFAULTS",
     "build_router",
     "ImageVectorizationModel",
-    "VectorizationClient",
     "VectorizationOutputError",
     "VectorizationResult",
 ]

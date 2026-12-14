@@ -12,7 +12,6 @@ Bundled weightless CPU model: ``midi-composer`` (``ProceduralMidiComposer``).
 Neural symbolic HF checkpoints (ABC causal LMs) resolve via ``hf.py`` to
 ``AbcMidiLMRuntime``.
 """
-from muse.modalities.music_midi.client import MidiClient
 from muse.modalities.music_midi.protocol import (
     MidiGenerationModel,
     MidiGenerationResult,
@@ -97,7 +96,6 @@ __all__ = [
     "DISCOVERY",
     "PROBE_DEFAULTS",
     "build_router",
-    "MidiClient",
     "MidiGenerationModel",
     "MidiGenerationResult",
     "MidiNote",

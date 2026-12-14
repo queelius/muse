@@ -7,7 +7,6 @@ embedding vectors in OpenAI-compatible shape.
 Models declaring `modality = "embedding/text"` in their MANIFEST and
 satisfying the EmbeddingsModel protocol plug into this modality.
 """
-from muse.modalities.embedding_text.client import EmbeddingsClient
 from muse.modalities.embedding_text.protocol import (
     EmbeddingResult,
     EmbeddingsModel,
@@ -52,7 +51,6 @@ __all__ = [
     "DISCOVERY",
     "PROBE_DEFAULTS",
     "build_router",
-    "EmbeddingsClient",
     "EmbeddingResult",
     "EmbeddingsModel",
 ]

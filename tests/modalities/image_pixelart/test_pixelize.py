@@ -771,7 +771,6 @@ def test_package_init_imports_only_the_light_modules():
     mods = {n.module for n in tree.body if isinstance(n, ast.ImportFrom)}
     assert not [n for n in tree.body if isinstance(n, ast.Import)]
     assert mods == {
-        "muse.modalities.image_pixelart.client",
         "muse.modalities.image_pixelart.protocol",
         "muse.modalities.image_pixelart.routes",
     }

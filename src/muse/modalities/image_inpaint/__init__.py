@@ -7,7 +7,6 @@ Wire contract (multipart/form-data):
 Bundled model:
 - ``lama-inpaint`` (Samsung Big-LaMa TorchScript runtime, Apache-2.0)
 """
-from muse.modalities.image_inpaint.client import InpaintClient
 from muse.modalities.image_inpaint.protocol import (
     ImageInpaintModel,
     InpaintOptions,
@@ -85,7 +84,6 @@ __all__ = [
     "DISCOVERY",
     "PROBE_DEFAULTS",
     "build_router",
-    "InpaintClient",
     "ImageInpaintModel",
     "InpaintOptions",
     "InpaintResult",

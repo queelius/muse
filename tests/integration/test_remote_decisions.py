@@ -10,13 +10,13 @@ order and ID preservation; limits), not answer quality.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 
+import httpx
 import pytest
 import requests
-
-from muse.modalities.decision_evaluation import DecisionClient
 
 
 MODEL_IDS = [
@@ -60,9 +60,22 @@ def _assert_distribution(probs: dict, keys: list[str]) -> None:
     assert math.fsum(probs.values()) == pytest.approx(1.0, abs=1e-6)
 
 
+def _decide(remote_url: str, *, model: str, state, questions: dict) -> dict:
+    """POST /v1/systemone with a UTF-8 JSON body (non-ASCII keys kept as-is)."""
+    body = json.dumps(
+        {"model": model, "state": state, "questions": questions}, ensure_ascii=False,
+    ).encode("utf-8")
+    r = httpx.post(
+        f"{remote_url}/v1/systemone", content=body,
+        headers={"content-type": "application/json"}, timeout=300.0,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
 def test_protocol_mixed_batch(remote_url, decision_model):
-    out = DecisionClient(remote_url).decide(
-        model=decision_model, state=STATE, questions=QUESTIONS,
+    out = _decide(
+        remote_url, model=decision_model, state=STATE, questions=QUESTIONS,
     )
     assert out["model"] == decision_model
     assert list(out["answers"]) == ["équipe", "urgency", "refund"]
@@ -83,8 +96,8 @@ def test_protocol_reordering_options_moves_keys_with_them(remote_url, decision_m
     criteria = QUESTIONS["équipe"]["criteria"]
     reordered["équipe"] = {**QUESTIONS["équipe"],
                            "criteria": dict(reversed(list(criteria.items())))}
-    out = DecisionClient(remote_url).decide(
-        model=decision_model, state=STATE, questions=reordered,
+    out = _decide(
+        remote_url, model=decision_model, state=STATE, questions=reordered,
     )
     _assert_distribution(out["answers"]["équipe"]["probabilities"],
                          ["sales", "billing", "technical"])

@@ -8,7 +8,13 @@ bart-large-cnn, override via MUSE_SUMMARIZATION_MODEL_ID).
 """
 from __future__ import annotations
 
-from muse.modalities.text_summarization import SummarizationClient
+import httpx
+
+
+def _summarize(remote_url: str, **body) -> dict:
+    r = httpx.post(f"{remote_url}/v1/summarize", json=body, timeout=300.0)
+    r.raise_for_status()
+    return r.json()
 
 
 _SAMPLE_TEXT = (
@@ -24,8 +30,7 @@ _SAMPLE_TEXT = (
 
 def test_protocol_basic_summarize(remote_url, summarization_model):
     """Hard claim: a summarize call returns the Cohere envelope shape."""
-    client = SummarizationClient(remote_url)
-    out = client.summarize(text=_SAMPLE_TEXT, model=summarization_model)
+    out = _summarize(remote_url, text=_SAMPLE_TEXT, model=summarization_model)
     assert "id" in out
     assert out["id"].startswith("sum-")
     assert "summary" in out
@@ -37,8 +42,7 @@ def test_protocol_basic_summarize(remote_url, summarization_model):
 
 def test_protocol_usage_fields_present(remote_url, summarization_model):
     """Cohere SDK compatibility: usage must roll up prompt/completion/total."""
-    client = SummarizationClient(remote_url)
-    out = client.summarize(text=_SAMPLE_TEXT, model=summarization_model)
+    out = _summarize(remote_url, text=_SAMPLE_TEXT, model=summarization_model)
     usage = out["usage"]
     assert "prompt_tokens" in usage
     assert "completion_tokens" in usage
@@ -50,9 +54,8 @@ def test_protocol_usage_fields_present(remote_url, summarization_model):
 
 
 def test_protocol_meta_echoes_length_and_format(remote_url, summarization_model):
-    client = SummarizationClient(remote_url)
-    out = client.summarize(
-        text=_SAMPLE_TEXT,
+    out = _summarize(
+        remote_url, text=_SAMPLE_TEXT,
         length="short",
         format="paragraph",
         model=summarization_model,
@@ -62,14 +65,12 @@ def test_protocol_meta_echoes_length_and_format(remote_url, summarization_model)
 
 
 def test_protocol_default_length_medium(remote_url, summarization_model):
-    client = SummarizationClient(remote_url)
-    out = client.summarize(text=_SAMPLE_TEXT, model=summarization_model)
+    out = _summarize(remote_url, text=_SAMPLE_TEXT, model=summarization_model)
     assert out["meta"]["length"] == "medium"
 
 
 def test_protocol_default_format_paragraph(remote_url, summarization_model):
-    client = SummarizationClient(remote_url)
-    out = client.summarize(text=_SAMPLE_TEXT, model=summarization_model)
+    out = _summarize(remote_url, text=_SAMPLE_TEXT, model=summarization_model)
     assert out["meta"]["format"] == "paragraph"
 
 
@@ -81,12 +82,11 @@ def test_observe_short_summary_is_shorter_than_long(remote_url, summarization_mo
     decoding decisions, but short=80 vs long=400 should leave a clear
     signal in the relative completion_tokens.
     """
-    client = SummarizationClient(remote_url)
-    short = client.summarize(
-        text=_SAMPLE_TEXT, length="short", model=summarization_model,
+    short = _summarize(
+        remote_url, text=_SAMPLE_TEXT, length="short", model=summarization_model,
     )
-    long_ = client.summarize(
-        text=_SAMPLE_TEXT, length="long", model=summarization_model,
+    long_ = _summarize(
+        remote_url, text=_SAMPLE_TEXT, length="long", model=summarization_model,
     )
     # Long completion_tokens budget is 400, short is 80. Real model
     # output may not always saturate the budget but should generally
@@ -102,8 +102,7 @@ def test_observe_summary_contains_recognizable_content(remote_url, summarization
     should appear in the summary (case-insensitive). Records what BART
     actually does without claiming a specific output shape.
     """
-    client = SummarizationClient(remote_url)
-    out = client.summarize(text=_SAMPLE_TEXT, model=summarization_model)
+    out = _summarize(remote_url, text=_SAMPLE_TEXT, model=summarization_model)
     summary_lower = out["summary"].lower()
     assert any(
         keyword in summary_lower
@@ -114,6 +113,5 @@ def test_observe_summary_contains_recognizable_content(remote_url, summarization
 def test_protocol_response_model_is_catalog_id(remote_url, summarization_model):
     """The response 'model' field should be the catalog id, not the HF
     repo path. Important for canonical id reporting."""
-    client = SummarizationClient(remote_url)
-    out = client.summarize(text=_SAMPLE_TEXT, model=summarization_model)
+    out = _summarize(remote_url, text=_SAMPLE_TEXT, model=summarization_model)
     assert out["model"] == summarization_model

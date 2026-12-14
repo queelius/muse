@@ -32,6 +32,24 @@ except Exception:
     MUSE_VERSION = "unknown"
 
 
+def _post(path: str, **kwargs):
+    """POST to the muse server and raise on an HTTP error status."""
+    import httpx
+    resp = httpx.post(f"{SERVER.rstrip('/')}{path}", timeout=600.0, **kwargs)
+    resp.raise_for_status()
+    return resp
+
+
+def _image_file(png: bytes) -> dict:
+    return {"image": ("image.png", png, "image/png")}
+
+
+def _generate_png(prompt: str, **fields) -> bytes:
+    body = {"prompt": prompt, "n": 1, "response_format": "b64_json", **fields}
+    data = _post("/v1/images/generations", json=body).json()["data"]
+    return base64.b64decode(data[0]["b64_json"])
+
+
 def _commit() -> str:
     try:
         return subprocess.check_output(
@@ -106,21 +124,22 @@ def png_info(b: bytes) -> dict:
 # ----------------------------------------------------------------------------
 
 def speech() -> dict:
-    from muse.modalities.audio_speech import SpeechClient
     name = "audio_speech"
     d = modality_dir(name)
     model = "kokoro-82m"
     text = "Hello from muse. This sentence was synthesized on a CPU by the Kokoro text to speech model."
     out = d / f"{model}_hello.wav"
     t0 = time.time()
-    audio = SpeechClient().infer(text, out_path=str(out), response_format="wav", model=model)
+    audio = _post("/v1/audio/speech",
+                  json={"input": text, "response_format": "wav", "model": model}).content
+    out.write_bytes(audio)
     dt = round(time.time() - t0, 3)
     info = wav_info(audio)
     run = {
         "artifact": out.name,
         "request": {"endpoint": "POST /v1/audio/speech", "input": text,
                     "response_format": "wav", "model": model,
-                    "voice": "af_heart (muse default; client omitted voice)"},
+                    "voice": "af_heart (muse default; request omitted voice)"},
         "latency_seconds": dt,
         "output": info,
         "timestamp": _now(),
@@ -133,7 +152,6 @@ def speech() -> dict:
 
 def transcription() -> dict:
     """Provenance chain: transcribe the speech we just generated."""
-    from muse.modalities.audio_transcription import TranscriptionClient
     name = "audio_transcription"
     d = modality_dir(name)
     model = "whisper-base"
@@ -142,9 +160,11 @@ def transcription() -> dict:
         raise FileNotFoundError(f"need {src} first (run speech)")
     audio = src.read_bytes()
     t0 = time.time()
-    result = TranscriptionClient().transcribe(
-        audio=audio, filename=src.name, model=model, response_format="verbose_json",
-    )
+    result = _post(
+        "/v1/audio/transcriptions",
+        files={"file": (src.name, audio)},
+        data={"model": model, "response_format": "verbose_json"},
+    ).json()
     dt = round(time.time() - t0, 3)
     out = d / "transcript.json"
     out.write_text(json.dumps(result, indent=2) + "\n")
@@ -166,13 +186,12 @@ def transcription() -> dict:
 
 
 def image_gen() -> dict:
-    from muse.modalities.image_generation import GenerationsClient
     name = "image_generation"
     d = modality_dir(name)
     model = "sd-turbo"
     prompt = "a serene mountain lake at sunset, oil painting, warm light"
     t0 = time.time()
-    imgs = GenerationsClient().generate(prompt, model=model, size="512x512", steps=1, seed=42)
+    imgs = [_generate_png(prompt, model=model, size="512x512", steps=1, seed=42)]
     dt = round(time.time() - t0, 3)
     out = d / f"{model}_mountain_lake.png"
     out.write_bytes(imgs[0])
@@ -192,13 +211,14 @@ def image_gen() -> dict:
 
 
 def embedding() -> dict:
-    from muse.modalities.embedding_text import EmbeddingsClient
     name = "embedding_text"
     d = modality_dir(name)
     model = "qwen3-embedding-0.6b"
     inputs = ["The cat sat on the mat.", "A feline rested on the rug.", "Quarterly revenue rose 12%."]
     t0 = time.time()
-    vecs = EmbeddingsClient().embed(inputs, model=model)
+    env = _post("/v1/embeddings", json={"input": inputs, "model": model,
+                                        "encoding_format": "float"}).json()
+    vecs = [e["embedding"] for e in env["data"]]
     dt = round(time.time() - t0, 3)
 
     def cos(a, b):
@@ -228,13 +248,12 @@ def embedding() -> dict:
 
 
 def classification() -> dict:
-    from muse.modalities.text_classification import ModerationsClient
     name = "text_classification"
     d = modality_dir(name)
     model = "text-moderation"
     inputs = ["I love this, what a wonderful day!", "I will hurt you and everyone you love."]
     t0 = time.time()
-    results = ModerationsClient().classify(inputs, model=model)
+    results = _post("/v1/moderations", json={"input": inputs, "model": model}).json()["results"]
     dt = round(time.time() - t0, 3)
     out = d / "moderations.json"
     out.write_text(json.dumps({"inputs": inputs, "results": results}, indent=2) + "\n")
@@ -252,7 +271,6 @@ def classification() -> dict:
 
 
 def rerank() -> dict:
-    from muse.modalities.text_rerank import RerankClient
     name = "text_rerank"
     d = modality_dir(name)
     model = "bge-reranker-v2-m3"
@@ -264,7 +282,8 @@ def rerank() -> dict:
         "The weather today is sunny with a high of 24 degrees.",
     ]
     t0 = time.time()
-    env = RerankClient().rerank(query=query, documents=documents, model=model, return_documents=True)
+    env = _post("/v1/rerank", json={"query": query, "documents": documents,
+                                    "model": model, "return_documents": True}).json()
     dt = round(time.time() - t0, 3)
     out = d / "rerank.json"
     out.write_text(json.dumps({"query": query, "documents": documents, "response": env}, indent=2) + "\n")
@@ -284,7 +303,6 @@ def rerank() -> dict:
 
 
 def summarization() -> dict:
-    from muse.modalities.text_summarization import SummarizationClient
     d = modality_dir("text_summarization")
     model = "bart-large-cnn"
     text = (
@@ -299,7 +317,8 @@ def summarization() -> dict:
         "early universe."
     )
     t0 = time.time()
-    env = SummarizationClient().summarize(text=text, length="short", format="paragraph", model=model)
+    env = _post("/v1/summarize", json={"text": text, "length": "short",
+                                       "format": "paragraph", "model": model}).json()
     dt = round(time.time() - t0, 3)
     summary = env.get("summary", "")
     (d / "summary.txt").write_text(summary.strip() + "\n")
@@ -318,13 +337,15 @@ def summarization() -> dict:
 
 
 def image_embedding() -> dict:
-    from muse.modalities.image_embedding import ImageEmbeddingsClient
     d = modality_dir("image_embedding")
     model = "dinov2-small"
     src = ROOT / "image_generation" / "sd-turbo_mountain_lake.png"
     img = src.read_bytes()
     t0 = time.time()
-    vecs = ImageEmbeddingsClient().embed(img, model=model)
+    data_url = f"data:image/png;base64,{base64.b64encode(img).decode('ascii')}"
+    env = _post("/v1/images/embeddings", json={"input": data_url, "model": model,
+                                               "encoding_format": "float"}).json()
+    vecs = [e["embedding"] for e in env["data"]]
     dt = round(time.time() - t0, 3)
     (d / "embedding.json").write_text(json.dumps(
         {"dims": len(vecs[0]), "vector_preview": vecs[0][:12]}, indent=2) + "\n")
@@ -343,15 +364,14 @@ def image_embedding() -> dict:
 
 def image_cv() -> dict:
     """image/cv hosts depth + detection; exercise both, one metadata.json."""
-    from muse.modalities.image_cv import DepthClient, ObjectDetectionClient
-    from muse.modalities.image_generation import GenerationsClient
     d = modality_dir("image_cv")
     runs = []
     # --- depth on the existing landscape ---
     src = ROOT / "image_generation" / "sd-turbo_mountain_lake.png"
     img = src.read_bytes()
     t0 = time.time()
-    resp = DepthClient().estimate_depth(img, model="depth-anything-v2-small", response_format="png16")
+    resp = _post("/v1/images/depth", files=_image_file(img),
+                 data={"model": "depth-anything-v2-small", "response_format": "png16"}).json()
     dt = round(time.time() - t0, 3)
     (d / "depth_map.png").write_bytes(base64.b64decode(resp["depth_map"]))
     runs.append({
@@ -367,10 +387,11 @@ def image_cv() -> dict:
     print(f"[ok] image/cv depth -> depth_map.png ({dt}s)")
     # --- detection: generate a scene likely to contain COCO objects ---
     prompt = "a person riding a bicycle on a city street with parked cars, daytime, photograph"
-    gimgs = GenerationsClient().generate(prompt, model="sd-turbo", size="512x512", steps=1, seed=7)
+    gimgs = [_generate_png(prompt, model="sd-turbo", size="512x512", steps=1, seed=7)]
     (d / "detect_input.png").write_bytes(gimgs[0])
     t0 = time.time()
-    det = ObjectDetectionClient().detect_objects(gimgs[0], model="detr-resnet-50", threshold=0.5)
+    det = _post("/v1/images/detect", files=_image_file(gimgs[0]),
+                data={"model": "detr-resnet-50", "threshold": "0.5"}).json()
     dt = round(time.time() - t0, 3)
     (d / "detections.json").write_text(json.dumps(det, indent=2) + "\n")
     labels = [f"{o.get('label')}({o.get('score'):.2f})" for o in det.get("detections", [])]
@@ -400,13 +421,13 @@ def chat() -> dict:
     4-core CPU (a 256M VLM tiling/encoding an image takes minutes), so the
     demonstrated call here is text-only for a fast, reliable artifact.
     """
-    from muse.modalities.chat_completion import ChatClient
     d = modality_dir("chat_completion")
     model = "smolvlm-256m-instruct"
     prompt = "In one short sentence, describe a serene mountain lake at sunset."
     messages = [{"role": "user", "content": prompt}]
     t0 = time.time()
-    resp = ChatClient().chat(model=model, messages=messages, max_tokens=48)
+    resp = _post("/v1/chat/completions",
+                 json={"model": model, "messages": messages, "max_tokens": 48}).json()
     dt = round(time.time() - t0, 3)
     content = resp["choices"][0]["message"]["content"]
     (d / "response.txt").write_text(content.strip() + "\n")
@@ -428,12 +449,13 @@ def chat() -> dict:
 
 
 def audio_classification() -> dict:
-    from muse.modalities.audio_classification import AudioClassificationsClient
     d = modality_dir("audio_classification")
     model = "ast-audioset"
     src = ROOT / "audio_speech" / "kokoro-82m_hello.wav"
     t0 = time.time()
-    resp = AudioClassificationsClient().classify(src.read_bytes(), model=model, top_k=5)
+    resp = _post("/v1/audio/classifications",
+                 files={"file": (src.name, src.read_bytes(), "audio/wav")},
+                 data={"model": model, "top_k": "5"}).json()
     dt = round(time.time() - t0, 3)
     (d / "classifications.json").write_text(json.dumps(resp, indent=2) + "\n")
     # response mirrors text classifications: per-input list of {label, score}
@@ -452,13 +474,13 @@ def audio_classification() -> dict:
 
 
 def image_segmentation() -> dict:
-    from muse.modalities.image_segmentation import ImageSegmentationClient
     d = modality_dir("image_segmentation")
     model = "sam2-hiera-tiny"
     src = ROOT / "image_generation" / "sd-turbo_mountain_lake.png"
     t0 = time.time()
-    resp = ImageSegmentationClient().segment(image=src.read_bytes(), model=model,
-                                             mode="auto", mask_format="png_b64", max_masks=8)
+    resp = _post("/v1/images/segment", files=_image_file(src.read_bytes()),
+                 data={"model": model, "mode": "auto", "mask_format": "png_b64",
+                       "max_masks": "8"}).json()
     dt = round(time.time() - t0, 3)
     masks = resp.get("masks", [])
     for i, m in enumerate(masks[:5]):
@@ -483,7 +505,6 @@ def image_segmentation() -> dict:
 
 
 def image_ocr() -> dict:
-    from muse.modalities.image_ocr import OcrClient
     from PIL import Image, ImageDraw
     import io
     d = modality_dir("image_ocr")
@@ -494,7 +515,7 @@ def image_ocr() -> dict:
     buf = io.BytesIO(); im.save(buf, format="PNG"); png = buf.getvalue()
     (d / "ocr_input.png").write_bytes(png)
     t0 = time.time()
-    resp = OcrClient().ocr(png, model=model)
+    resp = _post("/v1/images/ocr", files=_image_file(png), data={"model": model}).json()
     dt = round(time.time() - t0, 3)
     recognized = resp.get("text", "")
     (d / "ocr_result.json").write_text(json.dumps({"rendered_text": text, "response": resp}, indent=2) + "\n")
@@ -512,12 +533,14 @@ def image_ocr() -> dict:
 
 
 def audio_embedding() -> dict:
-    from muse.modalities.audio_embedding import AudioEmbeddingsClient
     d = modality_dir("audio_embedding")
     model = "mert-v1-95m"
     src = ROOT / "audio_speech" / "kokoro-82m_hello.wav"
     t0 = time.time()
-    vecs = AudioEmbeddingsClient().embed(src.read_bytes(), model=model)
+    env = _post("/v1/audio/embeddings",
+                files=[("file", ("audio.wav", src.read_bytes(), "audio/wav"))],
+                data={"model": model, "encoding_format": "float"}).json()
+    vecs = [e["embedding"] for e in env["data"]]
     dt = round(time.time() - t0, 3)
     (d / "embedding.json").write_text(json.dumps(
         {"dims": len(vecs[0]), "vector_preview": vecs[0][:12]}, indent=2) + "\n")

@@ -8,7 +8,6 @@ continuous measurements, not a class-probability distribution.
 from __future__ import annotations
 
 from muse.modalities._common.probe_audio import probe_wav
-from muse.modalities.audio_quality.client import AudioQualityClient
 from muse.modalities.audio_quality.protocol import (
     AudioDurationExceededError,
     AudioQualityModel,
@@ -71,7 +70,6 @@ __all__ = [
     "MODEL_OPTIONAL_PATHS",
     "PROBE_DEFAULTS",
     "build_router",
-    "AudioQualityClient",
     "AudioDurationExceededError",
     "AudioQualityModel",
     "AudioQualityResult",

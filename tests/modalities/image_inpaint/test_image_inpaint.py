@@ -1,4 +1,4 @@
-"""Unit tests for the ``image/inpaint`` modality (protocol, codec, routes, runtime, client)."""
+"""Unit tests for the ``image/inpaint`` modality (protocol, codec, routes, runtime)."""
 from __future__ import annotations
 
 import base64
@@ -7,7 +7,6 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -17,7 +16,6 @@ from PIL import Image
 from muse.core.registry import ModalityRegistry
 from muse.core.server import create_app
 from muse.modalities import image_inpaint
-from muse.modalities.image_inpaint.client import InpaintClient
 from muse.modalities.image_inpaint.protocol import (
     ImageInpaintModel,
     InpaintOptions,
@@ -209,20 +207,3 @@ def test_lama_runtime_padding_compositing_and_empty_mask(
     assert len(seen_shapes) == 1
 
 
-def test_inpaint_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[dict[str, Any]] = []
-
-    def _fake_post(url: str, *, files: dict[str, Any], data: dict[str, Any], timeout: float) -> Any:
-        calls.append({"url": url, "files": list(files.keys()), "data": data})
-        resp = MagicMock()
-        resp.content = b"\x89PNG..."
-        resp.json.return_value = {"data": [{"b64_json": base64.b64encode(b"ok").decode()}]}
-        return resp
-
-    monkeypatch.setattr("muse.modalities.image_inpaint.client.requests.post", _fake_post)
-    cli = InpaintClient("http://127.0.0.1:8000")
-    raw = cli.inpaint_to_bytes(b"img", b"msk", dilate_mask=2)
-    assert raw == b"ok"
-    assert calls[0]["url"] == "http://127.0.0.1:8000/v1/images/inpaint"
-    assert calls[0]["files"] == ["image", "mask"]
-    assert calls[0]["data"]["dilate_mask"] == "2"

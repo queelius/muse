@@ -5,10 +5,8 @@ import asyncio
 import json
 import threading
 import time
-from unittest.mock import MagicMock, patch
 
 import pytest
-import requests
 from fastapi.testclient import TestClient
 
 from muse.cli_impl.queueing import QueueFull, QueueTimeout
@@ -26,10 +24,8 @@ from muse.modalities.decision_evaluation import (
     STRICT_REQUEST_PARSERS,
     DecisionBatchItem,
     DecisionBatchRequest,
-    DecisionClient,
     build_router,
 )
-from muse.modalities.decision_evaluation.client import encode_batch_request
 from muse.modalities.decision_evaluation.codec import encode_batch_response
 from muse.modalities.decision_evaluation.execution import DecisionExecutor
 from muse.modalities.decision_evaluation.protocol import (
@@ -706,62 +702,3 @@ async def test_batch_route_client_disconnect_stops_between_items():
     await asyncio.wait_for(call, 10)
     assert responses[0]["status"] == 499
     assert 1 <= backend.evaluated_items < 16
-
-
-# --- client ----------------------------------------------------------------
-
-
-def test_decision_client_evaluate_batch_posts_validated_bytes():
-    envelope = {
-        "object": "decision.batch",
-        "model": "decima-base",
-        "results": [
-            {
-                "index": 0,
-                "id": "npc-é",
-                "answers": {"q": {"type": "noul", "noul": 0.8}},
-                "usage": {"input_tokens": 5, "output_tokens": 0},
-            },
-        ],
-        "usage": {"items": 1, "questions": 1, "elapsed_ms": 4.2},
-    }
-    resp = MagicMock()
-    resp.status_code = 200
-    resp.json.return_value = envelope
-    resp.raise_for_status.return_value = None
-
-    items = [_item(item_id="npc-é", state={"msg": "café"})]
-    with patch("muse.modalities.decision_evaluation.client.requests.post", return_value=resp) as post:
-        out = DecisionClient("http://muse/").evaluate_batch(model="decima-base", items=items)
-
-    assert out == envelope
-    (url,), kwargs = post.call_args
-    assert url == "http://muse/v1/systemone/batch"
-    sent = kwargs["data"]
-    assert sent == encode_batch_request(model="decima-base", items=items)
-    assert "npc-é".encode("utf-8") in sent
-
-
-@pytest.mark.parametrize("items", [
-    [],
-    [_item(item_id="dup"), _item(item_id="dup")],
-    [_item(state={"x": float("nan")})],
-    [{**_item(), "image": "x"}],
-])
-def test_client_evaluate_batch_fails_locally_before_http(items):
-    with patch("muse.modalities.decision_evaluation.client.requests.post") as post:
-        with pytest.raises(DecisionInputError):
-            DecisionClient("http://muse").evaluate_batch(model="m", items=items)
-    post.assert_not_called()
-
-
-def test_client_evaluate_batch_keyword_only_and_http_errors():
-    with pytest.raises(TypeError):
-        DecisionClient("http://muse").evaluate_batch("m", [_item()])
-
-    resp = MagicMock()
-    resp.status_code = 503
-    resp.raise_for_status.side_effect = requests.HTTPError("503")
-    with patch("muse.modalities.decision_evaluation.client.requests.post", return_value=resp):
-        with pytest.raises(requests.HTTPError):
-            DecisionClient("http://muse").evaluate_batch(model="m", items=[_item()])

@@ -7,9 +7,7 @@ Public surface:
   - PROBE_DEFAULTS: short PII/NER probe sentence
   - build_router(registry) -> APIRouter
   - TextExtractModel, ExtractionResult, ExtractedEntity
-  - TextExtractClient
 """
-from muse.modalities.text_extract.client import TextExtractClient
 from muse.modalities.text_extract.protocol import (
     DEFAULT_ENTITY_LABELS,
     DEFAULT_PII_LABELS,
@@ -87,5 +85,4 @@ __all__ = [
     "TextExtractModel",
     "ExtractionResult",
     "ExtractedEntity",
-    "TextExtractClient",
 ]

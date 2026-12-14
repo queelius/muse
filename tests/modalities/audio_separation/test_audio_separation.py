@@ -1,11 +1,10 @@
-"""Unit tests for the ``audio/separation`` modality (protocol, codec, routes, runtime, client)."""
+"""Unit tests for the ``audio/separation`` modality (protocol, codec, routes, runtime)."""
 from __future__ import annotations
 
 import base64
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -15,7 +14,6 @@ from muse.core.registry import ModalityRegistry
 from muse.core.server import create_app
 from muse.modalities import audio_separation
 from muse.modalities._common.audio_codec import pcm16_wav_bytes
-from muse.modalities.audio_separation.client import AudioSeparationClient
 from muse.modalities.audio_separation.protocol import (
     AudioSeparationModel,
     SeparationOptions,
@@ -230,20 +228,3 @@ def test_demucs_runtime_resampling_and_complement_mix(monkeypatch: pytest.Monkey
     assert res.stems["instrumental"].shape == (4410, 2)
 
 
-def test_separation_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[dict[str, Any]] = []
-
-    def _fake_post(url: str, *, files: dict[str, Any], data: dict[str, Any], timeout: float) -> Any:
-        calls.append({"url": url, "data": data})
-        resp = MagicMock()
-        resp.json.return_value = {
-            "stems": [{"name": "vocals", "b64_audio": base64.b64encode(b"RIFFwav").decode()}]
-        }
-        return resp
-
-    monkeypatch.setattr("muse.modalities.audio_separation.client.requests.post", _fake_post)
-    cli = AudioSeparationClient("http://127.0.0.1:8000")
-    stems = cli.separate_to_bytes(b"wav", stems=["vocals"])
-    assert stems == {"vocals": b"RIFFwav"}
-    assert calls[0]["url"] == "http://127.0.0.1:8000/v1/audio/separate"
-    assert calls[0]["data"]["stems"] == "vocals"

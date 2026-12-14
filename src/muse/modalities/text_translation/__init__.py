@@ -7,7 +7,6 @@ Public surface:
     resolve a default model when the request omits `model`)
   - TranslationResult dataclass
   - TranslationBackend Protocol
-  - TranslateClient
   - PROBE_DEFAULTS
 
 Wire contract (LibreTranslate-compat):
@@ -18,14 +17,13 @@ This is muse's twentieth modality and its first LibreTranslate-compat
 one. See docs/superpowers/specs/2026-07-09-text-translation-design.md
 for the full design.
 
-Task 1 shipped the package skeleton: protocol, codec, client, and the
+Task 1 shipped the package skeleton: protocol, codec and the
 language-name table. Task 3 (this revision) adds the real FastAPI router
 mounting POST /v1/translate, POST /translate (alias, identical handler),
 and GET /languages -- see routes.py.
 """
 from fastapi import APIRouter
 
-from muse.modalities.text_translation.client import TranslateClient
 from muse.modalities.text_translation.protocol import (
     TranslationBackend,
     TranslationResult,
@@ -121,5 +119,4 @@ __all__ = [
     "TranslationResult",
     "TranslationBackend",
     "UnsupportedLanguageError",
-    "TranslateClient",
 ]

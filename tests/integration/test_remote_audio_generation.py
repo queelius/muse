@@ -15,16 +15,25 @@ from __future__ import annotations
 import io
 import wave
 
-from muse.modalities.audio_generation import MusicClient, SFXClient
+import httpx
+
+
+def _generate(remote_url: str, route: str, prompt: str, **fields) -> bytes:
+    """POST a JSON body to /v1/audio/<route> and return the audio bytes."""
+    r = httpx.post(
+        f"{remote_url}/v1/audio/{route}",
+        json={"prompt": prompt, **fields}, timeout=600.0,
+    )
+    r.raise_for_status()
+    return r.content
 
 
 def test_protocol_audio_generation_music_returns_audio_bytes(
     remote_url, audio_generation_model,
 ):
     """Hard claim: posting to /v1/audio/music returns audio bytes."""
-    client = MusicClient(remote_url, timeout=600.0)
-    out = client.generate(
-        "ambient piano",
+    out = _generate(
+        remote_url, "music", "ambient piano",
         model=audio_generation_model,
         duration=2.0,
         steps=10,
@@ -39,9 +48,8 @@ def test_protocol_audio_generation_sfx_returns_audio_bytes(
     remote_url, audio_generation_model,
 ):
     """Hard claim: posting to /v1/audio/sfx returns audio bytes."""
-    client = SFXClient(remote_url, timeout=600.0)
-    out = client.generate(
-        "footsteps on gravel",
+    out = _generate(
+        remote_url, "sfx", "footsteps on gravel",
         model=audio_generation_model,
         duration=2.0,
         steps=10,
@@ -54,9 +62,8 @@ def test_protocol_audio_generation_music_wav_is_parseable(
     remote_url, audio_generation_model,
 ):
     """The returned WAV must be openable via wave.open."""
-    client = MusicClient(remote_url, timeout=600.0)
-    out = client.generate(
-        "ambient", model=audio_generation_model,
+    out = _generate(
+        remote_url, "music", "ambient", model=audio_generation_model,
         duration=1.0, steps=10,
     )
     with wave.open(io.BytesIO(out), "rb") as w:
@@ -74,13 +81,12 @@ def test_observe_audio_generation_music_seed_is_reproducible(
     Models with non-deterministic ops may not honor seed perfectly;
     this is a watchdog rather than a hard claim.
     """
-    client = MusicClient(remote_url, timeout=600.0)
-    a = client.generate(
-        "calm ambient", model=audio_generation_model,
+    a = _generate(
+        remote_url, "music", "calm ambient", model=audio_generation_model,
         duration=1.0, steps=10, seed=42,
     )
-    b = client.generate(
-        "calm ambient", model=audio_generation_model,
+    b = _generate(
+        remote_url, "music", "calm ambient", model=audio_generation_model,
         duration=1.0, steps=10, seed=42,
     )
     # Soft assert: don't fail the suite if not reproducible.

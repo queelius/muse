@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-Muse is a Python 3.10+ package using a `src/` layout. Core discovery, catalogs, configuration, and runtime helpers live in `src/muse/core/`. Each API capability is a self-contained package under `src/muse/modalities/`; modality names use underscores in Python and MIME-style tags at runtime (for example, `audio_speech` declares `audio/speech`). Bundled model manifests live in `src/muse/models/`, while CLI implementation, admin APIs, MCP tools, and observability code have sibling packages under `src/muse/`. Tests mirror this organization in `tests/`. Use `examples/` for runnable clients, `scripts/` for maintenance tooling, and `docs/` for architecture, specifications, and plans. Runtime YAML assets such as `src/muse/curated.yaml` are packaged with the wheel.
+Muse is a Python 3.10+ package using a `src/` layout. Core discovery, catalogs, configuration, and runtime helpers live in `src/muse/core/`. Each API capability is a self-contained package under `src/muse/modalities/`; modality names use underscores in Python and MIME-style tags at runtime (for example, `audio_speech` declares `audio/speech`). Bundled model manifests live in `src/muse/models/`, while CLI implementation, admin APIs, MCP tools, and observability code have sibling packages under `src/muse/`. Tests mirror this organization in `tests/`. Use `examples/` for runnable HTTP examples, `scripts/` for maintenance tooling, and `docs/` for architecture, specifications, and plans. Runtime YAML assets such as `src/muse/curated.yaml` are packaged with the wheel.
 
 ## Build, Test, and Development Commands
 

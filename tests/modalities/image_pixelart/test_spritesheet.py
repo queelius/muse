@@ -6,7 +6,6 @@ import base64
 import io
 import json
 import zipfile
-from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -15,7 +14,7 @@ from PIL import Image
 
 from muse.core.registry import ModalityRegistry
 from muse.core.server import create_app
-from muse.modalities.image_pixelart import PixelartClient, build_router
+from muse.modalities.image_pixelart import build_router
 from muse.modalities.image_pixelart.palettes import NAMED_PALETTES, hex_to_rgb, parse_palette
 from muse.modalities.image_pixelart.runtime import PixelTools
 from muse.modalities.image_pixelart.spritesheet import (
@@ -555,23 +554,3 @@ def test_route_spritesheet_runs_off_event_loop(client, monkeypatch):
     assert r.status_code == 200, r.text
     assert seen["decode"] == [False]
     assert seen["spritesheet"] == [False]
-
-
-# ---------------------------------------------------------------------- client
-
-
-def test_pixelart_client_spritesheet():
-    c = PixelartClient(base_url="http://localhost:8000")
-    mock_resp = MagicMock(status_code=200, content=b"ZIPBYTES")
-    mock_resp.json.return_value = {"object": "image.spritesheet"}
-
-    with patch("muse.modalities.image_pixelart.client.requests.post", return_value=mock_resp) as post:
-        out_json = c.spritesheet(b"PNG", grid="3x2", mirror_mode="5to8")
-        assert out_json == {"object": "image.spritesheet"}
-        assert post.call_args.args[0] == "http://localhost:8000/v1/images/spritesheet"
-
-        out_zip = c.spritesheet(b"PNG", response_format="zip")
-        assert out_zip == b"ZIPBYTES"
-
-        out_png = c.spritesheet(b"PNG", response_format="png")
-        assert out_png == b"ZIPBYTES"

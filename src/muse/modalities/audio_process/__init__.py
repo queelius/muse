@@ -8,7 +8,6 @@ Wire contract (multipart/form-data, CPU only, no weights):
 
 Bundled model: ``audio-tools`` (weightless; ``runtime.AudioTools``).
 """
-from muse.modalities.audio_process.client import AudioProcessClient
 from muse.modalities.audio_process.protocol import (
     AudioProcessModel,
     AudioProcessOptions,
@@ -92,7 +91,6 @@ __all__ = [
     "DISCOVERY",
     "PROBE_DEFAULTS",
     "build_router",
-    "AudioProcessClient",
     "AudioProcessModel",
     "AudioProcessOptions",
     "AudioProcessResult",

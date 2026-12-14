@@ -5,7 +5,6 @@ Public surface:
   - build_router(registry) -> APIRouter (mounted by the worker)
   - AudioEmbeddingResult dataclass
   - AudioEmbeddingModel Protocol
-  - AudioEmbeddingsClient (HTTP client; exported in Task D)
   - PROBE_DEFAULTS
 
 Wire contract (multipart upload + OpenAI-shape response envelope
@@ -22,7 +21,6 @@ exposes only audio embedding. Future work may add a text route at
 existing route guarded by a `supports_text_embeddings_too` capability
 flag. Out of scope for v0.24.0.
 """
-from muse.modalities.audio_embedding.client import AudioEmbeddingsClient
 from muse.modalities.audio_embedding.protocol import (
     AudioEmbeddingModel,
     AudioEmbeddingResult,
@@ -99,5 +97,4 @@ __all__ = [
     "build_router",
     "AudioEmbeddingResult",
     "AudioEmbeddingModel",
-    "AudioEmbeddingsClient",
 ]

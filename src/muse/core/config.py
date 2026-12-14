@@ -285,7 +285,7 @@ SETTINGS: list[Setting] = [
     # --- client ---
     Setting("client.server_url", "MUSE_SERVER",
             "str", "http://localhost:8000", "client",
-            "Base URL muse clients + CLI target."),
+            "Base URL the CLI, admin client and MCP bridge target."),
     # --- paths (bootstrap: catalog_dir/config_file resolve env+default only) ---
     Setting("paths.catalog_dir", "MUSE_CATALOG_DIR",
             "str", "~/.muse", "paths", "Directory for catalog.json, venvs, config.yaml."),

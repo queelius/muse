@@ -5,7 +5,6 @@ Public surface:
   - build_router(registry) -> APIRouter (mounted by the worker)
   - ImageEmbeddingResult dataclass
   - ImageEmbeddingModel Protocol
-  - ImageEmbeddingsClient (HTTP client; exported in Task D)
   - PROBE_DEFAULTS
 
 Wire contract (OpenAI-shape, mirroring /v1/embeddings):
@@ -22,7 +21,6 @@ exposes only image embedding. Future work may add a text route at
 existing route guarded by a `supports_text_embeddings_too` capability
 flag. Out of scope for v0.23.0.
 """
-from muse.modalities.image_embedding.client import ImageEmbeddingsClient
 from muse.modalities.image_embedding.protocol import (
     ImageEmbeddingModel,
     ImageEmbeddingResult,
@@ -82,5 +80,4 @@ __all__ = [
     "build_router",
     "ImageEmbeddingResult",
     "ImageEmbeddingModel",
-    "ImageEmbeddingsClient",
 ]

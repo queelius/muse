@@ -12,7 +12,6 @@ Public surface:
     /v1/systemone/batch bodies with the strict parser before selecting a model
   - CANCEL_ON_DISCONNECT_PATHS: the gateway drops its worker connection
     when a client disconnects, so the worker stops the batch
-  - DecisionClient (HTTP client returning the full envelope)
   - the protocol records and errors
 
 Wire contract: a text-only subset of TypeSafe's System One API (Choice,
@@ -21,7 +20,6 @@ docs/superpowers/specs/2026-10-18-decision-api-design.md.
 """
 from fastapi import APIRouter
 
-from muse.modalities.decision_evaluation.client import DecisionClient
 from muse.modalities.decision_evaluation.probe import PROBE_SHAPE, probe_backend
 from muse.modalities.decision_evaluation.protocol import (
     DecisionBackendError,
@@ -139,7 +137,6 @@ __all__ = [
     "CANCEL_ON_DISCONNECT_PATHS",
     "PROBE_DEFAULTS",
     "build_router",
-    "DecisionClient",
     "DecisionBackendError",
     "DecisionBatch",
     "DecisionBatchItem",

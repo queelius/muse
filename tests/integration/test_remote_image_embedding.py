@@ -11,9 +11,35 @@ from __future__ import annotations
 import base64
 import io
 
+import httpx
 import pytest
 
-from muse.modalities.image_embedding import ImageEmbeddingsClient
+from muse.modalities.image_embedding.codec import base64_to_embedding
+
+
+def _embed_envelope(
+    remote_url: str, input, *, model: str | None = None,
+    encoding_format: str = "float", dimensions: int | None = None,
+) -> dict:
+    """POST /v1/images/embeddings and return the full OpenAI-shape envelope."""
+    body: dict = {"input": input, "encoding_format": encoding_format}
+    if model is not None:
+        body["model"] = model
+    if dimensions is not None:
+        body["dimensions"] = dimensions
+    r = httpx.post(f"{remote_url}/v1/images/embeddings", json=body, timeout=300.0)
+    assert r.status_code == 200, f"server returned {r.status_code}: {r.text[:500]}"
+    return r.json()
+
+
+def _embed(remote_url: str, input, *, encoding_format: str = "float", **kw) -> list[list[float]]:
+    """Return the vectors, decoding base64 entries when asked for them."""
+    entries = _embed_envelope(
+        remote_url, input, encoding_format=encoding_format, **kw,
+    )["data"]
+    if encoding_format == "base64":
+        return [base64_to_embedding(e["embedding"]) for e in entries]
+    return [e["embedding"] for e in entries]
 
 
 pytest.importorskip("PIL.Image")
@@ -29,8 +55,7 @@ def _png_data_url(width=32, height=32, color=(0, 128, 255)):
 
 def test_protocol_basic_image_embedding(remote_url, image_embedding_model):
     """Hard claim: an embed call returns the OpenAI envelope shape."""
-    c = ImageEmbeddingsClient(remote_url)
-    out = c.embed_envelope(_png_data_url(), model=image_embedding_model)
+    out = _embed_envelope(remote_url, _png_data_url(), model=image_embedding_model)
     assert out["object"] == "list"
     assert "data" in out
     assert len(out["data"]) == 1
@@ -40,16 +65,14 @@ def test_protocol_basic_image_embedding(remote_url, image_embedding_model):
 
 def test_protocol_data_entries_have_object_marker(remote_url, image_embedding_model):
     """Every entry in `data` carries object='embedding'."""
-    c = ImageEmbeddingsClient(remote_url)
-    out = c.embed_envelope(_png_data_url(), model=image_embedding_model)
+    out = _embed_envelope(remote_url, _png_data_url(), model=image_embedding_model)
     for entry in out["data"]:
         assert entry["object"] == "embedding"
 
 
 def test_protocol_indices_zero_based_and_ordered(remote_url, image_embedding_model):
-    c = ImageEmbeddingsClient(remote_url)
-    out = c.embed_envelope(
-        [_png_data_url(), _png_data_url(), _png_data_url()],
+    out = _embed_envelope(
+        remote_url, [_png_data_url(), _png_data_url(), _png_data_url()],
         model=image_embedding_model,
     )
     indices = [d["index"] for d in out["data"]]
@@ -57,8 +80,7 @@ def test_protocol_indices_zero_based_and_ordered(remote_url, image_embedding_mod
 
 
 def test_protocol_embed_returns_list_of_floats(remote_url, image_embedding_model):
-    c = ImageEmbeddingsClient(remote_url)
-    out = c.embed(_png_data_url(), model=image_embedding_model)
+    out = _embed(remote_url, _png_data_url(), model=image_embedding_model)
     assert isinstance(out, list)
     assert len(out) == 1
     assert isinstance(out[0], list)
@@ -67,12 +89,11 @@ def test_protocol_embed_returns_list_of_floats(remote_url, image_embedding_model
 
 def test_protocol_base64_roundtrip(remote_url, image_embedding_model):
     """encoding_format='base64' decodes to the same dim as 'float'."""
-    c = ImageEmbeddingsClient(remote_url)
-    via_float = c.embed(
-        _png_data_url(), model=image_embedding_model, encoding_format="float",
+    via_float = _embed(
+        remote_url, _png_data_url(), model=image_embedding_model, encoding_format="float",
     )
-    via_b64 = c.embed(
-        _png_data_url(), model=image_embedding_model, encoding_format="base64",
+    via_b64 = _embed(
+        remote_url, _png_data_url(), model=image_embedding_model, encoding_format="base64",
     )
     assert len(via_float) == len(via_b64) == 1
     assert len(via_float[0]) == len(via_b64[0])
@@ -81,28 +102,25 @@ def test_protocol_base64_roundtrip(remote_url, image_embedding_model):
 def test_protocol_response_model_is_catalog_id(remote_url, image_embedding_model):
     """The response 'model' field should be the catalog id, not the HF
     repo path."""
-    c = ImageEmbeddingsClient(remote_url)
-    out = c.embed_envelope(_png_data_url(), model=image_embedding_model)
+    out = _embed_envelope(remote_url, _png_data_url(), model=image_embedding_model)
     assert out["model"] == image_embedding_model
 
 
 def test_protocol_usage_is_zero_for_image_inputs(remote_url, image_embedding_model):
     """Image embedding has no text tokenization; usage stays 0."""
-    c = ImageEmbeddingsClient(remote_url)
-    out = c.embed_envelope(_png_data_url(), model=image_embedding_model)
+    out = _embed_envelope(remote_url, _png_data_url(), model=image_embedding_model)
     assert out["usage"]["prompt_tokens"] == 0
     assert out["usage"]["total_tokens"] == 0
 
 
 def test_protocol_dimensions_truncation_honored(remote_url, image_embedding_model):
     """Requesting smaller dimensions truncates the output vector."""
-    c = ImageEmbeddingsClient(remote_url)
-    full = c.embed(_png_data_url(), model=image_embedding_model)
+    full = _embed(remote_url, _png_data_url(), model=image_embedding_model)
     full_dim = len(full[0])
     if full_dim <= 1:
         pytest.skip(f"native dim too small to truncate ({full_dim})")
-    truncated = c.embed(
-        _png_data_url(), model=image_embedding_model,
+    truncated = _embed(
+        remote_url, _png_data_url(), model=image_embedding_model,
         dimensions=max(1, full_dim // 2),
     )
     assert len(truncated[0]) == max(1, full_dim // 2)
@@ -113,10 +131,9 @@ def test_observe_same_image_yields_similar_embeddings(remote_url, image_embeddin
     """Sanity: identical input twice produces identical (or near-identical)
     embeddings. Records what the model actually did rather than asserting
     exact equality, since models with stochastic eval modes may drift."""
-    c = ImageEmbeddingsClient(remote_url)
     img = _png_data_url()
-    a = c.embed(img, model=image_embedding_model)[0]
-    b = c.embed(img, model=image_embedding_model)[0]
+    a = _embed(remote_url, img, model=image_embedding_model)[0]
+    b = _embed(remote_url, img, model=image_embedding_model)[0]
     assert len(a) == len(b)
     # Compute cosine similarity; identical inputs should be very close to 1.
     dot = sum(x * y for x, y in zip(a, b))
@@ -130,10 +147,9 @@ def test_observe_same_image_yields_similar_embeddings(remote_url, image_embeddin
 
 def test_observe_batch_size_one_matches_single_input(remote_url, image_embedding_model):
     """Sanity: batch [a] should produce one row equal to single input a."""
-    c = ImageEmbeddingsClient(remote_url)
     img = _png_data_url(color=(123, 45, 67))
-    single = c.embed(img, model=image_embedding_model)
-    batch = c.embed([img], model=image_embedding_model)
+    single = _embed(remote_url, img, model=image_embedding_model)
+    batch = _embed(remote_url, [img], model=image_embedding_model)
     assert len(single) == 1
     assert len(batch) == 1
     # Allow tiny numerical drift; cosine similarity should still be ~1.
@@ -148,10 +164,9 @@ def test_observe_batch_size_one_matches_single_input(remote_url, image_embedding
 
 def test_protocol_default_model_resolves(remote_url, image_embedding_model):
     """Omitting `model` should resolve to the default registered model."""
-    c = ImageEmbeddingsClient(remote_url)
     # We don't pass model= here; if the server has any image_embedding
     # model loaded, this should succeed regardless of which one is the
     # registered default.
-    out = c.embed_envelope(_png_data_url())
+    out = _embed_envelope(remote_url, _png_data_url())
     assert "model" in out
     assert out["object"] == "list"

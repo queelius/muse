@@ -7,7 +7,6 @@ response_format? ('wav' | 'opus'), stream?} returns WAV/Opus audio bytes
 Models declaring `modality = "audio/speech"` in their MANIFEST and
 satisfying the TTSModel protocol plug into this modality.
 """
-from muse.modalities.audio_speech.client import SpeechClient
 from muse.modalities.audio_speech.protocol import (
     AudioChunk,
     AudioResult,
@@ -187,7 +186,6 @@ __all__ = [
     "build_light_router",
     "build_router",
     "model_options",
-    "SpeechClient",
     "AudioChunk",
     "AudioResult",
     "TTSModel",

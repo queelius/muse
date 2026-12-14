@@ -5,7 +5,6 @@ Public surface:
   - build_router(registry) -> APIRouter (mounted by the worker)
   - AudioGenerationModel Protocol
   - AudioGenerationResult dataclass
-  - MusicClient + SFXClient (HTTP, added in Task D)
   - PROBE_DEFAULTS
 
 Wire contract:
@@ -17,7 +16,6 @@ tag. The two URLs disambiguate user intent for the model (music vs.
 sound effects); per-model capability flags `supports_music` and
 `supports_sfx` decide which routes a given model serves.
 """
-from muse.modalities.audio_generation.client import MusicClient, SFXClient
 from muse.modalities.audio_generation.protocol import (
     AudioGenerationModel,
     AudioGenerationResult,
@@ -89,6 +87,4 @@ __all__ = [
     "build_router",
     "AudioGenerationModel",
     "AudioGenerationResult",
-    "MusicClient",
-    "SFXClient",
 ]

@@ -5,7 +5,6 @@ Public surface:
   - build_router(registry) -> APIRouter (mounted by the worker)
   - RerankResult dataclass
   - RerankerModel Protocol
-  - RerankClient
   - PROBE_DEFAULTS
 
 Wire contract (Cohere-compat):
@@ -16,7 +15,6 @@ than OpenAI-compat. OpenAI has no rerank API; Cohere's /v1/rerank is
 the de-facto standard, and downstream tooling (LangChain, LlamaIndex,
 Haystack) expects it.
 """
-from muse.modalities.text_rerank.client import RerankClient
 from muse.modalities.text_rerank.protocol import (
     RerankResult,
     RerankerModel,
@@ -83,5 +81,4 @@ __all__ = [
     "build_router",
     "RerankResult",
     "RerankerModel",
-    "RerankClient",
 ]

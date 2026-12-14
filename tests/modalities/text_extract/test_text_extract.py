@@ -1,9 +1,8 @@
-"""Unit tests for the ``text/extract`` modality (protocol, codec, routes, runtime, client)."""
+"""Unit tests for the ``text/extract`` modality (protocol, codec, routes, runtime)."""
 from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,7 +10,6 @@ from fastapi.testclient import TestClient
 from muse.core.registry import ModalityRegistry
 from muse.core.server import create_app
 from muse.modalities import text_extract
-from muse.modalities.text_extract.client import TextExtractClient
 from muse.modalities.text_extract.codec import (
     apply_redactions,
     encode_extract_result,
@@ -309,22 +307,3 @@ def test_gliner_chunking_offset_remapping_and_dedup(monkeypatch: pytest.MonkeyPa
     assert empty_res.metadata["chunks"] == 0
 
 
-def test_text_extract_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[str, dict[str, Any]]] = []
-
-    def _fake_post(url: str, *, json: dict[str, Any], timeout: float) -> Any:
-        calls.append((url, json))
-        resp = MagicMock()
-        resp.json.return_value = {"ok": True, "url": url}
-        return resp
-
-    monkeypatch.setattr("muse.modalities.text_extract.client.requests.post", _fake_post)
-    cli = TextExtractClient("http://127.0.0.1:8000")
-    out1 = cli.extract("Hello Alice", labels=["person"], threshold=0.6)
-    out2 = cli.redact("Hello Alice", replacement="[REDACTED]")
-    assert out1["ok"] is True
-    assert out2["ok"] is True
-    assert calls[0][0] == "http://127.0.0.1:8000/v1/text/extract"
-    assert calls[0][1]["labels"] == ["person"]
-    assert calls[1][0] == "http://127.0.0.1:8000/v1/text/redact"
-    assert calls[1][1]["replacement"] == "[REDACTED]"

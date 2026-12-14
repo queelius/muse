@@ -10,13 +10,16 @@ measures how concentrated a distribution is, not whether it is right.
 from __future__ import annotations
 
 import json
+import os
 import sys
 
-from muse.modalities.decision_evaluation import DecisionClient
+import httpx
+
+SERVER = os.environ.get("MUSE_SERVER", "http://localhost:8000").rstrip("/")
 
 
 def main(model: str) -> None:
-    out = DecisionClient().decide(
+    body = dict(
         model=model,
         state="Customer: my card was charged twice for this month's plan. Please fix it today.",
         questions={
@@ -34,6 +37,9 @@ def main(model: str) -> None:
             "duplicate": {"type": "noul", "instructions": "The customer reports a duplicate charge."},
         },
     )
+    resp = httpx.post(f"{SERVER}/v1/systemone", json=body, timeout=300.0)
+    resp.raise_for_status()
+    out = resp.json()
     print(json.dumps(out, indent=2, ensure_ascii=False))
 
 

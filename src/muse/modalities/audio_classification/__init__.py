@@ -18,9 +18,6 @@ modality. Speaker verification (paired-input similarity) similarly
 deferred.
 """
 from muse.modalities._common.probe_audio import probe_wav
-from muse.modalities.audio_classification.client import (
-    AudioClassificationsClient,
-)
 from muse.modalities.audio_classification.protocol import (
     AudioClassificationResult,
     AudioClassifierModel,
@@ -82,5 +79,4 @@ __all__ = [
     "build_router",
     "AudioClassificationResult",
     "AudioClassifierModel",
-    "AudioClassificationsClient",
 ]

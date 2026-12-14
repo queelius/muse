@@ -55,7 +55,7 @@ src/muse/
 scripts/                     # preflight.py, smoke_fresh_venv.py, validate_installed_distribution.py, bench/
 tests/                       # Mirrors src/muse/ + integration/ + test_cli.py + audit/meta tests
 docs/                        # MODALITIES.md, INTERNALS.md, CONFIG.md, TELEMETRY.md, AGENT_DISCOVERY.md, DECISIONS.md, PIXELART.md, STORAGE.md, MODEL_SCRIPTS.md, HF_PLUGINS.md, RESOLVERS.md, CHAT_COMPLETION.md
-examples/                    # Runnable HTTP/SDK clients
+examples/                    # Runnable HTTP examples
 ```
 
 ### The 28 Modalities (`src/muse/modalities/`)
@@ -178,7 +178,7 @@ muse telemetry status && muse telemetry summary --since 24h
 
 ### Adding a New Modality (Rare)
 1. Create `src/muse/modalities/<mime_name>/` (underscores; MIME tag has `/`).
-2. Implement `protocol.py`, `routes.py` (`build_router(registry) -> APIRouter`), `codec.py`, `client.py`, and optional `runtimes/`, reusing `src/muse/modalities/_common/`.
+2. Implement `protocol.py`, `routes.py` (`build_router(registry) -> APIRouter`), `codec.py` and optional `runtimes/`, reusing `src/muse/modalities/_common/`.
 3. Export `MODALITY`, `build_router`, `PROBE_DEFAULTS`, and (if clients may omit `model`) `MODEL_OPTIONAL_PATHS` from `__init__.py`.
 4. Optionally add `hf.py` exporting `HF_PLUGIN` (loaded via single-file import — **no relative imports**; see `docs/HF_PLUGINS.md`).
 5. Use `muse.core.runtime_helpers` inside runtimes (checked by `tests/core/test_runtime_helpers_meta.py`).

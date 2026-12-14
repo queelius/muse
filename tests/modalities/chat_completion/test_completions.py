@@ -1,11 +1,10 @@
-"""Tests for POST /v1/completions, POST /completion, completion codecs, and ChatClient."""
+"""Tests for POST /v1/completions, POST /completion and completion codecs."""
 from __future__ import annotations
 
 import json
 import threading
 import time
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -15,7 +14,6 @@ from muse.core.sse import iter_sse_events
 from muse.modalities.chat_completion import (
     DISCOVERY,
     MODEL_OPTIONAL_PATHS,
-    ChatClient,
     CompletionChoice,
     CompletionChunk,
     CompletionResult,
@@ -464,35 +462,3 @@ def test_llama_completion_streaming_shape():
     assert parsed[1]["stop"] is True
     assert parsed[1]["stopped_eos"] is True
     assert parsed[1]["model"] == "fake-llama"
-
-
-# --- ChatClient.complete / complete_stream ----------------------------------
-
-def test_chat_client_complete_and_stream(monkeypatch):
-    model = _FakeResultCompletionModel()
-    reg = ModalityRegistry()
-    reg.register("chat/completion", model)
-    app = create_app(registry=reg, routers={"chat/completion": build_router(reg)})
-    sync_client = TestClient(app)
-
-    def _fake_post(url, *, json=None, timeout=None):
-        assert url == "http://testserver/v1/completions"
-        return sync_client.post("/v1/completions", json=json)
-
-    def _fake_stream(method, url, *, json=None, timeout=None):
-        assert method == "POST"
-        assert url == "http://testserver/v1/completions"
-        return sync_client.stream("POST", "/v1/completions", json=json)
-
-    monkeypatch.setattr(httpx, "post", _fake_post)
-    monkeypatch.setattr(httpx, "stream", _fake_stream)
-
-    client = ChatClient(base_url="http://testserver")
-    res = client.complete(model="fake-cmpl", prompt="hello", max_tokens=10)
-    assert res["object"] == "text_completion"
-    assert res["choices"][0]["text"] == " world"
-
-    chunks = list(client.complete_stream(model="fake-cmpl", prompt="hello"))
-    assert len(chunks) == 2
-    assert "".join(c["choices"][0]["text"] for c in chunks) == " world"
-    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"

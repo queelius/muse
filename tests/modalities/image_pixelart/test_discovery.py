@@ -60,7 +60,7 @@ def test_modality_constant_and_exports():
 
     assert pkg.MODALITY == "image/pixelart"
     for name in ("build_router", "ImagePixelartModel", "AutotileRequest",
-                 "AutotileResult", "PixelartClient", "PROBE_DEFAULTS", "DISCOVERY"):
+                 "AutotileResult", "PROBE_DEFAULTS", "DISCOVERY"):
         assert name in pkg.__all__, name
         assert hasattr(pkg, name), name
 

@@ -850,7 +850,7 @@ if an existing route already fits the task. For a new protocol, follow
 1. Create a package in `src/muse/modalities/` or `MUSE_MODALITIES_DIR`.
    Use underscores for the directory and a unique slash-separated tag
    for `MODALITY`. The bundled directories are scanned first.
-2. Define the backend protocol, response codec, routes and client.
+2. Define the backend protocol, response codec and routes.
    Export `build_router(registry)` from `__init__.py`. Keep heavyweight
    dependencies inside runtime loaders. Supply a small `PROBE_DEFAULTS`
    call to exercise the model after installation.
@@ -860,8 +860,8 @@ if an existing route already fits the task. For a new protocol, follow
    HTTP-only tool name. Mark optional model paths in `MODEL_OPTIONAL_PATHS`.
    Explain [capability requirements](INTERNALS.md#how-discovery-reaches-clients)
    and list alternative response media types in the router's OpenAPI schema.
-4. Update the [endpoint index](../README.md#http-endpoints). Add route,
-   codec and client tests under `tests/modalities/<name>/`. Check the
+4. Update the [endpoint index](../README.md#http-endpoints). Add route
+   and codec tests under `tests/modalities/<name>/`. Check the
    [discovery tests](AGENT_DISCOVERY.md#keep-discovery-current) and open
    `/llms-full.txt?modality=<tag>` on a fresh gateway. The guide can show
    the request shape before you install a model.

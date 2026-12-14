@@ -25,11 +25,6 @@ Bundled (one per primitive):
 Curated additions cover ZoeDepth (metric depth), DPT-large (classic),
 RT-DETR (faster), and depth-anything-v2-base (better quality).
 """
-from muse.modalities.image_cv.client import (
-    DepthClient,
-    KeypointClient,
-    ObjectDetectionClient,
-)
 from muse.modalities.image_cv.protocol import (
     DepthEstimator,
     DepthResult,
@@ -143,8 +138,4 @@ __all__ = [
     "KeypointResult",
     "ObjectDetection",
     "ObjectDetectionResult",
-    # Clients
-    "DepthClient",
-    "KeypointClient",
-    "ObjectDetectionClient",
 ]

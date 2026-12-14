@@ -7,13 +7,11 @@ Public surface:
   - PROBE_DEFAULTS: synthetic 1-page PDF probe
   - build_router(registry) -> APIRouter
   - DocumentParseModel, DocumentParseResult, InvalidDocumentError
-  - DocumentParseClient
 
 Bundled models:
   - docling-pdf: GPU-accelerated PDF layout, tables, and LaTeX formulas (Docling, MIT)
   - pymupdf-parse: fast weightless CPU PDF-to-Markdown baseline (PyMuPDF)
 """
-from muse.modalities.document_parse.client import DocumentParseClient
 from muse.modalities.document_parse.codec import minimal_probe_pdf
 from muse.modalities.document_parse.protocol import (
     DocumentParseModel,
@@ -75,5 +73,4 @@ __all__ = [
     "DocumentParseModel",
     "DocumentParseResult",
     "InvalidDocumentError",
-    "DocumentParseClient",
 ]

@@ -9,9 +9,8 @@ The CLI surface is deliberately minimal and modality-agnostic:
     muse models remove <model-id> unregister from catalog
 
 Generation endpoints are reached via HTTP (the canonical interface):
-    - Python: muse.modalities.audio_speech.SpeechClient,
-              muse.modalities.image_generation.GenerationsClient
     - Shell:  curl -X POST http://host:8000/v1/audio/speech ...
+    - Python: any HTTP library, or the OpenAI SDK for OpenAI-shaped routes
     - LLMs:   muse mcp (MCP server bridging muse to LLM clients)
 
 Built on typer (a thin click wrapper); argparse-era v0.x.x shipped its

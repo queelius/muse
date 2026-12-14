@@ -215,7 +215,7 @@ serving it and its `/health` returns 503, so the supervisor replaces the
 worker. Telemetry records the model, timings and status, never the state,
 questions or answers.
 
-## Clients
+## Calling the routes
 
 ```bash
 curl -fsS http://127.0.0.1:8000/v1/systemone -H 'content-type: application/json' -d '{
@@ -223,19 +223,9 @@ curl -fsS http://127.0.0.1:8000/v1/systemone -H 'content-type: application/json'
   "questions": {"urgent": {"type": "noul", "instructions": "This needs action now."}}}'
 ```
 
-```python
-from muse.modalities.decision_evaluation import DecisionClient
-
-out = DecisionClient().decide(model="decima-base", state="Our checkout is down",
-                              questions={"urgent": {"type": "noul",
-                                                    "instructions": "This needs action now."}})
-print(out["answers"]["urgent"]["noul"])
-```
-
-The Python client uses the same parser as the server before sending
-a request. For a batch use `DecisionClient().evaluate_batch(model=..., items=...)`.
+For a batch, POST `{"model": ..., "items": [...]}` to `/v1/systemone/batch`.
 The corresponding MCP tools are `muse_decide` and `muse_decide_batch`.
-See [the example client](../examples/decisions.py).
+See [the Python example](../examples/decisions.py).
 
 ## Compatibility
 

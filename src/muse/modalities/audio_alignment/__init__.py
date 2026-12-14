@@ -8,7 +8,6 @@ answers where known words occur, rather than deciding what was spoken.
 from __future__ import annotations
 
 from muse.modalities._common.probe_audio import probe_wav
-from muse.modalities.audio_alignment.client import AudioAlignmentClient
 from muse.modalities.audio_alignment.protocol import (
     AlignmentWord,
     AudioAlignmentDecodeError,
@@ -75,7 +74,6 @@ __all__ = [
     "PROBE_DEFAULTS",
     "build_router",
     "AlignmentWord",
-    "AudioAlignmentClient",
     "AudioAlignmentDecodeError",
     "AudioAlignmentDurationExceededError",
     "AudioAlignmentModel",

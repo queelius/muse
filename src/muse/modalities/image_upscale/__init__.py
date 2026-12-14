@@ -12,7 +12,6 @@ synthesizes manifests for any diffusers-shape upscaler (model_index.json
 Models declaring `modality = "image/upscale"` in their MANIFEST and
 satisfying the ImageUpscaleModel protocol plug into this modality.
 """
-from muse.modalities.image_upscale.client import ImageUpscaleClient
 from muse.modalities.image_upscale.protocol import (
     ImageUpscaleModel,
     UpscaleResult,
@@ -68,7 +67,6 @@ __all__ = [
     "DISCOVERY",
     "PROBE_DEFAULTS",
     "build_router",
-    "ImageUpscaleClient",
     "ImageUpscaleModel",
     "UpscaleResult",
 ]

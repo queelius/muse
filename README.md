@@ -257,96 +257,17 @@ curl -fsS -X POST http://localhost:8000/v1/video/generations \
   | base64 -d > flag.mp4
 ```
 
-### Python clients
+### LoRA adapters
 
-The bundled clients below assume the gateway allows inference from this
-machine. Set `MUSE_SERVER` to change the base URL. Each example uses a
-model ID you can install with `muse pull`.
+Pull a LoRA like any other model, for example `muse pull
+hf://nerijs/pixel-art-xl` or the curated `pixel-art-xl`. Pass `--base
+<muse-id-or-hf-repo>` to choose the base model. Set `lora_scale` per request
+in the JSON body, or in `extra_body` with the OpenAI SDK. For pixel-art sprites
+on FLUX.2 klein, pull `flux2-klein-4b` first, then `klein-pixel-art`. Then POST
+the result to `/v1/images/pixelize` (see `docs/PIXELART.md`).
 
-```python
-from muse.modalities.audio_speech import SpeechClient
-from muse.modalities.audio_alignment import AudioAlignmentClient
-from muse.modalities.image_generation import (
-    GenerationsClient, ImageEditsClient, ImageVariationsClient,
-)
-from muse.modalities.embedding_text import EmbeddingsClient
-from muse.modalities.chat_completion import ChatClient
-
-wav_bytes = SpeechClient(model="kokoro-82m").infer("Hello world")
-alignment = AudioAlignmentClient().align(
-    wav_bytes, "Hello world", language="en",
-    model="qwen3-forced-aligner-0.6b",
-)
-pngs = GenerationsClient().generate("a cat on Mars", model="sd-turbo")
-# LoRA adapters: muse pull hf://nerijs/pixel-art-xl (or curated pixel-art-xl),
-# optional --base <muse-id-or-hf-repo>, per-request lora_scale via extra_body.
-# Pixel-art sprites on FLUX.2 klein: muse pull flux2-klein-4b, then muse pull
-# klein-pixel-art (the LoRA needs its base first), then POST the result to
-# /v1/images/pixelize (see docs/PIXELART.md).
-vectors = EmbeddingsClient().embed(["alpha", "beta"], model="all-minilm-l6-v2")
-chat = ChatClient().chat(
-    model="qwen3-8b-q4",
-    messages=[{"role": "user", "content": "Capital of France?"}],
-)
-
-# Image inpainting and variations
-from pathlib import Path
-src = Path("scene.png").read_bytes()
-msk = Path("mask.png").read_bytes()
-edited = ImageEditsClient().edit(
-    "add a moon to the sky", image=src, mask=msk, model="sd-turbo",
-)
-variants = ImageVariationsClient().vary(image=src, model="sd-turbo", n=2)
-
-# 4x super-resolution
-from muse.modalities.image_upscale import ImageUpscaleClient
-from muse.modalities.image_vectorization import VectorizationClient
-upscaled = ImageUpscaleClient().upscale(
-    image=Path("source.png").read_bytes(),
-    model="stable-diffusion-x4-upscaler",
-    scale=4,
-    prompt="razor sharp detail",
-)
-Path("upscaled.png").write_bytes(upscaled[0])
-
-# Raster-to-SVG vectorization
-svg = VectorizationClient().vectorize(
-    Path("diagram.png"), model="starvector-1b-im2svg",
-    response_format="svg", seed=0,
-)
-Path("diagram.svg").write_text(svg)
-
-# Promptable segmentation with SAM-2
-from muse.modalities.image_segmentation import ImageSegmentationClient
-seg = ImageSegmentationClient()
-result_auto = seg.segment(
-    image=src, model="sam2-hiera-tiny", mode="auto", max_masks=8,
-)
-result_points = seg.segment(
-    image=src, model="sam2-hiera-tiny", mode="points",
-    points=[[150, 200]],
-)
-result_boxes = seg.segment(
-    image=src, model="sam2-hiera-tiny", mode="boxes",
-    boxes=[[50, 60, 250, 240]], mask_format="rle",
-)
-# Each result is a dict {id, model, mode, image_size, masks: [...]}
-# masks[i]["mask"] is a base64 PNG (mask_format=png_b64) or
-# a {"size": [H, W], "counts": str} dict (mask_format=rle)
-
-# For video, check the model's size, frame and device limits first.
-from muse.modalities.video_generation import VideoGenerationClient
-vid = VideoGenerationClient()
-mp4_bytes = vid.generate(
-    "a flag waving in the wind",
-    model="wan2-1-t2v-1-3b",
-    duration_seconds=5.0,
-    fps=5,
-    size="832x480",
-    steps=30,
-)
-Path("flag.mp4").write_bytes(mp4_bytes)
-```
+From Python, call these routes with any HTTP library. The OpenAI-shaped routes
+also work with the OpenAI SDK, as shown below.
 
 ### Narration speech
 

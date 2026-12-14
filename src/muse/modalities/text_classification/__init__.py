@@ -6,8 +6,6 @@ Public surface:
   - ClassificationResult dataclass
   - TextClassifierModel Protocol (fine-tuned classifiers)
   - ZeroShotClassifierModel Protocol (NLI heads)
-  - ModerationsClient (HTTP client for /v1/moderations)
-  - ClassificationsClient (HTTP client for /v1/text/classifications)
 
 Wire contracts (OpenAI-compat):
   - POST /v1/moderations: reduces classifier scores to flag/categories
@@ -21,10 +19,6 @@ primary URL (/v1/moderations). The /v1/text/classifications route
 (supports_classification, supports_zero_shot) gate which models
 each route accepts.
 """
-from muse.modalities.text_classification.client import (
-    ClassificationsClient,
-    ModerationsClient,
-)
 from muse.modalities.text_classification.protocol import (
     ClassificationResult,
     TextClassifierModel,
@@ -102,6 +96,4 @@ __all__ = [
     "ClassificationResult",
     "TextClassifierModel",
     "ZeroShotClassifierModel",
-    "ModerationsClient",
-    "ClassificationsClient",
 ]

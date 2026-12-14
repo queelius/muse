@@ -187,29 +187,6 @@ For backend-specific options, use the HTTP body's `extra_body` object.
 It cannot override validated top-level fields or supply alternate token
 limits such as `max_new_tokens`. Omitted sampling values use backend defaults.
 
-## Python client
-
-```python
-from muse.modalities.chat_completion import ChatClient
-
-c = ChatClient()  # MUSE_SERVER env or http://localhost:8000
-
-# Non-streaming
-r = c.chat(
-    model="qwen3-8b-q4",
-    messages=[{"role": "user", "content": "Capital of France?"}],
-)
-print(r["choices"][0]["message"]["content"])
-
-# Streaming
-for chunk in c.chat_stream(
-    model="qwen3-8b-q4",
-    messages=[{"role": "user", "content": "Tell me a story"}],
-):
-    delta = chunk["choices"][0]["delta"].get("content", "")
-    print(delta, end="", flush=True)
-```
-
 ## Using the OpenAI SDK against muse
 
 Because the wire contract is OpenAI-compatible, the OpenAI Python SDK
@@ -225,6 +202,14 @@ resp = client.chat.completions.create(
     messages=[{"role": "user", "content": "hello"}],
 )
 print(resp.choices[0].message.content)
+
+# Streaming
+for chunk in client.chat.completions.create(
+    model="qwen3-8b-q4",
+    messages=[{"role": "user", "content": "Tell me a story"}],
+    stream=True,
+):
+    print(chunk.choices[0].delta.content or "", end="", flush=True)
 ```
 
 For a gateway requiring an inference bearer, pass that credential as
@@ -241,17 +226,18 @@ send a request with a local image encoded as a data URL.
 ```python
 import base64
 from pathlib import Path
-from muse.modalities.chat_completion import ChatClient
+from openai import OpenAI
 
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="not-used")
 data = base64.b64encode(Path("cat.png").read_bytes()).decode("ascii")
-result = ChatClient().chat(model="smolvlm-instruct", messages=[{
+result = client.chat.completions.create(model="smolvlm-instruct", messages=[{
     "role": "user",
     "content": [
         {"type": "text", "text": "What is in the image?"},
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}},
     ],
 }])
-print(result["choices"][0]["message"]["content"])
+print(result.choices[0].message.content)
 ```
 
 For a raw continuation, choose a managed `llama-server` model and send
@@ -263,8 +249,8 @@ Python chat backends return 400 `completions_not_supported` for raw prompts.
 {"model":"qwen3-8b-q4","prompt":"Once upon a time,","max_tokens":32}
 ```
 
-`ChatClient.complete` and `complete_stream` target that route. Supply a
-single prompt or a one-element list. When both token limits are present,
+Supply a single prompt or a one-element list. The OpenAI SDK's
+`client.completions.create` also targets this route. When both token limits are present,
 `max_tokens` takes precedence over `n_predict`. The native `/completion`
 alias is HTTP-only. The generated MCP tool is `muse_complete`.
 

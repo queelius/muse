@@ -34,7 +34,6 @@ route handlers, never at package import):
 
 Bundled model: ``pixel-tools`` (weightless; ``runtime.PixelTools``).
 """
-from muse.modalities.image_pixelart.client import PixelartClient
 from muse.modalities.image_pixelart.protocol import (
     AutotileRequest,
     AutotileResult,
@@ -187,5 +186,4 @@ __all__ = [
     "AutotileRequest",
     "AutotileResult",
     "ImagePixelartModel",
-    "PixelartClient",
 ]

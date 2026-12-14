@@ -8,13 +8,19 @@ override via MUSE_RERANK_MODEL_ID).
 """
 from __future__ import annotations
 
-from muse.modalities.text_rerank import RerankClient
+import httpx
+
+
+def _rerank(remote_url: str, **body) -> dict:
+    r = httpx.post(f"{remote_url}/v1/rerank", json=body, timeout=300.0)
+    r.raise_for_status()
+    return r.json()
 
 
 def test_protocol_basic_rerank(remote_url, rerank_model):
     """Hard claim: a rerank with 4 candidates returns 4 sorted results."""
-    client = RerankClient(remote_url)
-    out = client.rerank(
+    out = _rerank(
+        remote_url,
         query="what is muse?",
         documents=[
             "muse is an audio server",
@@ -33,8 +39,8 @@ def test_protocol_basic_rerank(remote_url, rerank_model):
 
 
 def test_protocol_top_n_truncates(remote_url, rerank_model):
-    client = RerankClient(remote_url)
-    out = client.rerank(
+    out = _rerank(
+        remote_url,
         query="q",
         documents=["a", "b", "c", "d", "e"],
         top_n=2,
@@ -44,8 +50,8 @@ def test_protocol_top_n_truncates(remote_url, rerank_model):
 
 
 def test_protocol_return_documents_includes_text(remote_url, rerank_model):
-    client = RerankClient(remote_url)
-    out = client.rerank(
+    out = _rerank(
+        remote_url,
         query="q",
         documents=["alpha", "beta"],
         return_documents=True,
@@ -57,8 +63,8 @@ def test_protocol_return_documents_includes_text(remote_url, rerank_model):
 
 
 def test_protocol_return_documents_default_false(remote_url, rerank_model):
-    client = RerankClient(remote_url)
-    out = client.rerank(
+    out = _rerank(
+        remote_url,
         query="q",
         documents=["alpha", "beta"],
         model=rerank_model,
@@ -69,8 +75,8 @@ def test_protocol_return_documents_default_false(remote_url, rerank_model):
 
 def test_protocol_envelope_meta_present(remote_url, rerank_model):
     """Cohere SDK compatibility: envelope must include meta.billed_units."""
-    client = RerankClient(remote_url)
-    out = client.rerank(
+    out = _rerank(
+        remote_url,
         query="q", documents=["a"], model=rerank_model,
     )
     assert "meta" in out
@@ -80,8 +86,8 @@ def test_protocol_envelope_meta_present(remote_url, rerank_model):
 
 def test_observe_relevance_score_for_clearly_relevant_doc(remote_url, rerank_model):
     """Spot-check that the model returns sensible relevance scores."""
-    client = RerankClient(remote_url)
-    out = client.rerank(
+    out = _rerank(
+        remote_url,
         query="capital of France",
         documents=[
             "Paris is the capital of France.",

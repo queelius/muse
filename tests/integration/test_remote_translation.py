@@ -9,16 +9,26 @@ override via MUSE_TRANSLATION_MODEL_ID).
 """
 from __future__ import annotations
 
-from muse.modalities.text_translation import TranslateClient
+import httpx
+
+
+def _translate(remote_url: str, q, *, source: str, target: str, model: str):
+    """POST /v1/translate and return the bare translatedText (str or list)."""
+    r = httpx.post(
+        f"{remote_url}/v1/translate",
+        json={"q": q, "source": source, "target": target, "model": model},
+        timeout=120.0,
+    )
+    r.raise_for_status()
+    return r.json()["translatedText"]
 
 
 def test_protocol_translate_en_es_roundtrip(remote_url, translation_model):
     """Hard claim: an en->es translation returns nonempty text that
     differs from the input (a real translation happened, not an echo)."""
-    client = TranslateClient(remote_url)
     source_text = "The weather is nice today."
-    out = client.translate(
-        source_text, source="en", target="es", model=translation_model,
+    out = _translate(
+        remote_url, source_text, source="en", target="es", model=translation_model,
     )
     assert isinstance(out, str)
     assert len(out) > 0
@@ -27,9 +37,8 @@ def test_protocol_translate_en_es_roundtrip(remote_url, translation_model):
 
 def test_protocol_translate_batch_list_roundtrip(remote_url, translation_model):
     """List q -> list translatedText, same length, same order."""
-    client = TranslateClient(remote_url)
     inputs = ["Good morning.", "How are you?"]
-    out = client.translate(inputs, source="en", target="es", model=translation_model)
+    out = _translate(remote_url, inputs, source="en", target="es", model=translation_model)
     assert isinstance(out, list)
     assert len(out) == len(inputs)
     for original, translated in zip(inputs, out):
@@ -40,9 +49,8 @@ def test_protocol_translate_batch_list_roundtrip(remote_url, translation_model):
 
 def test_protocol_translate_identity_pair_allowed(remote_url, translation_model):
     """source == target is a valid LT request (identity round-trip)."""
-    client = TranslateClient(remote_url)
-    out = client.translate(
-        "hello", source="en", target="en", model=translation_model,
+    out = _translate(
+        remote_url, "hello", source="en", target="en", model=translation_model,
     )
     assert isinstance(out, str)
     assert len(out) > 0
@@ -50,8 +58,6 @@ def test_protocol_translate_identity_pair_allowed(remote_url, translation_model)
 
 def test_protocol_translate_invalid_language_400(remote_url, translation_model):
     """An unsupported language code returns 400 invalid_language."""
-    import httpx
-
     r = httpx.post(
         f"{remote_url}/v1/translate",
         json={
@@ -67,8 +73,9 @@ def test_protocol_translate_invalid_language_400(remote_url, translation_model):
 def test_protocol_languages_smoke(remote_url, translation_model):
     """GET /languages returns a nonempty LibreTranslate-shape list with
     English present and each row carrying the expected fields."""
-    client = TranslateClient(remote_url)
-    langs = client.languages()
+    r = httpx.get(f"{remote_url}/languages", timeout=120.0)
+    r.raise_for_status()
+    langs = r.json()
     assert isinstance(langs, list)
     assert len(langs) > 0
     codes = {row["code"] for row in langs}

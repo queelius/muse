@@ -16,7 +16,6 @@ Models declaring ``modality = "image/segmentation"`` in their
 MANIFEST and satisfying the ImageSegmentationModel protocol plug
 into this modality.
 """
-from muse.modalities.image_segmentation.client import ImageSegmentationClient
 from muse.modalities.image_segmentation.protocol import (
     ImageSegmentationModel,
     MaskRecord,
@@ -77,7 +76,6 @@ __all__ = [
     "DISCOVERY",
     "PROBE_DEFAULTS",
     "build_router",
-    "ImageSegmentationClient",
     "ImageSegmentationModel",
     "MaskRecord",
     "SegmentationResult",

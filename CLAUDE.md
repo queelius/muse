@@ -29,7 +29,7 @@ behind `MUSE_ADMIN_TOKEN` unless the direct peer is trusted. See "Admin REST API
 The package is organized around three plugin surfaces:
 
 - `src/muse/modalities/<mime_name>/`: self-contained wire contract
-  (protocol + routes + codec + client). Each modality package exports
+  (protocol + routes + codec). Each modality package exports
   `MODALITY: str` + `build_router: Callable[[registry], APIRouter]`.
   Discovered at runtime by `discover_modalities`.
 - `src/muse/models/*.py`: flat directory of drop-in model scripts.
@@ -135,11 +135,10 @@ Each modality subpackage (`src/muse/modalities/<mime_name>/`) contains:
 - `__init__.py`: exports `MODALITY: str` (MIME-style tag like `"audio/speech"`) and `build_router: Callable[[ModalityRegistry], APIRouter]`. These two are what `discover_modalities` scans for.
 - `protocol.py`: Protocol + Result dataclass(es) for this modality
 - `routes.py`: defines `build_router(registry) -> APIRouter`
-- `client.py`: HTTP client for this modality's endpoints
 - `codec.py`: modality-specific encoding (wav/opus for audio; png/jpeg for images; base64 float32 for embeddings; SSE+OpenAI chunk shape for chat)
 - `runtimes/` (optional): *generic* runtime classes that serve many models from one implementation. `chat_completion/runtimes/llama_cpp.py:LlamaCppModel` wraps any GGUF; `embedding_text/runtimes/sentence_transformers.py:SentenceTransformerModel` wraps any sentence-transformers repo. Runtime class paths are referenced by resolver-synthesized manifests.
 - `backends/` (optional): *private helpers* used by this modality's own model scripts. NOT a plugin surface. Only `audio_speech/backends/` exists (`base.py` with `voices_dir` + `BaseModel`; `transformers.py` with the Narro engine Soprano delegates to).
-- `audio_transcription/` was muse's first modality with multipart/form-data uploads (OpenAI Whisper wire shape). `routes.py` handles UploadFile + Form fields inline. As of v0.21.0, `image_generation/` is the second multipart consumer (`/v1/images/edits` + `/v1/images/variations`); v0.25.0 adds `image_upscale/` (`/v1/images/upscale`) as the third. Shared helpers live in `muse.modalities._common` (`uploads`: bounded upload reads, spooled temp files that are removed only after the backend returns, the fallback decode-error heuristic; `audio_decode`: TorchCodec decoding with typed errors; `audio_codec`: PCM16/WAV/Opus; `streaming`: the producer-thread SSE helper; `inference`: `run_locked`, `cap`, `check_text_batch`, `offload_call`, `result_images`, `produce_each`; `fields`: shared Form-field parsing; `video_codec`: mp4/webm/frames encoding; `gguf`: llama.cpp loading; `client`: server URL and upload coercion; `probe_audio`: the probe WAV; see docs/MODALITIES.md). Image inputs go through `_common/images` (typed 413/400 errors, decode off-loop); image routes run backend call plus encoding through `_common/inference.offload_call`. Routes look backends up with `registry.get_or_404(modality, model)` and read `registry.capabilities(modality, model)` (always a dict). Positive size caps read `config.get_positive(key)`.
+- `audio_transcription/` was muse's first modality with multipart/form-data uploads (OpenAI Whisper wire shape). `routes.py` handles UploadFile + Form fields inline. As of v0.21.0, `image_generation/` is the second multipart consumer (`/v1/images/edits` + `/v1/images/variations`); v0.25.0 adds `image_upscale/` (`/v1/images/upscale`) as the third. Shared helpers live in `muse.modalities._common` (`uploads`: bounded upload reads, spooled temp files that are removed only after the backend returns, the fallback decode-error heuristic; `audio_decode`: TorchCodec decoding with typed errors; `audio_codec`: PCM16/WAV/Opus; `streaming`: the producer-thread SSE helper; `inference`: `run_locked`, `cap`, `check_text_batch`, `offload_call`, `result_images`, `produce_each`; `fields`: shared Form-field parsing; `video_codec`: mp4/webm/frames encoding; `gguf`: llama.cpp loading; `probe_audio`: the probe WAV; see docs/MODALITIES.md). Image inputs go through `_common/images` (typed 413/400 errors, decode off-loop); image routes run backend call plus encoding through `_common/inference.offload_call`. Routes look backends up with `registry.get_or_404(modality, model)` and read `registry.capabilities(modality, model)` (always a dict). Positive size caps read `config.get_positive(key)`.
 - `text_classification/` is muse's first modality whose internal MIME tag (`text/classification`) is broader than its primary URL route (`/v1/moderations`). The wire path is OpenAI-specific; v0.35.0 added the second route `/v1/text/classifications` on the same modality tag, sharing dataclasses + protocols. Two runtimes coexist: `HFTextClassifier` (existing, for fine-tuned classifier heads) and `HFZeroShotPipeline` (v0.35.0, wraps `transformers.pipeline("zero-shot-classification")`). Capability flags `supports_classification` and `supports_zero_shot` on the manifest gate which routes / runtime calls each model accepts: a request with `candidate_labels` against a model with `supports_zero_shot=False` returns 400 `zero_shot_not_supported`; the inverse mismatch returns 400 `candidate_labels_required`, and `/v1/moderations` against a zero-shot-only model returns 400 `classification_not_supported`. The HF plugin's `_resolve` dispatches to either runtime based on tag (`zero-shot-classification`) or repo-name fallback (`zero-shot`, or an `mnli`/`xnli`/`nli` name token). See docs/MODALITIES.md for the shared text caps.
 
 Four distinct concepts worth keeping straight:
@@ -691,19 +690,11 @@ muse mcp --http --port 8088                    # Streamable HTTP requires MUSE_A
 muse mcp --filter admin                        # only the admin tools
 muse mcp --filter inference                    # only muse_describe + generated tools
 
-# Python clients (HTTP)
-python - <<'PY'
-from muse.modalities.audio_speech import SpeechClient
-from muse.modalities.image_generation import GenerationsClient
-from muse.modalities.embedding_text import EmbeddingsClient
-from muse.modalities.chat_completion import ChatClient
-SpeechClient(model="kokoro-82m").infer("hello")                         # WAV bytes; MUSE_SERVER env sets base URL
-GenerationsClient().generate("a cat", model="sd-turbo")                 # list[bytes] of PNGs
-EmbeddingsClient().embed(["alpha", "beta"], model="all-minilm-l6-v2")           # list[list[float]]
-ChatClient().chat(model="qwen3.5-4b-q4", messages=[{"role": "user", "content": "hi"}])
-# or via OpenAI SDK (muse is wire-compatible):
+# Inference is plain HTTP (there are no per-modality Python clients).
+curl -fsS http://localhost:8000/v1/audio/speech -H 'Content-Type: application/json' \
+    -d '{"model": "kokoro-82m", "input": "hello"}' -o hello.wav
+# OpenAI-shaped routes also work with the OpenAI SDK:
 #   OpenAI(base_url="http://localhost:8000/v1", api_key="not-used")
-PY
 ```
 
 Working in a git worktree: the editable install points at the main
@@ -904,8 +895,8 @@ If you do:
    for MODALITY `"audio/transcription"`). Use underscores in the dir
    name; the MIME tag has the slash.
 2. Write `protocol.py` (Protocol + Result dataclass), `routes.py`
-   (with `build_router(registry) -> APIRouter`), `client.py` (HTTP
-   client), and `codec.py` (encoding for this modality's output).
+   (with `build_router(registry) -> APIRouter`) and `codec.py`
+   (encoding for this modality's output).
 3. Export `MODALITY = "audio/transcription"` and `build_router` from
    `__init__.py`. Re-export the protocol and result for user imports.
    Declare `DISCOVERY` and update the README route index. See

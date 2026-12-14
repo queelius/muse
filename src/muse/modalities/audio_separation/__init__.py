@@ -9,7 +9,6 @@ Bundled models:
 - ``demucs-htdemucs`` (4-stem Hybrid Transformer Demucs, MIT)
 - ``demucs-htdemucs-6s`` (6-stem + guitar/piano Hybrid Transformer Demucs, MIT)
 """
-from muse.modalities.audio_separation.client import AudioSeparationClient
 from muse.modalities.audio_separation.protocol import (
     AudioSeparationModel,
     SeparationOptions,
@@ -84,7 +83,6 @@ __all__ = [
     "DISCOVERY",
     "PROBE_DEFAULTS",
     "build_router",
-    "AudioSeparationClient",
     "AudioSeparationModel",
     "SeparationOptions",
     "SeparationResult",

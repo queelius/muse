@@ -4,11 +4,9 @@ Public surface:
   - MODALITY: str (MIME-shaped tag; used by discover_modalities)
   - build_router(registry) -> APIRouter (mounted by the worker)
   - VideoGenerationModel Protocol, VideoResult dataclass
-  - VideoGenerationClient (HTTP)
 
 Wire contract: POST /v1/video/generations
 """
-from muse.modalities.video_generation.client import VideoGenerationClient
 from muse.modalities.video_generation.protocol import (
     VideoGenerationModel,
     VideoResult,
@@ -70,7 +68,6 @@ __all__ = [
     "DISCOVERY",
     "PROBE_DEFAULTS",
     "build_router",
-    "VideoGenerationClient",
     "VideoGenerationModel",
     "VideoResult",
 ]

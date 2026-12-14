@@ -9,7 +9,6 @@ Bundled models:
 - ``sprite-matte`` (weightless CPU keying runtime: ``SpriteMatte``)
 - ``birefnet-lite`` (neural matting runtime: ``BiRefNetRuntime``)
 """
-from muse.modalities.image_matting.client import MattingClient
 from muse.modalities.image_matting.protocol import (
     VALID_BACKGROUNDS,
     ImageMattingModel,
@@ -92,7 +91,6 @@ __all__ = [
     "DISCOVERY",
     "PROBE_DEFAULTS",
     "build_router",
-    "MattingClient",
     "ImageMattingModel",
     "MattingOptions",
     "MattingResult",

@@ -8,7 +8,6 @@ Bundled model:
 - ``wavlm-diarize`` (Silero VAD + Microsoft WavLM-Base-Plus-SV x-vectors +
   agglomerative cosine clustering; MIT, 100% ungated).
 """
-from muse.modalities.audio_diarization.client import AudioDiarizationClient
 from muse.modalities.audio_diarization.protocol import (
     AudioDiarizationModel,
     DiarizationOptions,
@@ -83,7 +82,6 @@ __all__ = [
     "DISCOVERY",
     "PROBE_DEFAULTS",
     "build_router",
-    "AudioDiarizationClient",
     "AudioDiarizationModel",
     "DiarizationOptions",
     "DiarizationResult",

@@ -5,7 +5,6 @@ Public surface:
   - build_router(registry) -> APIRouter (mounted by the worker)
   - OcrResult dataclass
   - OcrModel Protocol
-  - OcrClient (HTTP client for /v1/images/ocr)
 
 Wire contract: POST /v1/images/ocr (multipart/form-data in, JSON out).
 Mirrors /v1/audio/transcriptions: one file upload, plain text response
@@ -17,7 +16,6 @@ Curated: nougat-base, texteller, trocr-large-handwritten.
 Excludes image-text-to-text VLMs (those are reserved for the future
 #97 image/description modality).
 """
-from muse.modalities.image_ocr.client import OcrClient
 from muse.modalities.image_ocr.protocol import OcrModel, OcrResult
 from muse.modalities.image_ocr.routes import build_router
 
@@ -78,5 +76,4 @@ __all__ = [
     "build_router",
     "OcrModel",
     "OcrResult",
-    "OcrClient",
 ]
