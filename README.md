@@ -55,8 +55,7 @@ Choose additional extras when you need them in your current environment.
 ## Quick start
 
 Install the system dependency `espeak-ng` for Kokoro, then pull the
-model and start a local server. For a CPU example without model weights,
-see [the MIDI walkthrough](docs/AGENT_DISCOVERY.md#try-a-complete-request).
+model and start a local server.
 
 ```bash
 muse pull kokoro-82m
@@ -549,7 +548,6 @@ optional `model` fields and supported inputs. See [chat](docs/CHAT_COMPLETION.md
 | `image/segmentation` | `POST /v1/images/segment` | Produce automatic or prompted masks. |
 | `image/upscale` | `POST /v1/images/upscale` | Increase image resolution. |
 | `image/vectorization` | `POST /v1/images/vectorize` | Convert raster artwork to SVG. |
-| `music/midi` | `POST /v1/music/midi` | Compose a MIDI sequence. |
 | `text/classification` | `POST /v1/moderations`<br>`POST /v1/text/classifications` | Moderate content or classify text. |
 | `text/extract` | `POST /v1/text/extract`<br>`POST /v1/text/redact` | Find named entities or redact sensitive text. |
 | `text/rerank` | `POST /v1/rerank` | Rank documents against a query. |

@@ -205,7 +205,7 @@ authoritative first:
    else mps, else cpu.
 
 **Automatic placement.** Consult the individual manifest for CPU-only
-models such as `pixel-tools` and `midi-composer`. A `set-device` override
+models such as `pixel-tools`. A `set-device` override
 takes effect on the next cold load. See [device placement](docs/INTERNALS.md#device-placement).
 
 **`auto` resolves to a concrete memory POOL consistently across the

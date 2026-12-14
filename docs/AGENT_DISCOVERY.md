@@ -6,38 +6,37 @@ request. These reads are public and do not start an inference worker.
 
 ## Try a complete request
 
-The bundled CPU MIDI composer needs no model weights. To try it locally,
-[install the gateway](../README.md#install), then run these commands.
+To try a request locally, [install the gateway](../README.md#install),
+then run these commands.
 
 ```bash
-muse pull midi-composer
+muse pull kokoro-82m
 muse serve --host 127.0.0.1 --port 8000
 ```
 
 In another terminal, use Bash, curl and jq to read the guide and send
 the published example. Set `MUSE_SERVER` to use an existing gateway
-that has `midi-composer` enabled.
+that has `kokoro-82m` enabled.
 
 ```bash
 set -euo pipefail
 base=${MUSE_SERVER:-http://127.0.0.1:8000}
-curl -fsS "$base/llms-full.txt?modality=music/midi"
-doc=$(curl -fsS "$base/v1/capabilities?model=midi-composer")
+curl -fsS "$base/llms-full.txt?modality=audio/speech"
+doc=$(curl -fsS "$base/v1/capabilities?model=kokoro-82m")
 model=$(jq -er '.models[] | select(.unservable_reason == null) | .id' <<<"$doc")
-route=$(jq -ec '.modalities[].routes[] | select(.mcp_tool == "muse_generate_midi")' <<<"$doc")
-body=$(jq -c --arg model "$model" '.example + {model: $model, response_format: "midi"}' <<<"$route")
+route=$(jq -ec '.modalities[].routes[] | select(.mcp_tool == "muse_speak")' <<<"$doc")
+body=$(jq -c --arg model "$model" '{model: $model, input: "Hello from muse."}' <<<"$route")
 
 auth=()
 if [[ $(jq -r '.server.auth.inference' <<<"$doc") == bearer ]]; then
   auth=(-H "Authorization: Bearer $MUSE_INFERENCE_TOKEN")
 fi
-curl -fsS -D headers.txt -o theme.mid "${auth[@]}" \
+curl -fsS -D headers.txt -o hello.wav "${auth[@]}" \
   -H 'Content-Type: application/json' -d "$body" "$base$(jq -r .path <<<"$route")"
 grep -i '^x-muse-' headers.txt
 ```
 
-The result is a Standard MIDI File. Omit the `response_format` override
-for a JSON score and base64 MIDI. On a different installation, start with
+The result is a WAV file. On a different installation, start with
 `curl -fsS "$base/llms.txt"` to see the available models.
 
 ## Choose a discovery endpoint
@@ -156,7 +155,7 @@ see [AI-first API design and locality-aware scheduling](SCHEDULING.md).
 
 `response_content_type` describes the default output. Look in the
 operation's `responses.200.content` in OpenAPI for alternatives, such as
-`audio/midi` with `response_format=midi` or `text/event-stream` with
+`audio/ogg` on a speech request or `text/event-stream` with
 `stream=true` on a chat request.
 
 - Use the declared `method` and `path`. Replace path parameters such as
@@ -213,13 +212,13 @@ claude mcp add muse -e MUSE_SERVER=http://127.0.0.1:8000 -- uvx --from "museq[mc
 ```
 
 `server.mcp.install` sets the server's minor release as a minimum client
-version. Development builds omit that constraint. For the CPU example
+version. Development builds omit that constraint. For the example
 above, send these arguments to the named tools.
 
 | Tool | Arguments |
 |---|---|
-| `muse_describe` | `{"modality":"music/midi"}` |
-| `muse_generate_midi` | `{"model":"midi-composer","prompt":"a gentle melody","bars":4}` |
+| `muse_describe` | `{"modality":"audio/speech"}` |
+| `muse_speak` | `{"model":"kokoro-82m","input":"Hello from muse."}` |
 
 `muse_describe` fetches live capabilities. If the serialized response
 exceeds 20,000 characters, the tool returns an index and a `written_to`
@@ -227,7 +226,7 @@ path to the full document. Filtering by `model` or `modality` usually
 keeps the response inline.
 
 Clients that support MCP resources can read `muse://capabilities` for
-the full JSON document or `muse://models/midi-composer` for one model.
+the full JSON document or `muse://models/kokoro-82m` for one model.
 Use `muse://models/{id}` with a percent-encoded ID. Reading a resource
 fetches live state, so you can check `loaded` before and after a tool call.
 

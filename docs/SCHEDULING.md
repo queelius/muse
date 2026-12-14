@@ -22,7 +22,7 @@ Three design choices shape the gateway surface:
    - Per-route OpenAPI schemas stay small and easy to validate.
    - Existing OpenAI/Cohere SDKs, `curl`, and generated MCP tools work
      unmodified.
-   - Streaming SSE and raw binary I/O (WAV, PNG, MP4, MIDI, GLB) stay clean
+   - Streaming SSE and raw binary I/O (WAV, PNG, MP4, GLB) stay clean
      without base64 envelope overhead on every call.
 3. **Decision-ready context in one fetch plus self-correcting errors.**
    Read-only endpoints expose everything a caller needs to plan without

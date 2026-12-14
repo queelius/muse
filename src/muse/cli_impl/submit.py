@@ -67,7 +67,6 @@ _EXT_BY_CONTENT_TYPE = {
     "video/mp4": ".mp4",
     "application/json": ".json",
     "application/zip": ".zip",
-    "audio/midi": ".mid",
     "text/plain": ".txt",
 }
 

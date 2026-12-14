@@ -2,7 +2,7 @@
 
 > Notes from a day of tightening a self-hosted multimodal AI server running on one RTX 3060 (12 GiB) — mostly by deleting special cases and letting a few clean abstractions carry the weight.
 
-Muse serves 30+ modalities (speech, transcription, forced alignment, SFX, chat, embeddings, vision, MIDI, documents) behind one HTTP gateway on a single consumer GPU. That constraint — **many heterogeneous models competing for 12 GiB of VRAM, called mostly by LLM agents** — turns out to be a surprisingly sharp lens for API and systems design.
+Muse serves 30+ modalities (speech, transcription, forced alignment, SFX, chat, embeddings, vision, documents) behind one HTTP gateway on a single consumer GPU. That constraint — **many heterogeneous models competing for 12 GiB of VRAM, called mostly by LLM agents** — turns out to be a surprisingly sharp lens for API and systems design.
 
 Four themes kept recurring as we pared things down:
 

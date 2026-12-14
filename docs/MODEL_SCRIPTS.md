@@ -84,7 +84,7 @@ can budget for the process. The pull creates an empty
 `<catalog>/local/<model_id>` directory and records the script digest and
 Muse version. The model has no weight revision. Use `X-Muse-Model-Artifacts`
 to identify the code and running Muse version. See
-[the MIDI composer](../src/muse/models/midi_composer.py) for a bundled
+[pixel-tools](../src/muse/models/pixel_tools.py) for a bundled
 example.
 
 `/v1/models` includes manifest capabilities. `/v1/capabilities` filters

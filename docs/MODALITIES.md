@@ -513,13 +513,6 @@ result you need.
 | `audio/separation` | `POST /v1/audio/separate` | Choose `stems` such as `vocals,instrumental` to split a recording. |
 | `audio/process` | `POST /v1/audio/process` | Trim silence, set peak level, resample or loop. Request `response_format=audio` for raw audio. |
 
-## Symbolic music
-
-`music/midi` exposes `POST /v1/music/midi`. The CPU `midi-composer` takes
-a prompt, optional seed and score settings. The default JSON includes
-`score`, `metadata` and `midi_b64`. Select `response_format: "midi"` to
-write a MIDI file directly. See the [working example](AGENT_DISCOVERY.md#try-a-complete-request).
-
 ## Music and sound generation
 
 `POST /v1/audio/music` and `POST /v1/audio/sfx` share the same
@@ -845,7 +838,7 @@ runtime, `/v1/completions` and the `/completion` compatibility path.
 
 Use a [model script](MODEL_SCRIPTS.md) or [Hub plugin](HF_PLUGINS.md)
 if an existing route already fits the task. For a new protocol, follow
-[the MIDI package](../src/muse/modalities/music_midi/).
+[the image upscale package](../src/muse/modalities/image_upscale/).
 
 1. Create a package in `src/muse/modalities/` or `MUSE_MODALITIES_DIR`.
    Use underscores for the directory and a unique slash-separated tag

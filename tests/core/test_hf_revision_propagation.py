@@ -177,12 +177,6 @@ _PLUGIN_CASES = (
         tags=("image-to-3d",),
     ),
     _case(
-        "muse.modalities.music_midi.hf",
-        "sander-wood/text-to-music",
-        files=("config.json", "model.safetensors", "tokenizer.json"),
-        tags=("text-generation", "symbolic-music"),
-    ),
-    _case(
         "muse.modalities.text_classification.hf",
         "KoalaAI/Text-Moderation",
         tags=("text-classification",),

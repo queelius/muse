@@ -154,7 +154,6 @@ def test_openapi_declares_the_default_response_and_audio_variants(gateway_client
 def test_openapi_includes_non_json_outputs(gateway_client):
     paths = gateway_client.get("/openapi.json").json()["paths"]
     formats = {
-        "/v1/music/midi": {"audio/midi"},
         "/v1/audio/process": {"audio/wav", "audio/flac", "audio/ogg"},
         "/v1/audio/separate": {"audio/wav", "audio/flac"},
         "/v1/images/autotile": {"application/zip"},
@@ -413,14 +412,14 @@ def test_llms_txt_and_capabilities_support_search_and_loaded_filter(gateway_clie
 
 
 def test_filter_on_supported_but_inactive_modality(gateway_client, director_spy):
-    params = {"modality": "music/midi"}
+    params = {"modality": "image/vectorization"}
     assert gateway_client.get("/v1/capabilities", params=params).json()["models"] == []
     for path in ("/llms.txt", "/llms-full.txt"):
         response = gateway_client.get(path, params=params)
         assert response.status_code == 200
         assert "No model is enabled" in response.text
-        assert "POST /v1/music/midi" in response.text
-        assert "muse_generate_midi" in response.text
+        assert "POST /v1/images/vectorize" in response.text
+        assert "muse_vectorize_image" in response.text
         assert "fake-tts" not in response.text
     assert director_spy.acquire_calls == 0
 
