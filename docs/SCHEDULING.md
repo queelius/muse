@@ -1,6 +1,6 @@
 # AI-first API design and locality-aware scheduling
 
-Muse keeps its primitive HTTP surface standard and decision-ready for LLM
+Muse keeps its HTTP surface standard and decision-ready for LLM
 callers while handling physical memory scheduling in the gateway. Agents
 decide *what* work to run and *why*; Muse decides *when* models load and
 *what* stays resident across all callers.
@@ -46,14 +46,14 @@ declarations:
 | Model / route modality mismatch | `400 modality_mismatch` | Names the model's actual modality and its valid routes. |
 
 Pre-load validation prevents a mistyped URL or mismatched model from
-evicting warm GPU workers and paying a 20–60s cold load only for a worker
+evicting warm GPU workers and paying a 20-60s cold load only for a worker
 to return 404.
 
 ## Why client-side scheduling breaks down
 
 A single sequential agent reading `/status` and `/v1/telemetry/profiles`
-can already avoid thrashing by grouping its own calls—for example, running
-10 TTS lines, then 5 SFX clips, then 10 Whisper transcriptions. That
+can already avoid thrashing by grouping its own calls: 10 TTS lines, then
+5 SFX clips, then 10 Whisper transcriptions. That
 "dumb server, smart agent" model breaks in two common situations:
 
 - **Multi-agent blind spots.** Independent agents read point-in-time
@@ -73,116 +73,106 @@ Muse stays **semantically dumb and physically locality-aware**:
 | Responsibility | Owner | Inputs used |
 | --- | --- | --- |
 | *What* and *why*: model and quality selection, interactive vs. batchable intent, step dependencies, relative priority, quality vs. co-residency tradeoffs | AI agent / client | Task requirements, `/v1/capabilities`, `/v1/telemetry/profiles`, `/status` |
-| *When* and *what stays in VRAM*: cross-caller admission, wake order, co-residency packing, eviction amortization, anti-starvation | Muse gateway | `model_id`, `memory_gb`, `priority`, `wait_time` |
+| *When* and *what stays in VRAM*: cross-caller admission, wake order, co-residency, aging | Muse gateway (the shared queue) | `model_id`, `memory_gb`, `priority`, `wait_time` |
 
 The scheduler has zero modality-specific logic. Speech, chat, vision, and
 audio generation models are scheduled by the same four physical signals.
 
-## Two-layer scheduling architecture
+## One scheduler, two ways in
 
-Muse combines two complementary mechanisms: transparent locality-aware
-queueing on existing synchronous routes, and an explicit async batch/DAG
-queue for multi-step or multi-agent work.
+Muse has one scheduler: the gateway's shared queue. A caller reaches it
+either with a direct request to a modality route or through
+`POST /v1/submit`, which turns each step of a batch into such a request.
 
-### Layer 1: Locality-aware capacity queueing
+### The shared queue
 
-Implemented in `src/muse/cli_impl/queueing.py`
-(`CapacityNotifier.arm_waiter`) on the standard synchronous
-inference routes.
+Implemented in `src/muse/cli_impl/queueing.py` (`ConcurrencyGate`,
+`CapacityNotifier`) and the gateway's admission path.
 
-When a request cannot be admitted immediately because another model holds
-the pool or is mid-load, it parks on the gateway event loop within
+A model may declare `capabilities.max_concurrency` (else
+`server.default_max_concurrency`). Requests beyond that cap wait their turn
+for the model, first come first served.
+
+When a request cannot be admitted because memory is held by other models or
+a load is in progress, it parks on the gateway event loop for up to
 `server.queue_timeout_seconds`. When capacity frees up (a request finishes,
-an eviction completes, or a load settles), the notifier ranks waiting
-callers instead of waking them blindly or strictly FIFO:
+an eviction completes, or a load settles), the notifier wakes waiters in
+this order:
 
-1. **Already resident.** Prefer waiters whose target `model_id` is already
-   loaded, draining warm backlog at zero load cost.
-2. **Fits without eviction.** Next, prefer waiters whose `memory_gb` fits
-   within currently free pool memory (`loadable_gb`), packing co-resident
-   models without disturbing active/warm neighbors.
-3. **Highest locality and urgency score.** When eviction is required, score
-   waiting models by queued waiter count (`queued_backlog`), caller
-   `priority`, and linearly aged `wait_time`.
+1. **Already resident.** Waiters whose model is loaded wake first, at no
+   load cost.
+2. **Fits without eviction.** Next come waiters whose `memory_gb` fits in
+   free pool memory, smaller first, then older.
+3. **One cold model.** Otherwise one model wins, by a score from its number
+   of waiters, the highest `X-Muse-Priority` among them, and the age of its
+   oldest waiter. A waiter older than 30 seconds wins over that score.
 
-Linear aging guarantees progress: even under a steady stream of resident or
-small-model requests, a long-waiting request for a cold or large model
-steadily accumulates score until it wins the next slot before timing out.
+`server.max_queue_depth` caps how many requests may wait per model; the
+next one gets `503 queue_full`. A request that waits past the limit gets
+`503 queue_timeout`.
 
-Layer 1 requires **zero API changes**. Unmodified OpenAI SDK clients,
-`curl` scripts, MCP bridges, and independent agents benefit automatically.
+The shared queue needs no API changes. OpenAI SDK clients, `curl`, MCP
+bridges and independent agents all go through it.
 
-### Layer 2: Async locality-scheduled batch/DAG queue (`POST /v1/submit`)
+### Batches: `POST /v1/submit`
 
-Implemented in `src/muse/cli_impl/submit.py`. Layer 2 lets callers hand
-Muse a graph of 1–100 heterogeneous steps referencing existing modality
-routes so the gateway can schedule across *all* pending batches from *all*
-agents at once.
+Implemented in `src/muse/cli_impl/submit.py`. A batch is 1 to 100 steps.
+Each step is an ordinary call to an existing modality route. Submit holds
+the dependency graph, passes binary outputs from one step to the next on
+the server, keeps results for polling, and cancels. It does not schedule.
+The rules are:
+
+1. A step is ready when every step it depends on has succeeded.
+2. If a dependency fails, is skipped or is cancelled, the step is skipped.
+3. A ready step is sent at once, as an ordinary request to the gateway,
+   with its `priority` as the `X-Muse-Priority` header.
+4. From then on the shared queue treats it exactly like a direct request
+   to the same route. Submit has no ordering rules of its own.
+5. A batch step does not time out in the shared queue and is not refused
+   by `server.max_queue_depth`. It waits until it is served or its batch is
+   cancelled.
+6. On a model that declares no concurrency cap, batch steps run one at a
+   time, so the rest wait in the shared queue rather than inside the worker.
+
+The gateway knows a request is a batch step from a key that the in-process
+dispatcher sets in the ASGI scope. No HTTP header can set it. The same mark
+skips the gateway's auth check, because every step was authorized against
+the submitting caller when the batch was accepted.
+
+Why rule 6: a worker runs one inference per model at a time (its inference
+lock). Twenty requests sent to it at once would queue inside the worker,
+where the gateway cannot see them, and the later ones would hit the
+gateway's forward timeout (300 s) while still waiting. A model with
+`max_concurrency` set uses that cap for batch steps too.
 
 #### Endpoints
 
 | Method & path | Status | Purpose |
 | --- | --- | --- |
-| `POST /v1/submit` | `202 Accepted` | Validate and enqueue a 1–100 step batch/DAG; returns `batch_id` and initial step states. |
+| `POST /v1/submit` | `202 Accepted` | Accept a batch of 1 to 100 steps; returns `batch_id` and the initial step states. |
 | `GET /v1/submit` | `200 OK` | List tracked batches with status summaries. |
-| `GET /v1/submit/{batch_id}` | `200 OK` | Inspect batch state, per-step statuses, timings, errors, and output metadata. |
-| `GET /v1/submit/{batch_id}/steps/{step_id}/output` | `200 OK` | Download a completed step's raw response body with its original `Content-Type`. |
-| `DELETE /v1/submit/{batch_id}` | `200 OK` | Cancel pending/running steps in the batch and release retained outputs. |
+| `GET /v1/submit/{batch_id}` | `200 OK` | Batch state, per-step states, timings, errors and output metadata. |
+| `GET /v1/submit/{batch_id}/steps/{step_id}/output` | `200 OK` | A finished step's raw response body with its original `Content-Type`. |
+| `DELETE /v1/submit/{batch_id}` | `200 OK` | Cancel every step that has not finished. |
 
-#### Step schema and upfront validation
-
-Each step targets an existing Muse endpoint:
+#### Step schema
 
 ```json
 {
-  "priority": 0,
   "steps": [
     {
       "id": "line1",
       "method": "POST",
       "path": "/v1/audio/speech",
-      "body": {
-        "model": "kokoro-82m",
-        "voice": "af_heart",
-        "input": "First narration line."
-      }
-    },
-    {
-      "id": "line2",
-      "method": "POST",
-      "path": "/v1/audio/speech",
-      "body": {
-        "model": "kokoro-82m",
-        "voice": "af_heart",
-        "input": "Second narration line."
-      }
-    },
-    {
-      "id": "sfx1",
-      "method": "POST",
-      "path": "/v1/audio/sfx",
-      "body": {
-        "model": "stable-audio-open-1.0",
-        "prompt": "soft page turn",
-        "duration": 2.0
-      }
+      "priority": 2,
+      "body": {"model": "kokoro-82m", "voice": "af_heart", "input": "First narration line."}
     },
     {
       "id": "align1",
       "method": "POST",
       "path": "/v1/audio/alignments",
-      "depends_on": ["line1"],
-      "body": {
-        "model": "qwen3-forced-aligner-0.6b",
-        "text": "First narration line.",
-        "language": "en"
-      },
-      "files": {
-        "file": {
-          "from_step": "line1",
-          "filename": "line1.wav"
-        }
-      }
+      "body": {"model": "qwen3-forced-aligner-0.6b", "text": "First narration line.", "language": "en"},
+      "files": {"file": {"from_step": "line1", "filename": "line1.wav"}}
     }
   ]
 }
@@ -190,53 +180,30 @@ Each step targets an existing Muse endpoint:
 
 Step fields:
 
-- `id` — unique step identifier within the batch.
-- `method`, `path` — any discovered Muse modality route.
-- `body` — JSON payload (or multipart form fields when `files` is present).
-- `files` — optional multipart file map; entries may reference an upstream
-  step's raw output via `{"from_step": "<step_id>", "filename": "..."}`.
-- `depends_on` — optional list of upstream step IDs that must succeed first
-  (`from_step` references imply a dependency as well).
-- `priority` — optional per-step (or batch-default) priority hint.
+- `id`: unique within the batch (default `step-<n>`).
+- `method`, `path`: a discovered modality route. Query parameters go in
+  `query`.
+- `body`: the JSON payload, or the multipart form fields when `files` is
+  present.
+- `files`: optional. Each entry names an upstream step whose raw output is
+  sent as that multipart file. It implies a dependency.
+- `depends_on`: optional list of step ids that must succeed first.
+- `priority`: optional integer, sent as `X-Muse-Priority` (clamped to
+  -10..10 by the gateway).
 
-`POST /v1/submit` validates the entire batch synchronously before
-enqueueing anything:
-
-1. Step count is within `1..100` and step IDs are unique.
-2. Every `(method, path)` matches a discovered modality route (`404`/`405`
-   with the same self-correcting hints as sync requests).
-3. Every resolved model exists, is enabled, and matches the route's
-   modality (`400 modality_mismatch` or `404`/`409`).
-4. All `depends_on` and `from_step` targets exist and the dependency graph
-   is acyclic (cycles are rejected with `400`).
+`POST /v1/submit` rejects a malformed batch at once, before running any
+step: bad shape, too many steps, duplicate or invalid ids, an unknown step
+reference, a dependency cycle, or a `(method, path)` that matches no
+modality route (`404` or `405`, using the gateway's own route table). Model
+problems (unknown, disabled, wrong modality) are found by the gateway when
+the step runs and show up as that step's failure, with the gateway's error
+code in `error`.
 
 #### Server-side binary chaining
 
-Using `files: {"file": {"from_step": "line1", "filename": "line1.wav"}}`
-pipes binary outputs between steps inside the gateway. The calling agent
-never downloads, base64-encodes, or re-uploads intermediate audio, image,
-or video artifacts through its own context window.
-
-#### Online greedy locality scheduler
-
-The batch scheduler operates globally across all ready steps (dependencies
-satisfied) from all submitted batches and all agents:
-
-1. **Dispatch resident work immediately.** Any ready step whose `model_id`
-   is already resident runs right away (respecting per-model concurrency).
-2. **Pack zero-eviction co-residents.** Ready steps for cold models that fit
-   in currently free pool memory (`loadable_gb`) load without evicting
-   warm models.
-3. **Drain highest-value cold model on eviction.** When an eviction is
-   necessary, the scheduler selects the queued model with the highest
-   combined score from ready step count, priority, and wait-age
-   anti-starvation, loads it once, and drains every ready step targeting
-   that model across *all* agents—including steps that arrive or become
-   ready while the model is warm.
-
-If Agent A submits 4 Kokoro lines and 2 Whisper checks while Agent B
-submits 6 Kokoro lines and 3 Whisper checks, Muse loads Kokoro once for
-all 10 lines, then loads Whisper once for all 5 checks.
+`files: {"file": {"from_step": "line1", "filename": "line1.wav"}}` passes
+a binary output between steps inside the gateway. The calling agent never
+downloads, encodes or re-uploads intermediate audio, image or video.
 
 #### Example `curl` workflow
 
@@ -267,13 +234,13 @@ batch_id=$(curl -fsS -X POST "$base/v1/submit" \
   }' | jq -er '.batch_id')
 
 # 2. Inspect batch progress (or list all batches with GET /v1/submit)
-curl -fsS "$base/v1/submit/$batch_id" | jq '{status, steps: (.steps | map({id, status}))}'
+curl -fsS "$base/v1/submit/$batch_id" | jq '{state, steps: (.steps | map({id, state}))}'
 
 # 3. Download raw step outputs once completed
 curl -fsS "$base/v1/submit/$batch_id/steps/line1/output" --output line1.wav
 curl -fsS "$base/v1/submit/$batch_id/steps/align1/output" | jq .
 
-# 4. Cancel a pending/running batch (optional)
+# 4. Cancel a batch (optional)
 curl -fsS -X DELETE "$base/v1/submit/$batch_id"
 ```
 
@@ -287,25 +254,21 @@ requires inference authentication.
   and total byte ceilings. Fetch outputs promptly after completion; old
   batches are reaped and oversized artifacts are bounded to protect gateway
   RAM.
-- **In-memory, non-durable queue.** `POST /v1/submit` is a locality
-  scheduler, not a persistent workflow database. Restarting `muse serve`
-  discards queued batches and cached step outputs. Use an external workflow
-  engine if you need durable retries across host reboots.
-- **Cancellation semantics.** `DELETE /v1/submit/{batch_id}` marks
-  unstarted steps cancelled immediately and skips their downstream
-  dependents. Steps already forwarded to a worker cancel best-effort and
-  release resources when the in-flight call settles.
-- **Choosing Layer 1 vs. Layer 2.** Use the standard synchronous endpoints
-  (Layer 1) for interactive/streaming responses, single calls, and drop-in
-  OpenAI SDK clients. Use `POST /v1/submit` (Layer 2) for multi-step DAGs,
-  fan-out batches, server-side binary chaining, or multi-agent workloads
-  contending for the same GPU.
+- **In memory, not durable.** Restarting `muse serve` discards batches
+  and their outputs. Use an external workflow engine for durable retries.
+- **Cancellation.** `DELETE /v1/submit/{batch_id}` cancels every step that
+  has not finished, including steps waiting in the shared queue or running
+  in a worker. A worker may finish a step it already started, but the
+  result is dropped.
+- **Direct requests or a batch.** Use direct requests for interactive or
+  streaming calls and drop-in SDK clients. Use `POST /v1/submit` for
+  dependent steps, fan-out and server-side binary chaining.
 
 ## Related documents
 
-- [Agent discovery and model provenance](AGENT_DISCOVERY.md) — `/llms.txt`,
+- [Agent discovery and model provenance](AGENT_DISCOVERY.md): `/llms.txt`,
   `/v1/capabilities`, `/status`, and MCP integration.
-- [Runtime internals](INTERNALS.md#request-queueing) — `LoadDirector`,
+- [Runtime internals](INTERNALS.md#request-queueing): `LoadDirector`,
   memory admission, eviction policies, and `ConcurrencyGate`.
-- [Telemetry](TELEMETRY.md) — `/v1/telemetry/profiles`, request traces,
+- [Telemetry](TELEMETRY.md): `/v1/telemetry/profiles`, request traces,
   and offline `/snapshot.sqlite` exports.

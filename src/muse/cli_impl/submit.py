@@ -1,24 +1,22 @@
-"""Async locality-scheduled batch/DAG submission engine (`/v1/submit`).
+"""Batch/DAG submission (`/v1/submit`).
 
-Semantically dumb, physically locality-aware:
-  - The scheduler knows zero modality semantics. Every step is an HTTP
-    request (`method`, `path`, `query`, `body`, optional `files`,
-    `depends_on`, `priority`) dispatched through an injected async
-    dispatcher (in production, in-process against the gateway FastAPI app
-    via `httpx.ASGITransport` so telemetry, profiles, queueing, and every
-    modality route apply automatically).
-  - Across all active batches from all callers, ready steps are greedily
-    scheduled to maximize model locality:
-      Tier 0: Resident models (zero eviction) and model-free light routes.
-      Tier 1: Models that fit in currently free pool memory (zero eviction).
-      Tier 2: Eviction-causing cold models grouped by model with locality
-              scoring + anti-starvation aging, guarded against pool thrash.
+Submit holds a batch's dependency graph, hands one step's binary output to
+the next, stores results for polling and cancels. It does not schedule:
+
+  1. A step is ready when every step it depends on has succeeded. If a
+     dependency fails, is skipped or is cancelled, the step is skipped.
+  2. A ready step is sent at once, in-process, as an ordinary request to the
+     gateway, with its `priority` as the `X-Muse-Priority` header. From then
+     on the gateway's one shared queue treats it like a direct request.
+  3. The dispatcher marks the ASGI scope with `BATCH_STEP_SCOPE_KEY`, which
+     no HTTP client can set. The gateway then skips auth (checked here at
+     submission), the queue wait limit and the flood guard, and uses a
+     concurrency cap of 1 on a model that declares none.
 """
 from __future__ import annotations
 
 import asyncio
 from collections import deque
-import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -27,14 +25,14 @@ import logging
 import mimetypes
 import re
 import time
-from typing import Any, Awaitable, Callable, NamedTuple
+from typing import Any, Awaitable, Callable
 import uuid
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 import httpx
 
-from muse.core.discovery import modality_discovery, model_optional_paths
+from muse.cli_impl.queueing import BATCH_STEP_SCOPE_KEY
 from muse.core.errors import error_response
 
 logger = logging.getLogger(__name__)
@@ -44,13 +42,9 @@ INLINE_JSON_MAX_BYTES = 256 * 1024
 DEFAULT_MAX_BATCHES = 100
 DEFAULT_RETENTION_SECONDS = 1800.0
 DEFAULT_MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
-DEFAULT_MAX_PARALLEL_STEPS = 4
-DEFAULT_MAX_PARALLEL_PER_MODEL = 1
-DEFAULT_STARVATION_SECONDS = 30.0
 
 _STEP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
-_TERMINAL_STEP_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
 _TERMINAL_BATCH_STATES = frozenset({"done", "failed", "partial", "cancelled"})
 
 _EXT_BY_CONTENT_TYPE = {
@@ -94,13 +88,6 @@ class SubmitError(Exception):
         )
 
 
-class ModelPlacement(NamedTuple):
-    """Physical pool and estimated footprint for one model."""
-
-    pool: str
-    memory_gb: float | None
-
-
 @dataclass(frozen=True)
 class FileRefSpec:
     """Declarative reference to an upstream step's raw output bytes."""
@@ -112,7 +99,7 @@ class FileRefSpec:
 
 @dataclass(frozen=True)
 class DispatchRequest:
-    """Normalized HTTP step payload passed to the scheduler's dispatcher."""
+    """One step as an ordinary HTTP request, handed to the dispatcher."""
 
     method: str
     path: str
@@ -137,7 +124,7 @@ class DispatchResult:
 
 @dataclass(frozen=True)
 class StepInput:
-    """Validated structural inputs of one step before catalog/route checks."""
+    """The validated shape of one step."""
 
     id: str
     method: str
@@ -165,7 +152,6 @@ class StepRecord:
     model: str | None
     seq: int
     created_mono: float
-    ready_at: float | None = None
     started_mono: float | None = None
     finished_mono: float | None = None
     state: str = "queued"
@@ -177,15 +163,6 @@ class StepRecord:
     output_bytes: int | None = None
     output_sha256: str | None = None
     output_evicted: bool = False
-    dispatched_tier: int | None = None
-    dispatched_pool: str | None = None
-    reserved_gb: float = 0.0
-
-    @property
-    def queued_ms(self) -> float | None:
-        if self.ready_at is None or self.started_mono is None:
-            return None
-        return round(max(0.0, (self.started_mono - self.ready_at) * 1000.0), 1)
 
     @property
     def elapsed_ms(self) -> float | None:
@@ -205,7 +182,6 @@ class StepRecord:
             "priority": self.priority,
             "status_code": self.status_code,
             "content_type": self.content_type,
-            "queued_ms": self.queued_ms,
             "elapsed_ms": self.elapsed_ms,
             "error": self.error,
             "result": self.inline_result if include_result else None,
@@ -302,6 +278,7 @@ class BatchRecord:
         }
 
 
+
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -340,49 +317,41 @@ def _stringify_form_fields(body: dict[str, Any] | None) -> dict[str, str]:
             out[str(key)] = str(value)
     return out
 
-
 def make_asgi_dispatcher(
     app: Any,
-    *,
-    timeout: float = 600.0,
 ) -> Callable[[DispatchRequest], Awaitable[DispatchResult]]:
-    """Build the production in-process ASGI dispatcher against a FastAPI app."""
+    """Send steps in-process to `app`, marking each scope as a batch step.
+
+    httpx's ASGITransport runs the app inside the calling task and enforces
+    no timeout, so a step can wait in the shared queue as long as it must,
+    and cancelling the step's task cancels its request.
+    """
+
+    async def marked_app(scope: dict, receive: Any, send: Any) -> None:
+        scope[BATCH_STEP_SCOPE_KEY] = True
+        await app(scope, receive, send)
+
+    transport = httpx.ASGITransport(app=marked_app)
 
     async def _dispatch(req: DispatchRequest) -> DispatchResult:
-        params = (
-            {k: v for k, v in req.query.items() if v is not None}
-            if req.query
-            else None
-        )
-        headers = dict(req.headers) if req.headers else None
-        transport = httpx.ASGITransport(app=app)
+        params = {k: v for k, v in req.query.items() if v is not None} or None
+        headers = dict(req.headers or {})
         async with httpx.AsyncClient(
-            transport=transport,
-            base_url="http://muse.internal",
-            timeout=timeout,
+            transport=transport, base_url="http://muse.internal",
         ) as client:
             if req.files:
-                form_data = _stringify_form_fields(req.body)
                 resp = await client.request(
-                    req.method,
-                    req.path,
-                    params=params,
-                    data=form_data,
-                    files=req.files,
-                    headers=headers,
+                    req.method, req.path, params=params,
+                    data=_stringify_form_fields(req.body),
+                    files=req.files, headers=headers,
                 )
             elif req.method in ("GET", "DELETE") and not req.body:
                 resp = await client.request(
-                    req.method,
-                    req.path,
-                    params=params,
-                    headers=headers,
+                    req.method, req.path, params=params, headers=headers,
                 )
             else:
                 resp = await client.request(
-                    req.method,
-                    req.path,
-                    params=params,
+                    req.method, req.path, params=params,
                     json=req.body if req.body is not None else {},
                     headers=headers,
                 )
@@ -396,339 +365,42 @@ def make_asgi_dispatcher(
     return _dispatch
 
 
-def _normalize_dispatch_result(raw: Any) -> DispatchResult:
-    if isinstance(raw, DispatchResult):
-        return raw
-    if isinstance(raw, httpx.Response):
-        return DispatchResult(
-            status_code=raw.status_code,
-            content_type=str(raw.headers.get("content-type", "") or ""),
-            body=raw.content,
-            headers=dict(raw.headers),
-        )
-    if isinstance(raw, tuple) and len(raw) == 3:
-        status_code, content_type, body = raw
-        return DispatchResult(
-            status_code=int(status_code),
-            content_type=str(content_type or ""),
-            body=bytes(body),
-        )
-    raise TypeError(f"unsupported dispatch result type: {type(raw).__name__}")
+def _check_route(step: StepInput) -> None:
+    """Reject a step whose method and path match no inference route.
 
-
-def _normalize_model_info(raw: Any, default_pool: str) -> ModelPlacement:
-    if raw is None:
-        return ModelPlacement(default_pool, None)
-    if isinstance(raw, ModelPlacement):
-        return raw
-    if isinstance(raw, tuple) and len(raw) == 2:
-        pool, mem = raw
-        return ModelPlacement(
-            str(pool or default_pool),
-            float(mem) if isinstance(mem, (int, float)) and not isinstance(mem, bool) else None,
-        )
-    if isinstance(raw, dict):
-        pool = raw.get("pool") or default_pool
-        mem = raw.get("memory_gb")
-        return ModelPlacement(
-            str(pool),
-            float(mem) if isinstance(mem, (int, float)) and not isinstance(mem, bool) else None,
-        )
-    return ModelPlacement(default_pool, None)
-
-
-def _is_light_route(method: str, route_path: str, route_modality: str | None) -> bool:
-    """Return True if `(method, route_path)` matches a `light: True` DISCOVERY route."""
-    if not route_modality:
-        return False
-    from muse.cli_impl.gateway import _compile_route_pattern
-
-    meta = modality_discovery().get(route_modality)
-    if not isinstance(meta, dict):
-        return False
-    m_upper = method.upper()
-    for route in meta.get("routes") or ():
-        if not isinstance(route, dict) or not route.get("light"):
-            continue
-        r_path = route.get("path")
-        r_method = str(route.get("method") or "").upper()
-        if r_method != m_upper or not isinstance(r_path, str):
-            continue
-        hit = (
-            route_path == r_path
-            if "{" not in r_path
-            else _compile_route_pattern(r_path).match(route_path) is not None
-        )
-        if hit:
-            return True
-    return False
-
-
-def _default_validate_step(step: StepInput) -> str | None:
-    """Validate `(method, path, model)` against Muse's live routes & catalog."""
+    Uses the gateway's own route table, so control-plane paths (`/v1/submit`,
+    `/v1/admin/*`, `/v1/telemetry/*`, `/health`, ...) are refused too. Model
+    checks (unknown, disabled, wrong modality) are left to the gateway and
+    surface as that step's failure.
+    """
     from muse.cli_impl import gateway
-    from muse.cli_impl.agent_routes import GATEWAY_PATHS
-    from muse.core.catalog import CatalogError
-
-    route_path = step.path
-    normalized = route_path.rstrip("/") or "/"
-    if normalized == "/v1/submit" or route_path.startswith("/v1/submit/"):
-        raise SubmitError(
-            400,
-            "invalid_route",
-            f"step {step.id!r}: recursive /v1/submit calls are not allowed",
-        )
-    if normalized == "/v1/admin" or route_path.startswith("/v1/admin/"):
-        raise SubmitError(
-            400,
-            "invalid_route",
-            f"step {step.id!r}: admin routes cannot be invoked via /v1/submit",
-        )
-    if normalized == "/v1/telemetry" or route_path.startswith("/v1/telemetry/"):
-        raise SubmitError(
-            400,
-            "invalid_route",
-            f"step {step.id!r}: telemetry routes cannot be invoked via /v1/submit",
-        )
-    if normalized in GATEWAY_PATHS or normalized == "/favicon.ico":
-        raise SubmitError(
-            400,
-            "invalid_route",
-            f"step {step.id!r}: gateway control route {route_path!r} cannot be invoked via /v1/submit",
-        )
 
     route_modality, allowed_methods = gateway._match_modality_route(
-        step.method, route_path,
+        step.method, step.path,
     )
-    if route_modality is None:
-        if allowed_methods:
-            allow = ", ".join(sorted(allowed_methods))
-            raise SubmitError(
-                405,
-                "method_not_allowed",
-                f"step {step.id!r}: Method {step.method} is not allowed on {route_path}; use {allow}.",
-                headers={"Allow": allow},
-            )
+    if route_modality is not None:
+        return
+    if allowed_methods:
+        allow = ", ".join(sorted(allowed_methods))
         raise SubmitError(
-            404,
-            "not_found",
-            f"step {step.id!r}: {gateway._unknown_route_message(step.method, route_path)}",
+            405,
+            "method_not_allowed",
+            f"step {step.id!r}: Method {step.method} is not allowed on {step.path}; use {allow}.",
+            headers={"Allow": allow},
         )
-
-    model: Any = None
-    if isinstance(step.body, dict) and "model" in step.body:
-        model = step.body.get("model")
-    if model is None and isinstance(step.query, dict) and "model" in step.query:
-        model = step.query.get("model")
-
-    if model is not None and not gateway._valid_model_id(model):
-        raise SubmitError(
-            400,
-            "invalid_model",
-            f"step {step.id!r}: `model` must be a non-empty string without control characters",
-        )
-
-    if model is None:
-        if _is_light_route(step.method, route_path, route_modality):
-            return None
-        tag = model_optional_paths().get(route_path)
-        if tag is None:
-            raise SubmitError(
-                400,
-                "model_required",
-                f"step {step.id!r}: request to {route_path!r} is missing a `model` field",
-            )
-        default_id = gateway._resolve_default_model(tag)
-        if default_id is None:
-            raise SubmitError(
-                503,
-                "no_default_model",
-                f"step {step.id!r}: no enabled model of modality {tag!r} is available to serve {route_path!r}",
-            )
-        model = default_id
-
-    try:
-        catalog = gateway._read_catalog()
-    except CatalogError as exc:
-        raise SubmitError(
-            503,
-            "catalog_unavailable",
-            f"model catalog is temporarily unavailable: {exc}",
-        ) from exc
-
-    catalog_entry = catalog.get(model) if isinstance(catalog, dict) else None
-    if catalog_entry is None:
-        raise SubmitError(
-            404,
-            "model_not_found",
-            f"step {step.id!r}: model {model!r} is not in the catalog",
-        )
-    if isinstance(catalog_entry, dict) and not bool(catalog_entry.get("enabled", True)):
-        raise SubmitError(
-            409,
-            "model_disabled",
-            f"step {step.id!r}: model {model!r} is disabled; enable it before requesting it",
-        )
-
-    manifest: dict[str, Any] | None = None
-    try:
-        manifest = gateway.get_manifest(model)
-    except KeyError:
-        stored = catalog_entry.get("manifest") if isinstance(catalog_entry, dict) else None
-        manifest = stored if isinstance(stored, dict) else {}
-    except CatalogError as exc:
-        raise SubmitError(
-            503,
-            "catalog_unavailable",
-            f"model catalog is temporarily unavailable: {exc}",
-        ) from exc
-
-    model_modality = manifest.get("modality") if isinstance(manifest, dict) else None
-    if not model_modality and isinstance(catalog_entry, dict):
-        model_modality = catalog_entry.get("modality")
-    if (
-        route_modality
-        and isinstance(model_modality, str)
-        and model_modality
-        and model_modality != route_modality
-    ):
-        raise SubmitError(
-            400,
-            "modality_mismatch",
-            f"step {step.id!r}: "
-            + gateway._modality_mismatch_message(
-                model, model_modality, route_modality, step.method, route_path,
-            ),
-        )
-    return str(model)
+    raise SubmitError(
+        404,
+        "not_found",
+        f"step {step.id!r}: {gateway._unknown_route_message(step.method, step.path)}",
+    )
 
 
-def _default_runtime_state(
-    state: Any,
-) -> tuple[set[str], dict[str, float], Callable[[str], ModelPlacement]]:
-    """Read live loaded models, free pool headroom, and placement sizing from SupervisorState."""
-    from muse.core import config, memory_probe
-
-    if state is None:
-        return set(), {}, lambda _m: ModelPlacement("cpu", None)
-
-    director = getattr(state, "director", None)
-    loaded_models: set[str] = set()
-    loaded_meta: dict[str, tuple[str, float | None]] = {}
-    pools: dict[str, Any] = {}
-    if director is not None:
-        dlock = getattr(director, "lock", None)
-        ctx = dlock if hasattr(dlock, "__enter__") else contextlib.nullcontext()
-        with ctx:
-            for mid, ent in (getattr(director, "loaded", None) or {}).items():
-                loaded_models.add(mid)
-                pool = getattr(ent, "pool", None) or "cpu"
-                mem = getattr(ent, "memory_gb", None)
-                loaded_meta[mid] = (
-                    str(pool),
-                    float(mem) if isinstance(mem, (int, float)) else None,
-                )
-            if callable(getattr(director, "pool_snapshot", None)):
-                for p in ("cuda", "cpu"):
-                    try:
-                        pools[p] = director.pool_snapshot(p)
-                    except Exception:  # noqa: BLE001
-                        pass
-
-    probe = getattr(director, "memory_probe", None) if director is not None else None
-    if probe is not None:
-        gpu_free = memory_probe.optional_probe_gb(probe, "gpu_free_gb")
-        cpu_free = memory_probe.optional_probe_gb(probe, "cpu_free_gb")
-    else:
-        gpu_free = memory_probe.gpu_free_gb()
-        cpu_free = memory_probe.cpu_free_gb()
-
-    free_gb_by_pool: dict[str, float] = {}
-    for pool, dev, live_free in (("cuda", "gpu", gpu_free), ("cpu", "cpu", cpu_free)):
-        snap = pools.get(pool)
-        if snap is not None:
-            headroom = float(getattr(snap, "headroom_gb", 0.0))
-            remaining = getattr(snap, "remaining_gb", None)
-            reserved = float(getattr(snap, "reserved_gb", 0.0))
-        else:
-            headroom = float(config.get(f"server.{dev}_headroom_gb"))
-            remaining = config.get(f"server.{dev}_budget_gb")
-            reserved = 0.0
-        avail = memory_probe.available_capacity_gb(
-            live_free_gb=live_free,
-            budget_gb=remaining,
-            headroom_gb=headroom,
-        )
-        if avail is not None:
-            free_gb_by_pool[pool] = max(0.0, avail - reserved)
-
-    has_cuda = "cuda" in free_gb_by_pool or gpu_free is not None
-    default_pool = "cuda" if has_cuda else "cpu"
-    sup_device = getattr(state, "device", "auto") or "auto"
-    info_cache: dict[str, ModelPlacement] = {}
-    catalog_holder: list[dict[str, Any] | None] = [None]
-
-    def _model_info(model_id: str) -> ModelPlacement:
-        if model_id in info_cache:
-            return info_cache[model_id]
-        if model_id in loaded_meta:
-            placement = ModelPlacement(*loaded_meta[model_id])
-            info_cache[model_id] = placement
-            return placement
-        try:
-            from muse.cli_impl import gateway
-            from muse.cli_impl.supervisor import backfill_manifest_memory
-            from muse.core.placement import effective_device
-
-            if catalog_holder[0] is None:
-                try:
-                    raw_cat = gateway._read_catalog()
-                    catalog_holder[0] = raw_cat if isinstance(raw_cat, dict) else {}
-                except Exception:  # noqa: BLE001
-                    catalog_holder[0] = {}
-            catalog = catalog_holder[0] or {}
-            cat_entry = catalog.get(model_id)
-            cat_entry = cat_entry if isinstance(cat_entry, dict) else {}
-            try:
-                manifest = gateway.get_manifest(model_id)
-            except Exception:  # noqa: BLE001
-                stored = cat_entry.get("manifest")
-                manifest = stored if isinstance(stored, dict) else {}
-            caps = manifest.get("capabilities")
-            caps = caps if isinstance(caps, dict) else {}
-            target_dev = effective_device(
-                cat_entry.get("device_override"),
-                caps.get("device"),
-                sup_device,
-            )
-            pool = memory_probe.resolve_memory_pool(
-                target_dev,
-                gpu_free_gb=gpu_free,
-                cuda_available=has_cuda,
-            )
-            mem_gb = caps.get("memory_gb")
-            if not isinstance(mem_gb, (int, float)):
-                try:
-                    sized = backfill_manifest_memory(
-                        manifest,
-                        model_id,
-                        supervisor_device=sup_device,
-                        resolve_placement=False,
-                        catalog=catalog,
-                    )
-                    mem_gb = (sized.get("capabilities") or {}).get("memory_gb")
-                except Exception:  # noqa: BLE001
-                    mem_gb = None
-            placement = ModelPlacement(
-                pool,
-                float(mem_gb) if isinstance(mem_gb, (int, float)) and not isinstance(mem_gb, bool) else None,
-            )
-        except Exception:  # noqa: BLE001
-            placement = ModelPlacement(default_pool, None)
-        info_cache[model_id] = placement
-        return placement
-
-    return loaded_models, free_gb_by_pool, _model_info
+def _step_model(step: StepInput) -> str | None:
+    """The `model` the caller named in the body or query, for display only."""
+    for source in (step.body, step.query):
+        if isinstance(source, dict) and isinstance(source.get("model"), str):
+            return source["model"]
+    return None
 
 
 def _parse_and_validate_steps(
@@ -992,93 +664,38 @@ def _extract_http_error(status_code: int, body: bytes, content_type: str) -> str
     return f"HTTP {status_code}: {snippet}" if snippet else f"HTTP {status_code}"
 
 
-@dataclass(frozen=True)
-class _Candidate:
-    step: StepRecord
-    pool: str | None
-    memory_gb: float | None
-
-
-class SubmitScheduler:
-    """Cross-agent greedy locality scheduler for `/v1/submit` batches & DAGs."""
+class SubmitRunner:
+    """Holds batches, sends each step when its dependencies have succeeded."""
 
     def __init__(
         self,
         *,
-        dispatch_fn: Callable[[DispatchRequest], Awaitable[Any]] | None = None,
-        app: Any = None,
-        state: Any = None,
-        runtime_state_fn: Callable[[], tuple[set[str], dict[str, float], Callable[[str], Any]]] | None = None,
-        validate_step: Callable[[StepInput], str | None] | None = None,
+        dispatch_fn: Callable[[DispatchRequest], Awaitable[DispatchResult]],
+        check_route: Callable[[StepInput], None] = _check_route,
         max_steps: int = MAX_STEPS_PER_BATCH,
         max_batches: int = DEFAULT_MAX_BATCHES,
         retention_seconds: float = DEFAULT_RETENTION_SECONDS,
         max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
-        max_parallel_steps: int = DEFAULT_MAX_PARALLEL_STEPS,
-        max_parallel_per_model: int = DEFAULT_MAX_PARALLEL_PER_MODEL,
-        starvation_seconds: float = DEFAULT_STARVATION_SECONDS,
-        dispatch_timeout: float = 600.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        if dispatch_fn is None and app is not None:
-            dispatch_fn = make_asgi_dispatcher(app, timeout=dispatch_timeout)
         self._dispatch_fn = dispatch_fn
-        self._state = state
-        self._runtime_state_fn = (
-            runtime_state_fn
-            if runtime_state_fn is not None
-            else (lambda: _default_runtime_state(self._state))
-        )
-        self._validate_step = (
-            validate_step if validate_step is not None else _default_validate_step
-        )
+        self._check_route = check_route
         self.max_steps = max_steps
         self.max_batches = max_batches
         self.retention_seconds = retention_seconds
         self.max_artifact_bytes = max_artifact_bytes
-        self.max_parallel_steps = max(1, int(max_parallel_steps))
-        self.max_parallel_per_model = max(1, int(max_parallel_per_model))
-        self.starvation_seconds = float(starvation_seconds)
         self._clock = clock
 
         self._batches: dict[str, BatchRecord] = {}
-        self._running_steps: dict[tuple[str, str], StepRecord] = {}
         self._step_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._total_artifact_bytes: int = 0
         self._seq: int = 0
         self._batch_seq: int = 0
-
-        self._wakeup: asyncio.Event | None = None
-        self._loop_task: asyncio.Task[None] | None = None
         self._closed: bool = False
-
-    def set_dispatcher(
-        self, dispatch_fn: Callable[[DispatchRequest], Awaitable[Any]],
-    ) -> None:
-        """Bind or replace the step dispatcher (e.g. after FastAPI app creation)."""
-        self._dispatch_fn = dispatch_fn
-
-    def start(self) -> None:
-        """Start the background scheduler loop on the current event loop (idempotent)."""
-        if self._closed:
-            return
-        if self._wakeup is None:
-            self._wakeup = asyncio.Event()
-        if self._loop_task is None or self._loop_task.done():
-            self._loop_task = asyncio.create_task(
-                self._run_loop(), name="muse-submit-scheduler",
-            )
-
-    def notify(self) -> None:
-        """Wake the scheduler loop (zero busy-polling)."""
-        if self._wakeup is not None:
-            self._wakeup.set()
 
     def summary(self) -> dict[str, int]:
         """Compact live counts for `/status`."""
-        active_batches = 0
-        queued_steps = 0
-        running_steps = 0
+        active_batches = queued_steps = running_steps = 0
         for batch in self._batches.values():
             if not batch.is_terminal:
                 active_batches += 1
@@ -1100,25 +717,15 @@ class SubmitScheduler:
         auth_header: str | None = None,
         principal: Any = None,
     ) -> BatchRecord:
-        """Atomically validate and enqueue a batch/DAG of steps."""
+        """Validate a whole batch, accept it, and send its ready steps."""
         if self._closed:
             raise SubmitError(
-                503,
-                "server_shutting_down",
-                "submit scheduler is shutting down",
-            )
-        if self._dispatch_fn is None:
-            raise SubmitError(
-                503,
-                "scheduler_uninitialized",
-                "submit scheduler has no dispatcher configured",
+                503, "server_shutting_down", "submit is shutting down",
             )
 
         self._reap_batches()
         if len(self._batches) >= self.max_batches:
-            self._evict_oldest_terminal_batches(
-                target=self.max_batches - 1,
-            )
+            self._evict_oldest_terminal_batches(target=self.max_batches - 1)
         if len(self._batches) >= self.max_batches:
             raise SubmitError(
                 503,
@@ -1127,9 +734,11 @@ class SubmitScheduler:
             )
 
         step_inputs = _parse_and_validate_steps(payload, max_steps=self.max_steps)
+        for s_in in step_inputs:
+            self._check_route(s_in)
 
-        # Upfront atomic validation of every step's route, model, AND caller
-        # scope BEFORE accepting (prevents privilege escalation via /v1/submit).
+        # Steps skip the gateway's auth check (they carry the batch mark), so
+        # every step is authorized here against the submitting principal.
         if principal is not None:
             from muse.core.auth import classify_endpoint
 
@@ -1143,15 +752,10 @@ class SubmitScheduler:
                         f"access to {s_in.method} {s_in.path}",
                     )
 
-        resolved_models: list[str | None] = []
-        for s_in in step_inputs:
-            resolved_models.append(self._validate_step(s_in))
-
         now_mono = self._clock()
-        now_iso = _iso_now()
         batch_id = f"sub_{uuid.uuid4().hex[:12]}"
         steps: list[StepRecord] = []
-        for s_in, model_id in zip(step_inputs, resolved_models):
+        for s_in in step_inputs:
             self._seq += 1
             steps.append(
                 StepRecord(
@@ -1164,10 +768,9 @@ class SubmitScheduler:
                     files=s_in.files,
                     depends_on=list(s_in.depends_on),
                     priority=s_in.priority,
-                    model=model_id,
+                    model=_step_model(s_in),
                     seq=self._seq,
                     created_mono=now_mono,
-                    ready_at=now_mono if not s_in.depends_on else None,
                 )
             )
 
@@ -1175,7 +778,7 @@ class SubmitScheduler:
         batch = BatchRecord(
             batch_id=batch_id,
             steps=steps,
-            created_at=now_iso,
+            created_at=_iso_now(),
             created_mono=now_mono,
             created_seq=self._batch_seq,
             owner_id=getattr(principal, "id", None) if principal is not None else None,
@@ -1183,8 +786,7 @@ class SubmitScheduler:
             _auth_header=auth_header,
         )
         self._batches[batch_id] = batch
-        self.start()
-        self.notify()
+        self._advance(batch)
         return batch
 
     @staticmethod
@@ -1196,7 +798,7 @@ class SubmitScheduler:
         return batch.owner_id == getattr(principal, "id", None)
 
     def list_batches(self, *, principal: Any = None) -> dict[str, Any]:
-        """List batches newest-first along with aggregate queue/running counts."""
+        """List batches newest-first along with aggregate queued/running counts."""
         self._reap_batches()
         visible = [
             b for b in self._batches.values()
@@ -1207,17 +809,15 @@ class SubmitScheduler:
             key=lambda b: (b.created_mono, b.created_seq),
             reverse=True,
         )
-        queued_steps = sum(
-            1 for b in visible for s in b.steps if s.state == "queued"
-        )
-        running_steps = sum(
-            1 for b in visible for s in b.steps if s.state == "running"
-        )
         return {
             "object": "list",
             "data": [b.to_dict(include_results=False) for b in ordered],
-            "queued_steps": queued_steps,
-            "running_steps": running_steps,
+            "queued_steps": sum(
+                1 for b in visible for s in b.steps if s.state == "queued"
+            ),
+            "running_steps": sum(
+                1 for b in visible for s in b.steps if s.state == "running"
+            ),
         }
 
     def get_batch(self, batch_id: str, *, principal: Any = None) -> BatchRecord:
@@ -1254,88 +854,79 @@ class SubmitScheduler:
         return step.output_data, step.content_type or "application/octet-stream"
 
     def cancel_batch(self, batch_id: str, *, principal: Any = None) -> BatchRecord:
-        """Cancel all queued steps in `batch_id`. Running/terminal steps stay untouched."""
+        """Cancel every step of `batch_id` that has not finished.
+
+        A sent step's request is cancelled too, wherever it is waiting.
+        """
         batch = self.get_batch(batch_id, principal=principal)
-        now = self._clock()
-        changed = False
-        for step in batch.steps:
-            if step.state == "queued":
-                step.state = "cancelled"
-                step.error = "cancelled"
-                step.finished_mono = now
-                changed = True
-        if changed:
-            self._finalize_batch_if_terminal(batch, now)
-            self._enforce_artifact_cap()
-            self.notify()
+        self._cancel_steps(batch, "cancelled")
         return batch
 
     async def shutdown(self) -> None:
-        """Cancel queued steps and cleanly stop the background scheduler loop."""
+        """Cancel every unfinished step and wait for the sent ones to stop."""
         self._closed = True
-        now = self._clock()
         for batch in self._batches.values():
-            for step in batch.steps:
-                if step.state == "queued":
-                    step.state = "cancelled"
-                    step.error = "server shutting down"
-                    step.finished_mono = now
-            self._finalize_batch_if_terminal(batch, now)
-
-        self.notify()
-        if self._loop_task is not None and not self._loop_task.done():
-            self._loop_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._loop_task
-        self._loop_task = None
-
-        running_tasks = list(self._step_tasks.values())
-        for task in running_tasks:
-            if not task.done():
-                task.cancel()
-        if running_tasks:
-            await asyncio.gather(*running_tasks, return_exceptions=True)
+            self._cancel_steps(batch, "server shutting down")
+        tasks = list(self._step_tasks.values())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._step_tasks.clear()
-        self._running_steps.clear()
 
     # ------------------------------------------------------------------
-    # Internal scheduling loop & locality policy
+    # Dependency graph
     # ------------------------------------------------------------------
 
-    async def _run_loop(self) -> None:
-        assert self._wakeup is not None
-        try:
-            while not self._closed:
-                self._wakeup.clear()
-                self._schedule_once()
-                if self._closed:
-                    break
-                await self._wakeup.wait()
-        except asyncio.CancelledError:
-            return
+    def _cancel_steps(self, batch: BatchRecord, reason: str) -> None:
+        now = self._clock()
+        for step in batch.steps:
+            if step.state not in ("queued", "running"):
+                continue
+            step.state = "cancelled"
+            step.error = reason
+            step.finished_mono = now
+            task = self._step_tasks.get((batch.batch_id, step.id))
+            if task is not None:
+                task.cancel()
+        self._finalize_batch_if_terminal(batch, now)
+        self._enforce_artifact_cap()
 
-    def _refresh_batch_dag(self, batch: BatchRecord, now: float) -> None:
-        """Cascade upstream failures/cancellations to `skipped` and stamp `ready_at`."""
+    def _advance(self, batch: BatchRecord) -> None:
+        """Skip steps whose dependencies failed; send steps that are ready."""
+        now = self._clock()
         changed = True
         while changed:
             changed = False
             for step in batch.steps:
                 if step.state != "queued":
                     continue
-                failed_dep = None
-                for dep_id in step.depends_on:
-                    dep_state = batch.steps_by_id[dep_id].state
-                    if dep_state in ("failed", "skipped", "cancelled"):
-                        failed_dep = (dep_id, dep_state)
-                        break
-                if failed_dep is not None:
-                    dep_id, dep_state = failed_dep
+                failed = next(
+                    (d for d in step.depends_on
+                     if batch.steps_by_id[d].state in ("failed", "skipped", "cancelled")),
+                    None,
+                )
+                if failed is not None:
                     step.state = "skipped"
-                    step.error = f"skipped because dependency {dep_id!r} {dep_state}"
+                    step.error = (
+                        f"skipped because dependency {failed!r} "
+                        f"{batch.steps_by_id[failed].state}"
+                    )
                     step.finished_mono = now
                     changed = True
-                elif step.ready_at is None and batch.deps_satisfied(step):
-                    step.ready_at = now
+        if not self._closed:
+            for step in batch.steps:
+                if step.state == "queued" and batch.deps_satisfied(step):
+                    step.state = "running"
+                    step.started_mono = now
+                    key = (batch.batch_id, step.id)
+                    task = asyncio.create_task(
+                        self._run_step(batch, step),
+                        name=f"muse-submit-{batch.batch_id}-{step.id}",
+                    )
+                    self._step_tasks[key] = task
+                    # A done callback, not the task's own finally: a task
+                    # cancelled before it first runs never enters its body.
+                    task.add_done_callback(
+                        lambda _t, k=key: self._step_tasks.pop(k, None))
         self._finalize_batch_if_terminal(batch, now)
 
     def _finalize_batch_if_terminal(self, batch: BatchRecord, now: float) -> None:
@@ -1343,309 +934,43 @@ class SubmitScheduler:
             batch.finished_mono = now
             batch.finished_at = _iso_now()
 
-    def _get_runtime_snapshot(
-        self,
-    ) -> tuple[set[str], dict[str, float], Callable[[str], Any]]:
-        try:
-            loaded, free_by_pool, model_info_fn = self._runtime_state_fn()
-            return set(loaded), dict(free_by_pool), model_info_fn
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("submit scheduler runtime_state_fn failed: %s", exc)
-            return set(), {}, lambda _m: ModelPlacement("cpu", None)
-
-    def _schedule_once(self) -> int:
-        now = self._clock()
-        for batch in self._batches.values():
-            if not batch.is_terminal:
-                self._refresh_batch_dag(batch, now)
-
-        if len(self._running_steps) >= self.max_parallel_steps:
-            return 0
-
-        ready: list[StepRecord] = []
-        for batch in self._batches.values():
-            if batch.is_terminal:
-                continue
-            for step in batch.steps:
-                if step.state == "queued" and batch.deps_satisfied(step):
-                    if step.ready_at is None:
-                        step.ready_at = now
-                    ready.append(step)
-
-        if not ready:
-            return 0
-
-        loaded_models, free_gb_by_pool, model_info_fn = self._get_runtime_snapshot()
-        effective_free: dict[str, float] = dict(free_gb_by_pool)
-        default_pool = "cuda" if "cuda" in effective_free else "cpu"
-
-        # Subtract memory reserved by in-flight Tier-1 cold steps not yet reflected in loaded_models.
-        for rstep in self._running_steps.values():
-            if (
-                rstep.dispatched_tier == 1
-                and rstep.dispatched_pool is not None
-                and rstep.reserved_gb > 0.0
-                and (rstep.model is None or rstep.model not in loaded_models)
-                and rstep.dispatched_pool in effective_free
-            ):
-                effective_free[rstep.dispatched_pool] = max(
-                    0.0, effective_free[rstep.dispatched_pool] - rstep.reserved_gb,
-                )
-
-        info_cache: dict[str, ModelPlacement] = {}
-
-        def _placement(model_id: str) -> ModelPlacement:
-            if model_id not in info_cache:
-                try:
-                    raw = model_info_fn(model_id)
-                except Exception:  # noqa: BLE001
-                    raw = None
-                info_cache[model_id] = _normalize_model_info(raw, default_pool)
-            return info_cache[model_id]
-
-        dispatched = 0
-        while len(self._running_steps) < self.max_parallel_steps and ready:
-            choice = self._pick_next_step(
-                ready=ready,
-                now=now,
-                loaded_models=loaded_models,
-                effective_free=effective_free,
-                placement_fn=_placement,
-            )
-            if choice is None:
-                break
-            step, tier, pool, mem_gb = choice
-            ready.remove(step)
-            self._launch_step(
-                step, tier=tier, pool=pool, mem_gb=mem_gb, now=now,
-            )
-            if (
-                tier == 1
-                and pool is not None
-                and mem_gb is not None
-                and mem_gb > 0.0
-                and pool in effective_free
-            ):
-                effective_free[pool] = max(0.0, effective_free[pool] - mem_gb)
-            dispatched += 1
-
-        return dispatched
-
-    def _pick_next_step(
-        self,
-        *,
-        ready: list[StepRecord],
-        now: float,
-        loaded_models: set[str],
-        effective_free: dict[str, float],
-        placement_fn: Callable[[str], ModelPlacement],
-    ) -> tuple[StepRecord, int, str | None, float | None] | None:
-        running_by_model: dict[str, int] = {}
-        running_pools: set[str] = set()
-        cold_running_models: set[str] = set()
-        for rstep in self._running_steps.values():
-            if rstep.model is not None:
-                running_by_model[rstep.model] = running_by_model.get(rstep.model, 0) + 1
-                if rstep.dispatched_tier in (1, 2) and rstep.model not in loaded_models:
-                    cold_running_models.add(rstep.model)
-            if rstep.dispatched_pool is not None:
-                running_pools.add(rstep.dispatched_pool)
-
-        tier0: list[_Candidate] = []
-        tier1: list[_Candidate] = []
-        tier2: list[_Candidate] = []
-
-        for step in ready:
-            if step.model is None:
-                tier0.append(_Candidate(step, None, 0.0))
-                continue
-            if running_by_model.get(step.model, 0) >= self.max_parallel_per_model:
-                continue
-            if step.model in cold_running_models:
-                continue
-
-            placement = placement_fn(step.model)
-            pool = placement.pool
-            mem_gb = placement.memory_gb
-
-            if step.model in loaded_models:
-                tier0.append(_Candidate(step, pool, mem_gb))
-            elif (
-                mem_gb is not None
-                and pool in effective_free
-                and mem_gb <= effective_free[pool]
-            ):
-                tier1.append(_Candidate(step, pool, mem_gb))
-            else:
-                tier2.append(_Candidate(step, pool, mem_gb))
-
-        # Anti-starvation: identify pools with a starved Tier-2 step so fresh
-        # non-starved Tier-0/Tier-1 arrivals cannot starve an old Tier-2 step.
-        starved_t2_oldest_by_pool: dict[str, float] = {}
-        for cand in tier2:
-            if cand.pool is None:
-                continue
-            ready_at = cand.step.ready_at if cand.step.ready_at is not None else cand.step.created_mono
-            if (now - ready_at) >= self.starvation_seconds:
-                prev = starved_t2_oldest_by_pool.get(cand.pool)
-                if prev is None or ready_at < prev:
-                    starved_t2_oldest_by_pool[cand.pool] = ready_at
-
-        def _not_preempted_by_starvation(cand: _Candidate) -> bool:
-            if cand.pool is None or cand.pool not in starved_t2_oldest_by_pool:
-                return True
-            ready_at = cand.step.ready_at if cand.step.ready_at is not None else cand.step.created_mono
-            if (now - ready_at) >= self.starvation_seconds and ready_at <= starved_t2_oldest_by_pool[cand.pool]:
-                return True
-            return False
-
-        # Tier 0: Resident (zero eviction) + light model-free routes.
-        t0_eligible = [c for c in tier0 if _not_preempted_by_starvation(c)]
-        if t0_eligible:
-            best = min(
-                t0_eligible,
-                key=lambda c: (
-                    -c.step.priority,
-                    c.step.ready_at if c.step.ready_at is not None else c.step.created_mono,
-                    c.step.seq,
-                ),
-            )
-            return best.step, 0, best.pool, best.memory_gb
-
-        # Tier 1: Zero-eviction co-resident fit in free pool memory.
-        t1_eligible = [c for c in tier1 if _not_preempted_by_starvation(c)]
-        if t1_eligible:
-            best = min(
-                t1_eligible,
-                key=lambda c: (
-                    -c.step.priority,
-                    c.step.ready_at if c.step.ready_at is not None else c.step.created_mono,
-                    c.step.seq,
-                ),
-            )
-            return best.step, 1, best.pool, best.memory_gb
-
-        # Tier 2: Requires eviction — locality grouping + aging + anti-thrash guard.
-        # Do not launch a Tier-2 eviction step on a pool that already has active work.
-        t2_by_model: dict[str, list[_Candidate]] = {}
-        for cand in tier2:
-            if cand.pool is not None and cand.pool in running_pools:
-                continue
-            assert cand.step.model is not None
-            t2_by_model.setdefault(cand.step.model, []).append(cand)
-
-        if not t2_by_model:
-            return None
-
-        best_group_key: tuple | None = None
-        best_group: list[_Candidate] | None = None
-        for model_id, group in t2_by_model.items():
-            count = len(group)
-            max_prio = max(c.step.priority for c in group)
-            oldest_ready = min(
-                c.step.ready_at if c.step.ready_at is not None else c.step.created_mono
-                for c in group
-            )
-            oldest_age = max(0.0, now - oldest_ready)
-            starved = oldest_age >= self.starvation_seconds
-            score = count * 10.0 + max_prio * 5.0 + oldest_age * 0.5
-            key = (
-                (0, oldest_ready, -score, model_id)
-                if starved
-                else (1, -score, oldest_ready, model_id)
-            )
-            if best_group_key is None or key < best_group_key:
-                best_group_key = key
-                best_group = group
-
-        assert best_group is not None
-        best = min(
-            best_group,
-            key=lambda c: (
-                -c.step.priority,
-                c.step.ready_at if c.step.ready_at is not None else c.step.created_mono,
-                c.step.seq,
-            ),
-        )
-        return best.step, 2, best.pool, best.memory_gb
-
-    def _launch_step(
-        self,
-        step: StepRecord,
-        *,
-        tier: int,
-        pool: str | None,
-        mem_gb: float | None,
-        now: float,
-    ) -> None:
-        step.state = "running"
-        step.started_mono = now
-        step.dispatched_tier = tier
-        step.dispatched_pool = pool
-        step.reserved_gb = float(mem_gb) if (tier == 1 and mem_gb is not None and mem_gb > 0.0) else 0.0
-        key = (step.batch_id, step.id)
-        self._running_steps[key] = step
-        task = asyncio.create_task(
-            self._execute_step(step),
-            name=f"muse-submit-{step.batch_id}-{step.id}",
-        )
-        self._step_tasks[key] = task
-
-    async def _execute_step(self, step: StepRecord) -> None:
-        key = (step.batch_id, step.id)
-        batch = self._batches.get(step.batch_id)
-        try:
-            if batch is None or self._dispatch_fn is None:
-                step.state = "failed"
-                step.error = "batch or dispatcher unavailable"
-                return
-
-            files_payload: dict[str, tuple[str, bytes, str]] | None = None
-            if step.files:
-                files_payload = {}
-                for field_name, spec in step.files.items():
-                    upstream = batch.steps_by_id.get(spec.from_step)
-                    if (
-                        upstream is None
-                        or upstream.state != "done"
-                        or upstream.output_evicted
-                        or upstream.output_data is None
-                    ):
-                        step.state = "failed"
-                        step.error = (
-                            f"upstream step {spec.from_step!r} output is unavailable"
-                        )
-                        return
-                    ct = (
-                        spec.content_type
-                        or _base_media_type(upstream.content_type)
-                        or "application/octet-stream"
+    def _build_request(self, batch: BatchRecord, step: StepRecord) -> DispatchRequest:
+        files: dict[str, tuple[str, bytes, str]] | None = None
+        if step.files:
+            files = {}
+            for field_name, spec in step.files.items():
+                upstream = batch.steps_by_id[spec.from_step]
+                if upstream.output_data is None:
+                    raise RuntimeError(
+                        f"upstream step {spec.from_step!r} output is unavailable"
                     )
-                    filename = spec.filename or _default_filename(spec.from_step, ct)
-                    files_payload[field_name] = (filename, upstream.output_data, ct)
+                ct = (
+                    spec.content_type
+                    or _base_media_type(upstream.content_type)
+                    or "application/octet-stream"
+                )
+                filename = spec.filename or _default_filename(spec.from_step, ct)
+                files[field_name] = (filename, upstream.output_data, ct)
+        headers = {"X-Muse-Priority": str(step.priority)}
+        if batch._auth_header:
+            headers["authorization"] = batch._auth_header
+        return DispatchRequest(
+            method=step.method,
+            path=step.path,
+            query=dict(step.query),
+            body=dict(step.body) if step.body is not None else None,
+            files=files,
+            headers=headers,
+            model=step.model,
+            batch_id=step.batch_id,
+            step_id=step.id,
+        )
 
-            headers = (
-                {"authorization": batch._auth_header}
-                if batch._auth_header
-                else None
-            )
-            req = DispatchRequest(
-                method=step.method,
-                path=step.path,
-                query=dict(step.query),
-                body=dict(step.body) if step.body is not None else None,
-                files=files_payload,
-                headers=headers,
-                model=step.model,
-                batch_id=step.batch_id,
-                step_id=step.id,
-            )
-            raw_res = await self._dispatch_fn(req)
-            res = _normalize_dispatch_result(raw_res)
-
+    async def _run_step(self, batch: BatchRecord, step: StepRecord) -> None:
+        try:
+            res = await self._dispatch_fn(self._build_request(batch, step))
             step.status_code = res.status_code
             step.content_type = res.content_type or None
-
             if 200 <= res.status_code < 300:
                 step.state = "done"
                 step.output_bytes = len(res.body)
@@ -1658,7 +983,7 @@ class SubmitScheduler:
                 ):
                     try:
                         step.inline_result = json.loads(res.body)
-                    except Exception:  # noqa: BLE001
+                    except ValueError:
                         step.inline_result = None
             else:
                 step.state = "failed"
@@ -1667,7 +992,7 @@ class SubmitScheduler:
                 )
         except asyncio.CancelledError:
             step.state = "cancelled"
-            step.error = "cancelled"
+            step.error = step.error or "cancelled"
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -1677,16 +1002,10 @@ class SubmitScheduler:
             step.state = "failed"
             step.error = str(exc) or type(exc).__name__
         finally:
-            now = self._clock()
             if step.finished_mono is None:
-                step.finished_mono = now
-            self._running_steps.pop(key, None)
-            self._step_tasks.pop(key, None)
-            if batch is not None:
-                self._refresh_batch_dag(batch, now)
-                self._finalize_batch_if_terminal(batch, now)
+                step.finished_mono = self._clock()
+            self._advance(batch)
             self._enforce_artifact_cap()
-            self.notify()
 
     # ------------------------------------------------------------------
     # Bounded memory: batch retention & artifact cap eviction
@@ -1783,7 +1102,7 @@ class SubmitScheduler:
             step.output_evicted = True
 
 
-def build_submit_router(scheduler: SubmitScheduler) -> APIRouter:
+def build_submit_router(runner: SubmitRunner) -> APIRouter:
     """Build the FastAPI router exposing `/v1/submit` endpoints."""
     router = APIRouter()
 
@@ -1800,7 +1119,7 @@ def build_submit_router(scheduler: SubmitScheduler) -> APIRouter:
                 400, "invalid_request", "request body must be valid JSON",
             )
         try:
-            batch = await scheduler.submit(
+            batch = await runner.submit(
                 payload,
                 auth_header=request.headers.get("authorization"),
                 principal=_principal(request),
@@ -1813,13 +1132,13 @@ def build_submit_router(scheduler: SubmitScheduler) -> APIRouter:
     async def list_submissions(request: Request) -> JSONResponse:
         return JSONResponse(
             status_code=200,
-            content=scheduler.list_batches(principal=_principal(request)),
+            content=runner.list_batches(principal=_principal(request)),
         )
 
     @router.get("/v1/submit/{batch_id}")
     async def get_submission(batch_id: str, request: Request) -> JSONResponse:
         try:
-            batch = scheduler.get_batch(batch_id, principal=_principal(request))
+            batch = runner.get_batch(batch_id, principal=_principal(request))
         except SubmitError as exc:
             return exc.to_response()
         return JSONResponse(status_code=200, content=batch.to_dict())
@@ -1829,7 +1148,7 @@ def build_submit_router(scheduler: SubmitScheduler) -> APIRouter:
         batch_id: str, step_id: str, request: Request,
     ) -> Response:
         try:
-            data, content_type = scheduler.get_step_output(
+            data, content_type = runner.get_step_output(
                 batch_id, step_id, principal=_principal(request),
             )
         except SubmitError as exc:
@@ -1839,7 +1158,7 @@ def build_submit_router(scheduler: SubmitScheduler) -> APIRouter:
     @router.delete("/v1/submit/{batch_id}")
     async def cancel_submission(batch_id: str, request: Request) -> JSONResponse:
         try:
-            batch = scheduler.cancel_batch(batch_id, principal=_principal(request))
+            batch = runner.cancel_batch(batch_id, principal=_principal(request))
         except SubmitError as exc:
             return exc.to_response()
         return JSONResponse(status_code=200, content=batch.to_dict())

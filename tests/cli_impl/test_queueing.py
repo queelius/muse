@@ -554,30 +554,28 @@ class TestConcurrencyGateCrossThreadReads:
 
 
 class TestCapacityNotifier:
-    async def test_snapshot_then_notify_wakes(self):
+    async def test_arm_then_notify_wakes(self):
         n = CapacityNotifier()
-        ev = n.snapshot()
-        assert not ev.is_set()
-        n.notify()  # threadsafe path, same loop here
-        await asyncio.wait_for(ev.wait(), timeout=1)
+        with n.arm_waiter("m") as h:
+            assert not h.is_woken
+            n.notify(loaded_models={"m"})  # same loop here
+            await asyncio.wait_for(h.wait(), timeout=1)
 
-    async def test_notify_before_any_snapshot_is_noop(self):
+    async def test_notify_before_any_waiter_is_noop(self):
         n = CapacityNotifier()
         n.notify()  # must not raise (loop not yet captured)
 
-    async def test_generation_semantics_no_missed_wakeup(self):
+    async def test_notify_before_wait_is_not_missed(self):
         n = CapacityNotifier()
-        ev1 = n.snapshot()
-        n.notify()
-        await asyncio.wait_for(ev1.wait(), timeout=1)
-        ev2 = n.snapshot()
-        assert ev2 is not ev1 and not ev2.is_set()  # fresh generation
+        with n.arm_waiter("m") as h:
+            n.notify(loaded_models={"m"})
+            await h.wait(timeout=0.0)  # already woken: returns at once
 
     async def test_notify_from_thread(self):
         n = CapacityNotifier()
-        ev = n.snapshot()
-        await asyncio.to_thread(n.notify)
-        await asyncio.wait_for(ev.wait(), timeout=1)
+        with n.arm_waiter("m") as h:
+            await asyncio.to_thread(n.notify, loaded_models={"m"})
+            await asyncio.wait_for(h.wait(), timeout=1)
 
 
 class TestConfigRows:

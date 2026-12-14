@@ -34,7 +34,6 @@ import io
 import json
 import logging
 import re
-import secrets
 import threading
 import time
 from collections import deque
@@ -130,7 +129,7 @@ from muse.admin.operations import OperationError
 # request path constructs a deadline + gate slot on every request; queueing.py
 # imports only stdlib + config (no ML deps), so this is safe on the CLI import
 # path.
-from muse.cli_impl.queueing import QueueFull, QueueTimeout
+from muse.cli_impl.queueing import BATCH_STEP_SCOPE_KEY, QueueFull, QueueTimeout
 from muse.cli_impl.worker_identity import ACCESS_HEADER, access_token
 
 logger = logging.getLogger(__name__)
@@ -677,12 +676,12 @@ def build_gateway(
             # executor. Without this early signal, Ctrl+C can appear to finish
             # Uvicorn while the supervisor stays hidden for a whole readiness wait.
             state.stop_event.set()
-            sched = getattr(_app.state, "submit_scheduler", None)
-            if sched is not None:
+            runner = getattr(_app.state, "submit_runner", None)
+            if runner is not None:
                 try:
-                    await sched.shutdown()
+                    await runner.shutdown()
                 except Exception as e:  # noqa: BLE001
-                    logger.warning("submit scheduler shutdown failed: %s", e)
+                    logger.warning("submit runner shutdown failed: %s", e)
             try:
                 from muse.admin.jobs import get_default_store
                 get_default_store().shutdown(timeout=5.0)
@@ -957,15 +956,13 @@ def build_gateway(
     # Single unified admission check backed by muse.core.auth's finite-universe
     # Boolean set algebra: every route (admin, telemetry, submit, auth,
     # inference, discovery) reduces to one `principal.allows(endpoint)` test.
-    internal_submit_secret = secrets.token_hex(24)
-
     def admission(scope: dict) -> Response | None:
-        request = Request(scope)
-        # In-process ASGI dispatches from SubmitScheduler were already
-        # step-authorized against the submitting principal before queueing.
-        internal_hdr = request.headers.get("x-muse-internal-submit")
-        if internal_hdr and secrets.compare_digest(internal_hdr, internal_submit_secret):
+        # A /v1/submit batch step was authorized against the submitting
+        # principal at submission. The mark is an ASGI scope key that only
+        # the in-process dispatcher sets; no HTTP header can produce it.
+        if scope.get(BATCH_STEP_SCOPE_KEY) is True:
             return None
+        request = Request(scope)
         # Authorize the path the router will match. `request.url` is rebuilt
         # from request headers and must never decide what a request is.
         route_path = scope_route_path(scope)
@@ -1033,28 +1030,19 @@ def build_gateway(
             ShutdownCancellationMiddleware,
             stop_event=stop_event,
         )
-    # Async locality-scheduled batch/DAG submission (/v1/submit*). Steps are
-    # authorized against the submitting principal upfront before enqueueing,
-    # and dispatched in-process with the per-gateway internal marker.
+    # Batch/DAG submission (/v1/submit*). Steps are authorized against the
+    # submitting principal at submission; each ready step is then sent
+    # in-process to this app as an ordinary request carrying the batch mark.
     from muse.cli_impl.submit import (
-        SubmitScheduler,
+        SubmitRunner,
         build_submit_router,
         make_asgi_dispatcher,
     )
-    raw_dispatcher = make_asgi_dispatcher(app, timeout=timeout)
-
-    async def _submit_dispatch(req):
-        req.headers["X-Muse-Internal-Submit"] = internal_submit_secret
-        return await raw_dispatcher(req)
-
-    submit_scheduler = SubmitScheduler(
-        dispatch_fn=_submit_dispatch,
-        state=state,
-    )
-    app.state.submit_scheduler = submit_scheduler
+    submit_runner = SubmitRunner(dispatch_fn=make_asgi_dispatcher(app))
+    app.state.submit_runner = submit_runner
     if state is not None:
-        state.submit_scheduler = submit_scheduler
-    app.include_router(build_submit_router(submit_scheduler))
+        state.submit_runner = submit_runner
+    app.include_router(build_submit_router(submit_runner))
 
     # Light routes (muse.core.light): model-free routes a modality exports
     # beside its router, answered here from disk ahead of the catch-all, so
@@ -2017,11 +2005,21 @@ async def _route_via_director_inner(
     # in gate/capacity/coalescing waits -- NOT the successful director.acquire
     # cold-load span that follows. Each wait attributes its elapsed ms in a
     # finally block so timeouts and cancellations record real queue time too.
+    #
+    # A /v1/submit batch step (BATCH_STEP_SCOPE_KEY, set in the ASGI scope by
+    # the in-process dispatcher only) is admitted, bounded work: it waits
+    # without a deadline, is never refused by the flood guard, and uses a cap
+    # of 1 on a model that declares none, so a batch's steps wait here in
+    # view of the queue rather than inside the worker's inference lock.
+    batch_step = request.scope.get(BATCH_STEP_SCOPE_KEY) is True
     queue_budget = config.get("server.queue_timeout_seconds") or 0.0
     queue_t0 = time.monotonic()
-    deadline = queue_t0 + max(0.0, float(queue_budget))
+    deadline = None if batch_step else queue_t0 + max(0.0, float(queue_budget))
     gate = state.concurrency_gate
     cap = _effective_max_concurrency(manifest)
+    if batch_step and not cap:
+        cap = 1
+    limits = not batch_step
 
     # 3a. Concurrency gate: take one per-model slot (no-op when cap is
     # None/<=0). QueueFull when the per-model queue is already at
@@ -2033,7 +2031,7 @@ async def _route_via_director_inner(
     try:
         slot_taken = await gate.acquire_slot(
             model_id, cap, deadline=deadline,
-            max_queue_depth=_effective_max_queue_depth(manifest),
+            max_queue_depth=_effective_max_queue_depth(manifest), limits=limits,
         )
     except QueueTimeout:
         # Report the ACTUAL elapsed wait, not the configured budget: an
@@ -2082,9 +2080,10 @@ async def _route_via_director_inner(
             worker_port = fast_port
         else:
             worker_port, _ = await _acquire_with_capacity_wait(
-                lambda: _acquire_coalesced(state, model_id, manifest),
+                lambda: _acquire_coalesced(state, model_id, manifest, limits=limits),
                 state.capacity_notifier, deadline=deadline, model_id=model_id,
-                waiter=lambda: gate.capacity_waiter(model_id, _effective_max_queue_depth(manifest)),
+                waiter=lambda: gate.capacity_waiter(
+                    model_id, _effective_max_queue_depth(manifest), limits=limits),
                 required_gb=required_gb,
                 priority=priority,
             )
@@ -2203,7 +2202,7 @@ async def _route_via_director_inner(
             try:
                 retry_slot_taken = await gate.acquire_slot(
                     model_id, cap, deadline=deadline,
-                    max_queue_depth=_effective_max_queue_depth(manifest),
+                    max_queue_depth=_effective_max_queue_depth(manifest), limits=limits,
                 )
             except (QueueTimeout, QueueFull):
                 return response
@@ -2511,46 +2510,37 @@ async def _acquire_with_capacity_wait(
     acquire_once,
     notifier,
     *,
-    deadline,
+    deadline: float | None,
     model_id: str,
     waiter=contextlib.nullcontext,
     required_gb: float | None = None,
     priority: int = 0,
 ) -> tuple[int, float]:
-    """Bounded retry around one acquire attempt (spec 2026-07-08).
+    """Retry one acquire attempt around capacity waits (spec 2026-07-08).
 
     `acquire_once` is a zero-arg async callable (the coalesced acquire).
-    When `notifier` supports locality-biased `arm_waiter()`, waiters register
-    `(model_id, required_gb, priority)` BEFORE attempting acquire so wakeups
-    prefer resident and zero-eviction co-resident models (with anti-starvation
-    aging for competing evictors). Legacy/stub notifiers without `arm_waiter`
-    fall back to `notifier.snapshot()`.
+    Each attempt arms a waiter `(model_id, required_gb, priority)` with the
+    CapacityNotifier BEFORE trying, so no wakeup is missed; wakeups prefer
+    resident and zero-eviction co-resident models (with aging for competing
+    evictors). `deadline` None (a batch step) waits without a limit.
     """
     waited_seconds = 0.0
-    use_locality = callable(getattr(notifier, "arm_waiter", None))
     while True:
-        handle = (
-            notifier.arm_waiter(model_id, required_gb=required_gb, priority=priority)
-            if use_locality
-            else None
-        )
-        event = None if use_locality else notifier.snapshot()  # arm first: no missed wakeup
+        handle = notifier.arm_waiter(
+            model_id, required_gb=required_gb, priority=priority)
         try:
             port = await acquire_once()
             return port, waited_seconds
         except OperationError as exc:
             if not getattr(exc, "retryable", False):
                 raise
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
                 raise  # zero-budget: surface today's immediate 503
             wait_t0 = time.monotonic()
             try:
                 with waiter():
-                    if handle is not None:
-                        await handle.wait(timeout=remaining)
-                    else:
-                        await asyncio.wait_for(event.wait(), timeout=remaining)
+                    await handle.wait(timeout=remaining)
             except asyncio.TimeoutError:
                 raise QueueTimeout(model_id) from None
             finally:
@@ -2558,8 +2548,7 @@ async def _acquire_with_capacity_wait(
                 waited_seconds += elapsed
                 note_queued_ms(elapsed * 1000.0)
         finally:
-            if handle is not None:
-                handle.close()
+            handle.close()
 
 
 async def _acquire_off_loop(state, model_id, manifest, *, on_settle=None) -> int:
@@ -2597,7 +2586,7 @@ async def _acquire_off_loop(state, model_id, manifest, *, on_settle=None) -> int
         raise
 
 
-async def _acquire_coalesced(state, model_id, manifest) -> int:
+async def _acquire_coalesced(state, model_id, manifest, *, limits: bool = True) -> int:
     """Coalesce concurrent cold acquires of the SAME model (#319).
 
     The loader election is await-free (a dict get + set on the one event-loop
@@ -2636,7 +2625,8 @@ async def _acquire_coalesced(state, model_id, manifest) -> int:
     # waiter cannot cancel the shared gate and poison the whole group.
     wait_t0 = time.monotonic()
     try:
-        with state.concurrency_gate.capacity_waiter(model_id, _effective_max_queue_depth(manifest)):
+        with state.concurrency_gate.capacity_waiter(
+                model_id, _effective_max_queue_depth(manifest), limits=limits):
             await asyncio.shield(gate)
     finally:
         note_queued_ms((time.monotonic() - wait_t0) * 1000.0)

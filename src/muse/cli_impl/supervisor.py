@@ -2833,7 +2833,7 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
 
         state.director = _build_load_director(state)
         # A release-to-zero or completed eviction wakes queued capacity
-        # waiters (with live locality hints) and the async submit scheduler.
+        # waiters (with live locality hints).
         def _on_capacity_change() -> None:
             loaded_models: list[str] | None = None
             free_gb: float | None = None
@@ -2855,12 +2855,6 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
                 loaded_models=loaded_models,
                 free_gb=free_gb,
             )
-            sched = getattr(state, "submit_scheduler", None)
-            if sched is not None:
-                try:
-                    sched.notify()
-                except Exception:  # noqa: BLE001
-                    pass
 
         state.director.capacity_listener = _on_capacity_change
 

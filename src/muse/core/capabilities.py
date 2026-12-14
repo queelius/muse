@@ -701,10 +701,11 @@ def render_llms_txt(
                      "Unfiltered dump of all request examples, MCP tools and matching models.")
     if links.get("submit"):
         lines.append(
-            f"- [Async batch / DAG submit]({links['submit']}): Submit 1–100 heterogeneous "
-            "steps (`POST /v1/submit`) for cross-agent VRAM-locality scheduling and "
-            "server-side binary chaining (`files.<field>.from_step`), avoiding cold-load "
-            "thrashing across concurrent agents. Poll `GET /v1/submit/{batch_id}` or "
+            f"- [Async batch / DAG submit]({links['submit']}): Submit 1-100 steps "
+            "(`POST /v1/submit`), each an ordinary call to a route. A step runs once its "
+            "`depends_on` steps succeed and then waits in the same queue as direct "
+            "requests, without its time limit; `files.<field>.from_step` passes one "
+            "step's output to another on the server. Poll `GET /v1/submit/{batch_id}` or "
             "cancel with `DELETE /v1/submit/{batch_id}`."
         )
     if links.get("auth_whoami"):

@@ -17,6 +17,13 @@ import time
 
 from muse.core import config
 
+# ASGI scope key the in-process /v1/submit dispatcher sets on each batch step.
+# It lives in the scope, never in a header, so no outside HTTP client can set
+# it. The gateway reads it to skip auth (the step was authorized at submit),
+# the queue wait limit and the flood guard, and to use a concurrency cap of 1
+# on a model that declares none.
+BATCH_STEP_SCOPE_KEY = "muse.batch_step"
+
 
 class QueueTimeout(Exception):
     """Waited past the deadline for a concurrency slot."""
@@ -96,12 +103,18 @@ class ConcurrencyGate:
             return result
 
     @contextmanager
-    def capacity_waiter(self, model_id: str, max_queue_depth: int | None):
-        """Account for requests parked on capacity or another model loader."""
+    def capacity_waiter(
+        self, model_id: str, max_queue_depth: int | None, *, limits: bool = True,
+    ):
+        """Account for requests parked on capacity or another model loader.
+
+        limits=False (batch steps) still counts the waiter but never refuses it.
+        """
         with self._mutex:
             depth = max(0, self._entered.get(model_id, 0) - self._caps.get(model_id, 0))
             depth += self._parked.get(model_id, 0)
-            self._check_depth(model_id, depth, max_queue_depth)
+            if limits:
+                self._check_depth(model_id, depth, max_queue_depth)
             self._parked[model_id] = self._parked.get(model_id, 0) + 1
         try:
             yield
@@ -157,6 +170,7 @@ class ConcurrencyGate:
 
     def _check_and_enter_locked(
         self, model_id: str, cap: int, max_queue_depth: int | None = None,
+        limits: bool = True,
     ) -> None:
         """Synchronous check-then-increment for one caller's entry.
 
@@ -169,12 +183,12 @@ class ConcurrencyGate:
         """
         entered = self._entered.get(model_id, 0)
         excess = entered - cap
-        if excess >= 0:
+        if excess >= 0 and limits:
             self._check_depth(model_id, excess + self._parked.get(model_id, 0), max_queue_depth)
         self._entered[model_id] = entered + 1
 
     async def _acquire_permit(
-        self, sem: asyncio.Semaphore, model_id: str, deadline: float,
+        self, sem: asyncio.Semaphore, model_id: str, deadline: float | None,
     ) -> None:
         """Acquire one permit from sem, honoring the wait deadline.
 
@@ -193,8 +207,8 @@ class ConcurrencyGate:
         steal the permit (verified against 3.10's asyncio/locks.py source
         plus an empirical burst test).
         """
-        if not sem.locked():
-            await sem.acquire()
+        if not sem.locked() or deadline is None:
+            await sem.acquire()  # deadline None: wait without a limit
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -210,15 +224,17 @@ class ConcurrencyGate:
     # loop), hence acquire_slot/release_slot rather than a context manager.
 
     async def acquire_slot(
-        self, model_id: str, cap: int | None, *, deadline: float,
-        max_queue_depth: int | None = None,
+        self, model_id: str, cap: int | None, *, deadline: float | None,
+        max_queue_depth: int | None = None, limits: bool = True,
     ) -> bool:
         """Acquire one concurrency slot (no context manager).
 
         QueueFull if the
         per-model queue is already at server.max_queue_depth, QueueTimeout
-        if the deadline passes before a slot frees. cap None/<=0 is a no-op
-        (unlimited): nothing is reserved and False is returned.
+        if the deadline passes before a slot frees. deadline None waits
+        without a limit; limits=False skips the queue-depth check. cap
+        None/<=0 is a no-op (unlimited): nothing is reserved and False is
+        returned.
 
         Returns True when a slot was actually taken (entered counter
         incremented, semaphore HELD): the caller MUST pair a True return
@@ -245,7 +261,7 @@ class ConcurrencyGate:
         # increment), so a concurrent burst on one loop cannot slip past the
         # depth bound.
         with self._mutex:
-            self._check_and_enter_locked(model_id, cap, max_queue_depth)
+            self._check_and_enter_locked(model_id, cap, max_queue_depth, limits)
         try:
             await self._acquire_permit(sem, model_id, deadline)
         except BaseException:
@@ -461,12 +477,7 @@ class WaiterHandle:
 class CapacityNotifier:
     """Capacity wakeup coordinator, threadsafe on the fire side.
 
-    Supports two waiter protocols (both missed-wakeup-free):
-
-    1. Legacy generation-event broadcast:
-       - ``ev = notifier.snapshot()`` BEFORE the acquire attempt
-       - on retryable capacity failure: ``await ev.wait()`` (bounded)
-    2. Locality-biased waiter scheduling:
+    Waiter protocol (missed-wakeup-free):
        - ``with notifier.arm_waiter(model_id, required_gb=..., priority=...) as h:``
        - attempt acquire; on retryable capacity failure: ``await h.wait(timeout)``
        - ``notify(loaded_models=..., free_gb=...)`` wakes waiters in three tiers:
@@ -490,18 +501,10 @@ class CapacityNotifier:
         starvation_seconds: float = 30.0,
     ) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._event: asyncio.Event | None = None
         self._clock = clock
         self._starvation_seconds = float(starvation_seconds)
         self._mutex = threading.Lock()
         self._waiters: dict[int, WaiterHandle] = {}
-        self._waiter_counts: dict[str, int] = {}
-
-    def snapshot(self) -> asyncio.Event:
-        self._loop = asyncio.get_running_loop()
-        if self._event is None or self._event.is_set():
-            self._event = asyncio.Event()
-        return self._event
 
     def arm_waiter(
         self,
@@ -522,18 +525,7 @@ class CapacityNotifier:
         handle = WaiterHandle(self, waiter)
         with self._mutex:
             self._waiters[id(handle)] = handle
-            self._waiter_counts[model_id] = self._waiter_counts.get(model_id, 0) + 1
         return handle
-
-    def queued_models(self) -> dict[str, int]:
-        """Threadsafe snapshot of currently parked locality waiters per model."""
-        with self._mutex:
-            return dict(self._waiter_counts)
-
-    def has_waiters(self, model_id: str) -> bool:
-        """Threadsafe check for whether any locality waiter is parked for model_id."""
-        with self._mutex:
-            return self._waiter_counts.get(model_id, 0) > 0
 
     def notify(
         self,
@@ -548,9 +540,6 @@ class CapacityNotifier:
         free = float(free_gb) if free_gb is not None else None
 
         def _fire() -> None:
-            ev = self._event
-            if ev is not None and not ev.is_set():
-                ev.set()
             self._dispatch_waiters(loaded_set, free)
 
         try:
@@ -566,16 +555,7 @@ class CapacityNotifier:
                 pass  # loop closed during shutdown; nothing to wake
 
     def _remove_waiter_locked(self, handle: WaiterHandle) -> bool:
-        removed = self._waiters.pop(id(handle), None)
-        if removed is None:
-            return False
-        mid = handle.waiter.model_id
-        remaining = self._waiter_counts.get(mid, 0) - 1
-        if remaining > 0:
-            self._waiter_counts[mid] = remaining
-        else:
-            self._waiter_counts.pop(mid, None)
-        return True
+        return self._waiters.pop(id(handle), None) is not None
 
     def _select_tier2_winner(
         self,

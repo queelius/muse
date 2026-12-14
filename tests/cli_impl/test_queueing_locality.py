@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-import threading
+from collections import Counter
 import time
 
 import pytest
@@ -12,6 +12,12 @@ from muse.cli_impl.queueing import (
     CapacityWaiter,
     WaiterHandle,
 )
+
+
+def _parked(n: CapacityNotifier) -> dict[str, int]:
+    """Parked waiters per model, read from the notifier's one waiter table."""
+    with n._mutex:
+        return dict(Counter(h.model_id for h in n._waiters.values()))
 
 
 class FakeClock:
@@ -41,8 +47,8 @@ class TestCapacityWaiterAndHandleLifecycle:
     async def test_arm_waiter_uses_injected_clock_and_tracks_counts(self):
         clock = FakeClock(50.0)
         n = CapacityNotifier(clock=clock)
-        assert n.queued_models() == {}
-        assert not n.has_waiters("a")
+        assert _parked(n) == {}
+        assert "a" not in _parked(n)
 
         with n.arm_waiter("a", required_gb=4.0, priority=2) as h1:
             assert isinstance(h1, WaiterHandle)
@@ -55,27 +61,27 @@ class TestCapacityWaiterAndHandleLifecycle:
             clock.advance(5.0)
             with n.arm_waiter("a", enqueued_at=12.5) as h2:
                 assert h2.enqueued_at == 12.5
-                assert n.queued_models() == {"a": 2}
-                assert n.has_waiters("a")
-                assert not n.has_waiters("b")
+                assert _parked(n) == {"a": 2}
+                assert "a" in _parked(n)
+                assert "b" not in _parked(n)
 
             # h2 cleaned up by context manager
-            assert n.queued_models() == {"a": 1}
-            assert n.has_waiters("a")
+            assert _parked(n) == {"a": 1}
+            assert "a" in _parked(n)
 
         # h1 cleaned up by context manager
-        assert n.queued_models() == {}
-        assert not n.has_waiters("a")
+        assert _parked(n) == {}
+        assert "a" not in _parked(n)
 
     async def test_async_context_manager_and_idempotent_close(self):
         clock = FakeClock()
         n = CapacityNotifier(clock=clock)
         async with n.arm_waiter("m") as h:
-            assert n.queued_models() == {"m": 1}
-        assert n.queued_models() == {}
+            assert _parked(n) == {"m": 1}
+        assert _parked(n) == {}
         # Second close is a safe no-op
         h.close()
-        assert n.queued_models() == {}
+        assert _parked(n) == {}
 
     async def test_wait_on_closed_unwoken_handle_raises(self):
         n = CapacityNotifier(clock=FakeClock())
@@ -90,10 +96,10 @@ class TestCapacityWaiterAndHandleLifecycle:
             with pytest.raises(asyncio.TimeoutError):
                 await h.wait(timeout=0.0)
             # Still registered until closed
-            assert n.has_waiters("m")
+            assert "m" in _parked(n)
             n.notify(loaded_models={"m"})
             await h.wait(timeout=0.0)  # already woken -> immediate return
-        assert not n.has_waiters("m")
+        assert "m" not in _parked(n)
 
 
 class TestTier0ResidentPreference:
@@ -109,7 +115,7 @@ class TestTier0ResidentPreference:
             n.notify(loaded_models={"resident-a", "resident-b"}, free_gb=1.0)
             assert ha1.is_woken and ha2.is_woken and hb.is_woken
             assert not he.is_woken
-            assert n.queued_models() == {"evictor": 1}
+            assert _parked(n) == {"evictor": 1}
 
             await ha1.wait(timeout=0.0)
             await ha2.wait(timeout=0.0)
@@ -157,7 +163,7 @@ class TestTier1CoresidentFit:
             assert h_small.is_woken
             assert h_med.is_woken
             assert not h_big.is_woken
-            assert n.queued_models() == {"big": 1}
+            assert _parked(n) == {"big": 1}
 
     async def test_equal_size_prefers_older_waiter(self):
         clock = FakeClock(100.0)
@@ -433,7 +439,7 @@ class TestSafetyInvariants:
         # B MUST have been re-dispatched and must not hang
         await asyncio.wait_for(tb, timeout=1.0)
         assert b_woken.is_set()
-        assert n.queued_models() == {}
+        assert _parked(n) == {}
 
     async def test_multi_waiter_batch_only_redispatches_when_all_unconsumed(self):
         clock = FakeClock(100.0)
@@ -496,15 +502,6 @@ class TestSafetyInvariants:
             # Winner consumed its turn -> loser must NOT be woken prematurely
             assert not hl.is_woken
 
-    async def test_legacy_snapshot_and_locality_waiters_coexist(self):
-        clock = FakeClock(100.0)
-        n = CapacityNotifier(clock=clock)
-        ev = n.snapshot()
-        with n.arm_waiter("a") as ha:
-            await asyncio.to_thread(n.notify, loaded_models={"a"})
-            await asyncio.wait_for(ev.wait(), timeout=1.0)
-            await asyncio.wait_for(ha.wait(timeout=1.0), timeout=1.0)
-
     def test_notify_after_loop_closed_is_noop(self):
         n = CapacityNotifier(clock=FakeClock())
         loop = asyncio.new_event_loop()
@@ -517,41 +514,3 @@ class TestSafetyInvariants:
             loop.close()
         # Loop is closed -> notify must not raise
         n.notify(loaded_models={"m"}, free_gb=4.0)
-
-    async def test_queued_models_and_has_waiters_threadsafe_under_churn(self):
-        n = CapacityNotifier(clock=FakeClock())
-        errors: list[BaseException] = []
-        stop = threading.Event()
-
-        def reader() -> None:
-            while not stop.is_set():
-                try:
-                    snap = n.queued_models()
-                    assert all(v > 0 for v in snap.values())
-                    for i in range(8):
-                        n.has_waiters(f"m{i}")
-                except BaseException as exc:
-                    errors.append(exc)
-                    return
-
-        t = threading.Thread(target=reader, daemon=True)
-        t.start()
-        try:
-            for round_idx in range(200):
-                handles = [
-                    n.arm_waiter(f"m{(round_idx + k) % 8}", required_gb=float(k + 1))
-                    for k in range(4)
-                ]
-                if round_idx % 2 == 0:
-                    n.notify(loaded_models={f"m{round_idx % 8}"}, free_gb=3.0)
-                for h in handles:
-                    h.close()
-                if round_idx % 20 == 0:
-                    await asyncio.sleep(0)
-        finally:
-            stop.set()
-            t.join(timeout=2.0)
-
-        assert not t.is_alive()
-        assert errors == []
-        assert n.queued_models() == {}

@@ -140,10 +140,10 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
         if prof := profile_for_model(mid, row.get("pool"), all_profiles=all_profiles):
             row["profile"] = prof
         rows.append(row)
-    submit_sched = getattr(state, "submit_scheduler", None)
+    submit_runner = getattr(state, "submit_runner", None)
     submit_queue = (
-        submit_sched.summary()
-        if submit_sched is not None and callable(getattr(submit_sched, "summary", None))
+        submit_runner.summary()
+        if submit_runner is not None and callable(getattr(submit_runner, "summary", None))
         else {"active_batches": 0, "queued_steps": 0, "running_steps": 0}
     )
     return {
