@@ -131,8 +131,13 @@ def _spawn_owned(
             stderr=subprocess.PIPE,
             bufsize=0,
         )
-    if env is not None:
-        popen_kwargs["env"] = dict(env)
+    # Installers run third-party code (pip build backends, git hooks). They
+    # never receive muse's own secrets, whichever process started the pull.
+    from muse.core.config import SENSITIVE_ENV
+    source = os.environ if env is None else env
+    popen_kwargs["env"] = {
+        k: v for k, v in source.items() if k not in SENSITIVE_ENV
+    }
 
     process = subprocess.Popen(list(cmd), **popen_kwargs)
     pid = _concrete_safe_id(getattr(process, "pid", None))
