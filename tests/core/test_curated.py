@@ -42,6 +42,7 @@ def test_load_curated_resolver_entry_required_fields():
     yaml_text = """
 - id: legit
   uri: hf://x/y
+  revision: "1111111111111111111111111111111111111111"
   modality: chat/completion
   description: ok
 - id: bogus
@@ -57,6 +58,7 @@ def test_load_curated_bundled_and_uri_mutually_exclusive():
     yaml_text = """
 - id: conflict
   uri: hf://x/y
+  revision: "1111111111111111111111111111111111111111"
   bundled: true
 """
     with _patch_yaml(yaml_text):
@@ -67,6 +69,7 @@ def test_load_curated_bundled_and_uri_mutually_exclusive():
 def test_load_curated_handles_missing_id():
     yaml_text = """
 - uri: hf://x/y
+  revision: "1111111111111111111111111111111111111111"
   modality: chat/completion
 - id: ok
   bundled: true
@@ -116,6 +119,7 @@ def test_find_curated_returns_entry():
     yaml_text = """
 - id: alpha
   uri: hf://a/b
+  revision: "1111111111111111111111111111111111111111"
   modality: chat/completion
   description: alpha desc
 - id: beta
@@ -139,6 +143,7 @@ def test_load_curated_optional_fields_default_correctly():
     yaml_text = """
 - id: minimal-resolver
   uri: hf://x/y
+  revision: "1111111111111111111111111111111111111111"
 """
     with _patch_yaml(yaml_text):
         entries = load_curated()
@@ -230,6 +235,7 @@ def test_load_curated_capabilities_defaults_to_empty_dict():
     yaml_text = """
 - id: minimal
   uri: hf://x/y
+  revision: "1111111111111111111111111111111111111111"
   modality: chat/completion
 """
     with _patch_yaml(yaml_text):
@@ -241,6 +247,7 @@ def test_load_curated_capabilities_non_dict_is_rejected():
     yaml_text = """
 - id: bad
   uri: hf://x/y
+  revision: "1111111111111111111111111111111111111111"
   modality: chat/completion
   capabilities: "not a dict"
 """

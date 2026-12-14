@@ -35,20 +35,28 @@ provider follows one contract, written in `muse.core.resolvers.Resolver`:
 `file://` refuses `--revision`. A local file has no revisions; muse
 identifies it by the hashes of its contents, recorded at pull time.
 
-### Reviewed pins
+### Pins
 
-Some repos are supported only at one reviewed commit. A curated entry pins
-one with `revision:`, and an HF plugin pins one with `pinned_revision`
-(the decision models do this). The pull fetches the pinned commit, even
-after the repo's main branch has moved. A `--revision` that resolves to a
-different commit is an error naming both commits.
+Every curated URI entry pins a full commit with `revision:`, and every
+bundled script with weights pins one in its MANIFEST. The pull fetches the
+pinned commit, even after the repo's main branch has moved. A curated pull
+with `--revision` (for example `--revision main`) installs that revision
+instead; following a branch is the caller's choice for one pull.
+
+Some repos are supported only at one reviewed commit. A curated entry that
+enables `trust_remote_code` is one, and an HF plugin pins one with
+`pinned_revision` (the decision models do this). For those, a `--revision`
+that resolves to a different commit is an error naming both commits.
+
+`python scripts/check_curated_pins.py` (or `--json`) asks the Hub for each
+pinned repo's default-branch commit and lists the pins that are behind. It
+is read-only; moving a pin is a reviewed edit.
 
 ### Re-pulls
 
 - `muse pull <id>` for a model pulled from an uncurated URI reinstalls the
   commit it is installed at. Pass `--revision` to move it.
-- `muse pull <curated-id>` uses the entry's pin. Without a pin it uses the
-  source's default branch.
+- `muse pull <curated-id>` uses the entry's pin unless `--revision` is given.
 - `muse pull <uri>` uses the default branch, or a plugin pin.
 
 The CLI says which happened: `<id> installed at revision <commit>`,

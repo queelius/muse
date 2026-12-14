@@ -29,6 +29,7 @@ def _patch_yaml(yaml_text: str):
 _CURATED_WITH_NOTES = """
 - id: uri-model
   uri: hf://org/uri-model
+  revision: "1111111111111111111111111111111111111111"
   modality: image/generation
   description: curated description
   summary: Fast stills for drafts
@@ -76,6 +77,7 @@ def test_curated_entry_without_notes_falls_back_to_description():
     yaml_text = """
 - id: plain
   uri: hf://org/plain
+  revision: "1111111111111111111111111111111111111111"
   description: curated only
 """
     with _patch_yaml(yaml_text):
@@ -99,7 +101,7 @@ def test_curated_entry_parses_note_fields():
 
 
 def test_curated_note_fields_default_empty():
-    with _patch_yaml("- id: bare\n  uri: hf://a/b\n"):
+    with _patch_yaml("- id: bare\n  uri: hf://a/b\n  revision: '1111111111111111111111111111111111111111'\n"):
         (entry,) = load_curated()
     assert entry.summary is None
     assert entry.strengths == ()
@@ -109,14 +111,17 @@ def test_curated_note_fields_default_empty():
 
 def test_bad_tier_rejected_at_load():
     with pytest.raises(ValueError, match="bad-tier"):
-        _entry_from_dict({"id": "bad-tier", "uri": "hf://a/b", "quality_tier": "great"})
+        _entry_from_dict({"id": "bad-tier", "uri": "hf://a/b", "revision": "1" * 40,
+                         "quality_tier": "great"})
     # load_curated keeps its skip-and-warn contract: the entry is dropped.
     yaml_text = """
 - id: bad-tier
   uri: hf://a/b
+  revision: "1111111111111111111111111111111111111111"
   quality_tier: great
 - id: ok
   uri: hf://c/d
+  revision: "1111111111111111111111111111111111111111"
   quality_tier: good
 """
     with _patch_yaml(yaml_text):
@@ -132,7 +137,8 @@ def test_bad_tier_rejected_at_load():
 ])
 def test_bad_note_shapes_rejected_at_load(field, value):
     with pytest.raises(ValueError, match="bad-shape"):
-        _entry_from_dict({"id": "bad-shape", "uri": "hf://a/b", field: value})
+        _entry_from_dict({"id": "bad-shape", "uri": "hf://a/b", "revision": "1" * 40,
+                         field: value})
 
 
 def test_bundled_curated_entry_cannot_carry_notes():

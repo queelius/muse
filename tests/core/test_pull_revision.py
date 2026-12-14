@@ -344,13 +344,19 @@ def test_uri_repull_moves_to_the_default_branch(catalog):
     assert _installed("thing") == COMMIT_B
 
 
-def _curated(revision=COMMIT_A, uri="hf://org/Thing"):
+def _curated(revision=COMMIT_A, uri="hf://org/Thing", capabilities=None):
     from muse.core.curated import CuratedEntry
 
     return CuratedEntry(
         id="thing-cur", bundled=False, uri=uri, modality="x/y", size_gb=None,
         description=None, tags=(), revision=revision,
+        capabilities=dict(capabilities or {}),
     )
+
+
+# An entry that enables remote code: its pin is the reviewed code, so a
+# --revision elsewhere is refused.
+_REVIEWED = {"trust_remote_code": True}
 
 
 def test_curated_pin_conflict_with_a_full_commit_fails_before_resolving(catalog):
@@ -358,7 +364,8 @@ def test_curated_pin_conflict_with_a_full_commit_fails_before_resolving(catalog)
 
     fake = _CatalogFake({})
     R.register_resolver(fake)
-    with patch("muse.core.catalog_pull.find_curated", return_value=_curated()):
+    with patch("muse.core.catalog_pull.find_curated",
+               return_value=_curated(capabilities=_REVIEWED)):
         with pytest.raises(RevisionError) as exc:
             pull("thing-cur", revision=COMMIT_B)
     assert COMMIT_A in str(exc.value) and COMMIT_B in str(exc.value)
@@ -370,7 +377,8 @@ def test_curated_pin_conflict_with_a_tag_fails_before_download(catalog):
 
     fake = _CatalogFake({"main": COMMIT_B})
     R.register_resolver(fake)
-    with patch("muse.core.catalog_pull.find_curated", return_value=_curated()):
+    with patch("muse.core.catalog_pull.find_curated",
+               return_value=_curated(capabilities=_REVIEWED)):
         with pytest.raises(RevisionError) as exc:
             pull("thing-cur", revision="main")
     assert "main (commit " + COMMIT_B in str(exc.value) and COMMIT_A in str(exc.value)
@@ -386,6 +394,38 @@ def test_curated_pin_is_fetched_without_revision(catalog):
         assert pull("thing-cur") == "thing-cur"
     assert fake.calls[-1]["revision"] == COMMIT_A
     assert _installed("thing-cur") == COMMIT_A
+
+
+def test_curated_pin_is_installed_after_the_default_branch_moved(catalog):
+    """A shipped curated id installs its pin, not the moved default branch."""
+    from muse.core.catalog import pull
+    from muse.core.curated import find_curated
+
+    entry = find_curated("all-minilm-l6-v2")
+    assert entry is not None and entry.revision
+    moved = "c" * 40
+    assert moved != entry.revision
+    fake = _CatalogFake({None: moved, "main": moved, entry.revision: entry.revision})
+    R.register_resolver(fake)
+    assert pull("all-minilm-l6-v2") == "all-minilm-l6-v2"
+    assert fake.calls[-1]["revision"] == entry.revision
+    assert _installed("all-minilm-l6-v2") == entry.revision
+    pull("all-minilm-l6-v2")  # a re-pull stays on the pin
+    assert _installed("all-minilm-l6-v2") == entry.revision
+
+
+def test_revision_main_follows_the_branch_for_a_plain_curated_entry(catalog):
+    """Following a branch is the caller's per-pull choice."""
+    from muse.core.catalog import pull
+
+    fake = _CatalogFake({COMMIT_A: COMMIT_A, "main": COMMIT_B})
+    R.register_resolver(fake)
+    with patch("muse.core.catalog_pull.find_curated", return_value=_curated()):
+        pull("thing-cur", revision="main")
+        assert fake.calls[-1]["revision"] == "main"
+        assert _installed("thing-cur") == COMMIT_B
+        pull("thing-cur")  # without --revision it goes back to the pin
+        assert _installed("thing-cur") == COMMIT_A
 
 
 def test_revision_on_a_bundled_model_is_refused(catalog):

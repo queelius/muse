@@ -871,6 +871,10 @@ Three paths, in order of least-to-most effort:
 or a bundled script. Users then `muse pull <id>` (no `hf://` prefix
 needed). The curated id is preserved as the catalog key even when the
 URI would synthesize a different one. See existing entries for shape.
+A URI entry must pin `revision:` to a full 40-character Hub commit (the
+loader drops an unpinned entry and `tests/core/test_curated_pins.py`
+fails); `python scripts/check_curated_pins.py` lists pins behind the
+default branch.
 
 **2. Resolver URI (good for GGUF + sentence-transformers).** No script
 needed; let the HF resolver synthesize a manifest:

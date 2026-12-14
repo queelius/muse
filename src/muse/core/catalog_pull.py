@@ -577,9 +577,11 @@ def _curated_resolver_kwargs(
     """Resolver-pull options a curated entry contributes, plus the caller's.
 
     The capabilities overlay carries runtime settings such as
-    trust_remote_code or parallel_slots into the persisted manifest. A curated
-    `revision` is a reviewed pin: the pull resolves it unless the caller
-    gave `--revision`, and the result must equal it either way.
+    trust_remote_code or parallel_slots into the persisted manifest. Every
+    curated entry pins a `revision`, and the pull resolves it unless the
+    caller gave `--revision` (for example `--revision main` to follow the
+    branch). For an entry that enables trust_remote_code the pin is the
+    reviewed code, so the result must equal it either way.
     """
     if entry is None:
         out: dict[str, Any] = {}
@@ -588,12 +590,14 @@ def _curated_resolver_kwargs(
         if revision is not None:
             out["revision_override"] = revision
         return out
-    _check_reviewed_pin(entry, revision)
+    reviewed = bool((entry.capabilities or {}).get("trust_remote_code"))
+    if reviewed:
+        _check_reviewed_pin(entry, revision)
     return {
         "capabilities_overlay": dict(entry.capabilities or {}) or None,
         "modality_override": _explicit_modality(entry, modality),
         "revision_override": revision or entry.revision,
-        "reviewed_revision": entry.revision,
+        "reviewed_revision": entry.revision if reviewed else None,
         "reviewed_by": entry.id,
         "code_revision_override": entry.code_revision,
     }

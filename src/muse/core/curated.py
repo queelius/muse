@@ -26,10 +26,12 @@ pull time. See `catalog._pull_via_resolver` for merge semantics (overlay
 wins on key collision). Only applied to resolver entries; ignored for
 bundled entries since those carry their own MANIFEST.
 
-Resolver entries that enable `trust_remote_code` must also declare a full
-immutable `revision`; `code_revision` pins an external repository referenced
-by Transformers `auto_map`, and `capabilities.code_repo` (which requires
-`code_revision`) names that repository for provenance.
+Every resolver entry must declare a full immutable `revision` (a missing or
+short one invalidates the entry, logged with its id), so `muse pull <id>`
+installs a fixed commit rather than whatever the default branch holds.
+`code_revision` pins an external repository referenced by Transformers
+`auto_map`, and `capabilities.code_repo` (which requires `code_revision`)
+names that repository for provenance.
 
 The list is loaded once at import and cached. Restart muse to pick up
 edits to the YAML (matches the rest of muse's "static at startup"
@@ -120,7 +122,7 @@ def load_curated() -> list[CuratedEntry]:
         try:
             entry = _entry_from_dict(raw_entry)
         except ValueError as e:
-            logger.warning("curated.yaml entry %d invalid: %s", i, e)
+            logger.error("curated.yaml entry %d invalid, skipped: %s", i, e)
             continue
         entries.append(entry)
     _CURATED_CACHE = entries
@@ -161,10 +163,10 @@ def _entry_from_dict(d: dict) -> CuratedEntry:
                 f"entry {d['id']!r}: '{field_name}' must be a full "
                 "40-character lowercase commit SHA"
             )
-    if caps.get("trust_remote_code") and uri and revision is None:
+    if uri and revision is None:
         raise ValueError(
-            f"entry {d['id']!r}: trust_remote_code requires a concrete "
-            "reviewed 'revision'"
+            f"entry {d['id']!r}: URI entries must pin 'revision' to a full "
+            "40-character commit (see scripts/check_curated_pins.py)"
         )
     if code_revision is not None and not caps.get("trust_remote_code"):
         raise ValueError(
