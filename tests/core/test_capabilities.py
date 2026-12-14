@@ -385,12 +385,16 @@ def test_model_guide_only_recommends_supported_calls(tag, caps, allowed, blocked
     assert f"MCP tool `{blocked}`" in render_llms_txt(doc, full=True, modality=tag)
 
 
-@pytest.mark.parametrize("tag, caps, expected", [
+@pytest.mark.parametrize("tag, caps, kept, absent", [
+    ("audio/speech", {"voices": ["af_heart"], "supports_saved_voices": True},
+     '"voice": "<voice>"', "af_heart"),
     ("text/classification", {"supports_zero_shot": True, "supports_classification": False},
-     '"candidate_labels"'),
-    ("text/translation", {"source_language": "en", "target_language": "de"}, '"target": "de"'),
+     '"model": "local"', "candidate_labels"),
+    ("text/translation", {"source_language": "en", "target_language": "de"},
+     '"target": "es"', '"target": "de"'),
 ])
-def test_model_guide_adapts_request_fields_without_mutating_declarations(tag, caps, expected):
+def test_model_guide_inserts_only_the_model_id(tag, caps, kept, absent):
+    # Muse fills in the model id and leaves every other choice to the caller.
     from muse.core.discovery import modality_discovery
 
     doc = build_document(
@@ -398,7 +402,11 @@ def test_model_guide_adapts_request_fields_without_mutating_declarations(tag, ca
         models=[(_facts("local", tag, caps=caps), _state())],
     )
     before = json.dumps(doc)
-    assert expected in render_llms_txt(doc, full=True, model="local")
+    examples = "\n".join(l for l in render_llms_txt(doc, full=True, model="local").splitlines()
+                         if "JSON body" in l)
+    assert '"model": "local"' in examples
+    assert kept in examples
+    assert absent not in examples
     assert json.dumps(doc) == before
 
 
@@ -491,18 +499,14 @@ def test_llms_txt_keeps_unservable_reasons_short():
     assert "y" * 78 not in long and "..." in long
 
 
-@pytest.mark.parametrize("inpaint,reference,expected", [
-    (False, False, "generations only"),
-    (True, False, "edits with mask"),
-    (False, True, "edits without mask"),
-    (True, True, "edits with or without mask"),
-])
-def test_image_edit_hint_matches_the_model(inpaint, reference, expected):
+def test_model_line_states_facts_without_route_prose():
+    # Route support is stated once, from data, by `requires_any`.
     facts = _facts("painter", "image/generation", caps={
         "supports_variations": False, "supports_img2img": False,
-        "supports_inpainting": inpaint, "supports_reference_images": reference,
+        "supports_inpainting": True, "supports_reference_images": False,
     })
-    assert expected in render_llms_txt(_doc([(facts, _state())]), modality="image/generation")
+    text = render_llms_txt(_doc([(facts, _state())]), modality="image/generation")
+    assert "  - model painter (good; cold, last load 4.5 s; ~0.5 GiB): Fast TTS." in text
 
 
 def test_llms_txt_renders_live_status_scheduling_and_route_caveats():
@@ -569,8 +573,10 @@ def test_llms_txt_renders_live_status_scheduling_and_route_caveats():
     assert "GPU 12 GiB total, 5.5 GiB free (4 GiB usable after headroom)" in text
     assert "Loading right now: flux2-klein-4b" in text
     assert "Warm now: stable-audio-open-1.0 [cuda, 6 GiB]" in text
-    assert "stable-audio-open-1.0 (good; loaded; ~6 GiB cuda; music+sfx)" in text
-    assert "ace-step-v1-3.5b (best; cold, last load 18.2 s; ~8 GiB cuda; music only)" in text
+    assert "stable-audio-open-1.0 (good; loaded; ~6 GiB cuda): Music and SFX." in text
+    assert "ace-step-v1-3.5b (best; cold, last load 18.2 s; ~8 GiB cuda): Music generator." in text
+    # Id order, not residency or tier order.
+    assert text.index("model ace-step-v1-3.5b") < text.index("model stable-audio-open-1.0")
 
 
 @pytest.mark.parametrize("policy,rule", [
@@ -588,15 +594,14 @@ def test_llms_txt_describes_the_active_eviction_policy(policy, rule):
             assert "LRU evictions" not in text
 
 
-def test_llms_txt_folds_model_summaries_to_one_short_line():
+def test_llms_txt_folds_model_summaries_to_one_whole_line():
     long = "Line one of a summary\nthat wraps " + "word " * 60
     facts = _facts()
     facts = ModelFacts(**{**facts.__dict__, "notes": ModelNotes(long, (), (), "good")})
     line = next(l for l in render_llms_txt(_doc([(facts, _state())]), modality="audio/speech").splitlines()
                 if "kokoro-82m (" in l)
     summary = line.split("): ", 1)[1]
-    assert "\n" not in summary and summary.startswith("Line one of a summary that wraps")
-    assert len(summary) <= 120 and summary.endswith("...")
+    assert summary == " ".join(long.split())
 
 
 def _many(n, modality="audio/speech"):
@@ -611,45 +616,43 @@ def _many(n, modality="audio/speech"):
     return out
 
 
-def test_llms_txt_caps_index_and_expands_filtered_modality():
-    # Unfiltered index caps displayed models to 8 per modality;
-    # filtering by modality auto-expands all matching models in tier order.
+def test_llms_txt_lists_every_model_in_id_order():
+    # The index names every model on one line; a modality filter shows
+    # every model's detail. Neither ranks nor hides any model.
+    ids = [f"m{i:03d}" for i in range(20)]
     index = _sections(render_llms_txt(_doc(_many(20))))["Modalities"]
-    assert "and 12 more" in index
+    assert f"Models: {', '.join(ids)}" in index
+    assert "more" not in index and "  - model " not in index
     text = render_llms_txt(_doc(_many(20)), modality="audio/speech")
-    mods = _sections(text)["Modalities"]
-    model_lines = [l for l in mods.splitlines() if l.startswith("  - model ")]
-    assert len(model_lines) == 20
-    # Loaded first, then by tier (best, good, draft, untiered).
-    assert model_lines[0].startswith("  - model m005 ")
-    tiers = [l.split("(", 1)[1].split(";")[0] for l in model_lines[1:]]
-    order = {"best": 0, "good": 1, "draft": 2, "untiered": 3}
-    assert tiers == sorted(tiers, key=order.get)
+    model_lines = [l for l in _sections(text)["Modalities"].splitlines()
+                   if l.startswith("  - model ")]
+    assert [l.split()[2] for l in model_lines] == ids
 
 
-def test_llms_txt_keeps_servable_models_visible_and_bounds_live_lists():
-    models = [(_facts(f"blocked-{i}"), _state(unservable_reason="missing files"))
+def test_llms_txt_lists_unservable_and_all_live_models():
+    models = [(_facts(f"blocked-{i:02d}"), _state(unservable_reason="missing files"))
               for i in range(12)]
     models.append((_facts("z-usable"), _state()))
-    assert "Models: z-usable" in render_llms_txt(_doc(models))
+    expected = ", ".join([f"blocked-{i:02d}" for i in range(12)] + ["z-usable"])
+    assert f"Models: {expected}" in render_llms_txt(_doc(models))
     many = _doc([(_facts(f"warm-{i:03d}"), _state(loaded=True)) for i in range(200)])
     many["server"]["logistics"] = {"in_flight_loads": [f"pending-{i}" for i in range(200)]}
-    compact = render_llms_txt(many)
-    assert len(compact) < 7000 and max(map(len, compact.splitlines())) < 1000
-    assert "warm-199" not in compact
-    assert "warm-199" in render_llms_txt(many, full=True)
+    for full in (False, True):
+        text = render_llms_txt(many, full=full)
+        assert "warm-199" in text.split("Warm now: ", 1)[1].splitlines()[0]
+        assert "pending-199" in text.split("Loading right now: ", 1)[1].splitlines()[0]
+        assert " more" not in text
 
 
-def test_llms_txt_stays_small_for_a_huge_catalog():
+def test_llms_txt_index_names_every_model_of_a_huge_catalog():
     models = _many(250, "audio/speech") + _many(250, "audio/transcription")
-    models = [(ModelFacts(**{**f.__dict__, "id": f"{f.modality[:5]}-{f.id}"}), s)
+    models = [(ModelFacts(**{**f.__dict__, "id": f"{f.modality.split('/')[1][:5]}-{f.id}"}), s)
               for f, s in models]
     text = render_llms_txt(_doc(models))
-    assert len(text) < 12_000
-    for line in text.splitlines():
-        if line.lstrip().startswith("- "):
-            assert len(line) < 1000, line[:80]
-    assert text.count("and 242 more") == 2
+    mods = _sections(text)["Modalities"]
+    assert "  - model " not in mods  # detail lives behind the modality link
+    for f, _ in models:
+        assert text.count(f.id + ",") + text.count(f.id + "\n") == 1, f.id
 
 
 def _voice_options(n):

@@ -58,11 +58,10 @@ images, pixel art, 3D, video, embeddings and more). To use it:
 1. Call muse_describe with `modality` (e.g. image/generation) or `model` to \
 learn what a modality is for and not for, its tools, and each model's summary, \
 limits, quality_tier and live state. Unfiltered, a large document goes to a file.
-2. Pick a model: prefer quality_tier good over draft and a model already \
-`loaded`. A cold model loads on its first call, which can take seconds to \
-minutes (last_cold_load_seconds); a non-null unservable_reason means it will \
-fail. Pass its id as `model`; a tool whose `model` says Optional picks the \
-first enabled model itself.
+2. Choose a model. A model that is not `loaded` loads on its first call, \
+which can take seconds to minutes (last_cold_load_seconds); a non-null \
+unservable_reason means it cannot run now. Pass its id as `model`; a tool \
+whose `model` says Optional uses the first enabled model when it is omitted.
 3. Call the tool. Media outputs are written to local files (out_path, else \
 the output dir), never returned inline: the result lists each file's path, \
 sha256 and size, with a resource_link per file and the model's revision. \

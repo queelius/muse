@@ -27,7 +27,6 @@ import math
 import re
 import shlex
 import socket
-import textwrap
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -389,16 +388,17 @@ def filter_document(
     return {k: out[k] for k in order}
 
 
-LLMS_SUMMARY_CHARS = 120
-LLMS_MODALITY_SUMMARY_CHARS = 180
-LLMS_MODELS_PER_MODALITY = 8
-_TIER_ORDER = {"best": 0, "good": 1, "draft": 2}
-
-
-def _one_line(text: Any, limit: int) -> str:
-    """``text`` folded onto one line, cut to ``limit`` chars with an ellipsis."""
+def _one_line(text: Any, limit: int | None = None) -> str:
+    """``text`` folded onto one line, cut to ``limit`` chars with an ellipsis if given."""
     flat = " ".join(text.split()) if isinstance(text, str) else ""
-    return flat if len(flat) <= limit else flat[:limit - 3].rstrip() + "..."
+    if limit is None or len(flat) <= limit:
+        return flat
+    return flat[:limit - 3].rstrip() + "..."
+
+
+def _first_sentence(text: Any) -> str:
+    """The first sentence of a modality summary, folded onto one line."""
+    return re.split(r"(?<=\.)\s+", _one_line(text), maxsplit=1)[0]
 
 
 def _route_encoding_note(route: dict) -> str | None:
@@ -450,54 +450,8 @@ def route_requirement(route: dict) -> str:
     return f"Requires {names}."
 
 
-def _route_capability_hint(entry: dict) -> str | None:
-    """Compact per-route capability note for multi-route modalities."""
-    caps = entry.get("capabilities")
-    if not isinstance(caps, Mapping):
-        return None
-    mod = entry.get("modality") or ""
-    if mod == "audio/generation":
-        music = caps.get("supports_music") is not False
-        sfx = caps.get("supports_sfx") is not False
-        if music and not sfx:
-            return "music only"
-        if sfx and not music:
-            return "sfx only"
-        if music and sfx:
-            return "music+sfx"
-    elif mod == "chat/completion":
-        if caps.get("supports_completions") is False:
-            return "chat only"
-        if caps.get("supports_completions"):
-            return "chat and raw prompts"
-    elif mod == "image/cv":
-        tasks = [
-            name
-            for name, key in (
-                ("depth", "supports_depth"),
-                ("detect", "supports_detection"),
-                ("keypoints", "supports_keypoints"),
-            )
-            if caps.get(key) is True
-        ]
-        if tasks:
-            return "+".join(tasks) + " only"
-    elif mod == "image/generation":
-        masked = caps.get("supports_inpainting")
-        reference = caps.get("supports_reference_images")
-        if masked and reference:
-            return "edits with or without mask"
-        if masked:
-            return "edits with mask"
-        if reference:
-            return "edits without mask"
-        if caps.get("supports_variations") is False and caps.get("supports_img2img") is False:
-            return "generations only"
-    return None
-
-
 def _model_line(entry: dict, *, loading: bool = False) -> str:
-    """``id (tier; state[; ~GiB pool][; route-hint]): summary`` for one enabled model."""
+    """``id (tier; state[; ~GiB pool][; measured]): summary`` for one enabled model."""
     if entry.get("unservable_reason"):
         # Its first clause ("model files are missing"); the full reason is
         # in the capabilities document.
@@ -538,31 +492,11 @@ def _model_line(entry: dict, *, loading: bool = False) -> str:
             perf_parts.append(f"measured {actual_gb:g} GiB")
         if perf_parts:
             bits.append(", ".join(perf_parts))
-    hint = _route_capability_hint(entry)
-    if hint:
-        bits.append(hint)
-    summary = _one_line(entry.get("summary"), LLMS_SUMMARY_CHARS)
+    summary = _one_line(entry.get("summary"))
     return f"{entry['id']} ({'; '.join(bits)})" + (f": {summary}" if summary else "")
 
 
-def _first_to_try(entry: dict) -> tuple:
-    """Keep usable choices visible even when the compact model list is capped."""
-    return (
-        bool(entry.get("unservable_reason")),
-        not entry.get("loaded"),
-        _TIER_ORDER.get(entry.get("quality_tier"), 3),
-        str(entry.get("id")),
-    )
-
-
-def _limited_list(items: list[str], *, full: bool) -> str:
-    if full or len(items) <= LLMS_MODELS_PER_MODALITY:
-        return ", ".join(items)
-    return (", ".join(items[:LLMS_MODELS_PER_MODALITY])
-            + f" and {len(items) - LLMS_MODELS_PER_MODALITY} more")
-
-
-def _logistics_lines(doc: dict, *, full: bool = False) -> list[str]:
+def _logistics_lines(doc: dict) -> list[str]:
     """Render concise live hardware, warm models, and scheduling rules for agents."""
     server = doc.get("server") or {}
     log = server.get("logistics")
@@ -593,7 +527,7 @@ def _logistics_lines(doc: dict, *, full: bool = False) -> list[str]:
             out.append("- Capacity: " + "; ".join(hw_bits))
         in_flight = log.get("in_flight_loads") or []
         if in_flight:
-            out.append("- Loading right now: " + _limited_list(list(in_flight), full=full))
+            out.append("- Loading right now: " + ", ".join(sorted(map(str, in_flight))))
     if warm:
         warm_parts = []
         for m in sorted(warm, key=lambda x: str(x.get("id"))):
@@ -605,7 +539,7 @@ def _logistics_lines(doc: dict, *, full: bool = False) -> list[str]:
             if isinstance(m.get("queue_depth"), int) and m["queue_depth"] > 0:
                 tags.append(f"queue={m['queue_depth']}")
             warm_parts.append(f"{m['id']}" + (f" [{', '.join(tags)}]" if tags else ""))
-        out.append("- Warm now: " + _limited_list(warm_parts, full=full))
+        out.append("- Warm now: " + ", ".join(warm_parts))
     else:
         out.append("- Warm now: none in this selection")
     policy = log.get("eviction_policy") if isinstance(log, Mapping) else None
@@ -648,19 +582,6 @@ def _route_example(route: dict, selected: dict | None) -> list[str]:
     # An omitted optional ID could silently select another model on this gateway.
     if selected is not None:
         example["model"] = selected["id"]
-        caps = selected.get("capabilities") or {}
-        if route["path"] in ("/v1/translate", "/translate"):
-            for key in ("source", "target"):
-                if language := _str(caps.get(key + "_language")):
-                    example[key] = language
-        if route["path"] == "/v1/text/classifications" and not caps.get("supports_classification"):
-            example["candidate_labels"] = ["positive", "neutral", "negative"]
-        if example.get("voice") == "<voice>":
-            voices = caps.get("voices")
-            if isinstance(voices, list) and voices and _str(voices[0]):
-                example["voice"] = voices[0]
-            elif caps.get("supports_saved_voices") or caps.get("supports_instructions"):
-                del example["voice"]  # Let the model choose its default.
     for param in re.findall(r"{([^}]+)}", route["path"]):
         if param in example:
             value = quote(str(example.pop(param)), safe="")
@@ -739,7 +660,7 @@ def render_llms_txt(
         "selects the target for the request.",
         "",
         *_access_lines(auth, dashboard=bool(links.get("dashboard"))),
-        *_logistics_lines(doc, full=effective_full),
+        *_logistics_lines(doc),
         "### MCP",
         "",
         "Use `muse_describe` to choose a tool. Media results are saved to local files.",
@@ -827,20 +748,16 @@ def render_llms_txt(
     for m in (mods if modality is not None else served):
         tag = m["modality"]
         url = f"{caps}?modality={quote(tag, safe='/')}"
+        # One order that expresses no preference: by model id.
         entries = sorted((by_id.get(mid) or {"id": mid} for mid in m["models"]),
-                         key=_first_to_try)
+                         key=lambda e: str(e.get("id")))
         if index:
-            usable = [entry["id"] for entry in entries if not entry.get("unservable_reason")]
-            choices = _limited_list(usable, full=False) if usable else "none currently servable"
-            summary = textwrap.shorten(
-                re.split(r"(?<=\.)\s+", str(m.get("summary") or ""), maxsplit=1)[0],
-                width=110, placeholder="…",
-            )
+            ids = ", ".join(str(entry["id"]) for entry in entries)
             lines.append(f"- [{tag}]({llms_url}?modality={quote(tag, safe='/')}): "
-                         f"{summary} Models: {choices}")
+                         f"{_first_sentence(m.get('summary'))} Models: {ids}")
             continue
         raw_summary = m.get("summary") or "(no description)"
-        summary = raw_summary if effective_full else _one_line(raw_summary, LLMS_MODALITY_SUMMARY_CHARS)
+        summary = raw_summary if effective_full else _first_sentence(raw_summary)
         lines.append(f"- [{tag}]({url}): {summary}")
         if effective_full:
             for item in m.get("use_for") or []:
@@ -857,13 +774,10 @@ def render_llms_txt(
                 if requirement := route_requirement(route):
                     lines.append(f"    - {requirement}")
                 lines.extend(_route_example(route, selected))
-        limit = len(entries) if effective_full else LLMS_MODELS_PER_MODALITY
-        for entry in entries[:limit]:
+        for entry in entries:
             lines.append("  - model " + _model_line(entry, loading=entry["id"] in loading))
             if note := entry.get("operator_note"):
                 lines.append("    - Operator opinion (advisory) — " + _one_line(note, 500))
-        if len(entries) > limit:
-            lines.append(f"  - and {len(entries) - limit} more (see {url})")
     lines += ["", "## Optional", ""]
     if idle:
         lines.append("No enabled models for " + ", ".join(idle) + ".")

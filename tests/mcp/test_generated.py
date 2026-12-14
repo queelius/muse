@@ -123,8 +123,11 @@ def test_description_has_summary_compat_and_model_lines(caps_doc, openapi_doc):
     summary = modality_discovery()["audio/speech"]["summary"]
     assert desc.startswith(summary)
     assert "openai:audio.speech" in desc
-    assert "kokoro-82m — good — kokoro-82m does audio/speech well." in desc
-    assert desc.index(summary) < desc.index("openai:") < desc.index("kokoro-82m —")
+    models_line = next(l for l in desc.splitlines() if l.startswith("Models: "))
+    assert "kokoro-82m" in models_line
+    # Tier and summary live in muse_describe, not in every tool description.
+    assert "good" not in models_line and "does audio/speech well" not in desc
+    assert desc.index(summary) < desc.index("openai:") < desc.index("Models: ")
 
 
 def test_chat_forces_stream_false(caps_doc, openapi_doc, fake_http, media_env):

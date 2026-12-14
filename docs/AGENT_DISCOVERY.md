@@ -91,8 +91,9 @@ Follow the links between guides to keep your selection. With `?model=`,
 both guides flag operations excluded by the model's declared capabilities.
 The full guide fills in the model ID and skips examples for excluded
 operations. For example, `triposr` can turn an image into a mesh, so its
-guide shows a form for `/v1/3d/from-image`. Replace remaining placeholders
-such as `<voice>` with supported values and check limits such as input size.
+guide shows a form for `/v1/3d/from-image`. The guide fills in nothing else.
+Replace remaining placeholders such as `<voice>` with values from the
+model's `capabilities` or `options`, and check limits such as input size.
 
 ```bash
 curl -fsS "$base/llms.txt?modality=audio/speech"
@@ -119,10 +120,12 @@ server-wide `server.logistics` snapshot even when you filter the model list.
    for masked edits or `supports_reference_images` for unmasked edits.
    Missing flags count as false unless the route sets `supported_by_default`.
    A music model with `supports_sfx: false` cannot serve sound effects.
-2. The compact guide lists servable models first. Residents precede cold
-   options within that group. The published quality tier and ID break ties.
-   The optional `operator_note` records a local opinion separately from
-   model capabilities. It has no effect on requests or list order.
+2. Both guides list models by ID and express no preference. The compact
+   index names every model of each modality on one line. A modality, model
+   or keyword filter shows each matching model's tier, state, memory and
+   summary. `quality_tier`, `summary`, `strengths` and `limits` are shipped
+   guidance. The optional `operator_note` records a local opinion separately
+   from model capabilities. It has no effect on requests or list order.
 3. `/status` reports a resident's current pool and charge, or a cold model's
    estimated placement and size. `last_cold_load_seconds` and `last_forward_ms`
    are past observations for that model and pool. Input size, concurrency and

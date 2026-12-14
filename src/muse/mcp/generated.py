@@ -228,9 +228,8 @@ def _description(mod: dict, route: dict, models: list[dict], from_openapi: bool,
     compat = f" (follows {route['compat']})" if route.get("compat") else ""
     lines.append(f"Route: {route['method']} {route['path']}{compat}.")
     if models:
-        lines.append("Models:")
-        lines += [f"- {m['id']} — {m.get('quality_tier') or 'untiered'} — "
-                  f"{m.get('summary') or ''}".rstrip(" —") for m in models]
+        lines.append("Models: " + ", ".join(m["id"] for m in models)
+                     + ". muse_describe gives each model's facts.")
     else:
         lines.append("No enabled model serves this route right now.")
     if not from_openapi:
