@@ -250,10 +250,10 @@ def test_load_curated_capabilities_non_dict_is_rejected():
 
 
 def test_load_curated_includes_whisper_entries():
-    """ASR curated shortcuts: whisper-tiny, whisper-base, whisper-large-v3."""
+    """ASR curated shortcuts: whisper-tiny, whisper-base, whisper-large-v3-turbo."""
     entries = load_curated()
     asr_ids = {e.id for e in entries if e.modality == "audio/transcription"}
-    assert {"whisper-tiny", "whisper-base", "whisper-large-v3"}.issubset(asr_ids)
+    assert {"whisper-tiny", "whisper-base", "whisper-large-v3-turbo"}.issubset(asr_ids)
     # Each points at a faster-whisper CT2 repo. The bundled trio are
     # Systran builds; community CT2 conversions (e.g. deepdml's turbo) are
     # equally valid, so assert the faster-whisper lineage, not the publisher.
@@ -300,9 +300,6 @@ def test_load_curated_includes_v046_model_refresh():
     modality named here."""
     by_id = {e.id: e for e in load_curated()}
     expected = {
-        "qwen3-0.6b-q4": "chat/completion",
-        "qwen3-4b-q4": "chat/completion",
-        "qwen3-8b-q4": "chat/completion",
         "qwen2.5-vl-7b-instruct": "chat/completion",
         "bge-m3": "embedding/text",
         "nomic-embed-text-v1.5": "embedding/text",
@@ -311,7 +308,6 @@ def test_load_curated_includes_v046_model_refresh():
         "dinov2-base": "image/embedding",
         "dinov2-large": "image/embedding",
         "rtdetr-v2-r50vd": "image/cv",
-        "yolos-small": "image/cv",
         "depth-anything-v2-large": "image/cv",
         "sam2.1-hiera-large": "image/segmentation",
     }
@@ -358,11 +354,6 @@ def test_load_curated_includes_animation_entries():
     e = by_id["animatediff-motion-v3"]
     assert e.bundled is True
     assert e.uri is None  # bundled entries don't have URIs
-
-    assert "animatelcm" in by_id
-    e = by_id["animatelcm"]
-    assert e.modality == "image/animation"
-    assert e.uri == "hf://wangfuyun/AnimateLCM"
 
 
 def test_load_curated_includes_stable_audio_open_1_0():

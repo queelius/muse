@@ -1,7 +1,7 @@
 """Regression guard: no runtime / bundled-script re-implements the helpers.
 
-Walks every module under ``src/muse/modalities/*/runtimes/*.py``,
-``src/muse/modalities/*/backends/*.py``, and ``src/muse/models/*.py``
+Walks every module under ``src/muse/modalities/*/runtimes/*.py`` and
+``src/muse/models/*.py``
 via Python's ``ast`` module and asserts:
 
   - No ``_select_device`` (or any function) re-implements the CUDA /
@@ -40,10 +40,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 def _collect_modules() -> list[pathlib.Path]:
-    """Return paths to every runtime / bundled-script / backend module."""
+    """Return paths to every runtime and bundled-script module."""
     patterns = (
         "src/muse/modalities/*/runtimes/*.py",
-        "src/muse/modalities/*/backends/*.py",
         "src/muse/models/*.py",
     )
     modules: list[pathlib.Path] = []

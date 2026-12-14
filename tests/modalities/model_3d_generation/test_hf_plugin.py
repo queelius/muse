@@ -71,11 +71,6 @@ def test_sniff_repo_name_hunyuan3d():
     assert HF_PLUGIN["sniff"](info) is True
 
 
-def test_sniff_repo_name_shap_e():
-    info = _fake_info(tags=[], repo_id="openai/shap-e")
-    assert HF_PLUGIN["sniff"](info) is True
-
-
 def test_sniff_false_unrelated_repo():
     info = _fake_info(tags=["text-generation"], repo_id="org/llm")
     assert HF_PLUGIN["sniff"](info) is False
@@ -102,9 +97,8 @@ def test_resolve_kebab_case_model_id():
     assert result.manifest["model_id"] == "triposr"
 
 
-def test_resolve_supports_image_to_3d_for_non_shape_e():
-    """Non-Shap-E repos declare supports_image_to_3d=True (the dominant
-    direction). Shap-E base is text-only and is tested separately."""
+def test_resolve_supports_image_to_3d():
+    """Every reviewed family declares supports_image_to_3d=True."""
     for repo_id in (
         "stabilityai/TripoSR",
         "JeffreyXiang/TRELLIS-image-large",
@@ -114,16 +108,6 @@ def test_resolve_supports_image_to_3d_for_non_shape_e():
         result = HF_PLUGIN["resolve"](repo_id, None, info)
         caps = result.manifest["capabilities"]
         assert caps["supports_image_to_3d"] is True, repo_id
-
-
-def test_resolve_shap_e_is_text_only():
-    """Shap-E base is text-to-3D only: supports_image_to_3d=False,
-    supports_text_to_3d=True."""
-    info = _fake_info(tags=["text-to-3d"], repo_id="openai/shap-e")
-    result = HF_PLUGIN["resolve"]("openai/shap-e", None, info)
-    caps = result.manifest["capabilities"]
-    assert caps["supports_image_to_3d"] is False
-    assert caps["supports_text_to_3d"] is True
 
 
 def test_resolve_supports_text_to_3d_for_trellis():
@@ -239,12 +223,6 @@ def test_installed_sdk_families_do_not_claim_transformers_remote_code():
             _fake_info(tags=["image-to-3d"], repo_id=repo_id),
         )
         assert "trust_remote_code" not in result.manifest["capabilities"]
-
-
-def test_resolve_supports_text_to_3d_for_shap_e():
-    info = _fake_info(tags=["text-to-3d"], repo_id="openai/shap-e")
-    result = HF_PLUGIN["resolve"]("openai/shap-e", None, info)
-    assert result.manifest["capabilities"]["supports_text_to_3d"] is True
 
 
 def test_resolve_supports_text_to_3d_false_for_triposr():

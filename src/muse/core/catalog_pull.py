@@ -303,11 +303,11 @@ def pull(
     Dispatch by identifier shape, with curated alias resolution.
 
     Resolution order:
-      1. Curated alias (e.g. "qwen3-8b-q4" from src/muse/curated.yaml):
+      1. Curated alias (e.g. "qwen3.5-4b-q4" from src/muse/curated.yaml):
          expands to the underlying URI or bundled id. The curated id is
          preserved as the catalog key, so the user sees the friendly id
          in `muse models list` rather than a synthesized resolver one.
-      2. Resolver URI (contains "://", e.g. "hf://Qwen/Qwen3-8B-GGUF@q4_k_m"):
+      2. Resolver URI (contains "://", e.g. "hf://unsloth/Qwen3.5-9B-GGUF@q4_k_m"):
          routed to the matching resolver, which synthesizes a manifest.
       3. Bare model_id (e.g. "kokoro-82m"): looked up in `known_models()`
          and pulled via the bundled-script path.
@@ -353,7 +353,7 @@ def pull(
         _run_automatic_storage_maintenance()
         if curated.uri:
             # Resolver-pulled curated entry, stored under the friendly
-            # curated id (e.g. qwen3-8b-q4), not the synthesized one.
+            # curated id (e.g. qwen3.5-4b-q4), not the synthesized one.
             with _model_pull_lock(curated.id):
                 return _pull_via_resolver(
                     curated.uri,
@@ -987,7 +987,7 @@ def _pull_via_resolver(
     allow_source_change: bool = False,
     _resolved: object | None = None,
 ) -> str:
-    """Pull a model via a resolver URI (e.g. hf://Qwen/Qwen3-8B-GGUF@q4_k_m).
+    """Pull a model via a resolver URI (e.g. hf://unsloth/Qwen3.5-9B-GGUF@q4_k_m).
 
     Resolves the URI, builds the per-model venv, downloads the weights and
     persists the synthesized manifest plus `source: <uri>` in catalog.json.

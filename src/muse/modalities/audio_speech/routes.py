@@ -1,8 +1,7 @@
 """FastAPI router for /v1/audio/speech.
 
-Ports narro/server.py's TTS handlers to muse's per-modality router
-pattern. The router is built with a registry reference so handlers
-look up backends by name.
+The router is built with a registry reference so handlers look up
+backends by name.
 """
 from __future__ import annotations
 
@@ -78,7 +77,6 @@ class SpeechRequest(BaseModel):
     response_format: str = Field(default="wav", pattern="^(wav|opus)$")
     stream: bool = False
     speed: float = 1.0
-    align: bool = False
     timestamps: bool = False
     instructions: str | None = Field(
         default=None, max_length=4096,
@@ -235,11 +233,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 "Streaming returns base64 PCM16 chunks; response_format "
                 f"{req.response_format!r} is only available without stream",
             )
-        if req.stream and req.align:
-            return error_response(
-                400, "alignment_not_streamable",
-                "Paragraph alignment (align) is not available while streaming",
-            )
         if req.timestamps and not capabilities.get("supports_word_timestamps"):
             return _timestamps_not_supported()
         if _instructions(req) is not None and not capabilities.get("supports_instructions"):
@@ -383,7 +376,7 @@ async def _non_stream(
 
     def _synth():
         with model._inference_lock:
-            kwargs = {"voice": req.voice, "speed": req.speed, "align": req.align}
+            kwargs = {"voice": req.voice, "speed": req.speed}
             if _instructions(req) is not None:
                 kwargs["instructions"] = req.instructions
             if req.timestamps:
@@ -425,8 +418,6 @@ async def _non_stream(
     headers = _provenance_headers(model, req, metadata, pronunciations, ignored)
     audio_sha256 = hashlib.sha256(body).hexdigest()
     headers["X-Muse-Audio-SHA256"] = audio_sha256
-    if req.align and result.metadata and "alignment" in result.metadata:
-        headers["X-Alignment"] = json.dumps(result.metadata["alignment"])
 
     if req.timestamps:
         measured = sum(word["measured"] for word in words)

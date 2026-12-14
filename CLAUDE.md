@@ -35,7 +35,7 @@ The package is organized around three plugin surfaces:
 - `src/muse/models/*.py`: flat directory of drop-in model scripts.
   Each `.py` file declares `MANIFEST: dict` + a `Model` class.
   Discovered at runtime by `discover_models`. Best for one-off models
-  with custom code (NV-Embed, Soprano).
+  with custom code (NV-Embed, Bark).
 - `muse.core.resolvers.*`: URI-addressable model sources. `muse pull
   hf://Qwen/Qwen3-8B-GGUF@q4_k_m` synthesizes a manifest, persists it
   in `catalog.json`, and routes requests through a generic runtime class
@@ -107,7 +107,7 @@ Modality backends implementing modality-specific protocols
   `hf_plugin_helpers.read_repo_json`). When nothing decides, the pull fails
   and asks for `muse pull <uri> --modality <tag>` (also the admin pull body
   `modality` and the MCP pull tool, which also take `id`, `base`,
-  `no_probe`). Presets only a person knows (turbo steps, AnimateLCM CFG)
+  `no_probe`). Presets only a person knows (turbo steps, distilled-model CFG)
   are written in `curated.yaml`. Exact reviewed repo-id tables (3D
   families, audio alignment, decision sources) are allowed.
 - `muse.core.curated`: loads `src/muse/curated.yaml` (hand-edited
@@ -144,17 +144,15 @@ Each modality subpackage (`src/muse/modalities/<mime_name>/`) contains:
 - `routes.py`: defines `build_router(registry) -> APIRouter`
 - `codec.py`: modality-specific encoding (wav/opus for audio; png/jpeg for images; base64 float32 for embeddings; SSE+OpenAI chunk shape for chat)
 - `runtimes/` (optional): *generic* runtime classes that serve many models from one implementation. `chat_completion/runtimes/llama_server.py:LlamaServerModel` serves any GGUF through a managed `llama-server`; `embedding_text/runtimes/sentence_transformers.py:SentenceTransformerModel` wraps any sentence-transformers repo. Runtime class paths are referenced by resolver-synthesized manifests.
-- `backends/` (optional): *private helpers* used by this modality's own model scripts. NOT a plugin surface. Only `audio_speech/backends/` exists (`base.py` with `voices_dir` + `BaseModel`; `transformers.py` with the Narro engine Soprano delegates to).
 - `audio_transcription/` was muse's first modality with multipart/form-data uploads (OpenAI Whisper wire shape). `routes.py` handles UploadFile + Form fields inline. As of v0.21.0, `image_generation/` is the second multipart consumer (`/v1/images/edits` + `/v1/images/variations`); v0.25.0 adds `image_upscale/` (`/v1/images/upscale`) as the third. Shared helpers live in `muse.modalities._common` (`uploads`: bounded upload reads, spooled temp files that are removed only after the backend returns, the fallback decode-error heuristic; `audio_decode`: TorchCodec decoding with typed errors; `audio_codec`: PCM16/WAV/Opus; `streaming`: the producer-thread SSE helper; `inference`: `run_locked`, `cap`, `check_text_batch`, `offload_call`, `result_images`, `produce_each`; `fields`: shared Form-field parsing; `video_codec`: mp4/webm/frames encoding; `gguf`: llama.cpp loading; `probe_audio`: the probe WAV; see docs/MODALITIES.md). Image inputs go through `_common/images` (typed 413/400 errors, decode off-loop); image routes run backend call plus encoding through `_common/inference.offload_call`. Routes look backends up with `registry.get_or_404(modality, model)` and read `registry.capabilities(modality, model)` (always a dict). Positive size caps read `config.get_positive(key)`.
 - `text_classification/` is muse's first modality whose internal MIME tag (`text/classification`) is broader than its primary URL route (`/v1/moderations`). The wire path is OpenAI-specific; v0.35.0 added the second route `/v1/text/classifications` on the same modality tag, sharing dataclasses + protocols. Two runtimes coexist: `HFTextClassifier` (existing, for fine-tuned classifier heads) and `HFZeroShotPipeline` (v0.35.0, wraps `transformers.pipeline("zero-shot-classification")`). Capability flags `supports_classification` and `supports_zero_shot` on the manifest gate which routes / runtime calls each model accepts: a request with `candidate_labels` against a model with `supports_zero_shot=False` returns 400 `zero_shot_not_supported`; the inverse mismatch returns 400 `candidate_labels_required`, and `/v1/moderations` against a zero-shot-only model returns 400 `classification_not_supported`. The HF plugin's `_resolve` dispatches to either runtime by the `zero-shot-classification` task alone; muse never reads the repo name. See docs/MODALITIES.md for the shared text caps.
 
-Four distinct concepts worth keeping straight:
+Three distinct concepts worth keeping straight:
 
 | Surface | Who writes it | Purpose |
 |---|---|---|
 | `muse/models/*.py` | bundled muse + users | public model scripts, one per model, discoverable |
 | `modalities/*/runtimes/*.py` | muse internal | generic runtimes, one class serves many models (GGUF, ST) |
-| `modalities/*/backends/*.py` | muse internal | private helpers shared inside a modality |
 | `muse.core.runtime_helpers` | muse internal | cross-modality utilities every runtime imports: `select_device` (cuda/mps/cpu auto-detect), `dtype_for_name` (string-to-torch.dtype map with `fp16`/`bf16`/`fp32` aliases), `set_inference_mode` (no-grad switch; literal token kept out of caller bodies via shared helper), `LoadTimer` (opt-in load-time logging context), `GGUF_DEFAULT_CONTEXT_LENGTH` (the 8192 default both the GGUF runtime and the chat resolver use). Added v0.31.0; consolidated ~30 per-runtime copies. The meta-test `tests/core/test_runtime_helpers_meta.py` AST-walks every runtime and bundled script to flag re-implementations |
 
 Each model script (`src/muse/models/<id>.py`) contains:
@@ -596,8 +594,7 @@ I/O conventions:
 - Media outputs are written to files and returned as path, sha256, model and
   revision. `out_path` names the file, else a content-named file lands in
   `mcp.output_dir` (env `MUSE_MCP_OUTPUT_DIR`, default `./muse-output`).
-  `preview: true` on image tools adds one inline 512 px PNG. `X-Alignment` is
-  surfaced as `response.alignment`.
+  `preview: true` on image tools adds one inline 512 px PNG.
 - A DISCOVERY route may declare `mcp_defaults` (`{argument: value}`), default arguments for its generated MCP tool (`muse.core.discovery`, `muse.mcp.generated`); an explicit user argument always wins. `muse_autotile` uses `{"response_format": "zip"}` because MCP saves outputs under content-hash names, which would break the `.tres` / `.tsx` -> `<name>_blob47.png` reference; the zip keeps the five names intact.
 - A DISCOVERY route may declare `text_media_fields` (`{json path: mime}`)
   for plain-text media; vectorize's `svg` is written as a UTF-8 `.svg` file.
@@ -887,8 +884,8 @@ The HF resolver sniffs the repo (`.gguf` -> chat/completion via
 --max-size-gb N` helps discover candidates. See `docs/RESOLVERS.md`.
 
 **3. Script path (for one-offs with custom code).** Models that need
-non-uniform behavior (NV-Embed's custom `encode` method, Soprano's
-Narro engine) get a hand-written script:
+non-uniform behavior (NV-Embed's custom `encode` method, Bark's
+voice presets) get a hand-written script:
 
 1. Write a `.py` file with a `MANIFEST` dict + `Model` class (see
    `docs/MODEL_SCRIPTS.md` for the full schema).

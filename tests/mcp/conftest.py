@@ -47,7 +47,7 @@ def _no_real_network(monkeypatch):
 
 # Two speech models so enum/description tests see more than one id.
 _NAMED = {
-    "audio/speech": ["kokoro-82m", "soprano-80m"],
+    "audio/speech": ["kokoro-82m", "bark-small"],
     "audio/alignment": ["qwen3-forced-aligner-0.6b"],
     "audio/transcription": ["whisper-base"],
     "audio/quality": ["utmos"],

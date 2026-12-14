@@ -70,7 +70,7 @@ def test_supervisor_serves_hunyuan3d_both_directions(tmp_path, monkeypatch):
     # sibling Trellis/Shape-E slow e2e tests).
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path / "muse-catalog"))
 
-    port = 18793  # avoid collisions (vlm=18790, shape-e=18791, trellis=18792)
+    port = 18793  # avoid collisions (vlm=18790, trellis=18792)
     proc = subprocess.Popen(
         [sys.executable, "-m", "muse.cli", "serve", "--port", str(port)],
         env={**os.environ},

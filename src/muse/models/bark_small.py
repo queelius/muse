@@ -17,20 +17,11 @@ import numpy as np
 
 from muse.modalities.audio_speech import AudioChunk, AudioResult
 
-# NOTE: voices_dir lives in audio_speech.backends.base, which has
-# unconditional module-top imports of torch + transformers. Importing
-# it at muse.models.bark_small module-top breaks discovery in the
-# supervisor process (which has no ML deps) with "No module named
-# 'transformers'". We defer the import inside _voices_dir() so it only
-# fires when Bark is actually instantiated (in its own venv where
-# transformers is installed).
-
 logger = logging.getLogger(__name__)
 
 
 def _voices_dir(model_id: str):
-    """Deferred import shim for audio_speech.backends.base.voices_dir."""
-    from muse.modalities.audio_speech.backends.base import voices_dir
+    from muse.modalities.audio_speech.voices import voices_dir
     return voices_dir(model_id)
 
 BARK_SAMPLE_RATE = 24000

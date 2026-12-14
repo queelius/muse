@@ -1,7 +1,7 @@
 """Shared CPU-offload dispatch for diffusers pipelines.
 
-WanRuntime and CogVideoXRuntime (the bundled wan2_1_t2v_1_3b script
-aliases WanRuntime) and the image reference runtime
+WanRuntime (the bundled wan2_1_t2v_1_3b script aliases it) and the
+image reference runtime
 (``image_generation/runtimes/reference.py``) place their pipeline the
 same way: either the whole-pipeline `.to(device)` move, or one of
 diffusers' two CPU offload modes. This module is the single place that

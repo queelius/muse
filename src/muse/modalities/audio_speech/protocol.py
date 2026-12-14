@@ -30,7 +30,7 @@ class AudioResult:
     Attributes:
         audio: Float32 waveform in [-1, 1], shape ``(samples,)``.
         sample_rate: Audio sample rate in Hz.
-        metadata: Model-specific extras (e.g. alignment data, entropy).
+        metadata: Model-specific extras (e.g. token spans, voice).
     """
     audio: np.ndarray
     sample_rate: int
@@ -69,7 +69,7 @@ class TTSModel(Protocol):
 
     @property
     def model_id(self) -> str:
-        """Unique identifier for this model (e.g. ``"soprano-80m"``)."""
+        """Unique identifier for this model (e.g. ``"kokoro-82m"``)."""
         ...
 
     @property

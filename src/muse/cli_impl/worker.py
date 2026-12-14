@@ -2,7 +2,7 @@
 multiple models from the same venv) and starts uvicorn.
 
 Invoked by the supervisor (`muse serve`) via subprocess:
-    <venv>/bin/python -m muse.cli _worker --port 9001 --model soprano-80m
+    <venv>/bin/python -m muse.cli _worker --port 9001 --model kokoro-82m
 
 Can also be run standalone for debugging. Not advertised in top-level help.
 """

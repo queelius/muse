@@ -3,12 +3,10 @@
 Sniffs HF repos that ship a complete diffusers pipeline (model_index.json
 sibling), advertise the `text-to-video` task, and whose pipeline class is
 an AnimateDiff one (`AnimateDiff*`, read from the Hub's config summary or
-the `diffusers:<Class>` tag). AnimateLCM is the canonical match. The repo
-name is never consulted.
+the `diffusers:<Class>` tag). The repo name is never consulted.
 
 Step and guidance defaults are the runtime's (25 steps, CFG 7.5) unless a
-curated entry states them; AnimateLCM's 4-step, CFG 1.0 schedule is
-written in its curated entry.
+curated entry states them.
 
 The plugin pairs every match with one immutable SD 1.5 base
 (`emilianJR/epiCRealism`) and pulls both repositories as a local bundle.

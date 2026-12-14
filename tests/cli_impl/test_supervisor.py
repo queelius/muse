@@ -69,18 +69,18 @@ class TestSpawnWorker:
     def test_spawn_worker_invokes_venv_python_with_worker_subcommand(self, mock_popen):
         mock_popen.return_value = MagicMock(pid=12345)
         spec = WorkerSpec(
-            models=["soprano-80m"],
-            python_path="/venvs/soprano-80m/bin/python",
+            models=["bark-small"],
+            python_path="/venvs/bark-small/bin/python",
             port=9001,
         )
         from muse.cli_impl.supervisor import spawn_worker
         spawn_worker(spec, device="cpu")
         mock_popen.assert_called_once()
         args = mock_popen.call_args.args[0]
-        assert args[0] == "/venvs/soprano-80m/bin/python"
+        assert args[0] == "/venvs/bark-small/bin/python"
         assert args[1:4] == ["-m", "muse.cli", "_worker"]
         assert "--port" in args and "9001" in args
-        assert "--model" in args and "soprano-80m" in args
+        assert "--model" in args and "bark-small" in args
         assert "--device" in args and "cpu" in args
         assert spec.process is mock_popen.return_value
         kwargs = mock_popen.call_args.kwargs

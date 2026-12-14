@@ -376,7 +376,7 @@ def test_build_model_entry_owned_by_defaults_to_muse_without_hf_repo():
 
     # No hf_repo (bundled custom model): owned_by falls back to "muse".
     e = build_model_entry(
-        "soprano", "audio/speech", {},
+        "custom-tts", "audio/speech", {},
         loaded=False, last_loaded_at=None, unservable_reason=None,
     )
     assert e["owned_by"] == "muse"

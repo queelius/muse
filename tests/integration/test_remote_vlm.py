@@ -93,28 +93,6 @@ def test_protocol_legacy_string_content_unaffected(openai_client, chat_model):
     assert r.choices[0].message.content
 
 
-def test_protocol_multi_image_rejected_when_unsupported(openai_client):
-    """Sending 2 images to llava-1.5-7b (supports_multi_image=False)
-    returns 400 too_many_images. Skip if llava-1.5-7b not loaded."""
-    models = {m.id for m in openai_client.models.list().data}
-    if "llava-1.5-7b" not in models:
-        pytest.skip("llava-1.5-7b not on server")
-    from openai import BadRequestError
-    with pytest.raises(BadRequestError) as exc:
-        openai_client.chat.completions.create(
-            model="llava-1.5-7b",
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "compare"},
-                    {"type": "image_url", "image_url": {"url": _data_url_for_color("red")}},
-                    {"type": "image_url", "image_url": {"url": _data_url_for_color("blue")}},
-                ],
-            }],
-        )
-    assert "too_many_images" in str(exc.value)
-
-
 def test_observe_smolvlm_describes_simple_image(openai_client, vlm_loaded):
     """Watchdog: not a hard assertion. Logs the description so a human
     can spot quality drift across runs."""

@@ -69,7 +69,6 @@ INPUT_FETCH_TOTAL_TIMEOUT = 1800.0
 _REF = "#/components/schemas/"
 # Response headers surfaced as keys in ``response``.
 DATA_HEADERS = {
-    "x-alignment": "alignment",
     "x-muse-voice": "voice",
     "x-muse-speed": "speed",
     "x-muse-ignored": "ignored",
@@ -694,7 +693,7 @@ def _render(resp: Any, gen: GeneratedTool, *, out_path: str | None,
     for header, key in DATA_HEADERS.items():
         if header in resp.headers:
             value = resp.headers[header]
-            if header in {"x-alignment", "x-muse-speed"}:
+            if header == "x-muse-speed":
                 try:
                     value = json.loads(value)
                 except ValueError:

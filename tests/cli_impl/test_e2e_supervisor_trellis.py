@@ -111,7 +111,7 @@ def test_supervisor_serves_trellis_image_to_3d(tmp_path, monkeypatch):
 
     # trellis-image is a resolver-pulled (curated) model; the supervisor
     # discovers it from catalog.json. Use an unusual port to avoid
-    # collisions with other slow-lane tests (18790=shap-e, 18780=vlm).
+    # collisions with other slow-lane tests (18780=vlm).
     port = 18792
     proc = subprocess.Popen(
         [

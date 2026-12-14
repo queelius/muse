@@ -197,9 +197,9 @@ class TestExtractModel:
         request = MagicMock()
         request.method = "POST"
         request.headers = {"content-type": "application/json"}
-        request.body = AsyncMock(return_value=b'{"input":"hi","model":"soprano-80m"}')
+        request.body = AsyncMock(return_value=b'{"input":"hi","model":"bark-small"}')
         model = await extract_model_from_request(request)
-        assert model == "soprano-80m"
+        assert model == "bark-small"
 
     @pytest.mark.asyncio
     async def test_returns_none_when_body_has_no_model(self):
@@ -372,8 +372,8 @@ class TestExtractModel:
 
 class TestWorkerRoute:
     def test_worker_route_stores_model_and_url(self):
-        r = WorkerRoute(model_id="soprano-80m", worker_url="http://127.0.0.1:9001")
-        assert r.model_id == "soprano-80m"
+        r = WorkerRoute(model_id="bark-small", worker_url="http://127.0.0.1:9001")
+        assert r.model_id == "bark-small"
         assert r.worker_url == "http://127.0.0.1:9001"
 
 
@@ -498,7 +498,7 @@ class TestBuildGateway:
     def test_worker_ports_are_not_exposed(self):
         """R16: /_gateway-info (unauthenticated, listed internal worker
         ports) is gone; unknown paths now 404 before routing."""
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         r = TestClient(_gateway(routes)).get("/_gateway-info")
         assert r.status_code == 404
         assert r.json()["error"]["code"] == "not_found"
@@ -509,13 +509,13 @@ class TestBuildGateway:
         assert r.status_code == 204
 
     def test_unknown_route_returns_404_with_suggestion_and_never_acquires(self):
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes)
         client = TestClient(app)
 
         # Even with a valid model, a typo'd URL must 404 immediately without
         # triggering director.acquire or a cold load.
-        r = client.post("/v1/audio/align", json={"model": "soprano-80m"})
+        r = client.post("/v1/audio/align", json={"model": "bark-small"})
         assert r.status_code == 404
         body = r.json()["error"]
         assert body["code"] == "not_found"
@@ -523,25 +523,25 @@ class TestBuildGateway:
         app.state.routes_state.director.acquire.assert_not_called()
 
     def test_wrong_method_returns_405_and_never_acquires(self):
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes)
         client = TestClient(app)
 
-        r = client.get("/v1/audio/speech", params={"model": "soprano-80m"})
+        r = client.get("/v1/audio/speech", params={"model": "bark-small"})
         assert r.status_code == 405
         assert r.headers.get("allow") == "POST"
         assert r.json()["error"]["code"] == "method_not_allowed"
         app.state.routes_state.director.acquire.assert_not_called()
 
     def test_modality_mismatch_returns_400_and_never_acquires(self):
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes)
         client = TestClient(app)
 
         r = client.post(
             "/v1/audio/transcriptions",
             files={"file": ("a.wav", b"FAKEWAV", "audio/wav")},
-            data={"model": "soprano-80m"},
+            data={"model": "bark-small"},
         )
         assert r.status_code == 400
         body = r.json()["error"]
@@ -555,7 +555,7 @@ class TestProxy:
     def test_proxy_rejects_oversized_body_before_outbound_http(self):
         routes = [
             WorkerRoute(
-                model_id="soprano-80m", worker_url="http://127.0.0.1:9001",
+                model_id="bark-small", worker_url="http://127.0.0.1:9001",
             )
         ]
         app = _gateway(routes, max_request_body_bytes=48)
@@ -564,7 +564,7 @@ class TestProxy:
         with patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_client_cls:
             response = client.post(
                 "/v1/audio/speech",
-                json={"model": "soprano-80m", "input": "x" * 128},
+                json={"model": "bark-small", "input": "x" * 128},
             )
 
         assert response.status_code == 413
@@ -584,7 +584,7 @@ class TestProxy:
     def test_non_string_or_empty_model_returns_invalid_model(self, model):
         app = _gateway([
             WorkerRoute(
-                model_id="soprano-80m",
+                model_id="bark-small",
                 worker_url="http://127.0.0.1:9001",
             ),
         ])
@@ -610,7 +610,7 @@ class TestProxy:
         assert response.json()["error"]["code"] == "invalid_model"
 
     def test_proxy_forwards_post_to_matching_worker(self):
-        routes = [WorkerRoute(model_id="soprano-80m", worker_url="http://127.0.0.1:9001")]
+        routes = [WorkerRoute(model_id="bark-small", worker_url="http://127.0.0.1:9001")]
         app = _gateway(routes)
         app.state.routes_state.workers[0].worker_nonce = "fixture-control"
         client = TestClient(app)
@@ -638,7 +638,7 @@ class TestProxy:
             r = client.post(
                 "/v1/audio/speech",
                 headers={"Authorization": "Bearer fixture", "Cookie": "private=test", ACCESS_HEADER: "caller"},
-                json={"input": "hi", "model": "soprano-80m"},
+                json={"input": "hi", "model": "bark-small"},
             )
 
         assert r.status_code == 200
@@ -655,7 +655,7 @@ class TestProxy:
         assert target_url == "http://127.0.0.1:9001/v1/audio/speech"
 
     def test_proxy_returns_404_openai_envelope_for_unknown_model(self):
-        routes = [WorkerRoute(model_id="soprano-80m", worker_url="http://127.0.0.1:9001")]
+        routes = [WorkerRoute(model_id="bark-small", worker_url="http://127.0.0.1:9001")]
         app = _gateway(routes)
         client = TestClient(app)
 
@@ -728,7 +728,7 @@ class TestProxy:
 
     def test_proxy_returns_400_when_model_not_specified(self):
         """POST without a model field: 400 (client must provide routing info)."""
-        routes = [WorkerRoute(model_id="soprano-80m", worker_url="http://127.0.0.1:9001")]
+        routes = [WorkerRoute(model_id="bark-small", worker_url="http://127.0.0.1:9001")]
         app = _gateway(routes)
         client = TestClient(app)
 
@@ -742,7 +742,7 @@ class TestProxy:
 class TestAggregation:
     def test_v1_models_aggregates_across_workers(self):
         routes = [
-            WorkerRoute("soprano-80m", "http://127.0.0.1:9001"),
+            WorkerRoute("bark-small", "http://127.0.0.1:9001"),
             WorkerRoute("sd-turbo", "http://127.0.0.1:9002"),
         ]
         app = _gateway(routes)
@@ -757,7 +757,7 @@ class TestAggregation:
 
             responses_by_url = {
                 "http://127.0.0.1:9001/v1/models": make_resp([
-                    {"id": "soprano-80m", "modality": "audio/speech", "object": "model"},
+                    {"id": "bark-small", "modality": "audio/speech", "object": "model"},
                 ]),
                 "http://127.0.0.1:9002/v1/models": make_resp([
                     {"id": "sd-turbo", "modality": "image/generation", "object": "model"},
@@ -777,12 +777,12 @@ class TestAggregation:
         assert r.status_code == 200
         data = r.json()["data"]
         ids = {m["id"] for m in data}
-        assert ids == {"soprano-80m", "sd-turbo"}
+        assert ids == {"bark-small", "sd-turbo"}
 
     def test_v1_models_skips_unreachable_workers(self):
         """If a worker is down, its models are omitted (not a 500)."""
         routes = [
-            WorkerRoute("soprano-80m", "http://127.0.0.1:9001"),
+            WorkerRoute("bark-small", "http://127.0.0.1:9001"),
             WorkerRoute("sd-turbo", "http://127.0.0.1:9999"),  # down
         ]
         app = _gateway(routes)
@@ -791,7 +791,7 @@ class TestAggregation:
         with patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_client_cls:
             r_ok = MagicMock(status_code=200)
             r_ok.json.return_value = {"object": "list", "data": [
-                {"id": "soprano-80m", "modality": "audio/speech", "object": "model"},
+                {"id": "bark-small", "modality": "audio/speech", "object": "model"},
             ]}
 
             async def fake_get(url, **kwargs):
@@ -808,11 +808,11 @@ class TestAggregation:
             r = client.get("/v1/models")
         assert r.status_code == 200
         ids = {m["id"] for m in r.json()["data"]}
-        assert ids == {"soprano-80m"}
+        assert ids == {"bark-small"}
 
     def test_health_aggregates_worker_status(self):
         routes = [
-            WorkerRoute("soprano-80m", "http://127.0.0.1:9001"),
+            WorkerRoute("bark-small", "http://127.0.0.1:9001"),
             WorkerRoute("sd-turbo", "http://127.0.0.1:9002"),
         ]
         app = _gateway(routes)
@@ -826,7 +826,7 @@ class TestAggregation:
 
             responses = {
                 "http://127.0.0.1:9001/health": make_resp({
-                    "status": "ok", "modalities": ["audio/speech"], "models": ["soprano-80m"],
+                    "status": "ok", "modalities": ["audio/speech"], "models": ["bark-small"],
                 }),
                 "http://127.0.0.1:9002/health": make_resp({
                     "status": "ok", "modalities": ["image/generation"], "models": ["sd-turbo"],
@@ -846,7 +846,7 @@ class TestAggregation:
         body = r.json()
         assert body["status"] == "ok"
         assert set(body["modalities"]) == {"audio/speech", "image/generation"}
-        assert set(body["models"]) == {"soprano-80m", "sd-turbo"}
+        assert set(body["models"]) == {"bark-small", "sd-turbo"}
 
     def test_v1_models_survives_worker_returning_non_json_body(self):
         """A worker that answers 200 with a non-JSON body (garbage, a
@@ -857,7 +857,7 @@ class TestAggregation:
         past the httpx-only except and through a bare asyncio.gather.
         """
         routes = [
-            WorkerRoute("soprano-80m", "http://127.0.0.1:9001"),
+            WorkerRoute("bark-small", "http://127.0.0.1:9001"),
             WorkerRoute("sd-turbo", "http://127.0.0.1:9002"),
         ]
         app = _gateway(routes)
@@ -866,7 +866,7 @@ class TestAggregation:
         with patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_client_cls:
             r_ok = MagicMock(status_code=200)
             r_ok.json.return_value = {"object": "list", "data": [
-                {"id": "soprano-80m", "modality": "audio/speech", "object": "model"},
+                {"id": "bark-small", "modality": "audio/speech", "object": "model"},
             ]}
             r_bad = MagicMock(status_code=200)
             r_bad.json.side_effect = ValueError("Expecting value: line 1 column 1")
@@ -886,12 +886,12 @@ class TestAggregation:
 
         assert r.status_code == 200
         ids = {m["id"] for m in r.json()["data"]}
-        assert ids == {"soprano-80m"}
+        assert ids == {"bark-small"}
 
     def test_health_survives_worker_returning_non_json_body(self):
         """Mirror of the /v1/models regression above, for /health."""
         routes = [
-            WorkerRoute("soprano-80m", "http://127.0.0.1:9001"),
+            WorkerRoute("bark-small", "http://127.0.0.1:9001"),
             WorkerRoute("sd-turbo", "http://127.0.0.1:9002"),
         ]
         app = _gateway(routes)
@@ -900,7 +900,7 @@ class TestAggregation:
         with patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_client_cls:
             r_ok = MagicMock(status_code=200)
             r_ok.json.return_value = {
-                "status": "ok", "modalities": ["audio/speech"], "models": ["soprano-80m"],
+                "status": "ok", "modalities": ["audio/speech"], "models": ["bark-small"],
             }
             r_bad = MagicMock(status_code=200)
             r_bad.json.side_effect = ValueError("not json")
@@ -922,7 +922,7 @@ class TestAggregation:
         body = r.json()
         # One bad poll is not an outage: the monitor's verdict decides.
         assert body["status"] == "ok"
-        assert "soprano-80m" in body["models"]
+        assert "bark-small" in body["models"]
         assert "sd-turbo" not in body["models"]
 
     def test_health_degraded_when_any_worker_down(self):
@@ -931,7 +931,7 @@ class TestAggregation:
         from muse.cli_impl.supervisor import _FAILURE_THRESHOLD
 
         routes = [
-            WorkerRoute("soprano-80m", "http://127.0.0.1:9001"),
+            WorkerRoute("bark-small", "http://127.0.0.1:9001"),
             WorkerRoute("sd-turbo", "http://127.0.0.1:9002"),
         ]
         app = _gateway(routes)
@@ -945,7 +945,7 @@ class TestAggregation:
         with patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_client_cls:
             r_ok = MagicMock(status_code=200)
             r_ok.json.return_value = {
-                "status": "ok", "modalities": ["audio/speech"], "models": ["soprano-80m"],
+                "status": "ok", "modalities": ["audio/speech"], "models": ["bark-small"],
             }
 
             async def fake_get(url, **kwargs):
@@ -968,7 +968,7 @@ class TestAggregation:
 class TestStreaming:
     def test_sse_stream_is_relayed_chunk_by_chunk(self):
         """A `stream: true` response (text/event-stream) must pass through."""
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes)
         client = TestClient(app)
 
@@ -1000,7 +1000,7 @@ class TestStreaming:
             mock_client_cls.return_value = mock_client
 
             r = client.post("/v1/audio/speech", json={
-                "input": "hi", "model": "soprano-80m", "stream": True,
+                "input": "hi", "model": "bark-small", "stream": True,
             })
 
         assert r.status_code == 200
@@ -1021,7 +1021,7 @@ class TestAsyncClientLifecycle:
         import httpx
         from muse.cli_impl import gateway as gateway_mod
 
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -1039,7 +1039,7 @@ class TestAsyncClientLifecycle:
 
             r = client.post(
                 "/v1/audio/speech",
-                json={"input": "hi", "model": "soprano-80m"},
+                json={"input": "hi", "model": "bark-small"},
             )
 
             # Transport failures are normalized instead of surfacing a bare
@@ -1051,7 +1051,7 @@ class TestAsyncClientLifecycle:
             mock_client.aclose.assert_awaited_once()
 
     def test_stream_open_timeout_maps_504(self):
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -1067,7 +1067,7 @@ class TestAsyncClientLifecycle:
 
             r = client.post(
                 "/v1/audio/speech",
-                json={"input": "hi", "model": "soprano-80m"},
+                json={"input": "hi", "model": "bark-small"},
             )
 
         assert r.status_code == 504
@@ -1075,7 +1075,7 @@ class TestAsyncClientLifecycle:
         mock_client.aclose.assert_awaited_once()
 
     def test_cleanup_failure_does_not_mask_transport_error(self):
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -1091,7 +1091,7 @@ class TestAsyncClientLifecycle:
 
             r = client.post(
                 "/v1/audio/speech",
-                json={"input": "hi", "model": "soprano-80m"},
+                json={"input": "hi", "model": "bark-small"},
             )
 
         assert r.status_code == 502
@@ -1199,7 +1199,7 @@ class TestAggregationTimeout:
     def test_v1_models_default_aggregation_timeout_is_5s(self):
         """Unchanged default: no aggregation_timeout given -> 5.0s, same
         as before this fix."""
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes)
         client = TestClient(app)
 
@@ -1221,7 +1221,7 @@ class TestAggregationTimeout:
         mock_client_cls.assert_called_once_with(timeout=5.0, trust_env=False, verify=ANY)
 
     def test_v1_models_uses_configured_aggregation_timeout(self):
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes, aggregation_timeout=12.5)
         client = TestClient(app)
 
@@ -1243,7 +1243,7 @@ class TestAggregationTimeout:
         mock_client_cls.assert_called_once_with(timeout=12.5, trust_env=False, verify=ANY)
 
     def test_health_uses_configured_aggregation_timeout(self):
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes, aggregation_timeout=12.5)
         client = TestClient(app)
 
@@ -1270,7 +1270,7 @@ class TestAggregationTimeout:
         """The `None` sentinel (build_gateway's default) resolves through
         muse.core.config, so MUSE_AGGREGATION_TIMEOUT_SECONDS works too."""
         monkeypatch.setenv("MUSE_AGGREGATION_TIMEOUT_SECONDS", "9.0")
-        routes = [WorkerRoute("soprano-80m", "http://127.0.0.1:9001")]
+        routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes)
         client = TestClient(app)
 

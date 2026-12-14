@@ -9,8 +9,7 @@ substring of the name: a fork or another family (Wonder3D, InstantMesh)
 is refused rather than falling back to a runtime that fails at load.
 Priority 110, same slot as the other modality-specific plugins.
 
-Per-family dispatch via _family_for(): Shap-E routes to ShapERuntime,
-TRELLIS to TRELLISRuntime, Hunyuan3D-2 to Hunyuan3DRuntime and TripoSR
+Per-family dispatch via _family_for(): TRELLIS routes to TRELLISRuntime, Hunyuan3D-2 to Hunyuan3DRuntime and TripoSR
 to TripoSRRuntime. Adding a repo means adding its id to a family after
 checking that the runtime loads it; adding a family means one _Family
 entry plus a runtime file.
@@ -39,9 +38,6 @@ from muse.core.hf_plugin_helpers import hf_model_id, hf_repo_license
 _TRIPOSR_RUNTIME_PATH = (
     "muse.modalities.model_3d_generation.runtimes.triposr:TripoSRRuntime"
 )
-_SHAPE_E_RUNTIME_PATH = (
-    "muse.modalities.model_3d_generation.runtimes.shape_e:ShapERuntime"
-)
 
 # pip_extras audit philosophy: declare every direct + transitive import
 # the runtime can hit at load time. tsr is the canonical TripoSR pip
@@ -58,12 +54,6 @@ _TRIPOSR_PIP_EXTRAS: tuple[str, ...] = (
     "omegaconf",
     "einops",
     "huggingface_hub",
-)
-_SHAPE_E_PIP_EXTRAS: tuple[str, ...] = (
-    "torch>=2.1.0",
-    "diffusers>=0.27.0",
-    "transformers",
-    "trimesh",
 )
 _TRELLIS_RUNTIME_PATH = (
     "muse.modalities.model_3d_generation.runtimes.trellis:TRELLISRuntime"
@@ -178,7 +168,7 @@ class _Family:
       pip_extras: per-model pip dependencies installed into the model venv.
       python_sources: reviewed non-packaged source trees installed into the venv.
       capability_overrides: dict merged over the default capabilities block;
-        values here win. Shap-E uses this to flip image/text support flags.
+        values here win (image/text support flags).
       system_packages: OS-level packages (e.g. libGL) needed by the runtime.
         Empty for most families; Wonder3D / TRELLIS may declare libGL.
     """
@@ -192,15 +182,6 @@ class _Family:
 
 
 _FAMILIES: tuple[_Family, ...] = (
-    _Family(  # Shap-E (unchanged from v0.43.x)
-        repos=("openai/shap-e",),
-        runtime_path=_SHAPE_E_RUNTIME_PATH,
-        pip_extras=_SHAPE_E_PIP_EXTRAS,
-        capability_overrides={
-            "supports_image_to_3d": False,
-            "supports_text_to_3d": True,
-        },
-    ),
     _Family(  # TRELLIS (unchanged from v0.44.0)
         repos=("jeffreyxiang/trellis-image-large",),
         runtime_path=_TRELLIS_RUNTIME_PATH,
@@ -286,8 +267,7 @@ def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
     """Synthesize a ResolvedModel by dispatching to the matching _Family.
 
     The per-family registry (_FAMILIES) selects the runtime by exact repo
-    id. Current families: Shap-E (text-to-3D),
-    TRELLIS (image-to-3D, installed SDK), Hunyuan3D-2 (both
+    id. Current families: TRELLIS (image-to-3D, installed SDK), Hunyuan3D-2 (both
     directions, installed SDK), TripoSR (image-to-3D). Any other repo
     raises ResolverError: curated pulls name the modality and skip the
     sniff, so this is the gate that keeps Wonder3D and friends from

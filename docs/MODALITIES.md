@@ -14,11 +14,9 @@ Words without native measurements have `measured: false`; no silent timing
 fallback is presented as measured. `pronunciations` keeps respellings or IPA
 separate from display text. Kokoro native times come from its English pipeline
 (`lang_code`, always "a" in muse today), so non-English voices get timings from
-English G2P; models without native timings and streaming timestamps return 400. Legacy
-`align` / `X-Alignment` remains Soprano paragraph timing. `stream: true`
-returns base64 PCM16 SSE chunks, so it rejects `response_format: opus` (400
-`format_not_streamable`) and `align` (400 `alignment_not_streamable`) instead
-of dropping them. Speech and chat streaming share
+English G2P; models without native timings and streaming timestamps return 400.
+`stream: true` returns base64 PCM16 SSE chunks, so it rejects
+`response_format: opus` (400 `format_not_streamable`) instead of dropping it. Speech and chat streaming share
 `muse.modalities._common.streaming.threaded_sse_response`, which starts
 the producer thread on the body's first iteration and, from the response's
 own `__call__`, always sets the cancel flag and closes the generator when
@@ -38,7 +36,7 @@ Speech `speed` takes effect only on models with `supports_speed: true`
 refuses: other models synthesize at 1.0, `X-Muse-Speed` states the speed
 used, and `X-Muse-Ignored: speed` names the ignored field. With
 `timestamps: true` the JSON body carries the same facts in `speed` and
-`ignored`. Bark, Soprano, Supertonic and both Qwen3-TTS models declare
+`ignored`. Bark, Supertonic and both Qwen3-TTS models declare
 `supports_speed: false`.
 
 ## Designed and saved voices
@@ -824,9 +822,8 @@ override affects all video models.
 | `model` | Transfer whole components, trading more device memory for fewer transfers. |
 | `off` | Keep the pipeline on the selected device. |
 
-Muse provides Wan and CogVideoX runtimes. Check the individual catalog
-notes before selecting other families. For example, `ltx-video` uses an
-untested Wan fallback.
+Muse provides a Wan runtime. Mochi and HunyuanVideo pipelines resolve to
+it as an untested fallback.
 
 ## 3D generation
 
@@ -835,7 +832,7 @@ Select a `3d/generation` model by direction. A mismatch returns 400
 
 | POST path | Required input | Capability | Example models |
 | --- | --- | --- | --- |
-| `/v1/3d/generations` | JSON `model` and `prompt` | `supports_text_to_3d` | `shap-e`, `hunyuan3d-2` |
+| `/v1/3d/generations` | JSON `model` and `prompt` | `supports_text_to_3d` | `hunyuan3d-2` |
 | `/v1/3d/from-image` | Multipart `model` and `image` | `supports_image_to_3d` | `triposr`, `trellis-image`, `hunyuan3d-2` |
 
 The image route preserves transparency for runtimes that use it. Its
@@ -843,8 +840,8 @@ byte limit is `limits.model_3d_input_max_bytes`. Both routes accept `n`
 and `seed` and return GLB assets as `data[].b64_json`. Request
 `response_format=url` for inline data URLs.
 
-The Hub resolver recognizes TripoSR, Shap-E, TRELLIS and Hunyuan3D by
-family name. TRELLIS and Hunyuan3D use their own SDKs and can require
+The Hub resolver recognizes TripoSR, TRELLIS and Hunyuan3D by their
+reviewed repository ids. TRELLIS and Hunyuan3D use their own SDKs and can require
 native CUDA dependencies. Hunyuan3D text generation first creates an
 image, then converts it to a mesh.
 

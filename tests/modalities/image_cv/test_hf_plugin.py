@@ -257,10 +257,10 @@ def test_resolve_metric_or_zoedepth_in_the_name_is_ignored():
 def test_resolve_relative_depth_metric_false():
     info = _fake_info(
         tags=["depth-estimation"],
-        repo_id="depth-anything/Depth-Anything-V2-Base-hf",
+        repo_id="depth-anything/Depth-Anything-V2-Large-hf",
     )
     result = HF_PLUGIN["resolve"](
-        "depth-anything/Depth-Anything-V2-Base-hf", None, info,
+        "depth-anything/Depth-Anything-V2-Large-hf", None, info,
     )
     assert result.manifest["capabilities"]["metric_depth"] is False
 
@@ -290,10 +290,10 @@ def test_resolve_depth_omits_timm_in_pip_extras():
 
 def test_resolve_model_id_kebab_case():
     info = _fake_info(
-        tags=["depth-estimation"], repo_id="Intel/DPT-Large",
+        tags=["depth-estimation"], repo_id="Intel/ZoeDepth-NYU-KITTI",
     )
-    result = HF_PLUGIN["resolve"]("Intel/DPT-Large", None, info)
-    assert result.manifest["model_id"] == "dpt-large"
+    result = HF_PLUGIN["resolve"]("Intel/ZoeDepth-NYU-KITTI", None, info)
+    assert result.manifest["model_id"] == "zoedepth-nyu-kitti"
 
 
 # ---------- Search ----------

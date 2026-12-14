@@ -122,7 +122,7 @@ _PLUGIN_CASES = (
     ),
     _case(
         "muse.modalities.image_animation.hf",
-        "wangfuyun/AnimateLCM",
+        "org/animatediff-fused",
         files=("model_index.json",),
         tags=("text-to-video",),
     ),
@@ -133,7 +133,7 @@ _PLUGIN_CASES = (
     ),
     _case(
         "muse.modalities.image_embedding.hf",
-        "openai/clip-vit-base-patch32",
+        "openai/clip-vit-large-patch14",
         tags=("zero-shot-image-classification",),
     ),
     _case(

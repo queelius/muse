@@ -1,6 +1,6 @@
 """Hunyuan3DRuntime: mocked-dep tests.
 
-Sentinel restoration matches the sibling Shap-E / TRELLIS pattern.
+Sentinel restoration matches the sibling TRELLIS pattern.
 Mocks reflect the REAL Hunyuan3D-2 SDK API (verified 2026-05-06 against
 https://github.com/Tencent/Hunyuan3D-2, NOT inferred from the spec's
 speculative shape).

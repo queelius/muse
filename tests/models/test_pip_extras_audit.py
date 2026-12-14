@@ -34,8 +34,6 @@ MODULE_TO_PYPI: dict[str, str] = {
     "safetensors": "safetensors",
     "sentence_transformers": "sentence-transformers",
     "scipy": "scipy",
-    "inflect": "inflect",
-    "unidecode": "unidecode",
     "numpy": "numpy",
     "librosa": "librosa",
     "kokoro": "kokoro",

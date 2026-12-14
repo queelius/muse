@@ -5,7 +5,7 @@ docs/superpowers/specs/2026-04-28-video-generation-modality-design.md.
 
 video/generation is muse's narrative-clip sibling to image/animation:
 longer durations, single play (no `loop` field), mp4 default,
-transformer-based backbones (Wan, CogVideoX). The two modalities
+transformer-based backbones (Wan). The two modalities
 deliberately don't overlap: short looping animations go to
 /v1/images/animations; multi-second narrative clips go here.
 """

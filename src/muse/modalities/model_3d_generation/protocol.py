@@ -9,7 +9,7 @@ backend accepts.
 The protocol is split into two single-direction protocols
 (`ImageTo3DBackend`, `TextTo3DBackend`), both `@runtime_checkable`.
 This mirrors the asymmetric reality: TripoSR (the bundled default) is
-image-to-3d only; Shap-E is text-to-3d only; TRELLIS does both. With
+image-to-3d only, as is TRELLIS; Hunyuan3D-2 does both. With
 a unified two-method protocol every single-direction backend would
 fail isinstance checks even though it is perfectly correct against
 its own capability flag. Splitting the protocol keeps the static
@@ -61,7 +61,7 @@ class ImageTo3DBackend(Protocol):
 class TextTo3DBackend(Protocol):
     """Structural protocol for backends that take a text prompt as input.
 
-    Examples: Shap-E, TRELLIS (mixed).
+    Example: Hunyuan3D-2 (mixed).
     """
 
     def text_to_3d(

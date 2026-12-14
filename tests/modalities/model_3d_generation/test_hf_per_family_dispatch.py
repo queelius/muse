@@ -1,17 +1,12 @@
 """Per-family backend_path dispatch in the 3d/generation HF resolver.
 
-The dispatcher picks a runtime path based on repo name. Shap-E gets
-ShapERuntime; TRELLIS gets TRELLISRuntime; Hunyuan3D-2 gets
+The dispatcher picks a runtime path based on repo name. TRELLIS gets
+TRELLISRuntime; Hunyuan3D-2 gets
 Hunyuan3DRuntime; TripoSR gets TripoSRRuntime. Any other repo (Wonder3D,
 InstantMesh, ...) has no family: _family_for returns None and _resolve
 raises ResolverError (curated pulls skip the sniff, so this is the gate).
 """
 import pytest
-
-
-def test_runtime_path_for_shap_e():
-    from muse.modalities.model_3d_generation.hf import _family_for
-    assert _family_for("openai/shap-e").runtime_path.endswith(":ShapERuntime")
 
 
 def test_runtime_path_for_trellis_now_dispatches_to_TRELLISRuntime():
@@ -53,7 +48,6 @@ def test_runtime_path_for_triposr():
 @pytest.mark.parametrize(
     "repo_id,required_substrings",
     [
-        ("openai/shap-e", ("torch", "diffusers", "trimesh")),
         (
             "JeffreyXiang/TRELLIS-image-large",
             ("torch", "transformers", "trimesh", "rembg", "easydict", "utils3d"),
@@ -76,15 +70,6 @@ def test_pip_extras_for_triposr():
     assert any("tsr" in e for e in extras)
 
 
-def test_family_for_shap_e_returns_shape_e_family():
-    from muse.modalities.model_3d_generation.hf import _family_for, _SHAPE_E_RUNTIME_PATH
-    family = _family_for("openai/shap-e")
-    assert family.runtime_path == _SHAPE_E_RUNTIME_PATH
-    assert family.capability_overrides.get("supports_text_to_3d") is True
-    assert family.capability_overrides.get("supports_image_to_3d") is False
-    assert not hasattr(family, "trust_remote_code")
-
-
 def test_family_for_unknown_returns_none():
     from muse.modalities.model_3d_generation.hf import _family_for
     assert _family_for("some/unknown-repo") is None
@@ -100,17 +85,17 @@ def test_family_for_triposr_is_the_plain_triposr_family():
 
 def test_family_for_rejects_false_positive_substring():
     """Regression: _family_for must use word-boundary matching so that
-    e.g. `my-reshape-enhancer` does NOT match `shape-e`."""
+    e.g. `my-trellis-image-large-v2` does NOT match `trellis-image-large`."""
     from muse.modalities.model_3d_generation.hf import _family_for
-    assert _family_for("user/my-reshape-enhancer") is None
+    assert _family_for("user/my-trellis-image-large-v2") is None
 
 
 def test_family_for_refuses_forks_of_reviewed_repos():
     """Only the reviewed repo ids resolve; a fork needs its own review."""
     from muse.modalities.model_3d_generation.hf import _family_for
 
-    assert _family_for("someuser/my-shap-e-fork") is None
-    assert _family_for("OpenAI/Shap-E").runtime_path.endswith(":ShapERuntime")
+    assert _family_for("someuser/my-hunyuan3d-2-fork") is None
+    assert _family_for("Tencent/HUNYUAN3D-2").runtime_path.endswith(":Hunyuan3DRuntime")
 
 
 def test_family_default_has_empty_system_packages():
@@ -118,9 +103,9 @@ def test_family_default_has_empty_system_packages():
     assert _family_for("stabilityai/TripoSR").system_packages == ()
 
 
-def test_shape_e_family_has_empty_system_packages():
+def test_hunyuan3d_family_has_empty_system_packages():
     from muse.modalities.model_3d_generation.hf import _family_for
-    family = _family_for("openai/shap-e")
+    family = _family_for("tencent/Hunyuan3D-2")
     assert family.system_packages == ()
 
 

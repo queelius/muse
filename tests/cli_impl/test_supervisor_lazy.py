@@ -1382,7 +1382,7 @@ class TestUnloadReleasesLockDuringSlowIO:
                 "python_path": "/venv/shared/bin/python",
                 "enabled": True,
             },
-            "soprano-80m": {
+            "bark-small": {
                 "pulled_at": "...", "hf_repo": "s", "local_dir": "/s",
                 "venv_path": "/venv/shared",
                 "python_path": "/venv/shared/bin/python",
@@ -1392,7 +1392,7 @@ class TestUnloadReleasesLockDuringSlowIO:
 
         state = SupervisorState(workers=[], device="cpu")
         spec = WorkerSpec(
-            models=["kokoro-82m", "soprano-80m"],
+            models=["kokoro-82m", "bark-small"],
             python_path="/venv/shared/bin/python",
             port=9001,
         )
@@ -1409,7 +1409,7 @@ class TestUnloadReleasesLockDuringSlowIO:
             side_effect=slow_restart,
         ):
             def _unload():
-                unload_model_from_worker("soprano-80m", state=state)
+                unload_model_from_worker("bark-small", state=state)
                 unload_done.set()
 
             t = threading.Thread(target=_unload)
@@ -1586,7 +1586,7 @@ class TestStateWorkersMutatedInPlace:
                 "python_path": "/venv/k/bin/python",
                 "enabled": True,
             },
-            "soprano-80m": {
+            "bark-small": {
                 "pulled_at": "...", "hf_repo": "s", "local_dir": "/s",
                 "venv_path": "/venv/s",
                 "python_path": "/venv/s/bin/python",
@@ -1602,7 +1602,7 @@ class TestStateWorkersMutatedInPlace:
         spec_k.status = "running"
         spec_k.process = MagicMock(poll=MagicMock(return_value=1))  # exited
         spec_s = WorkerSpec(
-            models=["soprano-80m"], python_path="/venv/s/bin/python",
+            models=["bark-small"], python_path="/venv/s/bin/python",
             port=9002,
         )
         spec_s.status = "running"

@@ -41,8 +41,7 @@ def test_plugin_metadata_correct():
 
 
 @pytest.mark.parametrize("pipeline_class", [
-    "WanPipeline", "CogVideoXPipeline", "LTXPipeline", "MochiPipeline",
-    "HunyuanVideoPipeline",
+    "WanPipeline", "MochiPipeline", "HunyuanVideoPipeline",
 ])
 def test_sniff_true_for_a_known_pipeline_class(pipeline_class):
     info = _fake_info(
@@ -53,7 +52,7 @@ def test_sniff_true_for_a_known_pipeline_class(pipeline_class):
 
 
 def test_sniff_reads_the_diffusers_class_tag():
-    info = _fake_info(tags=["text-to-video", "diffusers:CogVideoXPipeline"])
+    info = _fake_info(tags=["text-to-video", "diffusers:MochiPipeline"])
     assert HF_PLUGIN["sniff"](info) is True
 
 
@@ -79,8 +78,7 @@ def test_sniff_false_for_text_to_video_without_known_class():
 
 
 @pytest.mark.parametrize("repo_id", [
-    "Wan-AI/Wan2.1-T2V-1.3B", "THUDM/CogVideoX-2b", "Lightricks/LTX-Video",
-    "genmo/mochi-1-preview", "tencent/HunyuanVideo", "someone/my-wan-finetune",
+    "Wan-AI/Wan2.1-T2V-1.3B", "genmo/mochi-1-preview", "tencent/HunyuanVideo", "someone/my-wan-finetune",
 ])
 def test_sniff_ignores_family_names_without_the_class(repo_id):
     info = _fake_info(repo_id=repo_id, tags=["text-to-video"])
@@ -107,10 +105,6 @@ def test_resolve_wan_dispatches_to_wan_runtime():
 
 
 @pytest.mark.parametrize("pipeline_class,runtime,expected", [
-    ("CogVideoXPipeline", ":CogVideoXRuntime",
-     {"default_duration_seconds": 6.0, "default_fps": 8, "memory_gb": 9.0}),
-    ("LTXPipeline", ":WanRuntime",
-     {"default_fps": 30, "default_size": [1216, 704], "memory_gb": 16.0}),
     ("MochiPipeline", ":WanRuntime",
      {"default_size": [848, 480], "memory_gb": 24.0}),
     ("HunyuanVideoPipeline", ":WanRuntime",
@@ -164,7 +158,7 @@ def test_animation_plugin_wins_animatediff_repos():
     from muse.modalities.image_animation.hf import HF_PLUGIN as ANIM
 
     info = _fake_info(
-        repo_id="wangfuyun/AnimateLCM",
+        repo_id="org/animatediff-fused",
         siblings=["model_index.json"],
         tags=["text-to-video", "diffusers"],
         pipeline_class="AnimateDiffPipeline",

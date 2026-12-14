@@ -110,7 +110,7 @@ def test_sniff_handles_missing_tags_attr():
 
 
 @pytest.mark.parametrize("repo_id", [
-    "facebook/sam2-hiera-tiny", "facebook/sam2-hiera-large",
+    "facebook/sam2-hiera-tiny", "facebook/sam2.1-hiera-large",
     "user/some-other-segmenter",
 ])
 def test_resolve_capabilities_are_the_runtime_prompt_kinds(repo_id):
@@ -225,12 +225,12 @@ def test_search_yields_uri_and_modality():
     api = MagicMock()
     api.list_models.return_value = [
         SimpleNamespace(id="facebook/sam2-hiera-tiny", downloads=1000),
-        SimpleNamespace(id="facebook/sam2-hiera-large", downloads=500),
+        SimpleNamespace(id="facebook/sam2.1-hiera-large", downloads=500),
     ]
     results = list(HF_PLUGIN["search"](api, "sam2", sort="downloads", limit=10))
     uris = [r.uri for r in results]
     assert "hf://facebook/sam2-hiera-tiny" in uris
-    assert "hf://facebook/sam2-hiera-large" in uris
+    assert "hf://facebook/sam2.1-hiera-large" in uris
 
 
 def test_search_calls_list_models_with_mask_generation_filter():

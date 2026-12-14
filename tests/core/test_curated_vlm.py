@@ -18,18 +18,3 @@ def test_curated_qwen2_vl_2b_resolves():
     assert entry is not None
     assert entry.uri == "hf://Qwen/Qwen2-VL-2B-Instruct"
     assert entry.capabilities["supports_multi_image"] is True
-
-
-def test_curated_llava_15_7b_single_image():
-    from muse.core.curated import find_curated
-    entry = find_curated("llava-1.5-7b")
-    assert entry is not None
-    assert entry.capabilities["supports_multi_image"] is False
-    assert entry.capabilities["device"] == "cuda"
-
-
-def test_curated_qwen2_vl_7b_resolves():
-    from muse.core.curated import find_curated
-    entry = find_curated("qwen2-vl-7b-instruct")
-    assert entry is not None
-    assert entry.capabilities["device"] == "cuda"

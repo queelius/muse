@@ -231,7 +231,6 @@ class TRELLISRuntime:
         """
         raise NotImplementedError(
             "TRELLISRuntime is image-only; TRELLIS-image-large does not "
-            "support text-to-3D generation. Use TripoSR or Shap-E for "
-            "text-to-3D, or pull a text-capable TRELLIS variant when "
-            "available."
+            "support text-to-3D generation. Use Hunyuan3D-2 for "
+            "text-to-3D."
         )

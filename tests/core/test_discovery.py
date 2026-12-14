@@ -493,7 +493,7 @@ class TestDiscoveryEdgeCases:
             sys.modules.update(saved)
 
         expected = {
-            "soprano-80m", "kokoro-82m", "bark-small",
+            "kokoro-82m", "bark-small",
             "sd-turbo",
             "nv-embed-v2",
         }
@@ -506,16 +506,16 @@ class TestDiscoveryEdgeCases:
 
         Guards the mangled-module-name pattern in `_load_script`. Two
         concerns: (1) scanning the same directory twice returns the
-        same model_ids; (2) model filenames like `soprano.py` must NOT
+        same model_ids; (2) model filenames like `voicey.py` must NOT
         end up in sys.modules under their bare name, because that
         would collide with user code or other discovery roots.
         """
         import sys
-        _write_model_script(tmp_path, "soprano.py", """
+        _write_model_script(tmp_path, "voicey.py", """
             MANIFEST = {
-                "model_id": "soprano-test",
+                "model_id": "voicey-test",
                 "modality": "audio/speech",
-                "hf_repo": "fake/soprano",
+                "hf_repo": "fake/voicey",
             }
             class Model: ...
         """)
@@ -526,13 +526,13 @@ class TestDiscoveryEdgeCases:
         second = discover_models([tmp_path])
 
         # (1) Idempotent: same keys, same manifest content
-        assert set(first.keys()) == set(second.keys()) == {"soprano-test"}
-        assert first["soprano-test"].manifest == second["soprano-test"].manifest
+        assert set(first.keys()) == set(second.keys()) == {"voicey-test"}
+        assert first["voicey-test"].manifest == second["voicey-test"].manifest
 
-        # (2) sys.modules hygiene: bare "soprano" must not be registered.
+        # (2) sys.modules hygiene: bare "voicey" must not be registered.
         # Only mangled `_muse_discover_*` names are allowed to appear.
         new_keys = set(sys.modules.keys()) - before_keys
-        assert "soprano" not in sys.modules
+        assert "voicey" not in sys.modules
         for k in new_keys:
             assert k.startswith("_muse_discover_"), (
                 f"discovery leaked non-mangled module name into sys.modules: {k}"

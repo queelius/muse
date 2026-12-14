@@ -39,7 +39,7 @@ def video_model(remote_health) -> str:
 
     Defaults to wan2-1-t2v-1-3b. Override via MUSE_VIDEO_MODEL_ID:
 
-      MUSE_VIDEO_MODEL_ID=cogvideox-2b pytest tests/integration/
+      MUSE_VIDEO_MODEL_ID=<model-id> pytest tests/integration/
 
     Skips the test if the chosen model isn't loaded on the server.
     """

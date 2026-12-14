@@ -201,18 +201,18 @@ def test_a_turbo_name_gets_no_invented_presets():
 def test_pipeline_class_is_also_read_from_the_diffusers_tag():
     from muse.core.hf_plugin_helpers import diffusers_pipeline_class
 
-    info = _info("org/x", tags=["diffusers:CogVideoXPipeline"])
-    assert diffusers_pipeline_class(info) == "CogVideoXPipeline"
+    info = _info("org/x", tags=["diffusers:MochiPipeline"])
+    assert diffusers_pipeline_class(info) == "MochiPipeline"
 
 
 def test_video_runtime_follows_the_pipeline_class():
     info = _info(
         "org/whatever", tags=["text-to-video"], files=("model_index.json",),
-        config={"diffusers": {"_class_name": "CogVideoXPipeline"}},
+        config={"diffusers": {"_class_name": "MochiPipeline"}},
     )
     resolved = _resolve("hf://org/whatever", info)
-    assert resolved.backend_path.endswith("CogVideoXRuntime")
-    assert resolved.manifest["capabilities"]["default_steps"] == 50
+    assert resolved.backend_path.endswith("WanRuntime")
+    assert resolved.manifest["capabilities"]["default_steps"] == 64
 
 
 def test_matting_is_claimed_by_architecture():
@@ -247,13 +247,11 @@ def test_zero_shot_needs_the_task_not_an_nli_name():
 @pytest.mark.parametrize("model_id,expected", [
     ("sdxl-turbo", {"default_size": [512, 512], "default_steps": 1, "default_guidance": 0.0}),
     ("flux-schnell", {"default_size": [1024, 1024], "default_steps": 4, "default_guidance": 0.0}),
-    ("animatelcm", {"default_steps": 4, "default_guidance": 1.0}),
     ("distilbart-cnn-12-6", {"supports_dialog_summarization": False}),
     ("dinov2-base", {"supports_text_embeddings_too": False}),
     ("flux2-klein-4b", {"default_steps": 4, "supports_guidance": False}),
     ("flux2-klein-base-4b", {"default_steps": 28, "default_guidance": 4.0}),
     ("klein-pixel-walk", {"default_steps": 28, "supports_guidance": True}),
-    ("cogvideox-2b", {"default_steps": 50, "supports_image_to_video": False}),
 ])
 def test_curated_entries_state_formerly_inferred_values(model_id, expected):
     from muse.core.curated import load_curated

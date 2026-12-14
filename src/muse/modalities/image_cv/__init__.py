@@ -4,7 +4,7 @@ Three primitives share this MIME tag:
 
   POST /v1/images/depth      depth estimation (depth-anything, ZoeDepth, DPT)
   POST /v1/images/keypoints  keypoint / pose detection (ViTPose, SuperPoint)
-  POST /v1/images/detect     object detection (DETR, YOLOS, RT-DETR)
+  POST /v1/images/detect     object detection (DETR, RT-DETR)
 
 Each model declares one of three capability flags
 (`supports_depth`, `supports_keypoints`, `supports_detection`); the
@@ -22,8 +22,8 @@ Bundled (one per primitive):
   - vitpose-base-simple (COCO 17-keypoint pose, ~85M, Apache 2.0)
   - detr-resnet-50 (COCO 80-class detection, ~41M, Apache 2.0)
 
-Curated additions cover ZoeDepth (metric depth), DPT-large (classic),
-RT-DETR (faster), and depth-anything-v2-base (better quality).
+Curated additions cover ZoeDepth (metric depth), RT-DETR v2 (faster)
+and depth-anything-v2-large (better quality).
 """
 from muse.modalities.image_cv.protocol import (
     DepthEstimator,

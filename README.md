@@ -19,7 +19,7 @@ See the [endpoint index](#http-endpoints) for the bundled routes and
 ## Add a model or modality
 
 - **Use an existing backend.** Pick a curated ID with `muse models list`,
-  then run `muse pull qwen3-8b-q4`, for example. To search the Hub, try
+  then run `muse pull qwen3.5-4b-q4`, for example. To search the Hub, try
   `muse search qwen3 --modality chat/completion --max-size-gb 10`.
   [Resolvers](docs/RESOLVERS.md) also accept Hugging Face URIs and local GGUF files.
 - **Bring your own model.** Add a trusted [model script](docs/MODEL_SCRIPTS.md)
@@ -127,7 +127,7 @@ curl -fsS -X POST http://localhost:8000/v1/audio/alignments \
 # Chat (OpenAI-compatible incl. tools and streaming)
 curl -fsS -X POST http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"qwen3-8b-q4","messages":[{"role":"user","content":"Capital of France?"}]}'
+  -d '{"model":"qwen3.5-4b-q4","messages":[{"role":"user","content":"Capital of France?"}]}'
 
 # Rerank documents with a Cohere-compatible request
 curl -fsS -X POST http://localhost:8000/v1/rerank \
@@ -289,8 +289,6 @@ curl -fsS http://localhost:8000/v1/audio/speech \
 Speech responses carry voice, speed, audio fingerprint (except streaming), and
 pronunciation digest headers alongside model provenance. Timings belong to that
 exact take; preserve them with its audio through client-side joins/conversions.
-Legacy `align` / `X-Alignment` continues to provide Soprano paragraph timings.
-Soprano remains pullable as `soprano-80m`, with draft quality.
 
 Pull `qwen3-asr-1.7b` for transcript-only listening on
 `/v1/audio/transcriptions`. It refuses word timestamps, segment formats
@@ -323,7 +321,7 @@ input tokens before inference. Configure the corresponding
 
 Install the `openai` Python package and point the client at Muse's `/v1`.
 For a protected gateway, set `MUSE_INFERENCE_TOKEN` in the client environment.
-These examples use `muse pull qwen3-8b-q4` and `muse pull smolvlm-instruct`.
+These examples use `muse pull qwen3.5-4b-q4` and `muse pull smolvlm-instruct`.
 
 ```python
 import base64
@@ -335,7 +333,7 @@ client = OpenAI(
     api_key=os.getenv("MUSE_INFERENCE_TOKEN") or "not-used",
 )
 answer = client.chat.completions.create(
-    model="qwen3-8b-q4",
+    model="qwen3.5-4b-q4",
     messages=[{"role": "user", "content": "What is the capital of France?"}],
 )
 print(answer.choices[0].message.content)

@@ -281,8 +281,8 @@ PNG preview up to 512 pixels on its long side.
   `MUSE_MCP_ALLOWED_PATH_PREFIXES` replaces the working directory with a
   colon-separated list. The output directory stays available, so you can
   pass a speech file straight to an alignment tool.
-- Speech metadata can include `response.voice`, `speed`, `audio_sha256`,
-  `pronunciations_digest` and Soprano paragraph timings in `alignment`.
+- Speech metadata can include `response.voice`, `speed`, `audio_sha256`
+  and `pronunciations_digest`.
   With Kokoro, `timestamps: true` adds `response.words` and the audio
   path at `response.audio.b64_json`.
 - `mcp_defaults` apply only when the caller omits a field. For example,

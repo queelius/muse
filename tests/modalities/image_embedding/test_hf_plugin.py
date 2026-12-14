@@ -55,7 +55,7 @@ def test_sniff_true_for_image_feature_extraction_tag_with_processor_config():
 
 def test_sniff_true_for_feature_extraction_tag_with_processor_config():
     info = _fake_info(
-        "openai/clip-vit-base-patch32",
+        "openai/clip-vit-large-patch14",
         tags=["feature-extraction", "vision"],
         siblings=["preprocessor_config.json", "config.json"],
     )
@@ -158,7 +158,7 @@ def test_resolve_joint_image_text_model_type_embeds_text(model_type):
 
 
 @pytest.mark.parametrize("repo_id", [
-    "openai/clip-vit-base-patch32", "google/siglip2-base-patch16-256",
+    "openai/clip-vit-large-patch14", "google/siglip2-base-patch16-256",
     "facebook/dinov2-large", "google/vit-large-patch16-224",
 ])
 def test_resolve_reads_nothing_from_the_name(repo_id):

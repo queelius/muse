@@ -83,10 +83,10 @@ def _mock_admin_popen(process):
 class TestFindWorkerForModel:
     def test_finds_model_in_worker(self, state):
         spec = WorkerSpec(
-            models=["soprano-80m"], python_path="/p", port=9001,
+            models=["supertonic-3"], python_path="/p", port=9001,
         )
         state.workers.append(spec)
-        assert find_worker_for_model(state, "soprano-80m") is spec
+        assert find_worker_for_model(state, "supertonic-3") is spec
 
     def test_returns_none_when_unhosted(self, state):
         assert find_worker_for_model(state, "unknown") is None
@@ -592,7 +592,7 @@ class TestEnableModel:
                 "python_path": "/venv/shared/bin/python",
                 "enabled": True,
             },
-            "soprano-80m": {
+            "supertonic-3": {
                 "pulled_at": "...", "hf_repo": "s", "local_dir": "/s",
                 "venv_path": "/venv/shared",
                 "python_path": "/venv/shared/bin/python",
@@ -606,16 +606,16 @@ class TestEnableModel:
             status="running",
         )
         state.workers.append(spec)
-        job = store.create("enable", "soprano-80m")
+        job = store.create("enable", "supertonic-3")
         with patch("muse.admin.operations._restart_worker_inplace") as mock_restart:
-            enable_model("soprano-80m", state=state, store=store, job=job)
+            enable_model("supertonic-3", state=state, store=store, job=job)
         assert job.state == "done", f"expected done, got {job.state} (error={job.error})"
         assert job.result["spawned_new"] is False
-        assert "soprano-80m" in spec.models
+        assert "supertonic-3" in spec.models
         assert "kokoro-82m" in spec.models
         mock_restart.assert_called_once_with(
             spec,
-            models=("kokoro-82m", "soprano-80m"),
+            models=("kokoro-82m", "supertonic-3"),
             device="cpu",
             log_hub=None,
             stop_event=state.stop_event,
@@ -1145,7 +1145,7 @@ class TestWorkerOperationInterleavings:
                 "python_path": "/venv/shared/bin/python",
                 "enabled": True,
             },
-            "soprano-80m": {
+            "supertonic-3": {
                 "pulled_at": "...", "hf_repo": "s", "local_dir": "/s",
                 "venv_path": "/venv/shared",
                 "python_path": "/venv/shared/bin/python",
@@ -1183,11 +1183,11 @@ class TestWorkerOperationInterleavings:
                 assert release_first_restart.wait(timeout=15)
             worker_spec.status = "running"
 
-        enable_job = store.create("enable", "soprano-80m")
+        enable_job = store.create("enable", "supertonic-3")
         enable_thread = threading.Thread(
             target=enable_model,
             kwargs={
-                "model_id": "soprano-80m",
+                "model_id": "supertonic-3",
                 "state": state,
                 "store": store,
                 "job": enable_job,
@@ -1219,9 +1219,9 @@ class TestWorkerOperationInterleavings:
             assert removal_entered.wait(timeout=10)
             try:
                 assert not removal_done.is_set()
-                assert spec.models == ["kokoro-82m", "soprano-80m"]
+                assert spec.models == ["kokoro-82m", "supertonic-3"]
                 assert restart_models == [
-                    ("kokoro-82m", "soprano-80m"),
+                    ("kokoro-82m", "supertonic-3"),
                 ]
             finally:
                 release_first_restart.set()
@@ -1233,10 +1233,10 @@ class TestWorkerOperationInterleavings:
         assert removal_errors == []
         assert enable_job.state == "done"
         assert restart_models == [
-            ("kokoro-82m", "soprano-80m"),
-            ("soprano-80m",),
+            ("kokoro-82m", "supertonic-3"),
+            ("supertonic-3",),
         ]
-        assert spec.models == ["soprano-80m"]
+        assert spec.models == ["supertonic-3"]
         assert spec.status == "running"
         assert state.worker_operations == {}
 
@@ -1443,7 +1443,7 @@ class TestWorkerOperationInterleavings:
                 "python_path": "/venv/shared/bin/python",
                 "enabled": True,
             },
-            "soprano-80m": {
+            "supertonic-3": {
                 "pulled_at": "...", "hf_repo": "s", "local_dir": "/s",
                 "venv_path": "/venv/shared",
                 "python_path": "/venv/shared/bin/python",
@@ -1478,13 +1478,13 @@ class TestWorkerOperationInterleavings:
             admin_restart_models.append(tuple(models))
             worker_spec.status = "running"
 
-        job = store.create("enable", "soprano-80m")
+        job = store.create("enable", "supertonic-3")
 
         def _enable():
             enable_entered.set()
             try:
                 enable_model(
-                    "soprano-80m", state=state, store=store, job=job,
+                    "supertonic-3", state=state, store=store, job=job,
                 )
             finally:
                 enable_done.set()
@@ -1525,9 +1525,9 @@ class TestWorkerOperationInterleavings:
         assert not enable_thread.is_alive()
         assert job.state == "done"
         assert admin_restart_models == [
-            ("kokoro-82m", "soprano-80m"),
+            ("kokoro-82m", "supertonic-3"),
         ]
-        assert spec.models == ["kokoro-82m", "soprano-80m"]
+        assert spec.models == ["kokoro-82m", "supertonic-3"]
         assert spec.job_id is None
         assert state.worker_operations == {}
 
@@ -1691,7 +1691,7 @@ class TestDisableModel:
                 "python_path": "/venv/shared/bin/python",
                 "enabled": True,
             },
-            "soprano-80m": {
+            "supertonic-3": {
                 "pulled_at": "...", "hf_repo": "s", "local_dir": "/s",
                 "venv_path": "/venv/shared",
                 "python_path": "/venv/shared/bin/python",
@@ -1699,16 +1699,16 @@ class TestDisableModel:
             },
         })
         spec = WorkerSpec(
-            models=["kokoro-82m", "soprano-80m"],
+            models=["kokoro-82m", "supertonic-3"],
             python_path="/venv/shared/bin/python", port=9001,
             status="running",
         )
         state.workers.append(spec)
         with patch("muse.admin.operations._restart_worker_inplace") as mock_restart:
-            out = disable_model("soprano-80m", state=state)
+            out = disable_model("supertonic-3", state=state)
         assert out["worker_terminated"] is False
         assert "kokoro-82m" in out["remaining_models_in_worker"]
-        assert "soprano-80m" not in spec.models
+        assert "supertonic-3" not in spec.models
         mock_restart.assert_called_once_with(
             spec,
             models=("kokoro-82m",),
@@ -1775,7 +1775,7 @@ class TestIncompleteSoleWorkerTeardown:
                 "python_path": "/venv/shared/bin/python",
                 "enabled": True,
             },
-            "soprano-80m": {
+            "supertonic-3": {
                 "pulled_at": "...", "hf_repo": "s", "local_dir": "/shared",
                 "venv_path": "/venv/shared",
                 "python_path": "/venv/shared/bin/python",
@@ -1783,7 +1783,7 @@ class TestIncompleteSoleWorkerTeardown:
             },
         })
         spec = WorkerSpec(
-            models=["kokoro-82m", "soprano-80m"],
+            models=["kokoro-82m", "supertonic-3"],
             python_path="/venv/shared/bin/python",
             port=9001,
             status="running",
@@ -1800,7 +1800,7 @@ class TestIncompleteSoleWorkerTeardown:
             return_value=retained,
         ):
             with pytest.raises(RuntimeError, match="replacement failed"):
-                disable_model("soprano-80m", state=state)
+                disable_model("supertonic-3", state=state)
 
         assert state.workers == [spec]
         assert spec.status == "dead"
@@ -2064,7 +2064,7 @@ class TestRemoveModel:
                 "python_path": "/venv/shared/bin/python",
                 "enabled": False,
             },
-            "soprano-80m": {
+            "supertonic-3": {
                 "pulled_at": "...", "hf_repo": "s", "local_dir": "/s",
                 "venv_path": "/venv/shared",
                 "python_path": "/venv/shared/bin/python",
@@ -2072,7 +2072,7 @@ class TestRemoveModel:
             },
         })
         sibling = WorkerSpec(
-            models=["soprano-80m"],
+            models=["supertonic-3"],
             python_path="/venv/shared/bin/python",
             port=9001,
             status="running",

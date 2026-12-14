@@ -61,8 +61,6 @@ REQUIRED: list[tuple[str, str, str]] = [
     ("torch", "audio", "torch>=2.1.0"),
     ("transformers", "audio", "transformers>=4.36.0"),
     ("scipy", "audio", "scipy"),
-    ("inflect", "audio", "inflect"),
-    ("unidecode", "audio", "unidecode"),
     ("diffusers", "images", "diffusers>=0.27.0"),
     ("accelerate", "images", "accelerate"),
     ("PIL", "images", "Pillow"),

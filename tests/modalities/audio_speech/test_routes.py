@@ -104,11 +104,10 @@ def test_streaming_response(client):
 
 @pytest.mark.parametrize("field, value, code", [
     ("response_format", "opus", "format_not_streamable"),
-    ("align", True, "alignment_not_streamable"),
 ])
 def test_streaming_rejects_fields_it_cannot_honour(client, field, value, code):
-    """R18: streaming returns raw PCM16, so opus output and paragraph
-    alignment would be dropped silently; reject them instead."""
+    """R18: streaming returns raw PCM16, so opus output would be dropped
+    silently; reject it instead."""
     r = client.post("/v1/audio/speech", json={
         "input": "hello world", "stream": True, field: value,
     })

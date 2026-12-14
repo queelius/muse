@@ -53,78 +53,6 @@
   capabilities:
     memory_gb: 3.5
 
-- id: llama-3.2-3b-q4
-  uri: hf://bartowski/Llama-3.2-3B-Instruct-GGUF@q4_k_m
-  modality: chat/completion
-  size_gb: 2.0
-  description: "Llama 3.2 3B Instruct (Q4_K_M): small, fast, broadly compatible"
-  summary: "Small, fast general chat model with tool-call support"
-  strengths:
-    - "Fast on CPU, ~2.5 GB"
-    - "llama-3 chat format with tool calling"
-    - "8 officially supported languages"
-  limits:
-    - "Weaker reasoning than the Qwen3 4B-class models"
-    - "Llama 3.2 Community License (acceptable-use policy)"
-    - "Small model: verify facts"
-  quality_tier: draft
-  capabilities:
-    memory_gb: 2.5
-
-# Qwen3 generation (hybrid thinking / non-thinking modes). The 0.6B is a
-# genuine CPU-runnable chat model; 4B and 8B are the quality steps.
-- id: qwen3-0.6b-q4
-  uri: hf://unsloth/Qwen3-0.6B-GGUF@q4_k_m
-  modality: chat/completion
-  size_gb: 0.5
-  description: "Qwen3 0.6B (Q4_K_M): tiny, CPU-friendly, hybrid thinking, Apache 2.0"
-  summary: "Tiny CPU chat model for simple rewriting, extraction and routing"
-  strengths:
-    - "Runs on any CPU, ~2 GB at 8K context"
-    - "Hybrid thinking and non-thinking modes"
-    - "Apache 2.0"
-  limits:
-    - "0.6B: unreliable on facts and multi-step reasoning"
-    - "Thinking mode spends tokens before answering"
-  quality_tier: draft
-  capabilities:
-    # Measured 1.66 GB on CUDA at the default 8192-token context (2026-10-19).
-    memory_gb: 2.0
-
-- id: qwen3-4b-q4
-  uri: hf://unsloth/Qwen3-4B-GGUF@q4_k_m
-  modality: chat/completion
-  size_gb: 2.5
-  description: "Qwen3 4B (Q4_K_M): strong small model, hybrid thinking, runs on 4GB+ GPU or CPU"
-  summary: "Strong small chat model with optional step-by-step thinking"
-  strengths:
-    - "Good reasoning for its size; hybrid thinking"
-    - "Runs on a 4 GB GPU or CPU"
-    - "Apache 2.0"
-  limits:
-    - "Small Qwen models often ignore tool results in tool loops"
-    - "Thinking mode is slower; verify facts"
-  quality_tier: good
-  capabilities:
-    memory_gb: 3.5
-
-- id: qwen3-8b-q4
-  uri: hf://unsloth/Qwen3-8B-GGUF@q4_k_m
-  modality: chat/completion
-  size_gb: 5.0
-  description: "Qwen3 8B (Q4_K_M): high quality, hybrid thinking, 8GB+ GPU"
-  summary: "Largest curated local text chat model, for writing and reasoning"
-  strengths:
-    - "More knowledge and steadier long answers than the 4B options"
-    - "Hybrid thinking"
-    - "Apache 2.0"
-  limits:
-    - "Needs an 8 GB+ GPU for usable speed"
-    - "Tool loops less reliable than with 9B+ models"
-  quality_tier: good
-  capabilities:
-    memory_gb: 6.5
-
 # Borrowed Stars v2.1 NPC dialogue GGUFs (small, fast, multi-slot llama-server).
 - id: borrowed-stars-npc-qwen3.5-0.8b
   uri: hf://queelius/borrowed-stars-npc-qwen3.5-0.8b-32k-GGUF@q4_k_m
@@ -190,7 +118,7 @@
 # more memory or a GPU.
 
 - id: smolvlm-instruct
-  description: SmolVLM-Instruct (2.2B). Strong VLM at small size, matches LLaVA-1.5-7B quality.
+  description: SmolVLM-Instruct (2.2B). Strong VLM at small size.
   summary: "Small vision-language model for image captions and visual questions on CPU"
   strengths:
     - "2.2B params; CPU-runnable at ~5 GB"
@@ -230,52 +158,11 @@
     supports_multi_image: true
     supports_tools: false
 
-- id: llava-1.5-7b
-  description: LLaVA-1.5-7B (proven, well-known). Single-image only.
-  summary: "Classic 7B vision-language model for single-image description"
-  strengths:
-    - "Well-known, widely tested behavior"
-    - "Single-image visual question answering"
-  limits:
-    - "Single image only; low input resolution, weak at text in images"
-    - "Older than Qwen2-VL and needs a ~14 GB GPU"
-    - "Llama 2 license"
-  quality_tier: draft
-  uri: hf://llava-hf/llava-1.5-7b-hf
-  modality: chat/completion
-  capabilities:
-    memory_gb: 14.0
-    device: cuda
-    supports_vision: true
-    supports_multi_image: false
-    supports_tools: false
-
-- id: qwen2-vl-7b-instruct
-  description: Qwen2-VL-7B-Instruct (flagship). Strong multi-image and OCR; needs 16GB+ VRAM.
-  summary: "Vision-language model for multi-image reasoning, OCR and documents"
-  strengths:
-    - "Strong OCR and multi-image understanding"
-    - "Dynamic input resolution"
-    - "Apache 2.0"
-  limits:
-    - "Needs a 16 GB+ GPU"
-    - "Superseded by qwen2.5-vl-7b-instruct"
-    - "No tool calling"
-  quality_tier: good
-  uri: hf://Qwen/Qwen2-VL-7B-Instruct
-  modality: chat/completion
-  capabilities:
-    memory_gb: 16.0
-    device: cuda
-    supports_vision: true
-    supports_multi_image: true
-    supports_tools: false
-
 - id: qwen2.5-vl-7b-instruct
-  description: Qwen2.5-VL-7B-Instruct. Upgrade over Qwen2-VL-7B; better OCR, document and video understanding, agentic grounding. 16GB+ VRAM.
+  description: Qwen2.5-VL-7B-Instruct. Upgrade over Qwen2-VL; better OCR, document and video understanding, agentic grounding. 16GB+ VRAM.
   summary: "Strongest curated vision-language model, for documents, charts, screenshots and visual grounding"
   strengths:
-    - "Better OCR and document parsing than Qwen2-VL-7B"
+    - "Better OCR and document parsing than Qwen2-VL"
     - "Multi-image input; can locate objects in an image"
     - "Apache 2.0"
   limits:
@@ -375,9 +262,6 @@
 # ---------- audio/speech (TTS) ----------
 
 - id: kokoro-82m
-  bundled: true
-
-- id: soprano-80m
   bundled: true
 
 - id: supertonic-3
@@ -641,24 +525,6 @@
     device: cpu
     memory_gb: 0.2
 
-- id: whisper-large-v3
-  uri: hf://Systran/faster-whisper-large-v3
-  modality: audio/transcription
-  size_gb: 3.0
-  description: "Whisper large-v3 (1550M, ~2.9GB): SotA quality, 8GB+ GPU"
-  summary: "Highest-accuracy transcription, and speech translation to English"
-  strengths:
-    - "Most accurate curated Whisper; about 99 languages"
-    - "Word timestamps; translation to English via /v1/audio/translations"
-    - "MIT"
-  limits:
-    - "Slow on CPU; wants a GPU"
-    - "Can hallucinate text on silence or music (use vad_filter)"
-    - "Its language prior can write the intended word for a mispronounced one, so it under-reports pronunciation errors"
-  quality_tier: best
-  capabilities:
-    memory_gb: 3.0
-
 # Pruned/distilled large-v3: near-identical quality, far fewer decoder
 # layers so transcription is several times faster. CT2 build by deepdml.
 - id: whisper-large-v3-turbo
@@ -672,7 +538,7 @@
     - "Word timestamps"
     - "MIT"
   limits:
-    - "Not trained for translation: use whisper-large-v3 for /v1/audio/translations"
+    - "Not trained for translation (/v1/audio/translations)"
     - "Can hallucinate text on silence or music (use vad_filter)"
     - "Its language prior can mask mispronunciations"
   quality_tier: best
@@ -751,24 +617,6 @@
 
 - id: ast-audioset
   bundled: true
-
-# English speech-emotion recognition (8 classes). Larger than the
-# bundled AST model.
-- id: wav2vec2-emotion-en
-  uri: hf://ehcalabres/wav2vec2-lg-xlsr-en-speech-emotion-recognition
-  modality: audio/classification
-  size_gb: 1.2
-  description: "wav2vec2 emotion (English): 8 classes, ~1.2GB, Apache 2.0"
-  summary: "8-class emotion labels for short English speech clips"
-  strengths:
-    - "8 emotions: angry, calm, disgust, fearful, happy, neutral, sad, surprised"
-    - "Apache 2.0"
-  limits:
-    - "Trained on acted RAVDESS recordings: unreliable on natural or narrated speech"
-    - "English only; ~1.5 GB"
-  quality_tier: draft
-  capabilities:
-    memory_gb: 1.5
 
 # Smaller emotion alternative (HuBERT base). Apache 2.0.
 - id: hubert-superb-er
@@ -1072,26 +920,6 @@
 - id: detr-resnet-50
   bundled: true
 
-# Larger Depth-Anything for better quality. Same architecture as
-# the bundled small; ~390MB, CC-BY-NC-4.0 (non-commercial).
-- id: depth-anything-v2-base
-  uri: hf://depth-anything/Depth-Anything-V2-Base-hf
-  modality: image/cv
-  size_gb: 0.4
-  description: "Depth-Anything V2 Base: 97M, relative depth, CC-BY-NC-4.0 (non-commercial)"
-  summary: "Relative depth maps with more detail than the small default"
-  strengths:
-    - "More detail than depth-anything-v2-small"
-    - "~1 GB"
-  limits:
-    - "CC-BY-NC-4.0 on its model card: non-commercial use only"
-    - "Relative depth, not meters"
-  quality_tier: good
-  capabilities:
-    supports_depth: true
-    metric_depth: false
-    memory_gb: 1.0
-
 # Metric depth (meters from camera). Useful when downstream code
 # needs real-world distances.
 - id: zoedepth-nyu-kitti
@@ -1112,47 +940,7 @@
     metric_depth: true
     memory_gb: 1.2
 
-# Classic relative-depth baseline. Robust on outdoor scenes.
-- id: dpt-large
-  uri: hf://Intel/dpt-large
-  modality: image/cv
-  size_gb: 0.35
-  description: "DPT Large: ~340MB, relative depth, classic, MIT"
-  summary: "Classic relative-depth baseline"
-  strengths:
-    - "Robust on outdoor scenes"
-    - "Apache 2.0 on its model card"
-  limits:
-    - "Relative depth only; superseded by Depth-Anything V2"
-    - "Larger and slower than depth-anything-v2-small"
-  quality_tier: draft
-  capabilities:
-    supports_depth: true
-    metric_depth: false
-    memory_gb: 1.2
-
-# Faster object detection alternative to bundled DETR. Real-time-
-# capable on CPU; matches DETR on accuracy.
-- id: rtdetr-r50vd
-  uri: hf://PekingU/rtdetr_r50vd
-  modality: image/cv
-  size_gb: 0.17
-  description: "RT-DETR ResNet-50: ~167MB, faster than DETR, Apache 2.0"
-  summary: "Real-time COCO object detection, more accurate than DETR"
-  strengths:
-    - "80 COCO classes"
-    - "Fast; ~0.6 GB"
-    - "Apache 2.0"
-  limits:
-    - "COCO classes only; no open-vocabulary prompts"
-    - "Superseded by rtdetr-v2-r50vd"
-  quality_tier: good
-  capabilities:
-    supports_detection: true
-    memory_gb: 0.6
-
-# Newer RT-DETR generation: improved accuracy over rtdetr-r50vd at
-# similar speed.
+# Newer RT-DETR generation: real-time COCO detection.
 - id: rtdetr-v2-r50vd
   uri: hf://PekingU/rtdetr_v2_r50vd
   modality: image/cv
@@ -1168,24 +956,6 @@
   capabilities:
     supports_detection: true
     memory_gb: 0.6
-
-# Tiny ViT-based detector. Smallest detection option in the catalog.
-- id: yolos-small
-  uri: hf://hustvl/yolos-small
-  modality: image/cv
-  size_gb: 0.12
-  description: "YOLOS small: 31M, ViT-based object detection, tiny footprint, Apache 2.0"
-  summary: "Tiny ViT detector for coarse COCO object boxes"
-  strengths:
-    - "Smallest detector, ~0.5 GB"
-    - "Apache 2.0"
-  limits:
-    - "Lower accuracy than DETR and RT-DETR"
-    - "COCO classes only"
-  quality_tier: draft
-  capabilities:
-    supports_detection: true
-    memory_gb: 0.5
 
 # Top-quality Depth-Anything V2. License is CC-BY-NC-4.0
 # (NON-COMMERCIAL): like nougat, pull explicitly; not for commercial use.
@@ -1210,24 +980,6 @@
 
 - id: animatediff-motion-v3
   bundled: true
-
-- id: animatelcm
-  uri: hf://wangfuyun/AnimateLCM
-  modality: image/animation
-  size_gb: 5.0
-  description: "AnimateLCM: distilled AnimateDiff, 4 steps, ~3-5x faster than v3"
-  summary: "Faster AnimateDiff-style looping clips in 4 steps"
-  strengths:
-    - "4-step sampling, several times faster than animatediff-motion-v3"
-  limits:
-    - "Distilled: less detail and motion variety than animatediff-motion-v3"
-    - "SD 1.5-era quality; ~9 GB GPU"
-  quality_tier: draft
-  capabilities:
-    memory_gb: 9.0
-    # Written explicitly: these used to be inferred from the repo name.
-    default_steps: 4
-    default_guidance: 1.0
 
 # ---------- audio/generation (music + sfx) ----------
 
@@ -1441,25 +1193,6 @@
     image_size: 256
     memory_gb: 1.0
 
-- id: clip-vit-base-patch32
-  uri: hf://openai/clip-vit-base-patch32
-  modality: image/embedding
-  size_gb: 0.6
-  description: "CLIP ViT-B/32: 600MB, classic cross-modal, MIT"
-  summary: "Classic CLIP image and text embeddings"
-  strengths:
-    - "Widely supported 512-dim space"
-    - "MIT"
-  limits:
-    - "Older and less accurate than SigLIP2"
-    - "224 px input with 32 px patches: coarse detail"
-  quality_tier: draft
-  capabilities:
-    supports_text_embeddings_too: true
-    dimensions: 512
-    image_size: 224
-    memory_gb: 1.2
-
 # Larger DINOv2 steps, same family as the bundled small. Image-only
 # (self-supervised features); no text tower.
 - id: dinov2-base
@@ -1516,47 +1249,6 @@
 - id: sam2-hiera-tiny
   bundled: true
 
-- id: sam2-hiera-base-plus
-  uri: hf://facebook/sam2-hiera-base-plus
-  modality: image/segmentation
-  size_gb: 0.15
-  description: "SAM-2 Hiera base-plus: balanced quality, 150MB, Apache 2.0"
-  summary: "Object masks from points or boxes, balanced speed and quality"
-  strengths:
-    - "Point, box and automatic modes"
-    - "Apache 2.0"
-  limits:
-    - "No text prompts"
-  quality_tier: good
-  capabilities:
-    max_masks: 64
-    memory_gb: 1.5
-    supports_text_prompts: false
-    supports_point_prompts: true
-    supports_box_prompts: true
-    supports_automatic: true
-
-- id: sam2-hiera-large
-  uri: hf://facebook/sam2-hiera-large
-  modality: image/segmentation
-  size_gb: 0.25
-  description: "SAM-2 Hiera large: best quality, 225MB, Apache 2.0"
-  summary: "High-quality object masks from points or boxes"
-  strengths:
-    - "Most accurate original SAM-2 size"
-    - "Apache 2.0"
-  limits:
-    - "No text prompts"
-    - "Superseded by sam2.1-hiera-large"
-  quality_tier: good
-  capabilities:
-    max_masks: 64
-    memory_gb: 2.5
-    supports_text_prompts: false
-    supports_point_prompts: true
-    supports_box_prompts: true
-    supports_automatic: true
-
 # SAM 2.1 refined weights (same Hiera-large arch, served by SAM2Runtime).
 # Explicit modality: the priority sniff otherwise classifies it as
 # image/embedding, so the curated entry forces the segmentation plugin.
@@ -1571,7 +1263,7 @@
     - "Apache 2.0"
   limits:
     - "No text prompts"
-    - "Slower than the tiny and base-plus models"
+    - "Slower than the tiny model"
   quality_tier: best
   capabilities:
     max_masks: 64
@@ -1581,73 +1273,21 @@
     supports_box_prompts: true
     supports_automatic: true
 
-# ---------- video/generation (Wan, CogVideoX, LTX) ----------
+# ---------- video/generation (Wan) ----------
 #
 # Video models are GPU-required. Even the smallest bundle (Wan 1.3B at fp16)
-# is tight on 8GB cards; 12GB+ recommended for headroom. CogVideoX-2b wants
-# 12GB+; LTX-Video wants 16GB+. Mochi-1 (24GB+) and HunyuanVideo (60GB+) are
-# documented but not curated; users can still pull them via
+# is tight on 8GB cards; 12GB+ recommended for headroom. Mochi-1 (24GB+) and
+# HunyuanVideo (60GB+) are not curated; users can still pull them via
 # `muse pull hf://...` if they accept the trade-offs.
 
 - id: wan2-1-t2v-1-3b
   bundled: true
 
-- id: cogvideox-2b
-  uri: hf://THUDM/CogVideoX-2b
-  modality: video/generation
-  size_gb: 6.0
-  description: "CogVideoX 2B: ~6GB at fp16, 6s videos at 720x480, fits 12GB, Apache 2.0"
-  summary: "Text-to-video clips of about 6 s at 720x480"
-  strengths:
-    - "Fits 12 GB GPUs"
-    - "Apache 2.0"
-  limits:
-    - "8 fps output; dated motion quality"
-    - "Text-to-video only; English prompts"
-  quality_tier: draft
-  capabilities:
-    memory_gb: 9.0
-    default_size: [720, 480]
-    default_duration_seconds: 6.0
-    default_fps: 8
-    default_steps: 50
-    default_guidance: 6.0
-    device: cuda
-    # Written explicitly: these used to be inferred from the repo name.
-    min_duration_seconds: 1.0
-    max_duration_seconds: 10.0
-    supports_image_to_video: false
-
-- id: ltx-video
-  uri: hf://Lightricks/LTX-Video
-  modality: video/generation
-  size_gb: 13.0
-  description: "LTX-Video: ~13GB, fast generation at 30fps, requires 16GB+ GPU"
-  summary: "Fast high-resolution text-to-video at 30 fps (experimental in muse)"
-  strengths:
-    - "Designed for fast generation at 1216x704, 30 fps"
-  limits:
-    - "No dedicated muse runtime: served through the Wan runtime fallback, untested"
-    - "Needs a 16 GB+ GPU"
-    - "Custom LTX license: check the model card"
-  quality_tier: draft
-  capabilities:
-    memory_gb: 16.0
-    default_size: [1216, 704]
-    default_fps: 30
-    default_duration_seconds: 5.0
-    default_steps: 20
-    default_guidance: 3.0
-    device: cuda
-    # Written explicitly: these used to be inferred from the repo name.
-    supports_image_to_video: false
-
-
 # ===== 3D generation =====
 #
 # TripoSR is the bundled image-to-3d default. Curated entries below cover
 # larger / dual-direction models, each served by its own runtime (TRELLIS,
-# Hunyuan3D-2, Shap-E). Repos outside these families (Wonder3D,
+# Hunyuan3D-2). Repos outside these families (Wonder3D,
 # InstantMesh, ...) have no runtime and are refused at resolve time.
 
 # TRELLIS large: image-only, ~1.5GB at fp16. Muse uses its installed SDK;
@@ -1696,24 +1336,3 @@
     supports_text_to_3d: true
     output_format: glb
 
-# Shap-E: OpenAI's classic text-to-3d. Quality has been surpassed but
-# the official released model is useful for rapid prototyping.
-- id: shap-e
-  uri: hf://openai/shap-e
-  modality: 3d/generation
-  size_gb: 0.6
-  description: "Shap-E: OpenAI's text-to-3D (mesh + radiance field), ~600MB, MIT"
-  summary: "Quick, low-detail text-to-3D prototypes"
-  strengths:
-    - "Small (~2 GB) and fast"
-    - "MIT"
-  limits:
-    - "Low-detail shapes; surpassed by newer models"
-    - "Text-to-3D only"
-  quality_tier: draft
-  capabilities:
-    memory_gb: 2.0
-    device: cuda
-    supports_image_to_3d: false
-    supports_text_to_3d: true
-    output_format: glb

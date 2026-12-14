@@ -7,8 +7,6 @@ name is never consulted. Priority 105.
 
 Per pipeline class (`_ARCHITECTURES`):
   - WanPipeline           -> WanRuntime (production-ready)
-  - CogVideoXPipeline     -> CogVideoXRuntime (production-ready)
-  - LTXPipeline           -> WanRuntime fallback (v1.next: LTXVideoRuntime)
   - MochiPipeline         -> WanRuntime fallback (v1.next: MochiRuntime)
   - HunyuanVideoPipeline  -> WanRuntime fallback (v1.next: HunyuanRuntime)
 
@@ -44,10 +42,6 @@ from muse.core.hf_plugin_helpers import (
 _WAN_RUNTIME_PATH = (
     "muse.modalities.video_generation.runtimes.wan_runtime:WanRuntime"
 )
-_COGVIDEOX_RUNTIME_PATH = (
-    "muse.modalities.video_generation.runtimes.cogvideox_runtime"
-    ":CogVideoXRuntime"
-)
 _PIP_EXTRAS = (
     "torch>=2.1.0",
     "diffusers>=0.32.0",
@@ -61,18 +55,6 @@ _PIP_EXTRAS = (
 # Per diffusers pipeline class: (runtime, capability defaults for that
 # architecture). Values are muse's published defaults for each family.
 _ARCHITECTURES: dict[str, tuple[str, dict[str, Any]]] = {
-    "CogVideoXPipeline": (_COGVIDEOX_RUNTIME_PATH, {
-        "device": "cuda",
-        "default_duration_seconds": 6.0,
-        "default_fps": 8,
-        "default_size": [720, 480],
-        "min_duration_seconds": 1.0,
-        "max_duration_seconds": 10.0,
-        "default_steps": 50,
-        "default_guidance": 6.0,
-        "supports_image_to_video": False,
-        "memory_gb": 9.0,
-    }),
     "WanPipeline": (_WAN_RUNTIME_PATH, {
         "device": "cuda",
         "default_duration_seconds": 5.0,
@@ -84,16 +66,6 @@ _ARCHITECTURES: dict[str, tuple[str, dict[str, Any]]] = {
         "default_guidance": 5.0,
         "supports_image_to_video": False,
         "memory_gb": 6.0,
-    }),
-    "LTXPipeline": (_WAN_RUNTIME_PATH, {
-        "device": "cuda",
-        "default_duration_seconds": 5.0,
-        "default_fps": 30,
-        "default_size": [1216, 704],
-        "default_steps": 20,
-        "default_guidance": 3.0,
-        "supports_image_to_video": False,
-        "memory_gb": 16.0,
     }),
     "MochiPipeline": (_WAN_RUNTIME_PATH, {
         "device": "cuda",

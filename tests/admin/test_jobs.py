@@ -24,11 +24,11 @@ from tests import darwin_process_semantics
 class TestJobStore:
     def test_create_assigns_uuid_job_id_and_pending_state(self):
         store = JobStore()
-        job = store.create(op="enable", model_id="soprano-80m")
+        job = store.create(op="enable", model_id="bark-small")
         assert isinstance(job.job_id, str)
         assert len(job.job_id) == 32  # uuid4 hex
         assert job.op == "enable"
-        assert job.model_id == "soprano-80m"
+        assert job.model_id == "bark-small"
         assert job.state == "pending"
         assert job.started_at  # iso timestamp present
         assert job.finished_at is None

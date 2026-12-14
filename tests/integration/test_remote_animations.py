@@ -41,7 +41,7 @@ def animation_model(remote_health) -> str:
     Defaults to animatediff-motion-v3. Override via
     MUSE_ANIMATION_MODEL_ID:
 
-      MUSE_ANIMATION_MODEL_ID=animatelcm pytest tests/integration/
+      MUSE_ANIMATION_MODEL_ID=<model-id> pytest tests/integration/
 
     Skips the test if the chosen model isn't loaded on the server.
     """

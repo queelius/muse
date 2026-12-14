@@ -112,10 +112,10 @@ has no template. It also records `supports_vision: false`,
 
 ```json
 {
-  "id": "qwen3-8b-gguf-q4-k-m",
+  "id": "qwen3.5-9b-gguf-q4-k-m",
   "modality": "chat/completion",
   "supports_tools": true,
-  "gguf_file": "qwen3-8b-q4_k_m.gguf"
+  "gguf_file": "Qwen3.5-9B-Q4_K_M.gguf"
 }
 ```
 

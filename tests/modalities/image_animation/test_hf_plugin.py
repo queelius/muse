@@ -75,15 +75,14 @@ def test_sniff_ignores_animate_or_motion_in_the_name():
 
 
 def test_resolve_leaves_steps_and_guidance_to_runtime_or_curated():
-    """No step/guidance preset from the name; AnimateLCM's 4 steps / CFG 1.0
-    are written in its curated entry."""
+    """No step/guidance preset from the name; a curated entry states its own."""
     info = _fake_info(
-        repo_id="wangfuyun/AnimateLCM",
+        repo_id="org/animatediff-fused",
         siblings=["model_index.json"],
         tags=["text-to-video"],
         pipeline_class="AnimateDiffPipeline",
     )
-    result = HF_PLUGIN["resolve"]("wangfuyun/AnimateLCM", None, info)
+    result = HF_PLUGIN["resolve"]("org/animatediff-fused", None, info)
     assert isinstance(result, ResolvedModel)
     caps = result.manifest["capabilities"]
     assert "default_steps" not in caps
@@ -92,14 +91,6 @@ def test_resolve_leaves_steps_and_guidance_to_runtime_or_curated():
     assert caps["supports_text_to_animation"] is True
     assert caps["adapter_model_subdir"] == "motion_adapter"
     assert caps["base_model_subdir"] == "base_model"
-
-
-def test_curated_animatelcm_states_its_schedule():
-    from muse.core.curated import find_curated
-
-    caps = find_curated("animatelcm").capabilities
-    assert caps["default_steps"] == 4
-    assert caps["default_guidance"] == 1.0
 
 
 def test_download_materializes_pinned_adapter_and_base(monkeypatch, tmp_path):
@@ -136,9 +127,9 @@ def test_download_materializes_pinned_adapter_and_base(monkeypatch, tmp_path):
 
     monkeypatch.setattr(module, "snapshot_download", fake_download)
     resolved = module.HF_PLUGIN["resolve"](
-        "wangfuyun/AnimateLCM",
+        "org/animatediff-fused",
         None,
-        _fake_info(repo_id="wangfuyun/AnimateLCM", sha="c" * 40),
+        _fake_info(repo_id="org/animatediff-fused", sha="c" * 40),
     )
 
     bundle = resolved.download(tmp_path)
@@ -146,7 +137,7 @@ def test_download_materializes_pinned_adapter_and_base(monkeypatch, tmp_path):
     assert (bundle / "motion_adapter" / "model.safetensors").is_file()
     assert (bundle / "base_model" / "unet" / "config.json").is_file()
     assert [(call["repo_id"], call["revision"]) for call in calls] == [
-        ("wangfuyun/AnimateLCM", "c" * 40),
+        ("org/animatediff-fused", "c" * 40),
         (
             "emilianJR/epiCRealism",
             "6522cf856b8c8e14638a0aaa7bd89b1b098aed17",

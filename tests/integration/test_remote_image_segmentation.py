@@ -122,7 +122,7 @@ def test_protocol_segment_rle_mask_has_size_and_counts(remote_url, segmentation_
 def test_protocol_segment_text_mode_blocked_for_sam2(remote_url, segmentation_model):
     """SAM-2 declares supports_text_prompts=False; the route must 400."""
     if segmentation_model not in (
-        "sam2-hiera-tiny", "sam2-hiera-base-plus", "sam2-hiera-large",
+        "sam2-hiera-tiny", "sam2.1-hiera-large",
     ):
         pytest.skip(f"text-mode capability gate test only for SAM-2; got {segmentation_model}")
     src = _png_bytes(64, 64)

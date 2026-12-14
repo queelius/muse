@@ -79,8 +79,6 @@ audio = [
   "torch>=2.1.0",
   "transformers>=4.36.0",
   "scipy",
-  "inflect",
-  "unidecode",
 ]
 audio-kokoro = ["museq[audio]", "kokoro==0.9.4", "soundfile"]
 

@@ -9,7 +9,7 @@ POST /v1/audio/classifications
   JSON out: {id, model, results: [[{label, score}, ...]]}
 
 Bundled: ast-audioset (MIT AST, AudioSet 527-class). Curated:
-emotion (wav2vec2-emotion-en, hubert-superb-er), speech commands
+emotion (hubert-superb-er), speech commands
 (ast-speech-commands), language ID (mms-lid-126).
 
 Speaker diarization is structurally different (frame-level segments

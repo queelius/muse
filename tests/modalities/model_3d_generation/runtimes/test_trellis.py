@@ -1,6 +1,6 @@
 """TRELLISRuntime: mocked-dep tests.
 
-Sentinel restoration matches the sibling Shap-E / TripoSR pattern.
+Sentinel restoration matches the sibling TripoSR pattern.
 Mocks reflect the REAL TRELLIS SDK API (verified 2026-05-06 against
 https://github.com/microsoft/TRELLIS, NOT inferred from the spec's
 speculative shape).

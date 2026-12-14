@@ -116,13 +116,13 @@ def test_supervised_worker_requires_gateway_access_for_model_routes(monkeypatch)
 @patch("muse.cli_impl.worker.load_backend")
 @patch("muse.cli_impl.worker.is_pulled", return_value=True)
 def test_worker_loads_requested_models_and_runs_uvicorn(mock_pulled, mock_load, mock_run_uvicorn):
-    fake_backend = MagicMock(model_id="soprano-80m", sample_rate=32000)
+    fake_backend = MagicMock(model_id="bark-small", sample_rate=32000)
     mock_load.return_value = fake_backend
 
-    run_worker(host="127.0.0.1", port=9999, models=["soprano-80m"], device="cpu")
+    run_worker(host="127.0.0.1", port=9999, models=["bark-small"], device="cpu")
 
     # load_backend was called for the model
-    mock_load.assert_called_once_with("soprano-80m", device="cpu")
+    mock_load.assert_called_once_with("bark-small", device="cpu")
     # uvicorn was told to serve on the requested port
     mock_run_uvicorn.assert_called_once()
     kwargs = mock_run_uvicorn.call_args.kwargs
@@ -150,19 +150,19 @@ def test_worker_holds_resource_lease_through_uvicorn(mock_pulled, mock_load):
             active.remove(model_id)
 
     def fake_uvicorn(*_args, **_kwargs):
-        assert active == {"soprano-80m"}
+        assert active == {"bark-small"}
 
     with patch("muse.cli_impl.worker._model_resource_lease", new=fake_lease), \
          patch("muse.cli_impl.worker.run_uvicorn", side_effect=fake_uvicorn):
         rc = run_worker(
             host="127.0.0.1",
             port=9999,
-            models=["soprano-80m"],
+            models=["bark-small"],
             device="cpu",
         )
 
     assert rc == 0
-    assert events == [("enter", "soprano-80m"), ("exit", "soprano-80m")]
+    assert events == [("enter", "bark-small"), ("exit", "bark-small")]
     assert not active
 
 
@@ -277,11 +277,11 @@ def test_worker_exits_nonzero_when_assigned_model_not_pulled(
     import logging
     caplog.set_level(logging.ERROR)
 
-    rc = run_worker(host="127.0.0.1", port=9999, models=["soprano-80m"], device="cpu")
+    rc = run_worker(host="127.0.0.1", port=9999, models=["bark-small"], device="cpu")
 
     assert rc != 0
     mock_run_uvicorn.assert_not_called()
-    assert "soprano-80m" in caplog.text
+    assert "bark-small" in caplog.text
 
 
 @patch("muse.cli_impl.worker.run_uvicorn")
@@ -311,12 +311,12 @@ def test_worker_exits_nonzero_when_some_models_load_and_others_fail(
     """Partial success is still a failure. If the worker was asked to
     host N models, it must host all N. Failing 1 of 2 exits non-zero."""
     # First call succeeds, second raises
-    good = MagicMock(model_id="soprano-80m", sample_rate=32000)
+    good = MagicMock(model_id="bark-small", sample_rate=32000)
     mock_load.side_effect = [good, RuntimeError("gguf load failed")]
 
     rc = run_worker(
         host="127.0.0.1", port=9999,
-        models=["soprano-80m", "qwen3.5-4b-q4"], device="cpu",
+        models=["bark-small", "qwen3.5-4b-q4"], device="cpu",
     )
 
     assert rc != 0

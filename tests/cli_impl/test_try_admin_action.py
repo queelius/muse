@@ -324,7 +324,7 @@ def test_models_disable_falls_through_to_catalog_when_admin_unreachable(
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake/local"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
 
     fake_client = MagicMock()
     fake_client.disable.side_effect = AdminClientError(
@@ -332,10 +332,10 @@ def test_models_disable_falls_through_to_catalog_when_admin_unreachable(
     )
 
     with patch("muse.admin.client.AdminClient", return_value=fake_client):
-        models_disable("soprano-80m")
+        models_disable("bark-small")
 
     from muse.core.catalog import _read_catalog
-    assert _read_catalog()["soprano-80m"]["enabled"] is False
+    assert _read_catalog()["bark-small"]["enabled"] is False
 
 
 def test_main_returns_2_for_admin_job_failed(monkeypatch, tmp_path):

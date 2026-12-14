@@ -135,7 +135,6 @@ def test_known_models_entries_have_valid_modality():
 def test_known_models_seeded_with_required_entries():
     """Bundled src/muse/models/ discovery picks up every built-in model."""
     catalog = known_models()
-    assert "soprano-80m" in catalog
     assert "kokoro-82m" in catalog
     assert "bark-small" in catalog
     assert "sd-turbo" in catalog
@@ -254,7 +253,7 @@ def test_list_known_all():
 
 
 def test_is_pulled_false_when_not_in_catalog(tmp_catalog):
-    assert not is_pulled("soprano-80m")
+    assert not is_pulled("bark-small")
 
 
 def test_pull_installs_pip_downloads_and_writes_catalog(tmp_catalog):
@@ -262,14 +261,14 @@ def test_pull_installs_pip_downloads_and_writes_catalog(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv") as mock_install, \
          patch("muse.core.catalog_pull.snapshot_download") as mock_download, \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        mock_download.return_value = "/fake/cache/soprano"
-        pull("soprano-80m")
+        mock_download.return_value = "/fake/cache/bark"
+        pull("bark-small")
         mock_create.assert_called_once()
         # install_into_venv called twice: once for museq[server], once for
         # the model's pip_extras.
         assert mock_install.call_count == 2
         mock_download.assert_called_once()
-        assert is_pulled("soprano-80m")
+        assert is_pulled("bark-small")
 
 
 def test_pull_unknown_raises_without_running_storage_maintenance(
@@ -300,15 +299,15 @@ def test_remove_clears_from_catalog(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
-        assert is_pulled("soprano-80m")
-        remove("soprano-80m")
-        assert not is_pulled("soprano-80m")
+        pull("bark-small")
+        assert is_pulled("bark-small")
+        remove("bark-small")
+        assert not is_pulled("bark-small")
 
 
 def test_remove_default_leaves_venv_on_disk(tmp_catalog):
     """Default remove() unregisters from catalog only; venv persists."""
-    venv_path = tmp_catalog / "venvs" / "soprano-80m"
+    venv_path = tmp_catalog / "venvs" / "bark-small"
     venv_path.mkdir(parents=True)
     python = venv_path / "bin" / "python"
     python.parent.mkdir()
@@ -318,15 +317,15 @@ def test_remove_default_leaves_venv_on_disk(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
-    remove("soprano-80m")
+        pull("bark-small")
+    remove("bark-small")
     assert venv_path.exists(), "default remove must not delete the venv"
     assert (venv_path / "marker").exists()
 
 
 def test_remove_with_purge_deletes_venv(tmp_catalog):
     """remove(purge=True) also wipes the per-model venv directory."""
-    venv_path = tmp_catalog / "venvs" / "soprano-80m"
+    venv_path = tmp_catalog / "venvs" / "bark-small"
     venv_path.mkdir(parents=True)
     python = venv_path / "bin" / "python"
     python.parent.mkdir()
@@ -336,8 +335,8 @@ def test_remove_with_purge_deletes_venv(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
-    remove("soprano-80m", purge=True)
+        pull("bark-small")
+    remove("bark-small", purge=True)
     assert not venv_path.exists(), "purge must delete the venv directory"
 
 
@@ -374,14 +373,14 @@ def test_remove_with_purge_tolerates_missing_venv(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
-    venv_path = tmp_catalog / "venvs" / "soprano-80m"
+        pull("bark-small")
+    venv_path = tmp_catalog / "venvs" / "bark-small"
     if venv_path.exists():
         import shutil
         shutil.rmtree(venv_path)
     # Should not raise
-    remove("soprano-80m", purge=True)
-    assert not is_pulled("soprano-80m")
+    remove("bark-small", purge=True)
+    assert not is_pulled("bark-small")
 
 
 def test_remove_with_purge_reports_all_filesystem_cleanup_failures(
@@ -816,7 +815,7 @@ def test_remove_default_leaves_resolver_weights(tmp_catalog):
 
 def test_load_backend_raises_when_not_pulled(tmp_catalog):
     with pytest.raises(RuntimeError, match="not pulled"):
-        load_backend("soprano-80m")
+        load_backend("bark-small")
 
 
 def test_load_backend_rejects_stale_curated_remote_code_pin(tmp_catalog):
@@ -973,7 +972,7 @@ def test_load_backend_rejects_stale_bundled_remote_code_pin(tmp_catalog):
         None,
         [
             {
-                "repo_id": "ekwek/Soprano-1.1-80M",
+                "repo_id": "suno/bark-small",
                 "revision": "0" * 40,
                 "subdir": "",
                 "allow_patterns": None,
@@ -989,23 +988,23 @@ def test_load_backend_rejects_missing_or_stale_bundled_artifact_receipt(
     from muse.core.catalog import _write_catalog
 
     entry = {
-        "hf_repo": "ekwek/Soprano-1.1-80M",
+        "hf_repo": "suno/bark-small",
         "local_dir": "/fake/local",
         "venv_path": "/fake/venv",
         "python_path": "/fake/venv/bin/python",
         "enabled": True,
-        "revision": "27b5a5f5f541a1db3a51d6fd1b0fc7147b92cd01",
+        "revision": "1dbd7a128513b8ae4a4e2130fed57b7ac9da5bcd",
     }
     if artifact_provenance is not None:
         entry["artifact_provenance"] = artifact_provenance
-    _write_catalog({"soprano-80m": entry})
+    _write_catalog({"bark-small": entry})
     fake_module = MagicMock()
 
     with patch(
         "muse.core.catalog._import_backend_module",
         return_value=fake_module,
     ), pytest.raises(RuntimeError, match="immutable artifact provenance"):
-        load_backend("soprano-80m")
+        load_backend("bark-small")
 
     fake_module.Model.assert_not_called()
 
@@ -1059,18 +1058,18 @@ def test_load_backend_imports_and_constructs(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake/local"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
 
     fake_class = MagicMock()
     fake_module = MagicMock()
     fake_module.Model = fake_class
     with patch("muse.core.catalog._import_backend_module", return_value=fake_module):
-        load_backend("soprano-80m", device="cpu")
+        load_backend("bark-small", device="cpu")
     fake_class.assert_called_once()
     # Verify the constructor got hf_repo, local_dir, and device kwargs
     kwargs = fake_class.call_args.kwargs
     assert kwargs["local_dir"] == "/fake/local"
-    assert kwargs["hf_repo"] == "ekwek/Soprano-1.1-80M"
+    assert kwargs["hf_repo"] == "suno/bark-small"
     assert kwargs["device"] == "cpu"
 
 
@@ -1104,7 +1103,7 @@ def test_write_catalog_is_atomic_no_tmp_leftover(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
     # After successful write, the .tmp file must not exist
     tmp_files = list(tmp_catalog.glob("*.tmp"))
     assert tmp_files == [], f"leftover tmp files: {tmp_files}"
@@ -1119,10 +1118,10 @@ def test_pull_creates_venv_under_muse_catalog_dir(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
         mock_create.assert_called_once()
         venv_target = mock_create.call_args[0][0]
-        expected = tmp_catalog / "venvs" / "soprano-80m"
+        expected = tmp_catalog / "venvs" / "bark-small"
         assert venv_target == expected
 
 
@@ -1132,15 +1131,15 @@ def test_pull_installs_pip_extras_into_venv_not_system(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv") as mock_install, \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
-    # Find the call that installed soprano's actual pip_extras. There are
+        pull("bark-small")
+    # Find the call that installed bark's actual pip_extras. There are
     # two calls in total: museq[server] first, then the model's pip_extras.
     model_call = next(
         c for c in mock_install.call_args_list
         if any("transformers" in p for p in c.args[1])
     )
     venv_arg, packages_arg = model_call.args
-    assert venv_arg == tmp_catalog / "venvs" / "soprano-80m"
+    assert venv_arg == tmp_catalog / "venvs" / "bark-small"
     assert any("transformers" in p for p in packages_arg)
 
 
@@ -1155,7 +1154,7 @@ def test_pull_installs_muse_editable_with_server_extras(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv") as mock_install, \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
 
     muse_call = next(
         (c for c in mock_install.call_args_list if "-e" in c.args[1]),
@@ -1163,7 +1162,7 @@ def test_pull_installs_muse_editable_with_server_extras(tmp_catalog):
     )
     assert muse_call is not None, "muse was not installed into the venv"
     venv_arg, packages_arg = muse_call.args
-    assert venv_arg == tmp_catalog / "venvs" / "soprano-80m"
+    assert venv_arg == tmp_catalog / "venvs" / "bark-small"
     # Format: ["-e", "<repo-root>[server]"]
     assert packages_arg[0] == "-e"
     assert "[server]" in packages_arg[1]
@@ -1174,13 +1173,13 @@ def test_pull_records_venv_path_and_python_in_catalog(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
     catalog = _read_catalog()
-    entry = catalog["soprano-80m"]
+    entry = catalog["bark-small"]
     assert "venv_path" in entry
-    assert entry["venv_path"] == str(tmp_catalog / "venvs" / "soprano-80m")
+    assert entry["venv_path"] == str(tmp_catalog / "venvs" / "bark-small")
     assert "python_path" in entry
-    assert entry["python_path"] == str(tmp_catalog / "venvs" / "soprano-80m" / "bin" / "python")
+    assert entry["python_path"] == str(tmp_catalog / "venvs" / "bark-small" / "bin" / "python")
 
 
 def test_catalog_has_no_system_install_pip_extras(tmp_catalog):
@@ -1195,7 +1194,7 @@ def test_catalog_has_no_system_install_pip_extras(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
 
 
 def test_pull_records_enabled_true_by_default(tmp_catalog):
@@ -1203,9 +1202,9 @@ def test_pull_records_enabled_true_by_default(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
     catalog = _read_catalog()
-    assert catalog["soprano-80m"]["enabled"] is True
+    assert catalog["bark-small"]["enabled"] is True
 
 
 def test_bundled_repull_preserves_latest_operator_state(tmp_catalog):
@@ -1218,7 +1217,7 @@ def test_bundled_repull_preserves_latest_operator_state(tmp_catalog):
         set_gpu_layers_override,
     )
 
-    model_id = "soprano-80m"
+    model_id = "bark-small"
     entry = known_models()[model_id]
     _write_catalog({
         model_id: {
@@ -1345,8 +1344,8 @@ def test_is_enabled_helper_returns_true_for_entry_with_flag(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
-    assert is_enabled("soprano-80m") is True
+        pull("bark-small")
+    assert is_enabled("bark-small") is True
 
 
 def test_is_enabled_helper_returns_false_after_set_enabled_false(tmp_catalog):
@@ -1355,9 +1354,9 @@ def test_is_enabled_helper_returns_false_after_set_enabled_false(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
-    set_enabled("soprano-80m", False)
-    assert is_enabled("soprano-80m") is False
+        pull("bark-small")
+    set_enabled("bark-small", False)
+    assert is_enabled("bark-small") is False
 
 
 def test_set_enabled_raises_on_unknown_model(tmp_catalog):
@@ -1372,10 +1371,10 @@ def test_set_enabled_preserves_other_fields(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
-    before = _read_catalog()["soprano-80m"]
-    set_enabled("soprano-80m", False)
-    after = _read_catalog()["soprano-80m"]
+        pull("bark-small")
+    before = _read_catalog()["bark-small"]
+    set_enabled("bark-small", False)
+    after = _read_catalog()["bark-small"]
     # Everything except `enabled` is preserved
     for key in ("pulled_at", "hf_repo", "local_dir", "venv_path", "python_path"):
         assert before[key] == after[key]
@@ -1426,16 +1425,16 @@ def test_known_models_merges_resolver_persisted_entries(tmp_catalog):
     """Catalog entries with a `manifest` field show up in known_models()."""
     _write_persisted_resolver_entry(
         tmp_catalog,
-        model_id="qwen3-8b-gguf-q4-k-m",
-        capabilities={"gguf_file": "qwen3-8b-q4_k_m.gguf", "supports_tools": True},
+        model_id="qwen3.5-9b-gguf-q4-k-m",
+        capabilities={"gguf_file": "Qwen3.5-9B-Q4_K_M.gguf", "supports_tools": True},
     )
     _reset_known_models_cache()
     entries = known_models()
-    assert "qwen3-8b-gguf-q4-k-m" in entries
-    e = entries["qwen3-8b-gguf-q4-k-m"]
+    assert "qwen3.5-9b-gguf-q4-k-m" in entries
+    e = entries["qwen3.5-9b-gguf-q4-k-m"]
     assert e.modality == "chat/completion"
     assert e.backend_path.endswith(":LlamaServerModel")
-    assert e.extra["gguf_file"] == "qwen3-8b-q4_k_m.gguf"
+    assert e.extra["gguf_file"] == "Qwen3.5-9B-Q4_K_M.gguf"
     assert e.extra["supports_tools"] is True
 
 
@@ -2571,10 +2570,10 @@ def test_set_device_override_writes_field(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake/local"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
 
-    set_device_override("soprano-80m", "cuda")
-    assert _read_catalog()["soprano-80m"]["device_override"] == "cuda"
+    set_device_override("bark-small", "cuda")
+    assert _read_catalog()["bark-small"]["device_override"] == "cuda"
 
 
 def test_set_device_override_clears_with_none(tmp_catalog):
@@ -2585,11 +2584,11 @@ def test_set_device_override_clears_with_none(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake/local"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
 
-    set_device_override("soprano-80m", "cuda")
-    set_device_override("soprano-80m", None)
-    assert "device_override" not in _read_catalog()["soprano-80m"]
+    set_device_override("bark-small", "cuda")
+    set_device_override("bark-small", None)
+    assert "device_override" not in _read_catalog()["bark-small"]
 
 
 def test_set_device_override_validates_device(tmp_catalog):
@@ -2600,10 +2599,10 @@ def test_set_device_override_validates_device(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake/local"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
 
     with pytest.raises(ValueError, match="device"):
-        set_device_override("soprano-80m", "gpu")  # not a valid device label
+        set_device_override("bark-small", "gpu")  # not a valid device label
 
 
 def test_set_device_override_raises_for_unpulled(tmp_catalog):
@@ -2624,18 +2623,18 @@ def test_load_backend_bundled_path_unchanged(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake/local"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
+        pull("bark-small")
 
     fake_class = MagicMock()
     fake_module = MagicMock()
     fake_module.Model = fake_class
     with patch("muse.core.catalog._import_backend_module", return_value=fake_module):
-        load_backend("soprano-80m", device="cpu")
+        load_backend("bark-small", device="cpu")
     kwargs = fake_class.call_args.kwargs
     # model_id injected
-    assert kwargs["model_id"] == "soprano-80m"
+    assert kwargs["model_id"] == "bark-small"
     # bundled path semantics preserved
-    assert kwargs["hf_repo"] == "ekwek/Soprano-1.1-80M"
+    assert kwargs["hf_repo"] == "suno/bark-small"
     assert kwargs["local_dir"] == "/fake/local"
     assert kwargs["device"] == "cpu"
 
@@ -2644,8 +2643,8 @@ def test_load_backend_bundled_path_unchanged(tmp_catalog):
 
 
 def test_pull_curated_resolver_id_uses_curated_id_in_catalog(tmp_catalog):
-    """`muse pull qwen3-8b-q4` (curated alias) persists under `qwen3-8b-q4`,
-    not under the resolver's synthesized id like `qwen3-8b-instruct-gguf-q4-k-m`."""
+    """`muse pull qwen3.5-4b-q4` (curated alias) persists under `qwen3.5-4b-q4`,
+    not under the resolver's synthesized id like `qwen3.5-4b-gguf-q4-k-m`."""
     from muse.core.catalog import pull
     from muse.core.curated import CuratedEntry, _reset_curated_cache_for_tests
     from muse.core.resolvers import (
@@ -2735,7 +2734,7 @@ def test_pull_bare_id_unaffected_by_curated_cache(tmp_catalog):
     from muse.core.curated import _reset_curated_cache_for_tests
 
     _reset_curated_cache_for_tests()
-    # find_curated returns None for the real "soprano-80m" if the YAML's
+    # find_curated returns None for the real "bark-small" if the YAML's
     # bundled entry is `kokoro-82m` etc. — make it explicit:
     with patch("muse.core.catalog_pull.find_curated", return_value=None), \
          patch("muse.core.catalog_models.find_curated", return_value=None), \
@@ -2743,15 +2742,15 @@ def test_pull_bare_id_unaffected_by_curated_cache(tmp_catalog):
          patch("muse.core.catalog_pull.install_into_venv"), \
          patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
-        pull("soprano-80m")
-    assert is_pulled("soprano-80m")
+        pull("bark-small")
+    assert is_pulled("bark-small")
 
 
 # --- v0.11.3: unknown-id error includes curated ids + did-you-mean ----------
 
 
 def test_pull_unknown_id_suggests_close_curated_match(tmp_catalog):
-    """Typing a stale curated id (e.g. `qwen3-8b-q4` after rename to
+    """Typing a stale curated id (e.g. `qwen3.5-9b-q8` when the list has
     `qwen3.5-9b-q4`) should surface close matches from the curated list
     in the error, not just bundled ids."""
     from muse.core.catalog import pull
@@ -2768,9 +2767,9 @@ def test_pull_unknown_id_suggests_close_curated_match(tmp_catalog):
          patch("muse.core.catalog_models.find_curated", return_value=None), \
          patch("muse.core.curated.load_curated", return_value=fake_curated):
         with pytest.raises(KeyError) as exc_info:
-            pull("qwen3-8b-q4")
+            pull("qwen3.5-9b-q8")
     msg = str(exc_info.value)
-    assert "qwen3-8b-q4" in msg
+    assert "qwen3.5-9b-q8" in msg
     assert "did you mean" in msg.lower()
     assert "qwen3.5-9b-q4" in msg
 
@@ -2799,7 +2798,7 @@ def test_pull_unknown_id_error_includes_curated_ids_in_did_you_mean(tmp_catalog)
 
     fake_curated = [
         CuratedEntry(
-            id="llama-3.2-3b-q4", bundled=False, uri="hf://b/a",
+            id="gemma-3-4b-q4", bundled=False, uri="hf://b/a",
             modality="chat/completion", size_gb=2.0,
             description="", tags=(),
         ),
@@ -2813,10 +2812,10 @@ def test_pull_unknown_id_error_includes_curated_ids_in_did_you_mean(tmp_catalog)
          patch("muse.core.catalog_models.find_curated", return_value=None), \
          patch("muse.core.curated.load_curated", return_value=fake_curated):
         with pytest.raises(KeyError) as exc_info:
-            pull("llama-3.2-3b")  # close to llama-3.2-3b-q4
+            pull("gemma-3-4b")  # close to gemma-3-4b-q4
     msg = str(exc_info.value)
     assert "did you mean" in msg.lower()
-    assert "llama-3.2-3b-q4" in msg
+    assert "gemma-3-4b-q4" in msg
 
 
 # --- Task 2: curated capabilities overlay merges into persisted manifest -----
@@ -3888,12 +3887,12 @@ class TestBaseOverrideDurability:
 def test_model_resource_lease_is_exclusive_and_released(tmp_catalog):
     from muse.core.catalog import ModelInUseError, _model_resource_lease
 
-    with _model_resource_lease("soprano-80m", wait=True):
+    with _model_resource_lease("bark-small", wait=True):
         with pytest.raises(ModelInUseError, match="is in use"):
-            with _model_resource_lease("soprano-80m"):
+            with _model_resource_lease("bark-small"):
                 pytest.fail("a second owner must not acquire the lease")
 
-    with _model_resource_lease("soprano-80m"):
+    with _model_resource_lease("bark-small"):
         pass
 
 
@@ -3906,12 +3905,12 @@ def test_remove_refuses_to_mutate_catalog_while_model_is_leased(tmp_catalog):
         remove,
     )
 
-    _write_catalog({"soprano-80m": {"enabled": True}})
-    with _model_resource_lease("soprano-80m", wait=True):
+    _write_catalog({"bark-small": {"enabled": True}})
+    with _model_resource_lease("bark-small", wait=True):
         with pytest.raises(ModelInUseError, match="stop or unload"):
-            remove("soprano-80m", purge=True)
+            remove("bark-small", purge=True)
 
-    assert "soprano-80m" in _read_catalog()
+    assert "bark-small" in _read_catalog()
 
 
 class TestGpuLayersOverride:
@@ -4136,9 +4135,9 @@ class TestTransactionalPullRollback:
     ):
         from muse.core.catalog import _write_catalog
 
-        venv_path, python = self._existing_venv(tmp_catalog, "soprano-80m")
+        venv_path, python = self._existing_venv(tmp_catalog, "bark-small")
         prior_catalog = {
-            "soprano-80m": {
+            "bark-small": {
                 "enabled": False,
                 "venv_path": str(venv_path),
                 "python_path": str(python),
@@ -4161,7 +4160,7 @@ class TestTransactionalPullRollback:
             "muse.core.catalog_pull.check_system_packages", return_value=[],
         ):
             with pytest.raises(RuntimeError, match="dependency install failed"):
-                pull("soprano-80m")
+                pull("bark-small")
 
         download.assert_not_called()
         assert (venv_path / "marker").read_text() == "prior"
@@ -4233,9 +4232,9 @@ class TestTransactionalPullRollback:
     ):
         from muse.core.catalog import _write_catalog
 
-        venv_path, python = self._existing_venv(tmp_catalog, "soprano-80m")
+        venv_path, python = self._existing_venv(tmp_catalog, "bark-small")
         prior_catalog = {
-            "soprano-80m": {
+            "bark-small": {
                 "enabled": False,
                 "venv_path": str(venv_path),
                 "python_path": str(python),
@@ -4256,7 +4255,7 @@ class TestTransactionalPullRollback:
             side_effect=OSError("catalog write failed"),
         ):
             with pytest.raises(OSError, match="catalog write failed"):
-                pull("soprano-80m")
+                pull("bark-small")
 
         assert (venv_path / "marker").read_text() == "prior"
         assert _read_catalog() == prior_catalog

@@ -6,7 +6,7 @@ the HTTP response.
 
 video/generation is muse's narrative-clip sibling to image/animation:
 longer durations, single play, mp4 default, transformer-based
-backbones (Wan, CogVideoX) instead of UNet+motion-adapter pairs.
+backbones (Wan) instead of UNet+motion-adapter pairs.
 """
 from __future__ import annotations
 

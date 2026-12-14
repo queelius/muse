@@ -77,7 +77,7 @@ MANIFEST = {
     ],
     "limits": [
         "No text prompts: cannot segment an object by name",
-        "Coarser masks than sam2-hiera-base-plus or the large models",
+        "Coarser masks than sam2.1-hiera-large",
     ],
     "quality_tier": "draft",
     "license": "Apache 2.0",

@@ -61,7 +61,7 @@ def test_image_protocol_rejects_unrelated_class():
 
 
 def test_text_only_satisfies_text_protocol():
-    """A class with only text_to_3d (Shap-E-shaped) passes its check."""
+    """A class with only text_to_3d (Hunyuan3D-shaped) passes its check."""
     class _TextOnly:
         def text_to_3d(self, prompt, **kwargs):
             return [Generation3DResult(glb_bytes=b"y", model_id="m")]

@@ -229,7 +229,7 @@ def test_models_list_shows_entries_across_all_modalities():
     assert r.returncode == 0
     combined = r.stdout + r.stderr
     # Expect at least one audio/speech and one images.generations model
-    assert any(m in combined for m in ("soprano", "kokoro", "bark"))
+    assert any(m in combined for m in ("kokoro", "bark"))
     assert "sd-turbo" in combined
 
 
@@ -247,7 +247,7 @@ def test_models_list_modality_filter():
     assert r.returncode == 0
     assert "sd-turbo" in r.stdout
     # audio/speech models must NOT appear under this filter
-    for m in ("soprano", "kokoro", "bark"):
+    for m in ("kokoro", "bark"):
         assert m not in r.stdout
 
 
@@ -259,9 +259,9 @@ def test_models_list_empty_filter_reports_empty():
 
 
 def test_models_info_on_known_model():
-    r = _run("models", "info", "soprano-80m")
+    r = _run("models", "info", "bark-small")
     assert r.returncode == 0
-    assert "soprano" in r.stdout.lower()
+    assert "bark" in r.stdout.lower()
     assert "audio/speech" in r.stdout
 
 
@@ -334,9 +334,9 @@ def test_pull_curated_alias_registers_hf_resolver():
     error. The pull will likely fail later (network, missing HF repo,
     etc.) but that's a different, acceptable failure.
     """
-    # Pull a real curated id whose URI is hf://... (qwen3-8b-q4 -> a GGUF
+    # Pull a real curated id whose URI is hf://... (qwen3.5-4b-q4 -> a GGUF
     # repo). HF_HUB_OFFLINE forces the post-registration HF call to fail
-    # fast instead of downloading ~5GB of weights: registration happens
+    # fast instead of downloading ~2.5GB of weights: registration happens
     # before resolve() touches the network, so the resolver-not-registered
     # error must NOT appear, while the offline error is an acceptable
     # post-registration failure.
@@ -348,7 +348,7 @@ def test_pull_curated_alias_registers_hf_resolver():
         env["HF_HUB_OFFLINE"] = "1"
         import subprocess
         r = subprocess.run(
-            ["muse", "pull", "qwen3-8b-q4"],
+            ["muse", "pull", "qwen3.5-4b-q4"],
             capture_output=True, text=True, timeout=60, env=env,
         )
         # Must NOT fail with "no resolver for scheme 'hf'"
@@ -378,7 +378,7 @@ def test_worker_subcommand_accepts_port_and_model():
     import typer
     from muse.cli import app
 
-    r = _run("_worker", "--port", "9999", "--model", "soprano-80m", "--help")
+    r = _run("_worker", "--port", "9999", "--model", "bark-small", "--help")
     assert r.returncode == 0
     worker = typer.main.get_command(app).commands["_worker"]
     opts = [opt for param in worker.params for opt in param.opts]
@@ -387,14 +387,14 @@ def test_worker_subcommand_accepts_port_and_model():
 
 
 def test_models_enable_subcommand_parses():
-    r = _run("models", "enable", "soprano-80m", "--help")
+    r = _run("models", "enable", "bark-small", "--help")
     assert r.returncode == 0
     combined = r.stdout + r.stderr
     assert "enable" in combined.lower()
 
 
 def test_models_disable_subcommand_parses():
-    r = _run("models", "disable", "soprano-80m", "--help")
+    r = _run("models", "disable", "bark-small", "--help")
     assert r.returncode == 0
     combined = r.stdout + r.stderr
     assert "disable" in combined.lower()
@@ -402,7 +402,7 @@ def test_models_disable_subcommand_parses():
 
 def test_models_warmup_subcommand_parses():
     """`muse models warmup --help` must parse and document its argument."""
-    r = _run("models", "warmup", "soprano-80m", "--help")
+    r = _run("models", "warmup", "bark-small", "--help")
     assert r.returncode == 0
     combined = r.stdout + r.stderr
     assert "warmup" in combined.lower() or "pre-load" in combined.lower()
@@ -451,11 +451,11 @@ def test_models_disable_unknown_model_nonzero_exit():
 
 
 def test_models_list_shows_known_model_regardless_of_pull_status():
-    """List includes soprano-80m with whatever status it has."""
+    """List includes bark-small with whatever status it has."""
     r = _run("models", "list")
     assert r.returncode == 0
     combined = r.stdout + r.stderr
-    assert "soprano-80m" in combined
+    assert "bark-small" in combined
 
 
 # --- v0.11.0: curated recommendations + filters in `muse models list` ------
@@ -465,7 +465,7 @@ def test_models_list_shows_recommended_status_for_curated_unpulled():
     """A curated model that hasn't been pulled shows up as [recommended]."""
     r = _run("models", "list")
     assert r.returncode == 0
-    # The bundled curated.yaml includes resolver entries (e.g. qwen3-8b-q4)
+    # The bundled curated.yaml includes resolver entries (e.g. qwen3.5-4b-q4)
     # that are not pulled in this fresh test env -> they show as recommended.
     combined = r.stdout + r.stderr
     assert "recommended" in combined.lower()

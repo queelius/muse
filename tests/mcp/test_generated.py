@@ -99,21 +99,21 @@ def test_model_ids_are_described_not_enumerated(caps_doc, openapi_doc):
     schema = _gen(caps_doc, openapi_doc, "muse_speak").tool.inputSchema
     prop = schema["properties"]["model"]
     assert "enum" not in prop
-    assert "kokoro-82m" in prop["description"] and "soprano-80m" in prop["description"]
+    assert "kokoro-82m" in prop["description"] and "bark-small" in prop["description"]
     assert "model" in schema["required"]
 
 
 def test_route_specific_models_in_tool_descriptions(caps_doc, openapi_doc):
     # A model can synthesize speech without supporting saved voice operations.
     for model in caps_doc["models"]:
-        if model["id"] == "soprano-80m":
+        if model["id"] == "bark-small":
             model["capabilities"]["supports_saved_voices"] = True
     tools = {g.name: g.tool for g in generate_tools(caps_doc, openapi_doc)}
     for name in ("muse_save_voice", "muse_get_voice", "muse_delete_voice", "muse_list_voices"):
         tool = tools[name]
         field = tool.inputSchema["properties"]["model"]
         for description in (tool.description, field["description"]):
-            assert "soprano-80m" in description
+            assert "bark-small" in description
             assert ("kokoro-82m" in description) == (name == "muse_list_voices")
         assert "enum" not in field
 
@@ -575,19 +575,6 @@ def test_multipart_list_is_sent_as_repeated_fields(caps_doc, openapi_doc, fake_h
         "timestamp_granularities": ["word", "segment"]})
     assert [v for k, v in seen["fields"] if k == "timestamp_granularities[]"] == [
         "word", "segment"]
-
-
-def test_alignment_header_lands_in_response(caps_doc, openapi_doc, fake_http, media_env):
-    alignment = [{"word": "hi", "start": 0.0, "end": 0.4}]
-    client = fake_http(lambda r: httpx.Response(200, content=_wav(), headers={
-        "content-type": "audio/wav", "x-alignment": json.dumps(alignment)}))
-    blocks = call_generated(client, _gen(caps_doc, openapi_doc, "muse_speak"),
-                            {"model": "kokoro-82m", "input": "hi", "align": True})
-    data = _structured(blocks)
-    jsonschema.validate(data, OUTPUT_SCHEMA)
-    assert data["response"] == {"alignment": alignment}
-    assert len(data["files"]) == 1
-    assert '"alignment"' in blocks[0]["text"]
 
 
 def test_preview_unavailable_is_reported(caps_doc, openapi_doc, fake_http, media_env,

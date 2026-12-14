@@ -1,7 +1,6 @@
 """Speech timings, pronunciation routing, and take provenance contracts."""
 import base64
 import hashlib
-import json
 import re
 import threading
 
@@ -72,7 +71,7 @@ def test_plain_request_body_unchanged(setup_client):
     assert response.status_code == 200
     assert response.content == audio_to_wav_bytes(model.audio, 24000)
     assert response.headers["content-type"] == "audio/wav"
-    assert model.calls == [("hello world", {"voice": None, "speed": 1.0, "align": False})]
+    assert model.calls == [("hello world", {"voice": None, "speed": 1.0})]
     assert response.headers["X-Muse-Speed"] == "1.0"
     assert response.headers["X-Muse-Voice"] == "af_heart"
     assert response.headers["X-Muse-Audio-SHA256"] == hashlib.sha256(response.content).hexdigest()
@@ -195,15 +194,6 @@ def test_stream_with_pronunciations_sends_spoken_text_and_digest_header(setup_cl
     assert response.headers["X-Muse-Voice"] == "af_heart"
     assert response.headers["X-Muse-Speed"] == "1.5"
     assert "X-Muse-Audio-SHA256" not in response.headers
-
-
-def test_align_flag_still_sets_x_alignment(setup_client):
-    model, make = setup_client
-    model.metadata["alignment"] = [{"start": 0.0, "end": 1.0}]
-    response = post(make(), align=True)
-    assert response.status_code == 200
-    assert json.loads(response.headers["X-Alignment"]) == model.metadata["alignment"]
-    assert model.calls[0][1] == {"voice": None, "speed": 1.0, "align": True}
 
 
 @pytest.mark.parametrize("timestamps", [False, True])
@@ -451,7 +441,7 @@ def test_speed_ignored_header_on_stream(setup_client):
 
 
 @pytest.mark.parametrize("module, expected", [
-    ("kokoro_82m", True), ("bark_small", False), ("soprano_80m", False),
+    ("kokoro_82m", True), ("bark_small", False),
     ("supertonic_3", False), ("qwen3_tts_0_6b_base", False),
     ("qwen3_tts_1_7b_voicedesign", False),
 ])
