@@ -234,6 +234,8 @@ class BatchRecord:
     created_seq: int = 0
     finished_at: str | None = None
     finished_mono: float | None = None
+    owner_id: str | None = None
+    owner_name: str | None = None
     _auth_header: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -1097,6 +1099,7 @@ class SubmitScheduler:
         payload: Any,
         *,
         auth_header: str | None = None,
+        principal: Any = None,
     ) -> BatchRecord:
         """Atomically validate and enqueue a batch/DAG of steps."""
         if self._closed:
@@ -1126,7 +1129,21 @@ class SubmitScheduler:
 
         step_inputs = _parse_and_validate_steps(payload, max_steps=self.max_steps)
 
-        # Upfront atomic validation of every step's route & model BEFORE accepting.
+        # Upfront atomic validation of every step's route, model, AND caller
+        # scope BEFORE accepting (prevents privilege escalation via /v1/submit).
+        if principal is not None:
+            from muse.core.auth import classify_endpoint
+
+            for s_in in step_inputs:
+                ep = classify_endpoint(s_in.method, s_in.path)
+                if not principal.allows(ep):
+                    raise SubmitError(
+                        403,
+                        "insufficient_scope",
+                        f"step {s_in.id!r}: token {principal.name!r} does not grant "
+                        f"access to {s_in.method} {s_in.path}",
+                    )
+
         resolved_models: list[str | None] = []
         for s_in in step_inputs:
             resolved_models.append(self._validate_step(s_in))
@@ -1162,6 +1179,8 @@ class SubmitScheduler:
             created_at=now_iso,
             created_mono=now_mono,
             created_seq=self._batch_seq,
+            owner_id=getattr(principal, "id", None) if principal is not None else None,
+            owner_name=getattr(principal, "name", None) if principal is not None else None,
             _auth_header=auth_header,
         )
         self._batches[batch_id] = batch
@@ -1169,32 +1188,51 @@ class SubmitScheduler:
         self.notify()
         return batch
 
-    def list_batches(self) -> dict[str, Any]:
+    @staticmethod
+    def _principal_can_access(batch: BatchRecord, principal: Any) -> bool:
+        if principal is None or batch.owner_id is None:
+            return True
+        if callable(getattr(principal, "is_universal", None)) and principal.is_universal():
+            return True
+        return batch.owner_id == getattr(principal, "id", None)
+
+    def list_batches(self, *, principal: Any = None) -> dict[str, Any]:
         """List batches newest-first along with aggregate queue/running counts."""
         self._reap_batches()
+        visible = [
+            b for b in self._batches.values()
+            if self._principal_can_access(b, principal)
+        ]
         ordered = sorted(
-            self._batches.values(),
+            visible,
             key=lambda b: (b.created_mono, b.created_seq),
             reverse=True,
         )
-        stats = self.summary()
+        queued_steps = sum(
+            1 for b in visible for s in b.steps if s.state == "queued"
+        )
+        running_steps = sum(
+            1 for b in visible for s in b.steps if s.state == "running"
+        )
         return {
             "object": "list",
             "data": [b.to_dict(include_results=False) for b in ordered],
-            "queued_steps": stats["queued_steps"],
-            "running_steps": stats["running_steps"],
+            "queued_steps": queued_steps,
+            "running_steps": running_steps,
         }
 
-    def get_batch(self, batch_id: str) -> BatchRecord:
+    def get_batch(self, batch_id: str, *, principal: Any = None) -> BatchRecord:
         batch = self._batches.get(batch_id)
-        if batch is None:
+        if batch is None or not self._principal_can_access(batch, principal):
             raise SubmitError(
                 404, "batch_not_found", f"batch {batch_id!r} not found",
             )
         return batch
 
-    def get_step_output(self, batch_id: str, step_id: str) -> tuple[bytes, str]:
-        batch = self.get_batch(batch_id)
+    def get_step_output(
+        self, batch_id: str, step_id: str, *, principal: Any = None,
+    ) -> tuple[bytes, str]:
+        batch = self.get_batch(batch_id, principal=principal)
         step = batch.steps_by_id.get(step_id)
         if step is None:
             raise SubmitError(
@@ -1216,9 +1254,9 @@ class SubmitScheduler:
             )
         return step.output_data, step.content_type or "application/octet-stream"
 
-    def cancel_batch(self, batch_id: str) -> BatchRecord:
+    def cancel_batch(self, batch_id: str, *, principal: Any = None) -> BatchRecord:
         """Cancel all queued steps in `batch_id`. Running/terminal steps stay untouched."""
-        batch = self.get_batch(batch_id)
+        batch = self.get_batch(batch_id, principal=principal)
         now = self._clock()
         changed = False
         for step in batch.steps:
@@ -1750,6 +1788,9 @@ def build_submit_router(scheduler: SubmitScheduler) -> APIRouter:
     """Build the FastAPI router exposing `/v1/submit` endpoints."""
     router = APIRouter()
 
+    def _principal(request: Request) -> Any:
+        return getattr(request.state, "auth_principal", None)
+
     @router.post("/v1/submit")
     async def submit_batch(request: Request) -> JSONResponse:
         try:
@@ -1763,35 +1804,43 @@ def build_submit_router(scheduler: SubmitScheduler) -> APIRouter:
             batch = await scheduler.submit(
                 payload,
                 auth_header=request.headers.get("authorization"),
+                principal=_principal(request),
             )
         except SubmitError as exc:
             return exc.to_response()
         return JSONResponse(status_code=202, content=batch.to_dict())
 
     @router.get("/v1/submit")
-    async def list_submissions() -> JSONResponse:
-        return JSONResponse(status_code=200, content=scheduler.list_batches())
+    async def list_submissions(request: Request) -> JSONResponse:
+        return JSONResponse(
+            status_code=200,
+            content=scheduler.list_batches(principal=_principal(request)),
+        )
 
     @router.get("/v1/submit/{batch_id}")
-    async def get_submission(batch_id: str) -> JSONResponse:
+    async def get_submission(batch_id: str, request: Request) -> JSONResponse:
         try:
-            batch = scheduler.get_batch(batch_id)
+            batch = scheduler.get_batch(batch_id, principal=_principal(request))
         except SubmitError as exc:
             return exc.to_response()
         return JSONResponse(status_code=200, content=batch.to_dict())
 
     @router.get("/v1/submit/{batch_id}/steps/{step_id}/output")
-    async def get_step_output(batch_id: str, step_id: str) -> Response:
+    async def get_step_output(
+        batch_id: str, step_id: str, request: Request,
+    ) -> Response:
         try:
-            data, content_type = scheduler.get_step_output(batch_id, step_id)
+            data, content_type = scheduler.get_step_output(
+                batch_id, step_id, principal=_principal(request),
+            )
         except SubmitError as exc:
             return exc.to_response()
         return Response(content=data, status_code=200, media_type=content_type)
 
     @router.delete("/v1/submit/{batch_id}")
-    async def cancel_submission(batch_id: str) -> JSONResponse:
+    async def cancel_submission(batch_id: str, request: Request) -> JSONResponse:
         try:
-            batch = scheduler.cancel_batch(batch_id)
+            batch = scheduler.cancel_batch(batch_id, principal=_principal(request))
         except SubmitError as exc:
             return exc.to_response()
         return JSONResponse(status_code=200, content=batch.to_dict())

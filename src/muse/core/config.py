@@ -262,7 +262,11 @@ SETTINGS: list[Setting] = [
             "float", 60.0, "telemetry",
             "Seconds a dashboard SSE log-stream ticket stays valid.",
             minimum=0, minimum_exclusive=True),
-    # --- admin ---
+    # --- auth / admin ---
+    Setting("auth.tokens_file", "MUSE_AUTH_TOKENS_FILE",
+            "opt_str", None, "auth",
+            "Optional YAML policy file defining named endpoint sets and scoped Bearer tokens "
+            "(defaults to <catalog_dir>/tokens.yaml when present)."),
     Setting("admin.token", "MUSE_ADMIN_TOKEN",
             "opt_str", None, "admin",
             "Bearer token that unlocks /v1/admin/*; unset keeps admin closed.", sensitive=True),

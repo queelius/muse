@@ -148,6 +148,12 @@ respect active requests, headroom and separate RAM and VRAM budgets.
 The idle timeout and emergency recovery after an out-of-memory error
 operate independently. See the [workload comparison](benchmarks/2026-12-12-residency.md).
 
+### auth
+
+| key | env | default |
+|---|---|---|
+| `auth.tokens_file` | `MUSE_AUTH_TOKENS_FILE` | null (-> catalog_dir/tokens.yaml; see [AUTH.md](AUTH.md)) |
+
 ### admin / client
 
 | key | env | default |

@@ -771,6 +771,12 @@ def render_llms_txt(
             "thrashing across concurrent agents. Poll `GET /v1/submit/{batch_id}` or "
             "cancel with `DELETE /v1/submit/{batch_id}`."
         )
+    if links.get("auth_whoami"):
+        lines.append(
+            f"- [Auth scope]({links['auth_whoami']}): Inspect your caller principal and "
+            f"exact allowed endpoint set (`GET {links['auth_whoami']}`), or mint an "
+            f"attenuated child token with `POST {links.get('auth_derive', '/v1/auth/derive')}`."
+        )
     if links.get("health"):
         lines.append(f"- [Health]({links['health']}): Reports status and enabled models.")
     if links.get("status"):

@@ -190,20 +190,33 @@ if Header is not None:
         request: Request = None,
         authorization: str | None = Header(default=None),
     ) -> None:
-        """FastAPI dependency: raise unless caller carries the admin bearer
-        or arrives directly from an ``admin.trusted_cidrs`` peer.
+        """FastAPI dependency: authorize an admin request via the unified
+        ``muse.core.auth`` set-algebra policy.
 
-        503 admin_disabled with no token configured, 401 missing_token for
-        a missing or non-Bearer header, 403 invalid_token for a wrong one.
+        Preserves the exact status codes: 503 ``admin_disabled`` when no
+        token grants admin access, 401 ``missing_token`` when anonymous,
+        403 ``invalid_token`` / ``insufficient_scope`` otherwise.
         """
-        if is_trusted_lan_request(request):
-            return
-        http_bearer_check(
+        from muse.core.auth import Endpoint, classify_endpoint, load_policy
+
+        method = getattr(request, "method", "POST") if request is not None else "POST"
+        url = getattr(request, "url", None)
+        path = getattr(url, "path", "/v1/admin/") if url is not None else "/v1/admin/"
+        ep = classify_endpoint(method, path)
+        if ep.group != "admin":
+            ep = Endpoint(ep.method, ep.path, group="admin")
+        decision = load_policy().authorize(
+            ep,
             authorization,
-            closed_code="admin_disabled",
-            closed_message=(
-                "Admin endpoints require an admin token "
-                "(MUSE_ADMIN_TOKEN env or admin.token in config)"
-            ),
-            invalid_message="Bad admin token",
+            trusted_lan=is_trusted_lan_request(request),
         )
+        if not decision.allowed:
+            raise _err(
+                decision.status,
+                decision.code or "insufficient_scope",
+                decision.message or "Forbidden",
+            )
+        if request is not None:
+            state = getattr(request, "state", None)
+            if state is not None:
+                state.auth_principal = decision.principal

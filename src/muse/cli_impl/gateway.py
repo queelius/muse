@@ -34,6 +34,7 @@ import io
 import json
 import logging
 import re
+import secrets
 import threading
 import time
 from collections import deque
@@ -115,7 +116,8 @@ from muse.cli_impl.supervisor import (
 # trap director.acquire() failures; importing inside a hot-path function
 # pays a re-import cost on every request even though Python caches the
 # module object.
-from muse.admin.auth import BearerAuthError, check_bearer, is_trusted_lan_request, verify_admin_token
+from muse.admin.auth import BearerAuthError, check_bearer, is_trusted_lan_request
+from muse.core.auth import classify_endpoint, load_policy
 from muse.admin.operations import OperationError
 
 # Request-queueing primitives (spec 2026-07-08). Module-top because the
@@ -266,18 +268,56 @@ class RequestBodyLimitMiddleware:
                 self.used -= retained
 
 
-def _inference_denial(request: Request) -> Response | None:
-    token = (config.get("server.inference_token") or "").strip()
-    if token and not is_trusted_lan_request(request):
-        try:
-            check_bearer(
-                request.headers.get("authorization"), expected=token,
-                closed_code="inference_closed", closed_message="Inference token required",
-                invalid_message="Invalid inference token",
+def _filter_capabilities_for_principal(doc: dict, principal: Any) -> dict:
+    """Scope /v1/capabilities and /llms.txt to the caller's allowed endpoint set.
+
+    Universal, anonymous, and invalid callers keep the public view (with
+    private options already omitted when inference is not granted). Valid
+    non-universal scoped tokens see only modalities, routes, models, and links
+    that ``principal.allows(...)`` permits.
+    """
+    if principal is None or getattr(principal, "kind", None) not in ("token", "derived"):
+        return doc
+    if callable(getattr(principal, "is_universal", None)) and principal.is_universal():
+        return doc
+    filtered_modalities = []
+    allowed_tags: set[str] = set()
+    for mod in doc.get("modalities") or ():
+        tag = mod.get("modality")
+        routes = [
+            r for r in (mod.get("routes") or ())
+            if principal.allows(
+                classify_endpoint(
+                    str(r.get("method") or "POST"),
+                    str(r.get("path") or "/"),
+                    modality=tag,
+                )
             )
-        except BearerAuthError as exc:
-            return error_response(exc.status, exc.code, exc.message)
-    return None
+        ]
+        if routes:
+            mod_copy = dict(mod)
+            mod_copy["routes"] = routes
+            filtered_modalities.append(mod_copy)
+            if isinstance(tag, str):
+                allowed_tags.add(tag)
+    doc["modalities"] = filtered_modalities
+    doc["models"] = [
+        m for m in (doc.get("models") or ())
+        if m.get("modality") in allowed_tags
+    ]
+    links = doc.get("server", {}).get("links")
+    if isinstance(links, dict):
+        kept_links = {}
+        for key, url in links.items():
+            if not isinstance(url, str):
+                continue
+            path = url.split("?", 1)[0]
+            method = "POST" if key in ("submit", "auth_derive") else "GET"
+            ep = classify_endpoint(method, path)
+            if ep.group == "discovery" or principal.allows(ep):
+                kept_links[key] = url
+        doc["server"]["links"] = kept_links
+    return doc
 
 
 class ShutdownCancellationMiddleware:
@@ -845,17 +885,26 @@ def build_gateway(
         and telemetry query are blocking. Never loads or acquires a model.
         Raises UnknownFilter for an unknown `modality` / `model`.
         """
+        principal = getattr(request.state, "auth_principal", None)
+        if principal is None:
+            principal = load_policy().authenticate(
+                request.headers.get("authorization"),
+                trusted_lan=is_trusted_lan_request(request),
+            )
+        can_read_voices = principal.allows(
+            classify_endpoint("GET", "/v1/audio/speech/voices", modality="audio/speech")
+        )
         doc = await asyncio.to_thread(
             _capabilities_document,
             app.state.routes_state, app.state.routes_now,
             app_base_url(request), modality, model,
             q=q,
             loaded=loaded,
-            include_options=include_options and _inference_denial(request) is None,
+            include_options=include_options and can_read_voices,
         )
         doc["server"]["links"] = gateway_links(request)
         doc["server"]["auth"] = gateway_auth(request)
-        return doc
+        return _filter_capabilities_for_principal(doc, principal)
 
     app.state.capabilities_document = capabilities_document
 
@@ -893,36 +942,65 @@ def build_gateway(
             )
         )
 
+    from muse.cli_impl.auth_routes import build_auth_router
+    app.include_router(build_auth_router())
+
     install_agent_routes(app, capabilities=capabilities_document)
 
-    # The router order also defines admission. Discovery and administrative
-    # endpoints keep their own policies. Every subsequent modality route,
-    # including model-free handlers and the catch-all, requires inference access.
-    explicit_routes = tuple(app.router.routes)
+    # Single unified admission check backed by muse.core.auth's finite-universe
+    # Boolean set algebra: every route (admin, telemetry, submit, auth,
+    # inference, discovery) reduces to one `principal.allows(endpoint)` test.
+    internal_submit_secret = secrets.token_hex(24)
 
     def admission(scope: dict) -> Response | None:
         request = Request(scope)
-        if any(route.matches(scope)[0] == Match.FULL for route in explicit_routes):
-            try:
-                if request.url.path.startswith("/v1/admin/"):
-                    verify_admin_token(request, request.headers.get("authorization"))
-                elif (
-                    request.url.path in {"/status", "/snapshot.sqlite"}
-                    or request.url.path.startswith("/v1/telemetry/")
-                ):
-                    follow_q = (request.query_params.get("follow") or "").lower() in {"1", "true", "yes"}
-                    accept_sse = "text/event-stream" in (request.headers.get("accept") or "").lower()
-                    log_stream = (
-                        request.method == "GET"
-                        and request.url.path.startswith("/v1/telemetry/logs/")
-                        and (follow_q or accept_sse)
-                    )
-                    if not (log_stream and tickets and tickets.validate(request.query_params.get("ticket"))):
-                        check_dashboard_token(request.headers.get("authorization"), request)
-            except HTTPException as exc:
-                return JSONResponse(exc.detail, status_code=exc.status_code)
+        # In-process ASGI dispatches from SubmitScheduler were already
+        # step-authorized against the submitting principal before queueing.
+        internal_hdr = request.headers.get("x-muse-internal-submit")
+        if internal_hdr and secrets.compare_digest(internal_hdr, internal_submit_secret):
             return None
-        return _inference_denial(request)
+        # Short-lived SSE log-stream ticket bypass (EventSource cannot set headers).
+        follow_q = (request.query_params.get("follow") or "").lower() in {"1", "true", "yes"}
+        accept_sse = "text/event-stream" in (request.headers.get("accept") or "").lower()
+        if (
+            request.method == "GET"
+            and request.url.path.startswith("/v1/telemetry/logs/")
+            and (follow_q or accept_sse)
+            and tickets
+            and tickets.validate(request.query_params.get("ticket"))
+        ):
+            return None
+
+        policy = load_policy()
+        ep = classify_endpoint(request.method, request.url.path)
+        decision = policy.authorize(
+            ep,
+            request.headers.get("authorization"),
+            trusted_lan=is_trusted_lan_request(request),
+        )
+        scope.setdefault("state", {})["auth_principal"] = decision.principal
+        # Public discovery endpoints remain readable by any caller (with scoped
+        # tokens receiving a capabilities/llms.txt view filtered to their set).
+        # Open-to-anonymous inference endpoints also accept unrecognized dummy
+        # Bearer headers (as sent by OpenAI SDK clients).
+        if policy.anonymous_scope.matches(ep) and (
+            ep.group == "discovery" or decision.principal.kind == "invalid"
+        ):
+            return None
+        # Any non-invalid caller may self-inspect via GET /v1/auth/whoami.
+        if (
+            ep.method == "GET"
+            and ep.path == "/v1/auth/whoami"
+            and decision.principal.kind != "invalid"
+        ):
+            return None
+        if not decision.allowed:
+            return error_response(
+                decision.status,
+                decision.code or "insufficient_scope",
+                decision.message or "Forbidden",
+            )
+        return None
 
     app.add_middleware(
         RequestBodyLimitMiddleware,
@@ -940,10 +1018,9 @@ def build_gateway(
             ShutdownCancellationMiddleware,
             stop_event=stop_event,
         )
-    # Async locality-scheduled batch/DAG submission (/v1/submit*). Mounted
-    # AFTER `explicit_routes` so it inherits inference admission (`MUSE_API_KEY`
-    # / `server.inference_token`), and included in OpenAPI so agents & MCP
-    # autodiscover it.
+    # Async locality-scheduled batch/DAG submission (/v1/submit*). Steps are
+    # authorized against the submitting principal upfront before enqueueing,
+    # and dispatched in-process with the per-gateway internal marker.
     from muse.cli_impl.submit import (
         SubmitScheduler,
         build_submit_router,
@@ -952,9 +1029,7 @@ def build_gateway(
     raw_dispatcher = make_asgi_dispatcher(app, timeout=timeout)
 
     async def _submit_dispatch(req):
-        tok = (config.get("server.inference_token") or "").strip()
-        if tok and "authorization" not in {k.lower() for k in req.headers}:
-            req.headers["Authorization"] = f"Bearer {tok}"
+        req.headers["X-Muse-Internal-Submit"] = internal_submit_secret
         return await raw_dispatcher(req)
 
     submit_scheduler = SubmitScheduler(
@@ -995,7 +1070,7 @@ def build_gateway(
         # A model ID on a stale diagnostic or admin URL is a filter, not
         # permission to start a worker. Explicit gateway routes matched above.
         route_path = "/" + full_path
-        if route_path.rstrip("/") in GATEWAY_PATHS or route_path.startswith(("/v1/admin/", "/v1/telemetry/")):
+        if route_path.rstrip("/") in GATEWAY_PATHS or route_path.startswith(("/v1/admin/", "/v1/telemetry/", "/v1/auth/", "/v1/submit/")):
             return error_response(404, "not_found", "Unknown gateway operation")
         # Validate against discovered modality routes BEFORE model extraction
         # and BEFORE director.acquire(): unknown paths must 404 (not 400

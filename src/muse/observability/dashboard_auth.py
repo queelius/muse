@@ -27,35 +27,43 @@ from typing import Any
 
 from fastapi import Header, Request
 
-from muse.admin.auth import http_bearer_check, is_trusted_lan_request
-from muse.core import config
+from muse.admin.auth import _err, is_trusted_lan_request
 
 
 def check_dashboard_token(bearer: str | None, request: Any = None) -> None:
-    """Raise unless the caller presents a valid Authorization header or
-    arrives directly from a trusted CIDR.
+    """Authorize a dashboard/telemetry request via ``muse.core.auth``.
 
-    ``bearer`` is the raw Authorization header value (None, "Bearer <tok>",
-    or malformed). The check is muse.admin.auth's shared `check_bearer`
-    (case-insensitive scheme, exact credential, constant-time compare):
-      - telemetry.require_auth is false       -> return None
-      - direct peer in admin.trusted_cidrs    -> return None
-      - admin.token unset / whitespace-only  -> 503 dashboard_closed
-      - no Bearer header supplied             -> 401 missing_token
-      - credential mismatches                 -> 403 invalid_token
-      - credential matches                    -> return None
+    Delegates directly to the unified set-algebra policy:
+      - telemetry.require_auth is false     -> anonymous includes ``telemetry``
+      - direct peer in admin.trusted_cidrs  -> trusted principal (``*`` by default)
+      - token covering ``telemetry``        -> allowed (no admin ``*`` needed!)
+      - no token covering ``telemetry``     -> 503 ``dashboard_closed``
+      - missing Bearer header               -> 401 ``missing_token``
+      - invalid / under-scoped token        -> 403 ``invalid_token`` / ``insufficient_scope``
     """
-    if not config.get("telemetry.require_auth") or is_trusted_lan_request(request):
-        return
-    http_bearer_check(
+    from muse.core.auth import Endpoint, classify_endpoint, load_policy
+
+    method = getattr(request, "method", "GET") if request is not None else "GET"
+    url = getattr(request, "url", None)
+    path = getattr(url, "path", "/v1/telemetry/report") if url is not None else "/v1/telemetry/report"
+    ep = classify_endpoint(method, path)
+    if ep.group != "telemetry":
+        ep = Endpoint(ep.method, ep.path, group="telemetry")
+    decision = load_policy().authorize(
+        ep,
         bearer,
-        closed_code="dashboard_closed",
-        closed_message=(
-            "Dashboard requires an admin token "
-            "(MUSE_ADMIN_TOKEN env or admin.token in config)"
-        ),
-        invalid_message="Bad dashboard token",
+        trusted_lan=is_trusted_lan_request(request),
     )
+    if not decision.allowed:
+        raise _err(
+            decision.status,
+            decision.code or "insufficient_scope",
+            decision.message or "Forbidden",
+        )
+    if request is not None:
+        state = getattr(request, "state", None)
+        if state is not None:
+            state.auth_principal = decision.principal
 
 
 def require_dashboard_auth(

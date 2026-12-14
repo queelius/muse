@@ -717,6 +717,20 @@ sibling request makes the operation fail with `503 model_in_use`; retry after
 that request finishes. An incompletely cleaned-up startup remains accounted
 and blocked until an explicit disable successfully releases it.
 
+### Scoped token auth and attenuation
+
+Muse authorizes every endpoint through a single Boolean set algebra
+(`principal -> S ⊆ U`) over its finite discovered endpoint universe. See
+[docs/AUTH.md](docs/AUTH.md) for the grammar (`|`, `&`, `-`, `~`),
+`~/.muse/tokens.yaml`, and `muse auth {explain,check,mint,policy}`.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /v1/auth/whoami` | Inspect the caller's principal, scope expression, and exact allowed endpoints. |
+| `POST /v1/auth/derive` | Mint a short-lived attenuated child token (`S_child = S_parent ∩ S_requested`). |
+| `GET /v1/auth/tokens` | List active token metadata visible to the caller (never secrets or hashes). |
+| `DELETE /v1/auth/tokens/{token_id}` | Revoke a derived token and cascade revocation to all its descendants. |
+
 ### Async batch and DAG submit
 
 Submit multi-step or multi-agent workloads to `/v1/submit` so Muse can schedule

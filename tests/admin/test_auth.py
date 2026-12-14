@@ -177,9 +177,12 @@ class TestVerifyAdminToken:
         r = client.get("/protected", headers={"Authorization": "Bearer wrong"})
         assert r.status_code == 403
         assert calls, "secrets.compare_digest was not called"
-        # The two arguments should be presented bearer + expected env value,
-        # UTF-8-encoded to bytes so non-ASCII tokens compare without raising.
-        assert calls[0] == (b"wrong", b"secret-correct")
+        # Fixed-length SHA-256 digests are compared in constant time as UTF-8 bytes
+        # (eliminating both timing side-channels and non-ASCII TypeErrors).
+        assert all(
+            isinstance(a, bytes) and isinstance(b, bytes) and a.startswith(b"sha256:")
+            for a, b in calls
+        )
 
     def test_admin_token_from_config_file_unlocks(self, tmp_path, monkeypatch):
         """A token set only via admin.token in config.yaml (no env var) must

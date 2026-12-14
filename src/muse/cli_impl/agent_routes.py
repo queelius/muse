@@ -37,6 +37,8 @@ POINTER = {
     "llms_full_txt": "/llms-full.txt",
     "health": "/health",
     "submit": "/v1/submit",
+    "auth_whoami": "/v1/auth/whoami",
+    "auth_derive": "/v1/auth/derive",
 }
 
 _DIAGNOSTICS = {
@@ -51,7 +53,7 @@ _DIAGNOSTICS = {
 }
 
 GATEWAY_PATHS = {
-    "/.well-known/muse.json", "/v1/admin", "/v1/telemetry",
+    "/.well-known/muse.json", "/v1/admin", "/v1/telemetry", "/v1/auth",
     *(path for path in POINTER.values() if path.startswith("/")),
     *(path for path in _DIAGNOSTICS.values() if "{" not in path),
 }
@@ -88,21 +90,46 @@ def gateway_links(request: Request) -> dict[str, str]:
 
 
 def gateway_auth(request: Request) -> dict:
-    """Effective access modes for this caller. Never publish credentials or CIDRs."""
+    """Effective access modes for this caller via ``muse.core.auth``.
+
+    Never publishes credentials, hashes, or CIDRs.
+    """
+    from muse.core.auth import classify_endpoint, load_policy
+
+    policy = load_policy()
     trusted = is_trusted_lan_request(request)
-    inference = bool((config.get("server.inference_token") or "").strip())
-    admin = "bearer" if (config.get("admin.token") or "").strip() else "disabled"
-    if trusted:
-        admin = "none"
-    telemetry = "disabled"
-    if request.app.state.dashboard_enabled:
-        telemetry = admin if config.get("telemetry.require_auth") else "none"
-    return {
-        "inference": "bearer" if inference and not trusted else "none",
-        "admin": admin,
-        "admin_enabled": admin != "disabled",
-        "telemetry": telemetry,
+    principal = getattr(getattr(request, "state", None), "auth_principal", None)
+    if principal is None:
+        principal = policy.authenticate(
+            request.headers.get("authorization"),
+            trusted_lan=trusted,
+        )
+
+    def _mode(ep) -> str:
+        if trusted and policy.trusted_scope.matches(ep):
+            return "none"
+        if policy.anonymous_scope.matches(ep):
+            return "none"
+        if policy.any_token_allows(ep):
+            return "bearer"
+        return "disabled"
+
+    inf_ep = classify_endpoint("POST", "/v1/audio/speech", modality="audio/speech")
+    adm_ep = classify_endpoint("GET", "/v1/admin/jobs")
+    tel_ep = classify_endpoint("GET", "/v1/telemetry/report")
+
+    admin_mode = _mode(adm_ep)
+    telemetry_mode = _mode(tel_ep) if request.app.state.dashboard_enabled else "disabled"
+    out = {
+        "inference": _mode(inf_ep),
+        "admin": admin_mode,
+        "admin_enabled": admin_mode != "disabled",
+        "telemetry": telemetry_mode,
     }
+    if principal.kind in ("token", "derived"):
+        out["principal"] = principal.name
+        out["scope"] = principal.scope.raw
+    return out
 
 
 def _rewrite_refs(node, renames: dict[str, str]):

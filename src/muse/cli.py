@@ -100,6 +100,12 @@ storage_app = _subapp("storage", "inspect and reclaim Muse-owned disk space")
 telemetry_app = _subapp(
     "telemetry", "view, export, and manage request traces and resource metrics",
 )
+auth_app = _subapp(
+    "auth", "inspect, test, and mint scoped Bearer tokens",
+)
+from muse.cli_impl.auth_cmd import register_auth_commands as _register_auth_commands
+
+_register_auth_commands(auth_app)
 
 
 def _version_callback(value: bool) -> bool:
