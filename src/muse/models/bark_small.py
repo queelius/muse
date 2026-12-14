@@ -72,6 +72,8 @@ MANIFEST = {
     ),
     "system_packages": (),
     "capabilities": {
+        # No speed control: a non-default `speed` is reported in X-Muse-Ignored.
+        "supports_speed": False,
         # CUDA-safe: loads on GPU when present (~3GB fp16). "auto" (not
         # omitted) so the control plane sizes it against the VRAM pool,
         # not host RAM (else GPU OOM under pressure).

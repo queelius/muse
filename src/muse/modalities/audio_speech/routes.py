@@ -217,6 +217,13 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         capabilities = registry.capabilities(MODALITY, model.model_id)
         if not math.isfinite(req.speed):
             return error_response(400, "invalid_parameter", "speed must be a finite number")
+        # OpenAI lets a model ignore `speed`, so it is reported, not refused:
+        # a model without supports_speed synthesizes at 1.0, X-Muse-Speed
+        # states 1.0 and X-Muse-Ignored names `speed`.
+        ignored: list[str] = []
+        if req.speed != 1.0 and not capabilities.get("supports_speed"):
+            ignored.append("speed")
+            req = req.model_copy(update={"speed": 1.0})
         if req.timestamps and req.stream:
             return error_response(
                 400, "timestamps_not_streamable",
@@ -286,9 +293,9 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                     await asyncio.to_thread(check_voice, req.voice)
                 except (UnknownVoiceError, VoiceUnreadableError) as exc:
                     return _voice_error_response(exc)
-            headers = _provenance_headers(model, req, {}, pronunciations)
+            headers = _provenance_headers(model, req, {}, pronunciations, ignored)
             return await _stream(model, req, spoken=spoken.text, headers=headers)
-        return await _non_stream(model, req, spoken, pronunciations)
+        return await _non_stream(model, req, spoken, pronunciations, ignored)
 
     return router
 
@@ -354,8 +361,13 @@ def _voice(model, req: SpeechRequest, metadata: dict) -> str | None:
 
 def _provenance_headers(
     model, req: SpeechRequest, metadata: dict, pronunciations: dict | None,
+    ignored: list[str] | None = None,
 ) -> dict[str, str]:
+    """X-Muse-Speed is the speed actually used; X-Muse-Ignored lists
+    request fields that had no effect (comma-separated)."""
     headers = {"X-Muse-Speed": str(float(req.speed))}
+    if ignored:
+        headers["X-Muse-Ignored"] = ",".join(ignored)
     voice = _voice(model, req, metadata)
     if voice and all(" " <= char <= "~" for char in voice):
         headers["X-Muse-Voice"] = voice
@@ -366,7 +378,7 @@ def _provenance_headers(
 
 async def _non_stream(
     model, req: SpeechRequest, spoken: SpokenText,
-    pronunciations: dict | None,
+    pronunciations: dict | None, ignored: list[str] | None = None,
 ) -> Response:
 
     def _synth():
@@ -410,7 +422,7 @@ async def _non_stream(
         )
 
     metadata = result.metadata or {}
-    headers = _provenance_headers(model, req, metadata, pronunciations)
+    headers = _provenance_headers(model, req, metadata, pronunciations, ignored)
     audio_sha256 = hashlib.sha256(body).hexdigest()
     headers["X-Muse-Audio-SHA256"] = audio_sha256
     if req.align and result.metadata and "alignment" in result.metadata:
@@ -421,6 +433,7 @@ async def _non_stream(
         payload = {
             "object": "audio.speech", "model": model.model_id,
             "voice": _voice(model, req, metadata), "speed": req.speed,
+            "ignored": list(ignored or []),
             "audio": {
                 "format": "opus" if media == "audio/ogg" else "wav",
                 "b64_json": base64.b64encode(body).decode(),

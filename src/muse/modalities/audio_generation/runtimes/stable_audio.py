@@ -93,7 +93,7 @@ class StableAudioRuntime:
       - model_id: catalog id (response metadata echoes this)
       - default_duration, default_steps, default_guidance,
         default_sample_rate: defaults from manifest capabilities
-      - min_duration, max_duration: clamp bounds
+      - min_duration, max_duration: accepted bounds (out of range raises)
     """
 
     model_id: str
@@ -161,8 +161,12 @@ class StableAudioRuntime:
         **_: Any,
     ) -> AudioGenerationResult:
         eff_duration = duration if duration is not None else self._default_duration
-        # Clamp to capability bounds.
-        eff_duration = max(self._min_duration, min(self._max_duration, eff_duration))
+        # The route rejects an out-of-range duration with a 400; never clamp.
+        if not self._min_duration <= eff_duration <= self._max_duration:
+            raise ValueError(
+                f"duration {eff_duration:g}s is outside "
+                f"[{self._min_duration:g}, {self._max_duration:g}]s"
+            )
         n_steps = steps if steps is not None else self._default_steps
         cfg = guidance if guidance is not None else self._default_guidance
 

@@ -60,6 +60,8 @@ MANIFEST = {
     ),
     "system_packages": (),
     "capabilities": {
+        # No speed control: a non-default `speed` is reported in X-Muse-Ignored.
+        "supports_speed": False,
         "sample_rate": SUPERTONIC_SAMPLE_RATE,
         "voices": SUPERTONIC_VOICES,
         "languages": SUPERTONIC_LANGUAGES,

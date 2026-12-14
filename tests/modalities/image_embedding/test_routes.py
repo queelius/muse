@@ -527,3 +527,15 @@ def test_decode_concurrency_is_a_setting(monkeypatch):
     images = asyncio.run(routes._decode_all([f"https://e.com/{i}" for i in range(6)]))
     assert len(images) == 6
     assert peak == 2
+
+
+def test_embeddings_400_when_dimensions_exceed_native_length():
+    backend = _fake_backend(_fake_result(dim=384))
+    backend.dimensions = 384
+    client = _make_client(backend)
+    r = client.post("/v1/images/embeddings", json={
+        "input": _png_data_url(), "dimensions": 512,
+    })
+    assert r.status_code == 400
+    assert "384" in r.json()["error"]["message"]
+    backend.embed.assert_not_called()

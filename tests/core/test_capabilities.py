@@ -681,3 +681,54 @@ def test_options_do_not_alias_the_callers_dict():
     doc = _doc([(_facts(), _state())], options=opts, model="kokoro-82m")
     doc["models"][0]["options"]["voices"]["items"].clear()
     assert len(opts["kokoro-82m"]["voices"]["items"]) == 2
+
+
+# --- q matches what a model is for, and the operator's note ---------------
+
+def _query_models():
+    whisper = ModelFacts(
+        id="whisper-base", modality="audio/transcription", hf_repo="openai/whisper-base",
+        license="MIT", revision=ModelRevision("whisper-base", REV, (), None),
+        notes=ModelNotes("Transcripts.", ("multilingual",), ("slow on CPU",), "good"),
+        capabilities={}, memory_gb=0.5,
+    )
+    return [(_facts(), _state()), (whisper, _state())]
+
+
+@pytest.mark.parametrize("q, expected", [
+    ("fast tts", ["kokoro-82m"]),          # summary
+    ("english", ["kokoro-82m"]),           # limits
+    ("multilingual", ["whisper-base"]),    # strengths
+    ("WHISPER", ["whisper-base"]),         # id, case-insensitive
+    ("nothing-matches", []),
+])
+def test_q_matches_summary_strengths_limits(q, expected):
+    doc = _doc(_query_models(), q=q, notes={})
+    assert [m["id"] for m in doc["models"]] == expected
+
+
+def test_q_matches_operator_note_passed_in():
+    doc = _doc(_query_models(), q="dialogue", notes={"whisper-base": "Good for dialogue."})
+    assert [m["id"] for m in doc["models"]] == ["whisper-base"]
+    assert doc["models"][0]["operator_note"] == "Good for dialogue."
+
+
+def test_operator_notes_read_from_file_when_not_passed(tmp_path, monkeypatch):
+    from muse.core import config
+    from pathlib import Path
+
+    path = Path(config.get("paths.catalog_dir"))
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "public-model-notes.json").write_text('{"kokoro-82m": "Use for games."}')
+    doc = _doc(_query_models(), q="games")
+    assert [m["id"] for m in doc["models"]] == ["kokoro-82m"]
+    assert doc["models"][0]["operator_note"] == "Use for games."
+    assert "operator_note" not in _doc(_query_models(), notes={})["models"][0]
+
+
+def test_llms_txt_renders_full_operator_note():
+    note = "Operator text. " * 60  # longer than the old 500-char cut
+    doc = _doc(_query_models(), notes={"kokoro-82m": note})
+    text = render_llms_txt(doc, modality="audio/speech")
+    assert "Operator note: " + " ".join(note.split()) in text
+    assert "Operator opinion" not in text

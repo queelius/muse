@@ -53,7 +53,8 @@ def setup_client(tmp_path, monkeypatch):
     def make(capabilities=None):
         registry = ModalityRegistry()
         registry.register("audio/speech", model, manifest={"capabilities": (
-            {"supports_word_timestamps": True} if capabilities is None else capabilities
+            {"supports_word_timestamps": True, "supports_speed": True}
+            if capabilities is None else capabilities
         )})
         app = create_app(registry=registry, routers={"audio/speech": routes.build_router(registry)})
         return TestClient(app)
@@ -85,7 +86,9 @@ def test_timestamps_json_shape(setup_client):
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/json"
     data = response.json()
-    assert set(data) == {"object", "model", "voice", "speed", "audio", "words", "timing"}
+    assert set(data) == {"object", "model", "voice", "speed", "ignored", "audio", "words",
+                         "timing"}
+    assert data["ignored"] == []
     assert data["object"] == "audio.speech"
     assert data["model"] == "fake-timed"
     assert data["voice"] == "af_heart"
@@ -401,3 +404,58 @@ def test_pronunciations_described_in_openapi(setup_client):
     props = schema["components"]["schemas"]["SpeechRequest"]["properties"]
     assert "respell" in props["pronunciations"]["description"]
     assert "spans" in props["pronunciations"]["description"]
+
+
+# --- speed on models that cannot change it: reported, never silent ---------
+
+def test_speed_honoured_on_model_with_supports_speed(setup_client):
+    model, make = setup_client
+    response = post(make(), speed=1.25)
+    assert response.status_code == 200
+    assert model.calls[0][1]["speed"] == 1.25
+    assert response.headers["X-Muse-Speed"] == "1.25"
+    assert "X-Muse-Ignored" not in response.headers
+
+
+@pytest.mark.parametrize("caps", [{}, {"supports_speed": False}])
+def test_speed_reported_ignored_without_supports_speed(setup_client, caps):
+    model, make = setup_client
+    response = post(make(caps), speed=1.5)
+    assert response.status_code == 200
+    assert model.calls[0][1]["speed"] == 1.0
+    assert response.headers["X-Muse-Speed"] == "1.0"
+    assert response.headers["X-Muse-Ignored"] == "speed"
+
+
+def test_default_speed_is_not_reported_ignored(setup_client):
+    _model, make = setup_client
+    response = post(make({}))
+    assert response.status_code == 200
+    assert "X-Muse-Ignored" not in response.headers
+
+
+def test_speed_ignored_in_timestamps_json(setup_client):
+    _model, make = setup_client
+    response = post(make({"supports_word_timestamps": True}), timestamps=True, speed=2.0)
+    data = response.json()
+    assert data["speed"] == 1.0
+    assert data["ignored"] == ["speed"]
+
+
+def test_speed_ignored_header_on_stream(setup_client):
+    model, make = setup_client
+    response = post(make({}), stream=True, speed=0.5)
+    assert response.status_code == 200
+    assert response.headers["X-Muse-Ignored"] == "speed"
+    assert model.calls[0][1]["speed"] == 1.0
+
+
+@pytest.mark.parametrize("module, expected", [
+    ("kokoro_82m", True), ("bark_small", False), ("soprano_80m", False),
+    ("supertonic_3", False), ("qwen3_tts_0_6b_base", False),
+    ("qwen3_tts_1_7b_voicedesign", False),
+])
+def test_bundled_speech_models_declare_supports_speed(module, expected):
+    import importlib
+    manifest = importlib.import_module(f"muse.models.{module}").MANIFEST
+    assert manifest["capabilities"]["supports_speed"] is expected

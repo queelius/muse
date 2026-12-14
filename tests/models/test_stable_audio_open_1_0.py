@@ -114,10 +114,20 @@ def test_manifest_capabilities_drive_runtime_defaults():
     assert out.metadata["model"] == "stable-audio-open-1.0"
 
 
-def test_generate_clamps_duration_to_manifest_max():
+def test_generate_refuses_duration_above_manifest_max():
+    import pytest
     m, fake_pipe, _ = _construct()
-    m.generate("long drone", duration=120.0)
-    assert fake_pipe.call_args.kwargs["audio_end_in_s"] == 47.0
+    with pytest.raises(ValueError, match="47"):
+        m.generate("long drone", duration=120.0)
+    fake_pipe.assert_not_called()
+
+
+def test_manifest_declares_lyrics_and_negative_prompt_support():
+    from muse.models.stable_audio_open_1_0 import MANIFEST
+    caps = MANIFEST["capabilities"]
+    assert caps["supports_lyrics"] is False
+    assert caps["supports_negative_prompt"] is True
+    assert caps["max_duration"] == 47.0
 
 
 def test_model_satisfies_audio_generation_protocol():

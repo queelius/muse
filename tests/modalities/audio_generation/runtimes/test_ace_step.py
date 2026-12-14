@@ -158,9 +158,11 @@ def test_metadata_records_instrumental_flag(fake_pipeline):
     assert sung.metadata["instrumental"] is False
 
 
-def test_duration_clamped_to_max(fake_pipeline):
-    _runtime().generate("x", duration=999.0)
-    assert fake_pipeline["call"]["audio_duration"] == 240.0
+def test_duration_above_max_raises_instead_of_clamping(fake_pipeline):
+    import pytest
+    with pytest.raises(ValueError, match="240"):
+        _runtime().generate("x", duration=999.0)
+    assert "call" not in fake_pipeline
 
 
 def test_duration_defaults_when_none(fake_pipeline):

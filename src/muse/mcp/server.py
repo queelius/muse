@@ -143,6 +143,14 @@ def _upstream_error(response: httpx.Response) -> str:
     return text
 
 
+def _resource_description(model: dict) -> str | None:
+    """A model resource's description: its summary, then the operator's note."""
+    text = model.get("summary") or model.get("modality")
+    if note := model.get("operator_note"):
+        text = f"{text}\nOperator note: {note}" if text else f"Operator note: {note}"
+    return text
+
+
 def _error_block(payload: dict) -> dict:
     return {"type": "text", "text": json.dumps(payload, indent=2), "error": True}
 
@@ -312,7 +320,7 @@ class MCPServer:
                 out.append(types.Resource(
                     uri=MODEL_URI_PREFIX + urllib.parse.quote(mid, safe=""),
                     name=mid, mimeType="application/json",
-                    description=m.get("summary") or m.get("modality")))
+                    description=_resource_description(m)))
             await self._after_request()
             return out
 

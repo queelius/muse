@@ -148,14 +148,22 @@ def _build_response(
     background: str,
     ignored: list[str],
     prompt_prefix_applied: bool | None = None,
+    effective: dict | None = None,
 ) -> dict:
     """Shared envelope for generations/edits/variations.
 
     `size` is what the first result actually measured, not what was
     requested. A None `prompt_prefix_applied` (the model declares no
-    prompt_prefix) omits it.
+    prompt_prefix) omits it. `effective` (img2img) reports the steps and
+    strength the backend used and, under `adjusted`, which of them it
+    changed from the request.
     """
     metadata: dict = {"ignored": ignored}
+    if effective:
+        # Values the backend actually used where they differ from or fill
+        # in the request (img2img steps and strength), plus which differ.
+        metadata["effective"] = {k: v for k, v in effective.items() if k != "adjusted"}
+        metadata["adjusted"] = list(effective.get("adjusted") or [])
     if prompt_prefix_applied is not None:
         metadata["prompt_prefix_applied"] = prompt_prefix_applied
     width, height = encoded[0][1]
@@ -168,6 +176,24 @@ def _build_response(
         "background": background,
         "metadata": metadata,
     }
+
+
+def _img2img_effective(result, steps, strength) -> dict:
+    """The steps and strength an img2img backend reports it used, plus
+    `adjusted`: the requested fields it changed. A backend that reports
+    neither yields {}."""
+    meta = getattr(result, "metadata", None) or {}
+    out: dict = {}
+    adjusted = []
+    for key, asked in (("steps", steps), ("strength", strength)):
+        if key not in meta:
+            continue
+        out[key] = meta[key]
+        if asked is not None and meta[key] != asked:
+            adjusted.append(key)
+    if out:
+        out["adjusted"] = adjusted
+    return out
 
 
 async def _run_n(backend, n: int, produce, encode, *, inputs) -> list:
@@ -286,7 +312,11 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             close_decoded_images(inputs)
             return error_response(400, e.code, e.message)
         width, height = opts["width"], opts["height"]
+        if init_image is None and req.strength is not None:
+            # strength only applies to img2img.
+            opts["ignored"] = sorted(set(opts["ignored"]) | {"strength"})
         prompt, prefix_applied = apply_prompt_prefix(req.prompt, caps)
+        effective: dict = {}
 
         def _produce(seed_offset: int):
             kwargs: dict = {
@@ -301,7 +331,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             }
             if req.seed is not None:
                 kwargs["seed"] = req.seed + seed_offset
-            return model.generate(prompt, **kwargs)
+            result = model.generate(prompt, **kwargs)
+            if init_image is not None and not effective:
+                effective.update(_img2img_effective(result, opts["steps"], req.strength))
+            return result
 
         encoded = await _run_n(
             model, req.n, _produce,
@@ -322,6 +355,7 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             prompt_prefix_applied=(
                 prefix_applied if "prompt_prefix" in caps else None
             ),
+            effective=effective,
         )
 
     # ------- /v1/images/edits (inpainting or multi-reference, multipart) -------

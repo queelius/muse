@@ -67,6 +67,8 @@ MANIFEST = {
         "device": "cuda",
         "supports_music": True,
         "supports_sfx": True,
+        "supports_lyrics": False,
+        "supports_negative_prompt": True,
         "default_duration": 10.0,
         "min_duration": 1.0,
         "max_duration": 47.0,

@@ -247,19 +247,22 @@ def _matches_query(query_lower: str, modality_doc: dict, model_entries: list[dic
         *(str(x) for x in (modality_doc.get("use_for") or ())),
         *(str(r.get("path") or "") for r in (modality_doc.get("routes") or ()) if isinstance(r, dict)),
     ]
-    for entry in model_entries:
-        haystacks.extend([
-            str(entry.get("id") or ""),
-            str(entry.get("description") or ""),
-            str(entry.get("operator_note") or ""),
-        ])
-    return any(query_lower in h.lower() for h in haystacks if h)
+    if any(query_lower in h.lower() for h in haystacks if h):
+        return True
+    return any(_model_matches_query(query_lower, entry) for entry in model_entries)
+
+
+# What `q` searches in a model entry: what the model is, what it is for, and
+# what the operator says about it.
+QUERY_MODEL_FIELDS = ("id", "modality", "summary", "strengths", "limits", "operator_note")
 
 
 def _model_matches_query(query_lower: str, entry: dict) -> bool:
-    for field in ("id", "modality", "description", "operator_note"):
+    for field in QUERY_MODEL_FIELDS:
         val = entry.get(field)
-        if isinstance(val, str) and query_lower in val.lower():
+        texts = [val] if isinstance(val, str) else (
+            val if isinstance(val, (list, tuple)) else ())
+        if any(isinstance(t, str) and query_lower in t.lower() for t in texts):
             return True
     return False
 
@@ -274,17 +277,23 @@ def build_document(
     q: str | None = None,
     loaded: bool | None = None,
     options: Mapping[str, Mapping[str, Any]] | None = None,
+    notes: Mapping[str, str] | None = None,
 ) -> dict:
-    """Assemble the capabilities document. Pure: no I/O.
+    """Assemble the capabilities document. Pure apart from one read: with
+    `notes` None, the operator's notes come from `operator_notes()`.
 
     `models` with `ModelState=None` (a worker's own registry) report
     `loaded: true` and null live-state fields. Modalities come from
     `discovery` plus any modality a model serves that declares no
     DISCOVERY. `modality` / `model` slice the document; an unknown value
     (or a model outside the requested modality) raises UnknownFilter.
-    `q` filters case-insensitively across modality tags, summaries,
-    routes, model IDs, and descriptions. `loaded` filters models by live
-    residency.
+    `q` filters case-insensitively across modality tags, summaries and
+    routes, and each model's id, modality, summary, strengths, limits and
+    operator note. `loaded` filters models by live residency.
+
+    `notes` maps a model id to the operator's note (from
+    ``public-model-notes.json``); a model with a note gets
+    ``operator_note`` before the `q` filter runs, so `q` can match it.
 
     `options` maps a model id to its named options (``{"voices": {count,
     categories, items, list_route}}``). The unfiltered document caps each
@@ -307,6 +316,12 @@ def build_document(
         (_model_entry(f, s, options.get(f.id), full=full) for f, s in models),
         key=lambda e: e["id"],
     )
+    if notes is None:
+        from muse.core.model_notes import operator_notes
+        notes = operator_notes()
+    for e in entries:
+        if note := notes.get(e["id"]):
+            e["operator_note"] = note
     modalities = []
     for tag in sorted(tags):
         d = discovery.get(tag) or {}
@@ -655,7 +670,7 @@ def render_llms_txt(
         f"`{caps}` with the same query parameters.",
         "2. `loaded` indicates residency. A cold start can take minutes. "
         "`unservable_reason` describes a known constraint. "
-        "An optional `operator_note` records a local preference.",
+        "An optional `operator_note` is the server operator's own note about a model.",
         "3. Examples give the method, path and encoding. An explicit `model` "
         "selects the target for the request.",
         "",
@@ -779,7 +794,7 @@ def render_llms_txt(
         for entry in entries:
             lines.append("  - model " + _model_line(entry, loading=entry["id"] in loading))
             if note := entry.get("operator_note"):
-                lines.append("    - Operator opinion (advisory) — " + _one_line(note, 500))
+                lines.append("    - Operator note: " + _one_line(note))
     lines += ["", "## Optional", ""]
     if idle:
         lines.append("No enabled models for " + ", ".join(idle) + ".")

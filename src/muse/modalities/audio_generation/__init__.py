@@ -29,7 +29,10 @@ DISCOVERY = {
     "summary": (
         "Audio generation. Creates music (optionally with lyrics, or "
         "instrumental) and sound effects from a text prompt. Music and sfx "
-        "are separate routes; which a model supports depends on the model."
+        "are separate routes; which a model supports depends on the model. "
+        "A duration outside the model's min_duration/max_duration, lyrics "
+        "without supports_lyrics, or a negative_prompt where "
+        "supports_negative_prompt is false is a 400."
     ),
     "use_for": [
         "a background music bed or full song for a video",

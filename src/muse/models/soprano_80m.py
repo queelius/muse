@@ -56,6 +56,8 @@ MANIFEST = {
     ),
     "system_packages": (),
     "capabilities": {
+        # No speed control: a non-default `speed` is reported in X-Muse-Ignored.
+        "supports_speed": False,
         "sample_rate": 32000,
         "supports_alignment": True,
         "device": "auto",

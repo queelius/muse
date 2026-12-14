@@ -4,7 +4,8 @@ Follows OpenAI's /v1/embeddings contract:
   - `input`: str | list[str] (required, at least one non-empty)
   - `model`: str (optional; uses modality default if absent)
   - `encoding_format`: "float" (default) | "base64"
-  - `dimensions`: int (optional; backend-dependent truncation)
+  - `dimensions`: int (optional; matryoshka truncation; more than the
+    model's native length is a 400)
   - `user`: str (optional; accepted for compat, ignored)
 
 Response shape:
@@ -29,7 +30,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from muse.core.registry import ModalityRegistry
-from muse.modalities._common.inference import check_text_batch, run_locked
+from muse.modalities._common.inference import check_dimensions, check_text_batch, run_locked
 from muse.modalities.embedding_text.codec import encode_embedding_list
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,8 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             return invalid
 
         model = registry.get_or_404(MODALITY, req.model)
+        if (too_many := check_dimensions(model, req.dimensions)) is not None:
+            return too_many
         result = await run_locked(
             model, lambda: model.embed(req.input, dimensions=req.dimensions),
             label="embed", message="embedding backend failed; see server logs",

@@ -215,7 +215,7 @@ def test_lyrics_field_forwarded_to_backend():
     silently dropped before the backend.
     """
     backend = _fake_backend()
-    client = _make_client(backend)
+    client = _make_client(backend, capabilities={"supports_lyrics": True})
     r = client.post("/v1/audio/music", json={
         "prompt": "pop, female vocal, upbeat",
         "lyrics": "[verse]\nhello world\n[chorus]\nla la la",
@@ -480,3 +480,68 @@ def test_audio_generation_mastering_validation_bounds(bad_fields):
     client = _make_client(_fake_backend())
     r = client.post("/v1/audio/sfx", json={"prompt": "x", **bad_fields})
     assert r.status_code == 422
+
+
+# --- requests a model cannot honour are 400s, never silent changes ---------
+
+def test_duration_above_model_max_is_400_naming_the_limit():
+    backend = _fake_backend()
+    client = _make_client(backend, capabilities={"max_duration": 47.0, "min_duration": 1.0})
+    r = client.post("/v1/audio/music", json={"prompt": "x", "duration": 120})
+    assert r.status_code == 400
+    err = r.json()["error"]
+    assert err["code"] == "invalid_parameter"
+    assert "47" in err["message"] and "max_duration" in err["message"]
+    backend.generate.assert_not_called()
+
+
+def test_duration_below_model_min_is_400():
+    backend = _fake_backend()
+    client = _make_client(backend, capabilities={"min_duration": 1.0})
+    r = client.post("/v1/audio/sfx", json={"prompt": "x", "duration": 0.5})
+    assert r.status_code == 400
+    assert "min_duration" in r.json()["error"]["message"]
+    backend.generate.assert_not_called()
+
+
+def test_duration_at_model_max_is_accepted():
+    backend = _fake_backend()
+    client = _make_client(backend, capabilities={"max_duration": 47.0})
+    r = client.post("/v1/audio/music", json={"prompt": "x", "duration": 47})
+    assert r.status_code == 200
+    assert backend.generate.call_args.kwargs["duration"] == 47.0
+
+
+@pytest.mark.parametrize("caps", [{}, {"supports_lyrics": False}])
+def test_lyrics_without_supports_lyrics_is_400(caps):
+    backend = _fake_backend()
+    client = _make_client(backend, capabilities=caps)
+    r = client.post("/v1/audio/music", json={"prompt": "x", "lyrics": "[verse] hi"})
+    assert r.status_code == 400
+    assert "supports_lyrics" in r.json()["error"]["message"]
+    backend.generate.assert_not_called()
+
+
+def test_blank_lyrics_are_accepted_without_supports_lyrics():
+    backend = _fake_backend()
+    client = _make_client(backend)
+    r = client.post("/v1/audio/music", json={"prompt": "x", "lyrics": "  "})
+    assert r.status_code == 200
+
+
+def test_negative_prompt_on_model_without_support_is_400():
+    backend = _fake_backend()
+    client = _make_client(backend, capabilities={"supports_negative_prompt": False})
+    r = client.post("/v1/audio/music", json={"prompt": "x", "negative_prompt": "noise"})
+    assert r.status_code == 400
+    assert "supports_negative_prompt" in r.json()["error"]["message"]
+    backend.generate.assert_not_called()
+
+
+def test_bundled_audio_generation_flags():
+    from muse.models.ace_step_v1_3_5b import MANIFEST as ace
+    from muse.models.stable_audio_open_1_0 import MANIFEST as sao
+    assert ace["capabilities"]["supports_lyrics"] is True
+    assert ace["capabilities"]["supports_negative_prompt"] is False
+    assert sao["capabilities"]["supports_lyrics"] is False
+    assert sao["capabilities"]["supports_negative_prompt"] is True

@@ -150,19 +150,19 @@ def test_generate_applies_capability_defaults_when_omitted():
     assert kwargs["guidance_scale"] == 6.0
 
 
-def test_generate_clamps_duration_to_max():
-    """Requested duration above max_duration is clamped."""
+def test_generate_refuses_duration_above_max():
+    """Above max_duration raises; the runtime never clamps silently."""
     rt, fake_pipe, _, _ = _patched_runtime(max_duration=20.0)
-    rt.generate("hello", duration=999.0)
-    _, kwargs = fake_pipe.call_args
-    assert kwargs["audio_end_in_s"] == 20.0
+    with pytest.raises(ValueError, match="20"):
+        rt.generate("hello", duration=999.0)
+    fake_pipe.assert_not_called()
 
 
-def test_generate_clamps_duration_to_min():
+def test_generate_refuses_duration_below_min():
     rt, fake_pipe, _, _ = _patched_runtime(min_duration=2.0)
-    rt.generate("hello", duration=0.1)
-    _, kwargs = fake_pipe.call_args
-    assert kwargs["audio_end_in_s"] == 2.0
+    with pytest.raises(ValueError, match="2"):
+        rt.generate("hello", duration=0.1)
+    fake_pipe.assert_not_called()
 
 
 def test_generate_passes_negative_prompt_when_set():

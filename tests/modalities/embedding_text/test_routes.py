@@ -261,3 +261,23 @@ def test_embed_backend_error_returns_500_envelope():
     r = client.post("/v1/embeddings", json={"input": "hello", "model": "fake-embed"})
     assert r.status_code == 500
     assert r.json()["error"]["code"] == "internal_error"
+
+
+def test_dimensions_above_native_length_is_400(client):
+    """The runtimes can only truncate; a larger request is refused, not
+    answered silently with the native length."""
+    r = client.post("/v1/embeddings", json={
+        "input": "hello", "model": "fake-embed", "dimensions": 8,
+    })
+    assert r.status_code == 400
+    err = r.json()["error"]
+    assert err["code"] == "invalid_parameter"
+    assert "8" in err["message"] and "4" in err["message"]
+
+
+def test_dimensions_equal_to_native_length_is_accepted(client):
+    r = client.post("/v1/embeddings", json={
+        "input": "hello", "model": "fake-embed", "dimensions": 4,
+    })
+    assert r.status_code == 200
+    assert len(r.json()["data"][0]["embedding"]) == 4

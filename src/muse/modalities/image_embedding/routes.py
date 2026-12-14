@@ -41,7 +41,7 @@ from muse.modalities._common.images import (
     image_error_response,
     ImagePixelBudget,
 )
-from muse.modalities._common.inference import offload_call
+from muse.modalities._common.inference import check_dimensions, offload_call
 from muse.modalities.image_embedding.codec import encode_embedding_list
 
 
@@ -164,6 +164,8 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             )
 
         backend = registry.get_or_404(MODALITY, req.model)
+        if (too_many := check_dimensions(backend, req.dimensions)) is not None:
+            return too_many
 
         # One bad input nukes the whole batch (consistent with
         # /v1/embeddings).

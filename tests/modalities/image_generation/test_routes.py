@@ -1504,3 +1504,72 @@ def test_multipart_range_messages_match_across_routes(client_with_edits_model):
         )
         assert r.status_code == 400
         assert r.json()["error"]["message"] == "n must be in [1, 10]"
+
+
+# --- img2img reports the steps and strength the backend used ---------------
+
+def _data_url_png():
+    import base64
+    return "data:image/png;base64," + base64.b64encode(_png_bytes(64, 64)).decode()
+
+
+def _img2img_client(model):
+    reg = ModalityRegistry()
+    reg.register("image/generation", model, manifest={
+        "model_id": model.model_id, "modality": "image/generation",
+        "capabilities": {"supports_img2img": True},
+    })
+    return TestClient(create_app(registry=reg, routers={"image/generation": build_router(reg)}))
+
+
+class _BumpingImg2Img(RecordingImageModel):
+    """Mimics the diffusers runtime: floors strength, raises steps."""
+
+    def generate(self, prompt, **kwargs):
+        import math
+        result = super().generate(prompt, **kwargs)
+        if kwargs.get("init_image") is not None:
+            asked_s, asked_steps = kwargs.get("strength"), kwargs.get("steps")
+            s = max(0.5 if asked_s is None else asked_s, 0.01)
+            steps = max(4 if asked_steps is None else asked_steps, math.ceil(1 / s))
+            result.metadata.update({"steps": steps, "strength": s, "mode": "img2img"})
+        return result
+
+
+def test_img2img_reports_adjusted_steps_and_strength():
+    client = _img2img_client(_BumpingImg2Img())
+    r = client.post("/v1/images/generations", json={
+        "prompt": "p", "model": "fake-i2i-model", "image": _data_url_png(),
+        "strength": 0.0, "steps": 2,
+    })
+    assert r.status_code == 200
+    meta = r.json()["metadata"]
+    assert meta["effective"] == {"steps": 100, "strength": 0.01}
+    assert meta["adjusted"] == ["steps", "strength"]
+
+
+def test_img2img_reports_effective_values_when_unchanged():
+    client = _img2img_client(_BumpingImg2Img())
+    r = client.post("/v1/images/generations", json={
+        "prompt": "p", "model": "fake-i2i-model", "image": _data_url_png(),
+        "strength": 0.5, "steps": 4,
+    })
+    meta = r.json()["metadata"]
+    assert meta["effective"] == {"steps": 4, "strength": 0.5}
+    assert meta["adjusted"] == []
+
+
+def test_text_to_image_has_no_effective_block(client_with_capable_model):
+    r = client_with_capable_model.post("/v1/images/generations", json={
+        "prompt": "a cat", "model": "fake-i2i-model",
+    })
+    meta = r.json()["metadata"]
+    assert "effective" not in meta and "adjusted" not in meta
+    assert "strength" not in meta["ignored"]
+
+
+def test_strength_without_image_reported_ignored(client_with_capable_model):
+    r = client_with_capable_model.post("/v1/images/generations", json={
+        "prompt": "a cat", "model": "fake-i2i-model", "strength": 0.5,
+    })
+    assert "strength" in r.json()["metadata"]["ignored"]

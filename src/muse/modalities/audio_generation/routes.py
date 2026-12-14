@@ -51,9 +51,9 @@ class AudioGenerationRequest(BaseModel):
     """
     prompt: str = Field(..., min_length=1, max_length=4000)
     model: str | None = None
-    # Ceiling raised to 240s in v0.49.0 for ACE-Step's long clips; the
-    # per-model runtime still clamps to its own capabilities.max_duration
-    # (Stable Audio remains 47s).
+    # Ceiling raised to 240s in v0.49.0 for ACE-Step's long clips. A
+    # duration outside the model's capabilities.min_duration /
+    # max_duration is a 400 that names the bound (Stable Audio: 47s).
     duration: float | None = Field(default=None, ge=0.5, le=240.0)
     seed: int | None = Field(default=None, ge=0)
     response_format: str = Field(default="wav", pattern="^(wav|mp3|opus|flac)$")
@@ -61,7 +61,8 @@ class AudioGenerationRequest(BaseModel):
     guidance: float | None = Field(default=None, ge=0.0, le=20.0)
     negative_prompt: str | None = None
     # Optional structured lyrics for song models (ACE-Step). None/empty =>
-    # instrumental. Models that ignore lyrics (Stable Audio) simply drop it.
+    # instrumental. Non-blank lyrics for a model without
+    # capabilities.supports_lyrics is a 400.
     lyrics: str | None = Field(default=None, max_length=8000)
     # Optional post-generation mastering flags (all default off).
     trim_silence: bool = False
@@ -146,6 +147,9 @@ async def _handle(registry: ModalityRegistry, req: AudioGenerationRequest, *, ki
             400, "invalid_parameter",
             f"model {effective_id!r} does not support {kind} generation",
         )
+    rejection = _unsupported_request(req, effective_id, capabilities)
+    if rejection is not None:
+        return error_response(400, "invalid_parameter", rejection)
 
     result = await run_locked(
         model,
@@ -180,6 +184,33 @@ async def _handle(registry: ModalityRegistry, req: AudioGenerationRequest, *, ki
         content=body,
         media_type=content_type_for(req.response_format),
     )
+
+
+def _unsupported_request(
+    req: AudioGenerationRequest, model_id: str, capabilities: dict,
+) -> str | None:
+    """Why the model cannot honour this request as asked, or None.
+
+    The route never changes a request silently: a duration outside the
+    model's declared bounds, lyrics for a model without lyrics, and a
+    negative prompt for a model that ignores one are rejected.
+    """
+    if req.duration is not None:
+        max_d = capabilities.get("max_duration")
+        min_d = capabilities.get("min_duration")
+        if isinstance(max_d, (int, float)) and req.duration > max_d:
+            return (f"duration {req.duration:g}s exceeds model {model_id!r} "
+                    f"maximum of {max_d:g}s (capabilities.max_duration)")
+        if isinstance(min_d, (int, float)) and req.duration < min_d:
+            return (f"duration {req.duration:g}s is below model {model_id!r} "
+                    f"minimum of {min_d:g}s (capabilities.min_duration)")
+    if req.lyrics and req.lyrics.strip() and not capabilities.get("supports_lyrics", False):
+        return (f"model {model_id!r} does not support lyrics "
+                "(capabilities.supports_lyrics is false); omit `lyrics`")
+    if req.negative_prompt and not capabilities.get("supports_negative_prompt", True):
+        return (f"model {model_id!r} does not support negative_prompt "
+                "(capabilities.supports_negative_prompt is false); omit it")
+    return None
 
 
 def _encode(response_format: str, result) -> bytes:

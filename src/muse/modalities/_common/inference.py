@@ -172,3 +172,17 @@ def produce_each(
         finally:
             close_decoded_images(result_images(result))
     return out
+
+
+def check_dimensions(model: Any, requested: int | None) -> JSONResponse | None:
+    """400 when `dimensions` asks for more than the model's native vector
+    length (the runtimes can only truncate, so they would return the
+    native length silently). None when the request can be honoured."""
+    native = getattr(model, "dimensions", None)
+    if requested is None or type(native) is not int or requested <= native:
+        return None
+    return error_response(
+        400, "invalid_parameter",
+        f"dimensions={requested} exceeds model {model.model_id!r}'s native "
+        f"{native}-dimensional vectors; request {native} or fewer",
+    )

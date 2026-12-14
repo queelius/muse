@@ -30,6 +30,8 @@ DISCOVERY = {
         "use audio/alignment for those models. Send pronunciations to keep "
         "input as the written text while applying respellings or supported IPA. "
         "Set align=true for Soprano's paragraph timings in the X-Alignment header. "
+        "speed changes the speaking rate only on models with supports_speed; "
+        "others speak at 1.0 and name speed in the X-Muse-Ignored header. "
         "Designed voices: send instructions (a voice description) to a model with "
         "supports_instructions (qwen3-tts-1.7b-voicedesign). Saved voices: upload a "
         "reference clip plus its transcript under a name with POST "

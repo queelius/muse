@@ -40,6 +40,8 @@ MANIFEST = {
     ),
     "system_packages": (),
     "capabilities": {
+        # No speed control: a non-default `speed` is reported in X-Muse-Ignored.
+        "supports_speed": False,
         "sample_rate": 24000,
         "device": "auto",
         # Spike: peak 4.4 GB VRAM (bf16, torch max allocated) on short lines.

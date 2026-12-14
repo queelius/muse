@@ -17,7 +17,10 @@ DISCOVERY = {
     "summary": (
         "Still image generation. Creates images from a prompt, edits with up "
         "to several reference images for consistent characters, inpaints with "
-        "a mask, or makes variations, returned as base64 PNG, JPEG or WebP."
+        "a mask, or makes variations, returned as base64 PNG, JPEG or WebP. "
+        "The response states the actual size, lists fields with no effect in "
+        "metadata.ignored, and for img2img reports the steps and strength used "
+        "in metadata.effective."
     ),
     "use_for": [
         "illustrations, concept art and backgrounds from a prompt",

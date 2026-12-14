@@ -30,7 +30,7 @@ chunk into audio (on CUDA as graphs per padded shape). The first chunk is
 the audio its one-pass decode within the decoder's bf16 floor. Elsewhere (CPU,
 another qwen-tts, a fast path disabled after a failure) a stream is one chunk.
 
-qwen-tts has no speed control (``speed`` is ignored). ``language=None`` is
+qwen-tts has no speed control. The manifests declare ``supports_speed: False``, so the route synthesizes at 1.0 and reports ``speed`` in X-Muse-Ignored. ``language=None`` is
 qwen-tts's "Auto" detection.
 
 Heavy deps (torch, qwen_tts) load in ``_ensure_deps``; tests replace the

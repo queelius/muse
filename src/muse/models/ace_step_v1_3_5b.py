@@ -72,6 +72,9 @@ MANIFEST = {
         "supports_music": True,
         # Music / song only. `/v1/audio/sfx` returns 400 for this model.
         "supports_sfx": False,
+        "supports_lyrics": True,
+        # ACE-Step's pipeline takes no negative prompt; the route rejects one.
+        "supports_negative_prompt": False,
         "default_duration": 60.0,
         "min_duration": 1.0,
         # ACE-Step does long clips; the route ceiling matches at 240s.

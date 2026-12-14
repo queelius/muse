@@ -138,6 +138,8 @@ MANIFEST = {
     ),
     "system_packages": ("espeak-ng",),
     "capabilities": {
+        # `speed` changes the speaking rate.
+        "supports_speed": True,
         "sample_rate": KOKORO_SAMPLE_RATE,
         "voices": KOKORO_VOICES,
         "supports_word_timestamps": True,

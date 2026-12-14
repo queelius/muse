@@ -433,7 +433,7 @@ def test_notes_are_local_and_advisory(gateway_client, monkeypatch, tmp_path):
     assert row["operator_note"] == "My favorite for dialogue."
     assert "private" not in gateway_client.get(url).text
     guide = gateway_client.get("/llms.txt?model=fake-tts").text
-    assert "Operator opinion" in guide and "My favorite for dialogue." in guide
+    assert "Operator note: My favorite for dialogue." in guide
     path.write_text('{"fake-tts": 42}')
     assert "operator_note" not in gateway_client.get(url).json()["models"][0]
     path.write_text("broken")

@@ -33,6 +33,14 @@ Qwen3-ASR validates `language` before decoding and decodes at most
 default silently).
 For pronunciation checks omit `prompt`, whose context biases the listener.
 
+Speech `speed` takes effect only on models with `supports_speed: true`
+(Kokoro). OpenAI lets a model ignore `speed`, so muse reports rather than
+refuses: other models synthesize at 1.0, `X-Muse-Speed` states the speed
+used, and `X-Muse-Ignored: speed` names the ignored field. With
+`timestamps: true` the JSON body carries the same facts in `speed` and
+`ignored`. Bark, Soprano, Supertonic and both Qwen3-TTS models declare
+`supports_speed: false`.
+
 ## Designed and saved voices
 
 Designed and saved speech voices (Qwen3-TTS; spec
@@ -45,8 +53,8 @@ speaks from that description (a neutral default when omitted) and ignores
 `voice`, so the response reports no voice. `qwen3-tts-0.6b-base`
 (`supports_saved_voices`) clones a saved voice named by `voice`, defaults to
 the bundled read-only `narrator` (about 4 s, package data under
-`audio_speech/data/`), and refuses `instructions`. Both ignore `speed` and
-have no word timestamps. With `stream: true` on CUDA a line streams as it is
+`audio_speech/data/`), and refuses `instructions`. Neither changes `speed`
+(reported in `X-Muse-Ignored`) and neither has word timestamps. With `stream: true` on CUDA a line streams as it is
 generated (spec `docs/plans/2026-11-26-qwen3-tts-streaming-batching.md`):
 qwen-tts builds the prompt exactly as for the one-call path and is unwound at
 the talker call (`FastTalker.capture`), the talker's 12 Hz frames come one at
@@ -445,6 +453,9 @@ explicitly deferred; v1 returns a structured 400
 Send a string or a list of strings as `input` to `POST /v1/embeddings`
 (`embedding/text`). Set `model` explicitly. Check the model's `dimensions`
 and keep one model and revision for a vector index and its queries.
+`dimensions` truncates vectors (matryoshka style). A value above the
+model's native length returns 400 `invalid_parameter` instead of the
+native length. `/v1/images/embeddings` applies the same rule.
 
 ## Image embeddings
 
@@ -536,10 +547,21 @@ ACE-Step's literal `[instrumental]` tag). It is a bundled script
 `supports_sfx: false` (so `/v1/audio/sfx` returns 400 for it), and pins
 `device: cuda` (3.5B is impractical on CPU). The optional `lyrics` field
 (max 8000 chars) was added to `AudioGenerationRequest` and the
-`generate` protocol; models that ignore lyrics (Stable Audio) simply
-drop it. The route `duration` ceiling was raised 120s -> 240s for
-ACE-Step's long clips; the per-model runtime still clamps to its own
-`max_duration`. Unlike StableAudio (which returns in-memory numpy
+`generate` protocol. The route `duration` ceiling was raised 120s -> 240s
+for ACE-Step's long clips.
+
+The route never changes a request silently. It returns 400
+`invalid_parameter`, naming the limit, when:
+
+- `duration` is above `capabilities.max_duration` or below
+  `capabilities.min_duration` (Stable Audio: 1 to 47 s; ACE-Step: 1 to
+  240 s). The runtimes raise instead of clamping.
+- `lyrics` is non-blank and the model lacks `supports_lyrics: true`
+  (only ACE-Step declares it).
+- `negative_prompt` is set and the model declares
+  `supports_negative_prompt: false` (ACE-Step; its pipeline takes none).
+
+All three flags appear in `/v1/capabilities`. Unlike StableAudio (which returns in-memory numpy
 arrays), ACE-Step *writes WAV file(s) to disk and returns the path(s)*:
 `AceStepRuntime` hands the pipeline a temp `save_path`, resolves the
 on-disk output defensively (returned path if present, else the
@@ -593,6 +615,11 @@ capabilities at `/v1/capabilities?modality=image/generation` first.
 
 For image-to-image generation, use a data URL or HTTP(S) URL and a
 `strength` between 0 and 1. The Diffusers runtime defaults to 0.5.
+Diffusers needs `steps * strength >= 1`, so it raises `strength` to at
+least 0.01 and `steps` to `ceil(1 / strength)`. The response reports what
+it used in `metadata.effective` (`steps`, `strength`) and lists the
+requested fields it changed in `metadata.adjusted`. `strength` without
+`image` has no effect and appears in `metadata.ignored`.
 With the OpenAI Python client, pass both values in `extra_body`.
 
 Edits combine `image` parts followed by `image[]` parts. The server

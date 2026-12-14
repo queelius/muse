@@ -123,8 +123,12 @@ server-wide `server.logistics` snapshot even when you filter the model list.
    index names every model of each modality on one line. A modality, model
    or keyword filter shows each matching model's tier, state, memory and
    summary. `quality_tier`, `summary`, `strengths` and `limits` are shipped
-   guidance. The optional `operator_note` records a local opinion separately
-   from model capabilities. It has no effect on requests or list order.
+   guidance. The optional `operator_note` is the server operator's own note,
+   kept separate from model capabilities. It has no effect on requests or
+   list order. It appears wherever the model's summary does: both guides
+   (as "Operator note", uncut), `/v1/capabilities`, the MCP `muse_describe`
+   index and MCP model resources. `?q=` matches a model's id, modality,
+   summary, strengths, limits and operator note.
 3. `/status` reports a resident's current pool and charge, or a cold model's
    estimated placement and size. `last_cold_load_seconds` and `last_forward_ms`
    are past observations for that model and pool. Input size, concurrency and

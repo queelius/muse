@@ -72,6 +72,7 @@ DATA_HEADERS = {
     "x-alignment": "alignment",
     "x-muse-voice": "voice",
     "x-muse-speed": "speed",
+    "x-muse-ignored": "ignored",
     "x-muse-audio-sha256": "audio_sha256",
     "x-muse-pronunciations-digest": "pronunciations_digest",
 }
@@ -698,6 +699,8 @@ def _render(resp: Any, gen: GeneratedTool, *, out_path: str | None,
                     value = json.loads(value)
                 except ValueError:
                     pass
+            elif header == "x-muse-ignored":
+                value = [part.strip() for part in value.split(",") if part.strip()]
             response = {**(response if isinstance(response, dict) else {}), key: value}
     structured = {
         "model": resp.headers.get("x-muse-model") or model,
@@ -707,6 +710,17 @@ def _render(resp: Any, gen: GeneratedTool, *, out_path: str | None,
         "response": response,
     }
     return _blocks(structured, writer, preview=preview)
+
+
+def _index_entry(model: dict) -> dict:
+    """One model in the large-document index: its identity and summary, plus
+    the operator's note and why it cannot run, when present."""
+    entry = {k: model.get(k) for k in ("id", "modality", "license", "quality_tier",
+                                       "summary", "loaded")}
+    for key in ("operator_note", "unservable_reason"):
+        if model.get(key):
+            entry[key] = model[key]
+    return entry
 
 
 def call_describe(client: Any, args: dict) -> list[dict]:
@@ -724,9 +738,7 @@ def call_describe(client: Any, args: dict) -> list[dict]:
                             "tools": [r["mcp_tool"] for r in m.get("routes") or []
                                       if r.get("mcp_tool")],
                             "models": m.get("models")} for m in doc.get("modalities") or []],
-            "models": [{k: m.get(k) for k in ("id", "modality", "license", "quality_tier",
-                                              "summary", "loaded")}
-                       for m in doc.get("models") or []],
+            "models": [_index_entry(m) for m in doc.get("models") or []],
         }
         text = json.dumps(doc, ensure_ascii=False)
     return [{"type": "text", "text": text}, {"type": "structured", "data": doc}]

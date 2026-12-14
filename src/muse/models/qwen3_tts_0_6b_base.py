@@ -41,6 +41,8 @@ MANIFEST = {
     # TorchCodec links ffmpeg's libav at import time.
     "system_packages": ("ffmpeg",),
     "capabilities": {
+        # No speed control: a non-default `speed` is reported in X-Muse-Ignored.
+        "supports_speed": False,
         "sample_rate": 24000,
         "device": "auto",
         # Spike: peak 2.5 GB VRAM (bf16, torch max allocated) on short lines.
