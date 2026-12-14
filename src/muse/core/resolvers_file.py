@@ -17,8 +17,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Iterable
 
 from muse.core import config
-from muse.core.chat_formats import lookup_chat_format
-from muse.core.gguf import gguf_generation, gguf_shard_files
+from muse.core.gguf import gguf_generation, gguf_shard_files, is_model_weights
 from muse.core.resolvers import (
     ResolvedModel,
     Resolver,
@@ -120,9 +119,9 @@ def _locate_gguf_shards(target: Path) -> tuple[Path, ...]:
             children = sorted(target.iterdir(), key=lambda p: p.name)
         except OSError as exc:
             raise ResolverError(f"cannot list directory {target}: {exc}") from None
-        gguf_children = [p for p in children if p.suffix.lower() == ".gguf"]
+        gguf_children = [p for p in children if is_model_weights(p.name)]
         if not gguf_children:
-            raise ResolverError(f"no .gguf files found in directory: {target}")
+            raise ResolverError(f"no .gguf files (model weights) found in directory: {target}")
 
         shard_groups: list[tuple[str, ...]] = []
         seen_groups: set[tuple[str, ...]] = set()
@@ -150,6 +149,10 @@ def _locate_gguf_shards(target: Path) -> tuple[Path, ...]:
         raise ResolverError(f"not a regular file or directory: {target}")
     if target.suffix.lower() != ".gguf":
         raise ResolverError(f"not a .gguf file: {target}")
+    if not is_model_weights(target.name):
+        raise ResolverError(
+            f"{target.name} is a vision projector (mmproj), not model weights"
+        )
     return _resolve_shard_paths(target.parent, target.name)
 
 
@@ -206,16 +209,10 @@ class FileResolver(Resolver):
         capabilities: dict[str, Any] = {
             "gguf_file": primary.name,
             "device": "auto",
-            "parallel": 4,
-            "cont_batching": True,
-            "cache_prompt": True,
+            "supports_vision": False,
+            "parallel_slots": 1,
             "context_length": GGUF_DEFAULT_CONTEXT_LENGTH,
         }
-        hints = lookup_chat_format(primary.stem) or {}
-        if "chat_format" in hints:
-            capabilities["chat_format"] = hints["chat_format"]
-        if "supports_tools" in hints:
-            capabilities["supports_tools"] = hints["supports_tools"]
 
         manifest: dict[str, Any] = {
             "model_id": slug,
@@ -278,7 +275,7 @@ class FileResolver(Resolver):
             dirs.sort()
             root_path = Path(root)
             for name in sorted(files):
-                if not name.lower().endswith(".gguf"):
+                if not is_model_weights(name):
                     continue
                 candidate = root_path / name
                 try:

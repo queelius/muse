@@ -412,7 +412,6 @@ def test_model_guide_inserts_only_the_model_id(tag, caps, kept, absent):
 
 @pytest.mark.parametrize("runtime, expected", [
     ("llama_server:LlamaServerModel", True),
-    ("llama_cpp:LlamaCppModel", False),
     ("transformers_vlm:HFVisionLanguageModel", False),
 ])
 def test_existing_chat_manifests_only_recommend_supported_raw_completions(runtime, expected):

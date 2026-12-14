@@ -31,6 +31,12 @@ def gguf_shard_files(filename: str) -> tuple[str, ...]:
     )
 
 
+def is_model_weights(filename: str) -> bool:
+    """A `.gguf` file holding model weights, not a vision projector (`mmproj`)."""
+    name = filename.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name.endswith(".gguf") and "mmproj" not in name
+
+
 def gguf_generation(receipt: object) -> str | None:
     """Identity of every shard consumed by a local GGUF snapshot."""
     if not isinstance(receipt, Sequence) or isinstance(receipt, (str, bytes)) or not receipt:

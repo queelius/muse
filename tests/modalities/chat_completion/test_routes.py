@@ -12,23 +12,37 @@ from fastapi.testclient import TestClient
 from muse.core.registry import ModalityRegistry
 from muse.core.server import create_app
 from muse.core.sse import iter_sse_events
-from muse.modalities.chat_completion.protocol import (
-    ChatChoice,
-    ChatChunk,
-    ChatResult,
-)
 from muse.modalities.chat_completion.routes import build_router
+
+
+def chat_choice(*, index=0, message, finish_reason=None):
+    return {"index": index, "message": message, "finish_reason": finish_reason}
+
+
+def chat_result(*, id, model_id, created, choices, usage=None):
+    out = {"id": id, "object": "chat.completion", "created": created,
+           "model": model_id, "choices": choices}
+    if usage is not None:
+        out["usage"] = usage
+    return out
+
+
+def chat_chunk(*, id, model_id, created, choice_index=0, delta, finish_reason=None):
+    return {"id": id, "object": "chat.completion.chunk", "created": created,
+            "model": model_id,
+            "choices": [{"index": choice_index, "delta": delta,
+                         "finish_reason": finish_reason}]}
 
 
 class _FakeChatModel:
     model_id = "fake-chat"
 
     def chat(self, messages, **kwargs):
-        return ChatResult(
+        return chat_result(
             id="chatcmpl-fake-1",
             model_id=self.model_id,
             created=1_700_000_000,
-            choices=[ChatChoice(
+            choices=[chat_choice(
                 index=0,
                 message={"role": "assistant", "content": "hi"},
                 finish_reason="stop",
@@ -37,15 +51,15 @@ class _FakeChatModel:
         )
 
     def chat_stream(self, messages, **kwargs):
-        yield ChatChunk(
+        yield chat_chunk(
             id="chatcmpl-fake-2", model_id=self.model_id, created=0,
             choice_index=0, delta={"role": "assistant"}, finish_reason=None,
         )
-        yield ChatChunk(
+        yield chat_chunk(
             id="chatcmpl-fake-2", model_id=self.model_id, created=0,
             choice_index=0, delta={"content": "hi"}, finish_reason=None,
         )
-        yield ChatChunk(
+        yield chat_chunk(
             id="chatcmpl-fake-2", model_id=self.model_id, created=0,
             choice_index=0, delta={}, finish_reason="stop",
         )
@@ -114,7 +128,7 @@ def test_streaming_backend_error_emits_sse_error_event():
             raise NotImplementedError
 
         def chat_stream(self, messages, **kwargs):
-            yield ChatChunk(
+            yield chat_chunk(
                 id="x", model_id=self.model_id, created=0,
                 choice_index=0, delta={"role": "assistant"}, finish_reason=None,
             )
@@ -187,16 +201,46 @@ def test_generation_controls_are_bounded(client, field, value):
     assert r.status_code == 422
 
 
-def test_extra_body_cannot_bypass_max_tokens(client):
+@pytest.mark.parametrize("field", ["max_completion_tokens", "n_predict", "n_probs"])
+def test_token_limit_aliases_are_bounded(client, field):
     r = client.post(
         "/v1/chat/completions",
         json={
             "model": "fake-chat",
             "messages": [{"role": "user", "content": "hi"}],
-            "extra_body": {"max_new_tokens": 1_000_000},
+            field: 1_000_000,
         },
     )
     assert r.status_code == 422
+
+
+def test_extra_body_is_rejected_with_400_naming_it(client):
+    r = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "fake-chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "extra_body": {"top_k": 40},
+        },
+    )
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "unsupported_parameter"
+    assert "extra_body" in r.json()["error"]["message"]
+
+
+def test_two_token_limits_are_rejected(client):
+    r = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "fake-chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 10, "n_predict": 20,
+        },
+    )
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "conflicting_parameters"
+    assert "max_tokens" in r.json()["error"]["message"]
+    assert "n_predict" in r.json()["error"]["message"]
 
 
 def test_default_model_used_when_model_omitted(client):
@@ -218,9 +262,9 @@ def test_tools_passthrough_to_backend():
 
         def chat(self, messages, **kwargs):
             seen.update(kwargs)
-            return ChatResult(
+            return chat_result(
                 id="x", model_id=self.model_id, created=0,
-                choices=[ChatChoice(index=0, message={"role": "assistant", "content": ""}, finish_reason="stop")],
+                choices=[chat_choice(index=0, message={"role": "assistant", "content": ""}, finish_reason="stop")],
                 usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             )
 
@@ -259,9 +303,9 @@ def test_grammar_and_cache_prompt_passthrough_to_backend():
 
         def chat(self, messages, **kwargs):
             seen.update(kwargs)
-            return ChatResult(
+            return chat_result(
                 id="x", model_id=self.model_id, created=0,
-                choices=[ChatChoice(
+                choices=[chat_choice(
                     index=0,
                     message={"role": "assistant", "content": "yes"},
                     finish_reason="stop",
@@ -290,39 +334,140 @@ def test_grammar_and_cache_prompt_passthrough_to_backend():
     assert seen["cache_prompt"] is False
 
 
-@pytest.mark.parametrize("bad_extra", [
-    {"grammar": 'root ::= "a"'},
-    {"cache_prompt": True},
-])
-def test_extra_body_cannot_override_grammar_or_cache_prompt(client, bad_extra):
-    r = client.post(
-        "/v1/chat/completions",
-        json={
-            "model": "fake-chat",
-            "messages": [{"role": "user", "content": "hi"}],
-            "extra_body": bad_extra,
-        },
-    )
-    assert r.status_code == 422
+# Fields the old allowlists dropped silently. Each now reaches the backend
+# unchanged (llama-server validates them itself).
+_FORWARDED = {
+    "top_k": 40,
+    "min_p": 0.05,
+    "chat_template_kwargs": {"enable_thinking": False},
+    "reasoning_format": "none",
+    "frequency_penalty": 0.5,
+    "presence_penalty": 0.25,
+    "repeat_penalty": 1.1,
+    "logit_bias": {"15": -100},
+    "n": 1,
+    "stream_options": {"include_usage": True},
+    "response_format": {"type": "json_object"},
+    "parallel_tool_calls": False,
+    "max_completion_tokens": 64,
+    "n_probs": 3,
+    "some_future_field": {"x": 1},
+}
 
 
-# --- v0.11.5: tools-with-unknown-support warning ---------------------------
+def _capturing_model(**attrs):
+    seen: dict = {}
 
+    class _Capturing:
+        model_id = "cap"
 
-def _model_with_supports_tools(value):
-    """A tiny FakeChatModel whose supports_tools attribute is settable."""
-    class _M:
-        model_id = "tools-test"
-        supports_tools = value
-        def chat(self, messages, **kwargs):
-            return ChatResult(
-                id="x", model_id=self.model_id, created=0,
-                choices=[ChatChoice(index=0, message={"role":"assistant","content":""}, finish_reason="stop")],
-                usage={"prompt_tokens":0,"completion_tokens":0,"total_tokens":0},
+        def chat(self, messages, **fields):
+            seen.update(fields)
+            return chat_result(
+                id="x", model_id="upstream-name", created=0,
+                choices=[chat_choice(message={"role": "assistant", "content": ""},
+                                     finish_reason="stop")],
             )
-        def chat_stream(self, messages, **kwargs):
-            return iter([])
-    return _M()
+
+        def chat_stream(self, messages, **fields):
+            seen.update(fields)
+            yield chat_chunk(id="x", model_id="upstream-name", created=0,
+                             delta={"content": "a"})
+            yield {"id": "x", "choices": [], "usage": {"total_tokens": 3},
+                   "timings": {"predicted_ms": 1.0}}
+
+    for key, value in attrs.items():
+        setattr(_Capturing, key, value)
+    return _Capturing(), seen
+
+
+@pytest.mark.parametrize("field, value", sorted(_FORWARDED.items()))
+def test_formerly_dropped_fields_are_forwarded_unchanged(field, value):
+    model, seen = _capturing_model()
+    r = _client_for(model).post("/v1/chat/completions", json={
+        "model": "cap", "messages": [{"role": "user", "content": "hi"}], field: value,
+    })
+    assert r.status_code == 200, r.text
+    assert seen == {field: value}
+
+
+def test_null_field_counts_as_absent():
+    model, seen = _capturing_model()
+    r = _client_for(model).post("/v1/chat/completions", json={
+        "model": "cap", "messages": [{"role": "user", "content": "hi"}],
+        "temperature": None, "tools": None,
+    })
+    assert r.status_code == 200
+    assert seen == {}
+
+
+def test_response_passes_through_with_catalog_model_and_no_invented_usage():
+    model, _ = _capturing_model()
+    body = _client_for(model).post("/v1/chat/completions", json={
+        "model": "cap", "messages": [{"role": "user", "content": "hi"}],
+    }).json()
+    assert body["model"] == "cap"
+    assert "usage" not in body
+
+
+def test_stream_passes_usage_chunk_through():
+    model, _ = _capturing_model()
+    with _client_for(model).stream("POST", "/v1/chat/completions", json={
+        "model": "cap", "messages": [{"role": "user", "content": "hi"}],
+        "stream": True, "stream_options": {"include_usage": True},
+    }) as r:
+        body = r.read().decode()
+    payloads = [d for e, d in iter_sse_events(body.splitlines()) if e is None]
+    assert payloads[-1] == "[DONE]"
+    chunks = [json.loads(p) for p in payloads[:-1]]
+    assert all(c["model"] == "cap" for c in chunks)
+    assert chunks[-1]["usage"] == {"total_tokens": 3}
+    assert chunks[-1]["timings"] == {"predicted_ms": 1.0}
+
+
+def test_backend_without_a_field_rejects_it_with_400():
+    model, seen = _capturing_model(request_fields=frozenset({"max_tokens", "temperature"}))
+    r = _client_for(model).post("/v1/chat/completions", json={
+        "model": "cap", "messages": [{"role": "user", "content": "hi"}],
+        "temperature": 0.5, "top_k": 40, "tools": [{"type": "function"}],
+    })
+    assert r.status_code == 400
+    error = r.json()["error"]
+    assert error["code"] == "unsupported_parameter"
+    assert "top_k" in error["message"] and "tools" in error["message"]
+    assert seen == {}
+
+
+def test_backend_refusal_is_relayed():
+    from muse.modalities.chat_completion.protocol import BackendRequestError
+
+    class _Refusing:
+        model_id = "refuse"
+
+        def chat(self, messages, **fields):
+            raise BackendRequestError(400, "Only one completion choice is allowed")
+
+        def chat_stream(self, messages, **fields):
+            raise BackendRequestError(400, "Only one completion choice is allowed")
+            yield  # pragma: no cover
+
+    client = _client_for(_Refusing())
+    r = client.post("/v1/chat/completions", json={
+        "model": "refuse", "messages": [{"role": "user", "content": "hi"}], "n": 2,
+    })
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "backend_rejected"
+    assert "Only one completion choice" in r.json()["error"]["message"]
+
+    with client.stream("POST", "/v1/chat/completions", json={
+        "model": "refuse", "messages": [{"role": "user", "content": "hi"}],
+        "n": 2, "stream": True,
+    }) as resp:
+        body = resp.read().decode()
+    errors = [d for e, d in iter_sse_events(body.splitlines()) if e == "error"]
+    payload = json.loads(errors[0])
+    assert payload["error"]["code"] == "backend_rejected"
+    assert "Only one completion choice" in payload["error"]["message"]
 
 
 def _client_for(model):
@@ -330,63 +475,6 @@ def _client_for(model):
     reg.register("chat/completion", model)
     app = create_app(registry=reg, routers={"chat/completion": build_router(reg)})
     return TestClient(app)
-
-
-def test_route_warns_when_tools_requested_and_supports_tools_is_None(caplog):
-    """capabilities.supports_tools == None means 'unknown'; warn at chat time."""
-    import logging
-    caplog.set_level(logging.WARNING, logger="muse.modalities.chat_completion.routes")
-    client = _client_for(_model_with_supports_tools(None))
-    r = client.post("/v1/chat/completions", json={
-        "model": "tools-test",
-        "messages": [{"role": "user", "content": "weather?"}],
-        "tools": [{"type": "function", "function": {"name": "x", "parameters": {}}}],
-    })
-    assert r.status_code == 200
-    assert "unknown" in caplog.text.lower()
-    assert "tools-test" in caplog.text
-
-
-def test_route_warns_when_tools_requested_and_supports_tools_is_False(caplog):
-    """capabilities.supports_tools == False means 'known not to support'; warn."""
-    import logging
-    caplog.set_level(logging.WARNING, logger="muse.modalities.chat_completion.routes")
-    client = _client_for(_model_with_supports_tools(False))
-    r = client.post("/v1/chat/completions", json={
-        "model": "tools-test",
-        "messages": [{"role": "user", "content": "weather?"}],
-        "tools": [{"type": "function", "function": {"name": "x", "parameters": {}}}],
-    })
-    assert r.status_code == 200
-    assert "not known to support" in caplog.text.lower()
-
-
-def test_route_silent_when_tools_requested_and_supports_tools_is_True(caplog):
-    """capabilities.supports_tools == True: silent (we believe tools work)."""
-    import logging
-    caplog.set_level(logging.WARNING, logger="muse.modalities.chat_completion.routes")
-    client = _client_for(_model_with_supports_tools(True))
-    r = client.post("/v1/chat/completions", json={
-        "model": "tools-test",
-        "messages": [{"role": "user", "content": "weather?"}],
-        "tools": [{"type": "function", "function": {"name": "x", "parameters": {}}}],
-    })
-    assert r.status_code == 200
-    # No tool-related warnings
-    assert "tool" not in caplog.text.lower() or "warning" not in caplog.text.lower()
-
-
-def test_route_silent_when_no_tools_requested(caplog):
-    """No tools in request: never warn, even if supports_tools is None."""
-    import logging
-    caplog.set_level(logging.WARNING, logger="muse.modalities.chat_completion.routes")
-    client = _client_for(_model_with_supports_tools(None))
-    r = client.post("/v1/chat/completions", json={
-        "model": "tools-test",
-        "messages": [{"role": "user", "content": "hi"}],
-    })
-    assert r.status_code == 200
-    assert caplog.text == ""
 
 
 # H2 regression guards: _inference_lock must be held around backend calls.
@@ -408,9 +496,9 @@ def test_non_streaming_chat_called_under_inference_lock():
 
         def chat(self, messages, **kwargs):
             self.lock_was_held = self._inference_lock.locked()
-            return ChatResult(
+            return chat_result(
                 id="x", model_id=self.model_id, created=0,
-                choices=[ChatChoice(
+                choices=[chat_choice(
                     index=0,
                     message={"role": "assistant", "content": "ok"},
                     finish_reason="stop",
@@ -463,11 +551,11 @@ def test_streaming_chat_lock_released_after_stream_completes():
             assert self._inference_lock.locked(), (
                 "lock should be held during chat_stream iteration"
             )
-            yield ChatChunk(
+            yield chat_chunk(
                 id="s", model_id=self.model_id, created=0,
                 choice_index=0, delta={"content": "hi"}, finish_reason=None,
             )
-            yield ChatChunk(
+            yield chat_chunk(
                 id="s", model_id=self.model_id, created=0,
                 choice_index=0, delta={}, finish_reason="stop",
             )
@@ -517,7 +605,7 @@ def test_streaming_lock_released_after_chat_stream_raises():
             raise NotImplementedError
 
         def chat_stream(self, messages, **kwargs):
-            yield ChatChunk(
+            yield chat_chunk(
                 id="e", model_id=self.model_id, created=0,
                 choice_index=0, delta={"content": "partial"}, finish_reason=None,
             )
@@ -571,7 +659,7 @@ async def test_cancelled_stream_stops_waiting_for_inference_lock():
 
         def chat_stream(self, messages, **kwargs):
             self.called.set()
-            yield ChatChunk(
+            yield chat_chunk(
                 id="never", model_id=self.model_id, created=0,
                 choice_index=0, delta={"content": "late"},
                 finish_reason=None,
@@ -634,7 +722,7 @@ async def test_disconnect_before_first_event_releases_inference_lock():
 
         def chat_stream(self, messages, **kwargs):
             while not stop.is_set():
-                yield ChatChunk(
+                yield chat_chunk(
                     id="e", model_id=self.model_id, created=0,
                     choice_index=0, delta={"content": "x"},
                     finish_reason=None,
@@ -706,7 +794,7 @@ async def test_disconnect_after_first_events_releases_inference_lock(disconnect_
         def chat_stream(self, messages, **kwargs):
             while not stop.is_set():
                 time.sleep(0.001)
-                yield ChatChunk(
+                yield chat_chunk(
                     id="e", model_id=self.model_id, created=0,
                     choice_index=0, delta={"content": "x"}, finish_reason=None,
                 )

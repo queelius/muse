@@ -106,8 +106,7 @@ def test_resolve_gguf_returns_llama_server_backend():
         files=["model-q4_k_m.gguf"],
     )
     with patch("muse.modalities.chat_completion.hf._try_sniff_tools_from_repo", return_value=False), \
-         patch("muse.modalities.chat_completion.hf._try_sniff_context_length_from_repo", return_value=None), \
-         patch("muse.modalities.chat_completion.hf.lookup_chat_format", return_value={}):
+         patch("muse.modalities.chat_completion.hf._try_sniff_context_length_from_repo", return_value=None):
         resolved = HF_PLUGIN["resolve"]("org/SomeModel-GGUF", "q4_k_m", info)
     assert isinstance(resolved, ResolvedModel)
     assert resolved.backend_path.endswith(":LlamaServerModel")
@@ -127,3 +126,29 @@ def test_sniff_does_not_claim_text_only_repo():
         model_type="llama",
     )
     assert HF_PLUGIN["sniff"](info) is False
+
+
+# ---------------------------------------------------------------------------
+# A GGUF repo resolves to llama-server whatever its pipeline tag
+# ---------------------------------------------------------------------------
+
+def test_gguf_repo_tagged_image_text_to_text_resolves_to_llama_server():
+    """Most current GGUF chat repos carry the image-text-to-text tag; the
+    .gguf files decide the runtime, and the model is text-only."""
+    info = _fake_repo_info(
+        tags=["image-text-to-text", "gguf"],
+        files=["Qwen3.5-4B-Q4_K_M.gguf", "Qwen3.5-4B-Q8_0.gguf", "mmproj-F16.gguf"],
+        model_type="qwen3_5",
+    )
+    with patch("muse.modalities.chat_completion.hf._try_sniff_tools_from_repo", return_value=True), \
+         patch("muse.modalities.chat_completion.hf._try_sniff_context_length_from_repo", return_value=None):
+        resolved = HF_PLUGIN["resolve"]("unsloth/Qwen3.5-4B-GGUF", "q4_k_m", info)
+    assert resolved.backend_path.endswith(":LlamaServerModel")
+    caps = resolved.manifest["capabilities"]
+    assert caps["gguf_file"] == "Qwen3.5-4B-Q4_K_M.gguf"
+    assert caps["supports_vision"] is False
+    assert "supports_multi_image" not in caps
+    assert resolved.manifest["pip_extras"] == []
+    # Only the chosen variant downloads, never every quantization.
+    assert "Qwen3.5-4B-Q8_0.gguf" not in resolved.allow_patterns
+    assert "mmproj-F16.gguf" not in resolved.allow_patterns

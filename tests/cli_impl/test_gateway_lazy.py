@@ -193,7 +193,7 @@ async def test_native_manifest_preparation_is_shared_off_loop_and_shielded(cance
     if blocked_phase == "revalidate":
         state.unservable_reasons["fake-model"] = "stale placement"
     manifest = _manifest(device="auto")
-    manifest["backend_path"] = "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel"
+    manifest["backend_path"] = "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel"
     loop_thread = threading.get_ident()
     started = threading.Event()
     release = threading.Event()
@@ -261,7 +261,7 @@ async def test_native_resident_survives_changed_unsupported_preferences():
     state = _make_state_with_director()
     state.director.loaded = {"fake-model": SimpleNamespace(pool="cpu")}
     manifest = _manifest(device="auto")
-    manifest["backend_path"] = "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel"
+    manifest["backend_path"] = "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel"
 
     def changed_preferences(value, model_id, **kwargs):
         if not kwargs.get("resolve_placement", True):
@@ -310,7 +310,7 @@ async def test_cold_native_admission_does_not_stall_unrelated_gateway_request(mo
 
     monkeypatch.setattr(placement, "resolve_model_placement", prepare)
     native = _manifest(device="auto")
-    native["backend_path"] = "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel"
+    native["backend_path"] = "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel"
     watchdog = threading.Timer(2, release.set)
     with ThreadPoolExecutor(max_workers=1) as executor:
         cold = executor.submit(director._decide, "cold-native", manifest=native)

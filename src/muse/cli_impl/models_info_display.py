@@ -75,7 +75,7 @@ KNOWN_CAPABILITIES: dict[str, dict[str, tuple[str, Callable[[Any], str]]]] = {
     "chat/completion": {
         "context_length": ("context length", _str),
         "supports_tools": ("tools", _yes_no),
-        "chat_format": ("chat format", _str),
+        "parallel_slots": ("parallel slots", _str),
         "gguf_file": ("gguf file", _str),
     },
     "embedding/text": {

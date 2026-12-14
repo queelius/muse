@@ -30,9 +30,6 @@ from typing import Any, Iterator
 from muse.core.runtime_helpers import (
     LoadTimer, dtype_for_name, select_device, set_inference_mode,
 )
-from muse.modalities.chat_completion.protocol import (
-    ChatChoice, ChatChunk, ChatResult,
-)
 
 
 logger = logging.getLogger(__name__)
@@ -92,6 +89,9 @@ class HFVisionLanguageModel:
     model_id: str
     supports_vision: bool = True
     supports_tools: bool = False
+    # The request fields this runtime honours; the route rejects any other
+    # field with 400 before calling it.
+    request_fields = frozenset({"max_tokens", "temperature", "top_p", "seed"})
 
     def __init__(
         self,
@@ -142,7 +142,7 @@ class HFVisionLanguageModel:
             self._model = self._model.to(self._device)
         set_inference_mode(self._model)
 
-    def chat(self, messages: list[dict], **kwargs: Any) -> ChatResult:
+    def chat(self, messages: list[dict], **kwargs: Any) -> dict:
         text, images = _prepare_inputs(messages, self._processor)
         max_new = kwargs.get("max_tokens") or self._default_max_new_tokens
 
@@ -152,11 +152,7 @@ class HFVisionLanguageModel:
         inputs = self._processor(**proc_kwargs).to(self._device)
 
         prompt_len = int(inputs["input_ids"].shape[-1])
-
-        gen_kwargs: dict[str, Any] = {"max_new_tokens": max_new}
-        for key in ("temperature", "top_p"):
-            if kwargs.get(key) is not None:
-                gen_kwargs[key] = kwargs[key]
+        gen_kwargs = {"max_new_tokens": max_new, **_sampling_kwargs(kwargs)}
 
         with _seeded(kwargs.get("seed"), self._device):
             outputs = self._model.generate(**inputs, **gen_kwargs)
@@ -171,25 +167,27 @@ class HFVisionLanguageModel:
         total_tokens = int(outputs.shape[-1])
         completion_tokens = total_tokens - prompt_len
         now = int(time.time())
-        return ChatResult(
-            id=f"chatcmpl-{int(time.time() * 1000)}",
-            model_id=self.model_id,
-            created=now,
-            choices=[ChatChoice(
-                index=0,
-                message={"role": "assistant", "content": text_out},
-                finish_reason="stop",
-            )],
-            usage={
+        return {
+            "id": f"chatcmpl-{int(time.time() * 1000)}",
+            "object": "chat.completion",
+            "created": now,
+            "model": self.model_id,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": text_out},
+                # generate() stops at max_new_tokens or at end of sequence.
+                "finish_reason": "length" if completion_tokens >= max_new else "stop",
+            }],
+            "usage": {
                 "prompt_tokens": prompt_len,
                 "completion_tokens": completion_tokens,
                 "total_tokens": total_tokens,
             },
-        )
+        }
 
     def chat_stream(
         self, messages: list[dict], **kwargs: Any,
-    ) -> Iterator[ChatChunk]:
+    ) -> Iterator[dict]:
         text, images = _prepare_inputs(messages, self._processor)
         max_new = kwargs.get("max_tokens") or self._default_max_new_tokens
 
@@ -211,10 +209,8 @@ class HFVisionLanguageModel:
         gen_kwargs: dict[str, Any] = {
             "max_new_tokens": max_new, "streamer": streamer,
             "stopping_criteria": _stopping_criteria(stop),
+            **_sampling_kwargs(kwargs),
         }
-        for key in ("temperature", "top_p"):
-            if kwargs.get(key) is not None:
-                gen_kwargs[key] = kwargs[key]
 
         generate_inputs = {**inputs, **gen_kwargs}
         seed = kwargs.get("seed")
@@ -225,11 +221,14 @@ class HFVisionLanguageModel:
         # automatically. On 4.36-4.39 it does not; the explicit holder
         # guarantees propagation on all supported transformers versions.
         exc_holder: list[BaseException] = []
+        prompt_len = int(inputs["input_ids"].shape[-1])
+        generated: list[int] = []
 
         def _generate_with_cleanup() -> None:
             try:
                 with _seeded(seed, self._device):
-                    self._model.generate(**generate_inputs)
+                    outputs = self._model.generate(**generate_inputs)
+                generated.append(int(outputs.shape[-1]) - prompt_len)
             except Exception as e:  # noqa: BLE001
                 exc_holder.append(e)
             finally:
@@ -239,20 +238,22 @@ class HFVisionLanguageModel:
         thread.start()
 
         chunk_id = f"chatcmpl-{int(time.time() * 1000)}"
+
+        def _chunk(delta: dict, finish_reason: str | None) -> dict:
+            return {
+                "id": chunk_id,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": self.model_id,
+                "choices": [{
+                    "index": 0, "delta": delta, "finish_reason": finish_reason,
+                }],
+            }
+
         try:
-            yield ChatChunk(
-                id=chunk_id, model_id=self.model_id, created=int(time.time()),
-                choice_index=0, delta={"role": "assistant"}, finish_reason=None,
-            )
+            yield _chunk({"role": "assistant"}, None)
             for token in streamer:
-                yield ChatChunk(
-                    id=chunk_id,
-                    model_id=self.model_id,
-                    created=int(time.time()),
-                    choice_index=0,
-                    delta={"content": token},
-                    finish_reason=None,
-                )
+                yield _chunk({"content": token}, None)
         finally:
             stop.set()
             thread.join()
@@ -262,14 +263,29 @@ class HFVisionLanguageModel:
         # the SSE error event.
         if exc_holder:
             raise exc_holder[0]
-        yield ChatChunk(
-            id=chunk_id,
-            model_id=self.model_id,
-            created=int(time.time()),
-            choice_index=0,
-            delta={},
-            finish_reason="stop",
-        )
+        hit_limit = bool(generated) and generated[0] >= max_new
+        yield _chunk({}, "length" if hit_limit else "stop")
+
+
+def _sampling_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """generate() sampling arguments for the request's temperature / top_p.
+
+    generate() ignores temperature and top_p unless do_sample is set, so
+    the request decides it: temperature 0 is greedy decoding, any other
+    temperature or a top_p samples.
+    """
+    temperature = kwargs.get("temperature")
+    top_p = kwargs.get("top_p")
+    if temperature is None and top_p is None:
+        return {}
+    if temperature == 0:
+        return {"do_sample": False}
+    out: dict[str, Any] = {"do_sample": True}
+    if temperature is not None:
+        out["temperature"] = temperature
+    if top_p is not None:
+        out["top_p"] = top_p
+    return out
 
 
 class _StopOnEvent:

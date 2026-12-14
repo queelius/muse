@@ -20,7 +20,7 @@ Validated here; a bad value drops the entry with a warning naming its id.
 See `muse.core.model_notes`.
 
 Optional `capabilities:` mapping on either shape: runtime-specific
-overrides (e.g. `trust_remote_code: true`, `chat_format: "..."`,
+overrides (e.g. `trust_remote_code: true`, `parallel_slots`,
 `context_length`) that merge into the resolver-synthesized manifest at
 pull time. See `catalog._pull_via_resolver` for merge semantics (overlay
 wins on key collision). Only applied to resolver entries; ignored for
@@ -219,7 +219,7 @@ def find_curated_by_uri(uri: str) -> CuratedEntry | None:
     """Return the curated entry whose `uri` matches, or None.
 
     Lets the URI-only pull path (`muse pull hf://...`) inherit any
-    curated `capabilities` overlay (e.g. `safe_labels`, `chat_format`)
+    curated `capabilities` overlay (e.g. `safe_labels`, `parallel_slots`)
     that was set for the same upstream repo. Without this, pulling by
     curated id and pulling by raw URI produce subtly different catalog
     manifests for the same model, a footgun where curated metadata

@@ -1391,7 +1391,7 @@ def _write_persisted_resolver_entry(
     model_id,
     modality="chat/completion",
     hf_repo="fake/repo",
-    backend_path="muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel",
+    backend_path="muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel",
     capabilities=None,
 ):
     """Write a catalog.json entry mimicking what _pull_via_resolver would persist."""
@@ -1434,7 +1434,7 @@ def test_known_models_merges_resolver_persisted_entries(tmp_catalog):
     assert "qwen3-8b-gguf-q4-k-m" in entries
     e = entries["qwen3-8b-gguf-q4-k-m"]
     assert e.modality == "chat/completion"
-    assert e.backend_path.endswith(":LlamaCppModel")
+    assert e.backend_path.endswith(":LlamaServerModel")
     assert e.extra["gguf_file"] == "qwen3-8b-q4_k_m.gguf"
     assert e.extra["supports_tools"] is True
 
@@ -2128,11 +2128,11 @@ def test_pull_dispatches_to_resolver_for_uri(tmp_catalog):
                     "model_id": "pulled-from-resolver",
                     "modality": "chat/completion",
                     "hf_repo": "fake/repo",
-                    "backend_path": "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel",
+                    "backend_path": "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel",
                     "pip_extras": ["llama-cpp-python"],
                     "capabilities": {"gguf_file": "x.gguf"},
                 },
-                backend_path="muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel",
+                backend_path="muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel",
                 download=lambda cache: cache / "weights",
             )
 
@@ -2290,7 +2290,7 @@ def test_pull_invalidates_known_models_cache_on_resolver_pull(tmp_catalog):
 
 
 def test_load_backend_merges_persisted_capabilities_into_kwargs(tmp_catalog):
-    """LlamaCppModel-style runtimes need gguf_file from the manifest;
+    """GGUF runtimes need gguf_file from the manifest;
     load_backend must merge capabilities + inject model_id."""
     _write_persisted_resolver_entry(
         tmp_catalog,
@@ -2298,14 +2298,14 @@ def test_load_backend_merges_persisted_capabilities_into_kwargs(tmp_catalog):
         capabilities={
             "gguf_file": "model.gguf",
             "context_length": 4096,
-            "chat_template": "chatml",
+            "parallel_slots": 2,
         },
     )
     _reset_known_models_cache()
 
     fake_class = MagicMock()
     fake_module = MagicMock()
-    fake_module.LlamaCppModel = fake_class
+    fake_module.LlamaServerModel = fake_class
     with patch("muse.core.catalog._import_backend_module", return_value=fake_module):
         load_backend("llama-mock", device="cpu")
 
@@ -2315,8 +2315,29 @@ def test_load_backend_merges_persisted_capabilities_into_kwargs(tmp_catalog):
     assert kwargs["hf_repo"] == "fake/repo"
     assert kwargs["gguf_file"] == "model.gguf"
     assert kwargs["context_length"] == 4096
-    assert kwargs["chat_template"] == "chatml"
+    assert kwargs["parallel_slots"] == 2
     assert kwargs["device"] == "cpu"
+
+
+def test_load_backend_refuses_removed_chat_runtime(tmp_catalog):
+    """A manifest naming the removed in-process runtime fails with the fix."""
+    _write_persisted_resolver_entry(
+        tmp_catalog,
+        model_id="old-gguf",
+        hf_repo="org/Old-GGUF",
+        backend_path="muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel",
+        capabilities={"gguf_file": "model.gguf"},
+    )
+    _reset_known_models_cache()
+
+    with patch("muse.core.catalog._import_backend_module") as importer:
+        with pytest.raises(RuntimeError) as exc:
+            load_backend("old-gguf", device="cpu")
+    importer.assert_not_called()
+    message = str(exc.value)
+    assert "was removed" in message
+    assert "muse models remove old-gguf" in message
+    assert "muse pull hf://org/Old-GGUF" in message
 
 
 def test_load_backend_caller_kwargs_override_manifest_capabilities(tmp_catalog):
@@ -2324,18 +2345,18 @@ def test_load_backend_caller_kwargs_override_manifest_capabilities(tmp_catalog):
     _write_persisted_resolver_entry(
         tmp_catalog,
         model_id="llama-mock-2",
-        capabilities={"chat_template": "chatml"},
+        capabilities={"parallel_slots": 2},
     )
     _reset_known_models_cache()
 
     fake_class = MagicMock()
     fake_module = MagicMock()
-    fake_module.LlamaCppModel = fake_class
+    fake_module.LlamaServerModel = fake_class
     with patch("muse.core.catalog._import_backend_module", return_value=fake_module):
-        load_backend("llama-mock-2", chat_template="qwen", device="cpu")
+        load_backend("llama-mock-2", parallel_slots=4, device="cpu")
 
     kwargs = fake_class.call_args.kwargs
-    assert kwargs["chat_template"] == "qwen"
+    assert kwargs["parallel_slots"] == 4
 
 
 def test_load_backend_capability_device_overrides_caller_kwargs(tmp_catalog):
@@ -3909,7 +3930,7 @@ class TestGpuLayersOverride:
             "manifest": {
                 "model_id": "test-gguf", "modality": "chat/completion",
                 "hf_repo": "org/repo",
-                "backend_path": "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel",
+                "backend_path": "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel",
                 "capabilities": capabilities or {"gguf_file": "m.gguf"},
             },
         }
@@ -3955,7 +3976,7 @@ class TestGpuLayersOverride:
         set_gpu_layers_override("test-gguf", 30)
         fake_cls = MagicMock()
         fake_module = MagicMock()
-        fake_module.LlamaCppModel = fake_cls
+        fake_module.LlamaServerModel = fake_cls
         with mpatch("muse.core.catalog._import_backend_module",
                     return_value=fake_module), \
              mpatch("muse.core.catalog.is_pulled", return_value=True):
@@ -3969,7 +3990,7 @@ class TestGpuLayersOverride:
                    capabilities={"gguf_file": "m.gguf", "n_gpu_layers": 10})
         fake_cls = MagicMock()
         fake_module = MagicMock()
-        fake_module.LlamaCppModel = fake_cls
+        fake_module.LlamaServerModel = fake_cls
         with mpatch("muse.core.catalog._import_backend_module",
                     return_value=fake_module), \
              mpatch("muse.core.catalog.is_pulled", return_value=True):
@@ -3986,7 +4007,7 @@ class TestGpuLayersOverride:
         set_gpu_layers_override("test-gguf", 30)
         fake_cls = MagicMock()
         fake_module = MagicMock()
-        fake_module.LlamaCppModel = fake_cls
+        fake_module.LlamaServerModel = fake_cls
         with mpatch("muse.core.catalog._import_backend_module",
                     return_value=fake_module), \
              mpatch("muse.core.catalog.is_pulled", return_value=True):
@@ -4001,7 +4022,7 @@ class TestGpuLayersOverride:
         self._seed(tmp_path, monkeypatch)  # gguf_file only
         fake_cls = MagicMock()
         fake_module = MagicMock()
-        fake_module.LlamaCppModel = fake_cls
+        fake_module.LlamaServerModel = fake_cls
         with mpatch("muse.core.catalog._import_backend_module",
                     return_value=fake_module), \
              mpatch("muse.core.catalog.is_pulled", return_value=True):
@@ -4019,7 +4040,7 @@ class TestGpuLayersOverride:
         set_gpu_layers_override("test-gguf", 25)
         fake_cls = MagicMock()
         fake_module = MagicMock()
-        fake_module.LlamaCppModel = fake_cls
+        fake_module.LlamaServerModel = fake_cls
         with mpatch("muse.core.catalog._import_backend_module",
                     return_value=fake_module), \
              mpatch("muse.core.catalog.is_pulled", return_value=True):

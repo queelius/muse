@@ -7,7 +7,7 @@ Concise engineering guide for Gemini / Antigravity agents working in this reposi
 - **Identity & Packaging**: Python 3.10+ (`src/` layout). Distributed on PyPI as **`museq`** (`pyproject.toml` `[project].name = "museq"`), while the Python import path, CLI binary (`muse`), and repo stay **`muse`**.
 - **Purpose**: Self-hostable, model-agnostic multi-modality AI server with OpenAI-compatible (plus Cohere, LibreTranslate, TypeSafe System One, and muse-native) HTTP endpoints.
 - **Scale (live codebase)**: **27 modalities** under `src/muse/modalities/`, **33 bundled model scripts** under `src/muse/models/`, **12 admin endpoints**, and a dynamic **MCP server** (11 fixed admin tools + `muse_describe` + dynamic per-route inference tools generated from `/v1/capabilities` + `/openapi.json`).
-- **Package Data**: `src/muse/curated.yaml`, `src/muse/chat_formats.yaml`, and bundled speech reference voices (`src/muse/modalities/audio_speech/data/*.{wav,json}`) are shipped as wheel package data and loaded via `importlib.resources`.
+- **Package Data**: `src/muse/curated.yaml` and bundled speech reference voices (`src/muse/modalities/audio_speech/data/*.{wav,json}`) are shipped as wheel package data and loaded via `importlib.resources`.
 - **CLI Philosophy**: Deliberately admin-only (`serve`, `pull`, `search`, `models`, `config`, `doctor`, `storage`, `telemetry`, `mcp`). Never add per-modality CLI verbs (`muse speak`, etc.); inference belongs on HTTP and MCP.
 
 ## 2. Repository Layout & Key Modules
@@ -80,7 +80,7 @@ Python directory names use underscores; runtime `MODALITY` tags are MIME-style (
   - **Device** (resolved via `effective_device` / `load_backend`): `catalog.device_override` (`muse models set-device`) > `manifest.capabilities.device` (if `!= "auto"`) > `muse serve --device` / `MUSE_DEVICE` > `"auto"` (`cuda` > `mps` > `cpu`). Default for CUDA-safe models is `"auto"` (only ONNX `supertonic-3` pins `"cpu"`).
   - **Consistent pool resolution**: `auto` resolves to GPU VRAM iff live GPU memory is present, consistently across `LoadDirector`, `supervisor._servability_reason`, and `/v1/admin/memory`. (`mps` pools against host RAM but records probe measurements under `mps`.)
   - **GGUF `n_gpu_layers`**: `catalog.gpu_layers_override` (`muse models set-gpu-layers <id> N|--all|--clear`) > `capabilities.n_gpu_layers` > `-1`.
-  - **GGUF `chat_format`**: `capabilities.chat_format` > `src/muse/chat_formats.yaml` (first match wins) > llama-cpp GGUF metadata.
+  - **GGUF chat template**: `llama-server` uses the template embedded in the GGUF; muse passes no `--chat-template`.
   - At `load_backend`, `manifest.capabilities` is merged into runtime constructor kwargs (caller kwargs win), and `model_id` is injected for generic runtimes.
 - **Process model (Supervisor + Gateway + Per-Model Workers)**:
   - `muse serve` runs the supervisor + in-process FastAPI gateway (port 8000) and spawns isolated subprocess workers (`muse _worker` on internal ports) inside each model's venv (`~/.muse/venvs/<id>/`) using `muse.core.owned_process`.
@@ -169,7 +169,7 @@ muse telemetry status && muse telemetry summary --since 24h
 
 ### Adding a New Model
 1. **Curated alias (preferred if HF resolver supports the family)**: Add an entry to `src/muse/curated.yaml` pointing to `hf://...` (or a bundled id). Verify with `muse models list` / `muse models info <id>`.
-2. **Resolver URI only**: No code changes — run `muse pull hf://<org>/<repo>[@variant]`. For GGUFs needing a specific llama-cpp template, add a pattern to `src/muse/chat_formats.yaml` (most-specific first).
+2. **Resolver URI only**: No code changes — run `muse pull hf://<org>/<repo>[@variant]`.
 3. **Custom model script** (`src/muse/models/<id>.py` for bundled, or `~/.muse/models/`):
    - Define `MANIFEST` (`model_id`, `modality`, `hf_repo` or `weights: "none"`, `description`, `license`, `pip_extras`, `system_packages`, `capabilities`) and class `Model`.
    - Constructor accepts `hf_repo=`, `local_dir=`, `device=`, `**_`, prefers `local_dir`, defers ML imports via `_ensure_deps()`, and uses `muse.core.runtime_helpers`.

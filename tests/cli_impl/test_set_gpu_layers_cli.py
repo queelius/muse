@@ -41,7 +41,7 @@ def _seed_gguf(tmp_path, model_id="test-gguf", capabilities=None):
         "manifest": {
             "model_id": model_id, "modality": "chat/completion",
             "hf_repo": "org/repo",
-            "backend_path": "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel",
+            "backend_path": "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel",
             "capabilities": capabilities if capabilities is not None
                             else {"gguf_file": "m.gguf"},
         },

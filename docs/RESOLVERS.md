@@ -87,8 +87,13 @@ from the repo's tags; a row whose modality the tags do not settle is
 labelled `unknown`. See
 [authoring HF plugins](HF_PLUGINS.md) for a tested example.
 
-GGUF repositories require a variant so you can choose the memory and
-quality tradeoff. Omitting it lists the available quantizations.
+A repo with `.gguf` files resolves to the managed `llama-server` chat
+runtime, whatever its pipeline tag. GGUF repositories require a variant
+so you can choose the memory and quality tradeoff. Omitting it lists the
+available quantizations. A variant selects model weights only, never a
+vision projector (`mmproj*`). When it matches more than one model file,
+the pull fails and lists them; then use the exact file name as the
+variant (`hf://org/repo@Model-Q8_0.gguf`).
 
 ```
 $ muse pull hf://Qwen/Qwen3-8B-GGUF
@@ -99,10 +104,11 @@ For sentence-transformers, repos are monolithic so `@variant` is not used.
 
 ### Capability sniffing
 
-When resolving a GGUF, the resolver tries to sniff
-`tokenizer_config.json` for tool-calling templates and writes
-`capabilities.supports_tools: true|false|null` into the synthesized
-manifest. Surfaced via `/v1/models`:
+When resolving a GGUF, the resolver reads the chat template in the repo's
+`tokenizer_config.json`. `capabilities.supports_tools` is true when the
+template formats tools, false when it does not, and absent when the repo
+has no template. It also records `supports_vision: false`,
+`parallel_slots: 1` and `context_length`. Surfaced via `/v1/models`:
 
 ```json
 {
@@ -113,7 +119,7 @@ manifest. Surfaced via `/v1/models`:
 }
 ```
 
-Treat this flag as a hint and test a full tool exchange with your model.
+Test a full tool exchange with your model before relying on tools.
 
 ## Searching
 

@@ -69,7 +69,7 @@ def test_every_known_capability_key_is_classified():
     for c in load_curated():
         keys |= set(c.capabilities)
     keys |= _resolver_keys()
-    keys |= {"chat_format", "gguf_file", "supports_tools", "context_length",
+    keys |= {"parallel_slots", "gguf_file", "supports_tools", "context_length",
              "max_context_length", "supports_vision", "supports_multi_image"}
     unclassified = sorted(k for k in keys if classify(k) is None)
     assert not unclassified, f"classify these in capability_keys.py: {unclassified}"

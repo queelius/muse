@@ -30,9 +30,9 @@ PUBLIC_KEYS: frozenset[str] = frozenset({
 
 HIDDEN_KEYS: frozenset[str] = frozenset({
     "pipeline_class", "demucs_model",
-    "gguf_file", "chat_format", "n_gpu_layers", "n_threads",
+    "gguf_file", "n_gpu_layers", "n_threads",
     "n_threads_batch", "n_batch", "flash_attn", "use_mlock", "type_k",
-    "type_v", "parallel", "cont_batching", "cache_prompt", "no_jinja",
+    "type_v", "parallel_slots",
     "allow_patterns", "torch_compile", "cpu_offload", "vae_tiling",
     "overlapped_decode", "trust_remote_code", "code_repo", "precision",
     "option_cache_size", "idle_timeout_seconds", "max_concurrency",

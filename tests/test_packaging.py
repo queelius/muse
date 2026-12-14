@@ -1,10 +1,9 @@
 """Packaging guards for non-Python runtime data files.
 
-`curated.yaml` (recommended-models list) and `chat_formats.yaml` (GGUF
-chat-template map) are loaded at runtime via importlib.resources. They
-MUST be declared as setuptools package-data, or they are excluded from
-the built wheel and every pip-installed user sees zero curated models and
-degraded GGUF chat-format detection.
+`curated.yaml` (recommended-models list) is loaded at runtime via
+importlib.resources. It MUST be declared as setuptools package-data, or it
+is excluded from the built wheel and every pip-installed user sees zero
+curated models.
 
 Regression guard for the v0.46.0 fix: editable installs find these files
 on the source tree regardless of packaging config, so unit tests that only
@@ -24,7 +23,6 @@ except ModuleNotFoundError:  # pragma: no cover - 3.10 fallback
 
 def test_runtime_yaml_data_files_exist():
     assert (_ROOT / "src/muse/curated.yaml").is_file()
-    assert (_ROOT / "src/muse/chat_formats.yaml").is_file()
 
 
 def test_yaml_data_files_declared_as_package_data():
@@ -37,7 +35,7 @@ def test_yaml_data_files_declared_as_package_data():
         )
         patterns = [p for pats in pkg_data.values() for p in pats]
         assert any(p.endswith("*.yaml") or p == "*.yaml" for p in patterns), (
-            "curated.yaml / chat_formats.yaml must be declared in "
+            "curated.yaml must be declared in "
             "[tool.setuptools.package-data]; otherwise they are excluded "
             "from the wheel (see test docstring)."
         )

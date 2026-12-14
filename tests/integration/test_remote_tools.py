@@ -43,10 +43,9 @@ WEATHER_TOOL = {
 def test_protocol_tool_call_emitted_in_structured_form(openai_client, chat_model):
     """First-turn assistant must emit tool_calls field, NOT raw text in content.
 
-    This is the critical OpenAI-compat assertion. Pre-v0.11.5 this would
-    fail: Qwen3.5 emitted <tool_call> XML in content. Post-fix the
-    chat_format hint routes through llama.cpp's chatml-function-calling
-    handler which parses it back to OpenAI shape.
+    This is the critical OpenAI-compat assertion. llama-server renders the
+    tools with the GGUF's embedded chat template and parses the model's
+    tool call back into OpenAI shape.
     """
     r = openai_client.chat.completions.create(
         model=chat_model,
@@ -156,12 +155,12 @@ def test_observe_tool_result_content_influences_next_response(
     model's response. If the marker shows up, the model successfully
     incorporated the tool result. If not, either:
       - the model ignored the tool result (model-quality issue), OR
-      - the chat handler isn't formatting tool messages in a way the
-        model recognizes (chat_format issue).
+      - the chat template isn't formatting tool messages in a way the
+        model recognizes.
 
     xfail strict=False means: we don't assert it works, but we report
     it if it does start working. Useful as a watchdog when bumping
-    llama-cpp-python or trying a larger model.
+    llama-server or trying a larger model.
     """
     tools = [WEATHER_TOOL]
     messages = [

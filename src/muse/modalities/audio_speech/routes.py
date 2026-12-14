@@ -58,7 +58,7 @@ _STREAM_POLL_SECONDS = 0.05
 _STREAM_CLEANUP_GRACE_SECONDS = 0.5
 
 
-def _stream_error_event() -> dict[str, str]:
+def _stream_error_event(_exc: BaseException | None = None) -> dict[str, str]:
     """Return a stable mid-stream failure without backend details."""
     payload = {
         "error": {

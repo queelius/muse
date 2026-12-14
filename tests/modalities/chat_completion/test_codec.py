@@ -1,107 +1,53 @@
-"""Tests for chat/completion wire codec (SSE + OpenAI dict shapes)."""
+"""Tests for the chat/completion codec: the two fields muse owns."""
 import json
 
-from muse.modalities.chat_completion.codec import (
-    chunk_to_sse_data,
-    chunk_to_openai_dict,
-    result_to_openai_dict,
-    DONE_SENTINEL,
-)
-from muse.modalities.chat_completion.protocol import (
-    ChatChoice,
-    ChatChunk,
-    ChatResult,
-)
+import pytest
+
+from muse.modalities.chat_completion.codec import DONE_SENTINEL, sse_data, stamp
 
 
-def test_chunk_to_openai_dict_maps_fields():
-    c = ChatChunk(
-        id="chatcmpl-1",
-        model_id="qwen3-8b",
-        created=1_700_000_000,
-        choice_index=0,
-        delta={"role": "assistant", "content": "hi"},
-        finish_reason=None,
-    )
-    d = chunk_to_openai_dict(c)
-    assert d["id"] == "chatcmpl-1"
-    assert d["object"] == "chat.completion.chunk"
-    assert d["created"] == 1_700_000_000
-    assert d["model"] == "qwen3-8b"
-    assert d["choices"] == [{
-        "index": 0,
-        "delta": {"role": "assistant", "content": "hi"},
-        "finish_reason": None,
-    }]
+def test_stamp_sets_catalog_id_and_fingerprint_and_keeps_the_rest():
+    upstream = {
+        "id": "chatcmpl-1", "model": "/models/x.gguf",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        "timings": {"predicted_ms": 5},
+        "system_fingerprint": "b12728-abc",
+    }
+    out = stamp(upstream, model_id="qwen", system_fingerprint="fp_muse")
+    assert out == {**upstream, "model": "qwen", "system_fingerprint": "fp_muse"}
+    assert upstream["model"] == "/models/x.gguf"  # input untouched
 
 
-def test_chunk_with_finish_reason():
-    c = ChatChunk(
-        id="x", model_id="y", created=0, choice_index=0,
-        delta={}, finish_reason="stop",
-    )
-    d = chunk_to_openai_dict(c)
-    assert d["choices"][0]["finish_reason"] == "stop"
+def test_stamp_removes_backend_fingerprint_when_muse_has_none():
+    out = stamp({"model": "x", "system_fingerprint": "b12728"}, model_id="m")
+    assert out == {"model": "m"}
 
 
-def test_chunk_to_sse_data_json_encodes():
-    c = ChatChunk(
-        id="a", model_id="b", created=1, choice_index=0,
-        delta={"content": "hello"}, finish_reason=None,
-    )
-    sse = chunk_to_sse_data(c)
-    decoded = json.loads(sse)
-    assert decoded["choices"][0]["delta"]["content"] == "hello"
+def test_stamp_never_invents_usage():
+    assert "usage" not in stamp({"choices": []}, model_id="m")
+
+
+def test_stamp_without_fingerprint_leaves_it_alone():
+    out = stamp({"content": "x"}, model_id="m", fingerprint=False)
+    assert out == {"content": "x", "model": "m"}
+
+
+def test_stamp_list_stamps_each_item():
+    assert stamp([{"a": 1}, {"a": 2}], model_id="m", fingerprint=False) == [
+        {"a": 1, "model": "m"}, {"a": 2, "model": "m"},
+    ]
+
+
+def test_stamp_rejects_non_dict():
+    with pytest.raises(TypeError):
+        stamp("text", model_id="m")
+
+
+def test_sse_data_is_compact_json():
+    assert json.loads(sse_data({"a": [1, 2]})) == {"a": [1, 2]}
+    assert " " not in sse_data({"a": [1, 2]})
 
 
 def test_done_sentinel():
     assert DONE_SENTINEL == "[DONE]"
-
-
-def test_result_to_openai_dict_shape():
-    r = ChatResult(
-        id="chatcmpl-xyz",
-        model_id="qwen3-8b",
-        created=1_700_000_001,
-        choices=[ChatChoice(
-            index=0,
-            message={"role": "assistant", "content": "world"},
-            finish_reason="stop",
-        )],
-        usage={"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
-    )
-    d = result_to_openai_dict(r)
-    assert d["object"] == "chat.completion"
-    assert d["id"] == "chatcmpl-xyz"
-    assert d["choices"][0]["message"]["content"] == "world"
-    assert d["choices"][0]["finish_reason"] == "stop"
-    assert d["usage"]["total_tokens"] == 4
-
-
-def _fp_result():
-    from muse.modalities.chat_completion.protocol import ChatChoice, ChatResult
-    return ChatResult(
-        id="c", model_id="q", created=1,
-        choices=[ChatChoice(index=0, message={"role": "assistant", "content": "x"}, finish_reason="stop")],
-        usage={},
-    )
-
-
-def test_chat_dict_has_fingerprint():
-    from muse.modalities.chat_completion.codec import result_to_openai_dict
-    d = result_to_openai_dict(_fp_result(), system_fingerprint="q@0123456789ab")
-    assert d["system_fingerprint"] == "q@0123456789ab"
-
-
-def test_chat_dict_omits_fingerprint_when_unknown():
-    from muse.modalities.chat_completion.codec import result_to_openai_dict
-    assert "system_fingerprint" not in result_to_openai_dict(_fp_result())
-
-
-def test_chunk_dict_and_sse_fingerprint():
-    import json
-    from muse.modalities.chat_completion.codec import chunk_to_openai_dict, chunk_to_sse_data
-    from muse.modalities.chat_completion.protocol import ChatChunk
-    ch = ChatChunk(id="c", model_id="q", created=1, choice_index=0, delta={}, finish_reason=None)
-    assert "system_fingerprint" not in chunk_to_openai_dict(ch)
-    assert json.loads(chunk_to_sse_data(ch, system_fingerprint="q@x"))["system_fingerprint"] == "q@x"

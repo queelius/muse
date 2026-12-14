@@ -17,11 +17,26 @@ from fastapi.testclient import TestClient
 
 from muse.core.registry import ModalityRegistry
 from muse.core.server import create_app
-from muse.modalities.chat_completion.protocol import (
-    ChatChoice,
-    ChatResult,
-)
 from muse.modalities.chat_completion.routes import build_router
+
+
+def chat_choice(*, index=0, message, finish_reason=None):
+    return {"index": index, "message": message, "finish_reason": finish_reason}
+
+
+def chat_result(*, id, model_id, created, choices, usage=None):
+    out = {"id": id, "object": "chat.completion", "created": created,
+           "model": model_id, "choices": choices}
+    if usage is not None:
+        out["usage"] = usage
+    return out
+
+
+def chat_chunk(*, id, model_id, created, choice_index=0, delta, finish_reason=None):
+    return {"id": id, "object": "chat.completion.chunk", "created": created,
+            "model": model_id,
+            "choices": [{"index": choice_index, "delta": delta,
+                         "finish_reason": finish_reason}]}
 
 
 class _CapturingModel:
@@ -36,9 +51,9 @@ class _CapturingModel:
     def chat(self, messages, **kwargs):
         self.last_messages = messages
         self.last_kwargs = kwargs
-        return ChatResult(
+        return chat_result(
             id="x", model_id=self.model_id, created=0,
-            choices=[ChatChoice(
+            choices=[chat_choice(
                 index=0,
                 message={"role": "assistant", "content": "ok"},
                 finish_reason="stop",
@@ -215,14 +230,15 @@ def test_full_multi_turn_tool_loop_messages_arrive_in_order(captor_and_client):
     assert "FROGS_SKY_DIVING" in model.last_messages[3]["content"]
 
 
-def test_extra_body_fields_pass_through_via_extra_body(captor_and_client):
+def test_backend_fields_pass_through_at_the_top_level(captor_and_client):
     """Backend-specific fields (e.g. llama.cpp's `repeat_penalty`) reach
-    the backend via extra_body."""
+    the backend unchanged when sent at the top level of the body."""
     model, client = captor_and_client
     r = client.post("/v1/chat/completions", json={
         "model": "captor",
         "messages": [{"role": "user", "content": "x"}],
-        "extra_body": {"repeat_penalty": 1.15, "weird_future_kwarg": "ok"},
+        "repeat_penalty": 1.15,
+        "weird_future_kwarg": "ok",
     })
     assert r.status_code == 200, r.text
     assert model.last_kwargs["repeat_penalty"] == 1.15

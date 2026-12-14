@@ -52,7 +52,6 @@ LINKS = {
 # store the class path, and discovery must not import or instantiate it.
 _RAW_COMPLETIONS = {
     "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel": True,
-    "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel": False,
     "muse.modalities.chat_completion.runtimes.transformers_vlm:HFVisionLanguageModel": False,
 }
 

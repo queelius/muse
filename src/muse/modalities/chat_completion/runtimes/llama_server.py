@@ -1,17 +1,16 @@
-"""LlamaServerModel: GGUF chat & completion runtime via supervised ``llama-server``.
+"""LlamaServerModel: GGUF chat and text completion through a supervised ``llama-server``.
 
-Delegates inference to an isolated ``llama-server`` subprocess over local HTTP,
-enabling multi-slot continuous batching (``--parallel`` + ``--cont-batching``),
-KV prompt caching (``cache_prompt``), raw GBNF ``grammar``, and zero per-venv
-``llama-cpp-python`` / CUDA wheel dependencies.
+The runtime is a thin proxy. It forwards each request body to the matching
+``llama-server`` endpoint unchanged (muse sets only ``messages`` /
+``prompt`` and ``stream``) and returns the response objects as
+``llama-server`` produced them. ``llama-server`` validates the fields; a
+4xx answer becomes :class:`BackendRequestError`, which the route relays.
 """
 from __future__ import annotations
 
 import json
 import logging
 import threading
-import time
-import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -25,48 +24,49 @@ from muse.core.llama_server import (
 from muse.core.placement import native_placement
 from muse.core.runtime_helpers import GGUF_DEFAULT_CONTEXT_LENGTH
 from muse.modalities._common.gguf import gguf_path as _gguf_path, is_cpu_only
-from muse.modalities.chat_completion.protocol import (
-    ChatChoice,
-    ChatChunk,
-    ChatResult,
-)
+from muse.modalities.chat_completion.protocol import BackendRequestError
 
 logger = logging.getLogger(__name__)
 
-_CHAT_FORWARDED_KWARGS = frozenset({
-    "temperature",
-    "top_p",
-    "max_tokens",
-    "stop",
-    "seed",
-    "tools",
-    "tool_choice",
-    "response_format",
-    "logprobs",
-    "top_logprobs",
-    "frequency_penalty",
-    "presence_penalty",
-    "repeat_penalty",
-    "grammar",
-    "logit_bias",
-})
+# Capability keys an older manifest may still carry. Each changed or lost
+# its meaning, so loading such a manifest is an error rather than a silent
+# change of behaviour.
+REMOVED_CAPABILITIES = {
+    "parallel": (
+        "renamed to parallel_slots; each slot now gets the full context_length"
+    ),
+    "chat_format": "removed; llama-server uses the chat template embedded in the GGUF",
+    "chat_template": "removed; llama-server uses the chat template embedded in the GGUF",
+    "no_jinja": (
+        "removed; send chat_template_kwargs (for example "
+        '{"enable_thinking": false}) with the request instead'
+    ),
+    "cont_batching": "removed; llama-server always batches continuously",
+    "cache_prompt": (
+        "removed; llama-server caches prompts by default; send cache_prompt "
+        "with the request to change it"
+    ),
+}
 
-_COMPLETION_FORWARDED_KWARGS = frozenset({
-    "temperature",
-    "top_p",
-    "seed",
-    "grammar",
-    "frequency_penalty",
-    "presence_penalty",
-    "repeat_penalty",
-    "logit_bias",
-})
+
+def _check_removed_capabilities(model_id: str, kwargs: dict[str, Any]) -> None:
+    found = sorted(key for key in kwargs if key in REMOVED_CAPABILITIES)
+    if not found:
+        return
+    details = "; ".join(f"{key}: {REMOVED_CAPABILITIES[key]}" for key in found)
+    raise ValueError(
+        f"model {model_id!r} has unsupported llama-server capabilities ({details}). "
+        f"Edit the manifest, or run `muse models remove {model_id}` and "
+        "`muse pull <uri>` again."
+    )
 
 
 class LlamaServerModel:
     """GGUF chat + text-completion backend backed by a supervised ``llama-server``."""
 
     model_id: str
+    # llama-server validates request fields itself; the route forwards all.
+    request_fields = None
 
     def __init__(
         self,
@@ -76,35 +76,22 @@ class LlamaServerModel:
         local_dir: str | None = None,
         gguf_file: str,
         context_length: int = GGUF_DEFAULT_CONTEXT_LENGTH,
-        chat_format: str | None = None,
-        chat_template: str | None = None,
+        parallel_slots: int = 1,
         n_gpu_layers: int = -1,
         device: str = "auto",
-        parallel: int = 4,
-        cont_batching: bool = True,
-        cache_prompt: bool = True,
-        no_jinja: bool = False,
         n_threads: int | None = None,
         n_threads_batch: int | None = None,
         n_batch: int | None = None,
-        flash_attn: bool | None = None,
-        use_mlock: bool | None = None,
-        type_k: int | str | None = None,
-        type_v: int | str | None = None,
-        supports_tools: bool | None = None,
+        flash_attn: str | None = None,
+        use_mlock: bool = False,
+        type_k: str | None = None,
+        type_v: str | None = None,
         binary_path: str | None = None,
-        **_: Any,
+        **kwargs: Any,
     ) -> None:
+        _check_removed_capabilities(model_id, kwargs)
         self.model_id = model_id
         self.hf_repo = hf_repo
-        self.supports_tools = supports_tools
-        self.cache_prompt = bool(cache_prompt)
-        self.parallel = max(1, int(parallel))
-        # ModalityRegistry.register preserves an existing _inference_lock,
-        # allowing up to `parallel` concurrent slots in llama-server.
-        self._inference_lock = threading.Semaphore(self.parallel)
-
-        effective_chat_format = chat_format if chat_format is not None else chat_template
         model_path = _gguf_path(local_dir, gguf_file)
         binary = ensure_llama_server_binary(
             binary_path=Path(binary_path) if binary_path else None,
@@ -117,29 +104,14 @@ class LlamaServerModel:
             placement = native_placement(
                 device, n_gpu_layers, gpu_offload=gpu_offload, gpu_backend=gpu_backend,
             )
-
         self.device = placement.device
-        effective_ngl = placement.n_gpu_layers
-
-        logger.info(
-            "starting llama-server for %s (%s, ctx=%d, ngl=%d, parallel=%d, device=%s)",
-            model_id,
-            model_path,
-            context_length,
-            effective_ngl,
-            self.parallel,
-            self.device,
-        )
 
         self._server = LlamaServerProcess(
             binary=binary,
             model_path=model_path,
             context_length=context_length,
-            n_gpu_layers=effective_ngl,
-            parallel=self.parallel,
-            cont_batching=bool(cont_batching),
-            no_jinja=bool(no_jinja),
-            chat_format=effective_chat_format,
+            parallel_slots=parallel_slots,
+            n_gpu_layers=placement.n_gpu_layers,
             n_threads=n_threads,
             n_threads_batch=n_threads_batch,
             n_batch=n_batch,
@@ -148,82 +120,45 @@ class LlamaServerModel:
             type_k=type_k,
             type_v=type_v,
         )
+        # One request per slot reaches llama-server; further requests wait
+        # here. ModalityRegistry.register keeps an existing _inference_lock.
+        self._inference_lock = threading.Semaphore(self._server.parallel_slots)
+        logger.info(
+            "starting llama-server for %s (%s, ctx=%d per slot, slots=%d, ngl=%d, device=%s)",
+            model_id, model_path, self._server.context_length,
+            self._server.parallel_slots, placement.n_gpu_layers, self.device,
+        )
         self._server.start()
         self._client = httpx.Client(
             base_url=self._server.base_url, trust_env=False,
             timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=30.0),
         )
 
-    def _chat_payload(
-        self, messages: list[dict], *, stream: bool, kwargs: dict[str, Any],
-    ) -> dict[str, Any]:
-        cache_prompt = kwargs.get("cache_prompt")
-        payload: dict[str, Any] = {
-            "model": self.model_id,
-            "messages": messages,
-            "stream": stream,
-            "cache_prompt": self.cache_prompt if cache_prompt is None else bool(cache_prompt),
-        }
-        for key, value in kwargs.items():
-            if key in _CHAT_FORWARDED_KWARGS and value is not None:
-                payload[key] = value
-        return payload
+    def chat(self, messages: list[dict], **fields: Any) -> dict:
+        return self._post("/v1/chat/completions", {**fields, "messages": messages})
 
-    def _completion_payload(
-        self, prompt: str, *, stream: bool, kwargs: dict[str, Any],
-    ) -> dict[str, Any]:
-        cache_prompt = kwargs.get("cache_prompt")
-        payload: dict[str, Any] = {
-            "prompt": prompt,
-            "stream": stream,
-            "cache_prompt": self.cache_prompt if cache_prompt is None else bool(cache_prompt),
-        }
-        n_predict = kwargs.get("n_predict")
-        if n_predict is None:
-            n_predict = kwargs.get("max_tokens")
-        if n_predict is not None:
-            payload["n_predict"] = int(n_predict)
+    def chat_stream(self, messages: list[dict], **fields: Any) -> Iterator[dict]:
+        return self._stream("/v1/chat/completions", {**fields, "messages": messages})
 
-        n_probs = kwargs.get("n_probs")
-        if n_probs is None:
-            n_probs = kwargs.get("logprobs")
-        if n_probs is not None:
-            payload["n_probs"] = int(n_probs)
+    def complete(self, prompt: Any, *, native: bool = False, **fields: Any) -> Any:
+        return self._post(_completion_path(native), {**fields, "prompt": prompt})
 
-        stop = kwargs.get("stop")
-        if stop is not None:
-            payload["stop"] = [stop] if isinstance(stop, str) else list(stop)
+    def complete_stream(
+        self, prompt: Any, *, native: bool = False, **fields: Any,
+    ) -> Iterator[dict]:
+        return self._stream(_completion_path(native), {**fields, "prompt": prompt})
 
-        for key, value in kwargs.items():
-            if key in _COMPLETION_FORWARDED_KWARGS and value is not None:
-                payload[key] = value
-        return payload
+    def _post(self, path: str, body: dict[str, Any]) -> Any:
+        resp = self._client.post(path, json={**body, "stream": False})
+        _raise_for_status(resp)
+        return resp.json()
 
-    def chat(self, messages: list[dict], **kwargs: Any) -> ChatResult:
-        payload = self._chat_payload(messages, stream=False, kwargs=kwargs)
-        resp = self._client.post("/v1/chat/completions", json=payload)
-        resp.raise_for_status()
-        return _dict_to_chat_result(resp.json(), model_id=self.model_id)
-
-    def chat_stream(self, messages: list[dict], **kwargs: Any) -> Iterator[ChatChunk]:
-        payload = self._chat_payload(messages, stream=True, kwargs=kwargs)
-        with self._client.stream("POST", "/v1/chat/completions", json=payload) as resp:
-            resp.raise_for_status()
-            for data in _iter_sse_json(resp):
-                yield _dict_to_chat_chunk(data, model_id=self.model_id)
-
-    def complete(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
-        payload = self._completion_payload(prompt, stream=False, kwargs=kwargs)
-        resp = self._client.post("/completion", json=payload)
-        resp.raise_for_status()
-        return _normalize_completion_result(resp.json(), model_id=self.model_id)
-
-    def complete_stream(self, prompt: str, **kwargs: Any) -> Iterator[dict[str, Any]]:
-        payload = self._completion_payload(prompt, stream=True, kwargs=kwargs)
-        with self._client.stream("POST", "/completion", json=payload) as resp:
-            resp.raise_for_status()
-            for data in _iter_sse_json(resp):
-                yield _normalize_completion_chunk(data, model_id=self.model_id)
+    def _stream(self, path: str, body: dict[str, Any]) -> Iterator[dict]:
+        with self._client.stream("POST", path, json={**body, "stream": True}) as resp:
+            if resp.status_code >= 400:
+                resp.read()
+            _raise_for_status(resp)
+            yield from _iter_sse_json(resp)
 
     def close(self) -> None:
         try:
@@ -233,90 +168,32 @@ class LlamaServerModel:
         self._server.stop()
 
 
+def _completion_path(native: bool) -> str:
+    return "/completion" if native else "/v1/completions"
+
+
+def _raise_for_status(resp: httpx.Response) -> None:
+    """Relay a 4xx refusal; any other failure is a server error."""
+    if 400 <= resp.status_code < 500:
+        message = resp.text
+        try:
+            error = resp.json().get("error")
+            if isinstance(error, dict) and error.get("message"):
+                message = str(error["message"])
+        except (ValueError, AttributeError):
+            pass
+        raise BackendRequestError(resp.status_code, message)
+    resp.raise_for_status()
+
+
 def _iter_sse_json(resp: httpx.Response) -> Iterator[dict[str, Any]]:
     """Yield parsed JSON payloads from an SSE stream, stopping at ``[DONE]``."""
     for raw_line in resp.iter_lines():
         line = raw_line.strip()
-        if not line or line.startswith(":"):
-            continue
         if not line.startswith("data:"):
             continue
         body = line[5:].strip()
-        if not body:
-            continue
         if body == "[DONE]":
             break
-        yield json.loads(body)
-
-
-def _dict_to_chat_result(resp: dict[str, Any], *, model_id: str) -> ChatResult:
-    return ChatResult(
-        id=resp.get("id") or f"chatcmpl-{uuid.uuid4().hex[:12]}",
-        model_id=model_id,
-        created=resp.get("created") or int(time.time()),
-        choices=[
-            ChatChoice(
-                index=c.get("index", 0),
-                message=c["message"],
-                finish_reason=c.get("finish_reason"),
-            )
-            for c in resp.get("choices", [])
-        ],
-        usage=resp.get("usage")
-        or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-    )
-
-
-def _dict_to_chat_chunk(chunk: dict[str, Any], *, model_id: str) -> ChatChunk:
-    choices = chunk.get("choices") or []
-    c = choices[0] if choices else {"index": 0, "delta": {}, "finish_reason": None}
-    return ChatChunk(
-        id=chunk.get("id") or "chatcmpl-stream",
-        model_id=model_id,
-        created=chunk.get("created") or int(time.time()),
-        choice_index=c.get("index", 0),
-        delta=c.get("delta") or {},
-        finish_reason=c.get("finish_reason"),
-    )
-
-
-def _completion_finish_reason(data: dict[str, Any], *, stopped: bool) -> str | None:
-    if not stopped:
-        return None
-    stop_type = data.get("stop_type")
-    if data.get("stopped_limit") or stop_type == "limit":
-        return "length"
-    return "stop"
-
-
-def _normalize_completion_result(
-    data: dict[str, Any], *, model_id: str,
-) -> dict[str, Any]:
-    stopped = bool(data.get("stop", True))
-    return {
-        "content": data.get("content", ""),
-        "stop": stopped,
-        "stop_type": data.get("stop_type"),
-        "stopped_eos": bool(data.get("stopped_eos", False)),
-        "stopped_limit": bool(data.get("stopped_limit", False)),
-        "stopped_word": bool(data.get("stopped_word", False)),
-        "finish_reason": _completion_finish_reason(data, stopped=stopped),
-        "tokens_evaluated": int(data.get("tokens_evaluated") or 0),
-        "tokens_predicted": int(data.get("tokens_predicted") or 0),
-        "timings": data.get("timings") or {},
-        "model_id": model_id,
-    }
-
-
-def _normalize_completion_chunk(
-    data: dict[str, Any], *, model_id: str,
-) -> dict[str, Any]:
-    stopped = bool(data.get("stop", False))
-    return {
-        "content": data.get("content", ""),
-        "stop": stopped,
-        "finish_reason": _completion_finish_reason(data, stopped=stopped),
-        "tokens_predicted": data.get("tokens_predicted"),
-        "timings": data.get("timings"),
-        "model_id": model_id,
-    }
+        if body:
+            yield json.loads(body)

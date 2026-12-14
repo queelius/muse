@@ -47,7 +47,6 @@ def native_placement(
 LLAMA_SERVER_BACKEND = "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel"
 
 NATIVE_GGUF_BACKENDS = frozenset({
-    "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel",
     LLAMA_SERVER_BACKEND,
     "muse.modalities.decision_evaluation.runtimes.llama_cpp:DecisionLlamaCppModel",
 })

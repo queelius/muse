@@ -110,10 +110,6 @@ def test_release_asset_names(system, machine, variant, expected):
         llama_server._release_asset_names("b12728", variant, system=system, machine=machine)
         == expected
     )
-    assert (
-        llama_server._release_asset_name("b12728", variant, system=system, machine=machine)
-        == expected[0]
-    )
 
 
 def _make_tar_gz(entries: list[tuple[str, bytes | None, str | None]]) -> bytes:
@@ -275,15 +271,12 @@ def test_build_command_flags(tmp_path):
         binary=tmp_path / "llama-server",
         model_path=tmp_path / "model.gguf",
         context_length=4096,
+        parallel_slots=3,
         n_gpu_layers=32,
-        parallel=8,
-        cont_batching=True,
-        no_jinja=False,
-        chat_format="chatml",
         n_threads=6,
         n_threads_batch=12,
         n_batch=512,
-        flash_attn=True,
+        flash_attn="on",
         use_mlock=True,
         type_k="q8_0",
         type_v="q8_0",
@@ -295,15 +288,13 @@ def test_build_command_flags(tmp_path):
         "-m", str(tmp_path / "model.gguf"),
         "--host", "127.0.0.1",
         "--port", "9123",
-        "--ctx-size", "4096",
+        # Every slot gets the full context: 3 slots x 4096 tokens.
+        "--ctx-size", "12288",
+        "--parallel", "3",
         "-ngl", "32",
-        "--parallel", "8",
-        "--cont-batching",
+        "--jinja",
     ]
-    assert "--chat-template" in cmd
-    assert cmd[cmd.index("--chat-template") + 1] == "chatml"
-    assert "--no-jinja" not in cmd
-    assert "--flash-attn" in cmd
+    assert cmd[cmd.index("--flash-attn") + 1] == "on"
     assert "--mlock" in cmd
     assert cmd[cmd.index("-t") + 1] == "6"
     assert cmd[cmd.index("-tb") + 1] == "12"
@@ -312,19 +303,43 @@ def test_build_command_flags(tmp_path):
     assert cmd[cmd.index("-ctv") + 1] == "q8_0"
 
 
-def test_build_command_no_jinja_omits_chat_template(tmp_path):
+def test_build_command_defaults_one_slot_and_embedded_template(tmp_path):
     proc = llama_server.LlamaServerProcess(
         binary=tmp_path / "llama-server",
         model_path=tmp_path / "model.gguf",
-        no_jinja=True,
-        chat_format="chatml",
-        cont_batching=False,
         port=9124,
     )
     cmd = proc.build_command()
-    assert "--no-jinja" in cmd
-    assert "--chat-template" not in cmd
-    assert "--cont-batching" not in cmd
+    assert cmd[cmd.index("--ctx-size") + 1] == "8192"
+    assert cmd[cmd.index("--parallel") + 1] == "1"
+    # The GGUF's embedded template: no name table, no override, no --no-jinja.
+    for flag in ("--chat-template", "--chat-template-file", "--no-jinja",
+                 "--flash-attn", "--mlock", "--cont-batching", "--no-cont-batching"):
+        assert flag not in cmd
+
+
+def test_build_command_flash_attn_off_is_emitted(tmp_path):
+    proc = llama_server.LlamaServerProcess(
+        binary=tmp_path / "llama-server", model_path=tmp_path / "m.gguf",
+        flash_attn="off", port=9125,
+    )
+    cmd = proc.build_command()
+    assert cmd[cmd.index("--flash-attn") + 1] == "off"
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    ({"flash_attn": True}, "flash_attn"),
+    ({"flash_attn": "yes"}, "flash_attn"),
+    ({"parallel_slots": 0}, "parallel_slots"),
+    ({"parallel_slots": "4"}, "parallel_slots"),
+    ({"context_length": 0}, "context_length"),
+])
+def test_process_rejects_invalid_options(tmp_path, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        llama_server.LlamaServerProcess(
+            binary=tmp_path / "llama-server", model_path=tmp_path / "m.gguf",
+            port=9126, **kwargs,
+        )
 
 
 def test_llama_server_process_start_health_and_clean_stop(tmp_path):

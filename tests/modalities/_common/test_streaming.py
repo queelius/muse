@@ -33,7 +33,7 @@ def _response(src, **kw):
         open_stream=src.stream,
         encode=lambda item: {"data": item},
         done_events=({"data": "[DONE]"},),
-        error_event=lambda: {"event": "error", "data": "{}"},
+        error_event=lambda _exc: {"event": "error", "data": "{}"},
         label="test",
         queue_depth=4,
         poll_seconds=0.02,

@@ -1,16 +1,15 @@
-"""Tests for LlamaServerModel runtime and chat_completion HF plugin defaults."""
+"""Tests for the LlamaServerModel runtime: options, pass-through and errors."""
 from __future__ import annotations
 
 import json
 import threading
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
 from muse.core.registry import ModalityRegistry
-from muse.modalities.chat_completion.protocol import ChatChunk, ChatResult
+from muse.modalities.chat_completion.protocol import BackendRequestError
 from muse.modalities.chat_completion.runtimes import llama_server as rt
 
 
@@ -34,6 +33,8 @@ def _make_runtime(
     class _FakeServer:
         def __init__(self, **skw):
             captured_server_kwargs.update(skw)
+            self.parallel_slots = skw["parallel_slots"]
+            self.context_length = skw["context_length"]
             self.base_url = "http://127.0.0.1:9999"
 
         def start(self):
@@ -62,27 +63,26 @@ def _make_runtime(
     return model, captured_server_kwargs, stopped
 
 
-def test_constructor_sets_semaphore_and_server_flags(tmp_path, monkeypatch):
+def test_constructor_sets_slots_semaphore_and_server_options(tmp_path, monkeypatch):
     transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
     model, skw, stopped = _make_runtime(
         tmp_path,
         monkeypatch,
         transport,
-        parallel=6,
-        cont_batching=True,
-        no_jinja=True,
-        chat_format="chatml",
+        parallel_slots=3,
         n_gpu_layers=-1,
         device="auto",
         context_length=4096,
+        flash_attn="auto",
     )
     assert isinstance(model._inference_lock, threading.Semaphore)
+    assert model._inference_lock._value == 3
     assert model.device == "cuda"
-    assert skw["parallel"] == 6
-    assert skw["cont_batching"] is True
-    assert skw["no_jinja"] is True
+    assert skw["parallel_slots"] == 3
     assert skw["context_length"] == 4096
+    assert skw["flash_attn"] == "auto"
     assert skw["n_gpu_layers"] == -1
+    assert not {"chat_format", "no_jinja", "cont_batching", "parallel"} & set(skw)
 
     # ModalityRegistry preserves our Semaphore rather than replacing it with a Lock
     reg = ModalityRegistry()
@@ -93,62 +93,82 @@ def test_constructor_sets_semaphore_and_server_flags(tmp_path, monkeypatch):
     assert stopped == [True]
 
 
-def test_chat_forwards_grammar_and_cache_prompt_and_overrides_model_id(tmp_path, monkeypatch):
+def test_default_is_one_slot(tmp_path, monkeypatch):
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
+    model, skw, _ = _make_runtime(tmp_path, monkeypatch, transport)
+    assert skw["parallel_slots"] == 1
+    assert model._inference_lock._value == 1
+
+
+@pytest.mark.parametrize("key", sorted(rt.REMOVED_CAPABILITIES))
+def test_removed_capabilities_fail_with_the_fix(tmp_path, monkeypatch, key):
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
+    with pytest.raises(ValueError) as exc:
+        _make_runtime(tmp_path, monkeypatch, transport, **{key: True})
+    message = str(exc.value)
+    assert key in message
+    assert "muse models remove npc-qwen" in message
+
+
+def test_chat_forwards_every_field_and_returns_response_unchanged(tmp_path, monkeypatch):
     seen_payloads: list[dict] = []
+    upstream = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "/tmp/internal/model.gguf",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": '{"ok": true}'},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+        "timings": {"predicted_per_second": 99.0},
+    }
 
     def _handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/chat/completions"
         seen_payloads.append(json.loads(request.content.decode("utf-8")))
-        return httpx.Response(
-            200,
-            json={
-                "id": "chatcmpl-1",
-                "created": 1700000000,
-                "model": "/tmp/internal/model.gguf",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": '{"ok": true}'},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
-            },
-        )
+        return httpx.Response(200, json=upstream)
 
     model, _, _ = _make_runtime(tmp_path, monkeypatch, httpx.MockTransport(_handler))
-    res = model.chat(
-        [{"role": "user", "content": "hi"}],
-        grammar='root ::= "{" "\\"ok\\": true}"',
-        temperature=0.2,
-        max_tokens=32,
-        ignored_kwarg="drop-me",
-    )
-    assert isinstance(res, ChatResult)
-    assert res.model_id == "npc-qwen"
-    assert res.choices[0].message["content"] == '{"ok": true}'
-    assert res.usage["total_tokens"] == 16
+    fields = {
+        "grammar": 'root ::= "{" "\\"ok\\": true}"',
+        "temperature": 0.2,
+        "max_tokens": 32,
+        "top_k": 40,
+        "min_p": 0.05,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "reasoning_format": "none",
+        "frequency_penalty": 0.5,
+        "presence_penalty": 0.1,
+        "logit_bias": {"15": -100},
+        "n": 1,
+        "unknown_field": "forwarded",
+    }
+    res = model.chat([{"role": "user", "content": "hi"}], **fields)
+    # The runtime returns llama-server's object as is; the route stamps model.
+    assert res == upstream
 
     payload = seen_payloads[0]
-    assert payload["stream"] is False
-    assert payload["cache_prompt"] is True
-    assert payload["grammar"] == 'root ::= "{" "\\"ok\\": true}"'
-    assert payload["temperature"] == 0.2
-    assert payload["max_tokens"] == 32
-    assert "ignored_kwarg" not in payload
+    assert payload == {
+        **fields, "messages": [{"role": "user", "content": "hi"}], "stream": False,
+    }
     model.close()
 
 
-def test_chat_stream_parses_sse_and_overrides_model_id(tmp_path, monkeypatch):
+def test_chat_stream_yields_upstream_chunks_including_usage(tmp_path, monkeypatch):
     sse_body = (
         'data: {"id":"c1","created":1,"model":"/bad/path.gguf","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}\n\n'
         'data: {"id":"c1","created":1,"model":"/bad/path.gguf","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}]}\n\n'
+        'data: {"id":"c1","created":1,"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}\n\n'
         "data: [DONE]\n\n"
     )
 
     def _handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content.decode("utf-8"))
         assert payload["stream"] is True
+        assert payload["stream_options"] == {"include_usage": True}
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -156,63 +176,66 @@ def test_chat_stream_parses_sse_and_overrides_model_id(tmp_path, monkeypatch):
         )
 
     model, _, _ = _make_runtime(tmp_path, monkeypatch, httpx.MockTransport(_handler))
-    chunks = list(model.chat_stream([{"role": "user", "content": "hi"}]))
-    assert len(chunks) == 2
-    assert all(isinstance(c, ChatChunk) for c in chunks)
-    assert all(c.model_id == "npc-qwen" for c in chunks)
-    assert "".join(c.delta.get("content", "") for c in chunks) == "Hello"
-    assert chunks[-1].finish_reason == "stop"
+    chunks = list(model.chat_stream(
+        [{"role": "user", "content": "hi"}], stream_options={"include_usage": True},
+    ))
+    assert len(chunks) == 3
+    assert "".join(
+        c["choices"][0]["delta"].get("content", "") for c in chunks[:2]
+    ) == "Hello"
+    assert chunks[-1]["usage"]["total_tokens"] == 5
     model.close()
 
 
-def test_complete_posts_native_endpoint_and_normalizes_response(tmp_path, monkeypatch):
-    seen_payloads: list[dict] = []
+def test_chat_relays_llama_server_refusal(tmp_path, monkeypatch):
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {
+            "code": 400, "message": "Only one completion choice is allowed",
+            "type": "invalid_request_error",
+        }})
+
+    model, _, _ = _make_runtime(tmp_path, monkeypatch, httpx.MockTransport(_handler))
+    with pytest.raises(BackendRequestError) as exc:
+        model.chat([{"role": "user", "content": "hi"}], n=2)
+    assert exc.value.status == 400
+    assert exc.value.message == "Only one completion choice is allowed"
+    with pytest.raises(BackendRequestError):
+        list(model.chat_stream([{"role": "user", "content": "hi"}], n=2))
+    model.close()
+
+
+def test_server_error_is_not_relayed_as_a_refusal(tmp_path, monkeypatch):
+    transport = httpx.MockTransport(lambda req: httpx.Response(500, text="boom"))
+    model, _, _ = _make_runtime(tmp_path, monkeypatch, transport)
+    with pytest.raises(httpx.HTTPStatusError):
+        model.chat([{"role": "user", "content": "hi"}])
+    model.close()
+
+
+@pytest.mark.parametrize("native, path", [(True, "/completion"), (False, "/v1/completions")])
+def test_complete_posts_matching_endpoint_unchanged(tmp_path, monkeypatch, native, path):
+    seen: list[tuple[str, dict]] = []
+    upstream = {"content": " world", "stop": True, "tokens_predicted": 2,
+                "timings": {"predicted_per_second": 120.5}}
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/completion"
-        seen_payloads.append(json.loads(request.content.decode("utf-8")))
-        return httpx.Response(
-            200,
-            json={
-                "content": " world",
-                "stop": True,
-                "stop_type": "limit",
-                "stopped_eos": False,
-                "stopped_limit": True,
-                "tokens_evaluated": 5,
-                "tokens_predicted": 2,
-                "timings": {"predicted_per_second": 120.5},
-            },
-        )
+        seen.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json=upstream)
 
     model, _, _ = _make_runtime(tmp_path, monkeypatch, httpx.MockTransport(_handler))
     res = model.complete(
-        "hello",
-        max_tokens=2,
-        stop="\n",
-        grammar='root ::= " world"',
-        cache_prompt=False,
-        logprobs=3,
+        "hello", native=native, n_predict=2, stop=["\n"],
+        grammar='root ::= " world"', cache_prompt=False, n_probs=3,
     )
-    payload = seen_payloads[0]
-    assert payload["prompt"] == "hello"
-    assert payload["n_predict"] == 2
-    assert payload["stop"] == ["\n"]
-    assert payload["grammar"] == 'root ::= " world"'
-    assert payload["cache_prompt"] is False
-    assert payload["n_probs"] == 3
-
-    assert res["content"] == " world"
-    assert res["finish_reason"] == "length"
-    assert res["stop_type"] == "limit"
-    assert res["tokens_evaluated"] == 5
-    assert res["tokens_predicted"] == 2
-    assert res["timings"] == {"predicted_per_second": 120.5}
-    assert res["model_id"] == "npc-qwen"
+    assert res == upstream
+    assert seen == [(path, {
+        "prompt": "hello", "stream": False, "n_predict": 2, "stop": ["\n"],
+        "grammar": 'root ::= " world"', "cache_prompt": False, "n_probs": 3,
+    })]
     model.close()
 
 
-def test_complete_stream_yields_normalized_chunks(tmp_path, monkeypatch):
+def test_complete_stream_yields_upstream_chunks(tmp_path, monkeypatch):
     sse_body = (
         'data: {"content":"foo","stop":false}\n\n'
         'data: {"content":"bar","stop":true,"stopped_eos":true,"tokens_predicted":2,"timings":{"predicted_ms":10}}\n\n'
@@ -229,37 +252,10 @@ def test_complete_stream_yields_normalized_chunks(tmp_path, monkeypatch):
         )
 
     model, _, _ = _make_runtime(tmp_path, monkeypatch, httpx.MockTransport(_handler))
-    chunks = list(model.complete_stream("say foobar", n_predict=16))
-    assert len(chunks) == 2
-    assert chunks[0]["content"] == "foo"
-    assert chunks[0]["stop"] is False
-    assert chunks[0]["finish_reason"] is None
-    assert chunks[1]["content"] == "bar"
-    assert chunks[1]["stop"] is True
-    assert chunks[1]["finish_reason"] == "stop"
-    assert chunks[1]["tokens_predicted"] == 2
-    assert chunks[1]["model_id"] == "npc-qwen"
+    chunks = list(model.complete_stream("say foobar", native=True, n_predict=16))
+    assert chunks == [
+        {"content": "foo", "stop": False},
+        {"content": "bar", "stop": True, "stopped_eos": True,
+         "tokens_predicted": 2, "timings": {"predicted_ms": 10}},
+    ]
     model.close()
-
-
-def test_hf_plugin_resolves_gguf_to_llama_server():
-    from muse.modalities.chat_completion.hf import HF_PLUGIN
-
-    info = MagicMock()
-    info.siblings = [MagicMock(rfilename="model-q4_k_m.gguf")]
-    info.tags = []
-    info.card_data = MagicMock(license="apache-2.0")
-
-    with patch("muse.modalities.chat_completion.hf._try_sniff_tools_from_repo", return_value=False), \
-         patch("muse.modalities.chat_completion.hf._try_sniff_context_length_from_repo", return_value=None), \
-         patch("muse.modalities.chat_completion.hf.lookup_chat_format", return_value={}):
-        resolved = HF_PLUGIN["resolve"]("org/Model-GGUF", "q4_k_m", info)
-
-    assert resolved.backend_path == (
-        "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel"
-    )
-    assert resolved.manifest["pip_extras"] == []
-    caps = resolved.manifest["capabilities"]
-    assert caps["parallel"] == 4
-    assert caps["cont_batching"] is True
-    assert caps["cache_prompt"] is True

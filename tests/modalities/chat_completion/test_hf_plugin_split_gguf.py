@@ -34,8 +34,7 @@ def _info(siblings):
 
 def _resolve(siblings, variant):
     with patch("muse.modalities.chat_completion.hf._try_sniff_tools_from_repo", return_value=False), \
-         patch("muse.modalities.chat_completion.hf._try_sniff_context_length_from_repo", return_value=None), \
-         patch("muse.modalities.chat_completion.hf.lookup_chat_format", return_value={}):
+         patch("muse.modalities.chat_completion.hf._try_sniff_context_length_from_repo", return_value=None):
         return HF_PLUGIN["resolve"]("Qwen/Qwen3-32B-GGUF", variant, _info(siblings))
 
 

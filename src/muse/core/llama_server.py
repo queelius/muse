@@ -218,19 +218,6 @@ def _release_asset_names(
     )
 
 
-def _release_asset_name(
-    release_tag: str,
-    variant: str,
-    *,
-    system: str | None = None,
-    machine: str | None = None,
-) -> str:
-    """Return the primary upstream ``ggml-org/llama.cpp`` release archive filename."""
-    return _release_asset_names(
-        release_tag, variant, system=system, machine=machine
-    )[0]
-
-
 def _is_needed_archive_member(name: str) -> bool:
     """Keep ``llama-server`` and bundled shared libraries only."""
     basename = Path(name).name
@@ -472,6 +459,15 @@ def _child_env_for_binary(binary: Path, *, pin_gpu: bool = False) -> dict[str, s
     return env
 
 
+FLASH_ATTN_VALUES = frozenset({"on", "off", "auto"})
+
+
+def _positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
 class LlamaServerProcess:
     """Supervised ``llama-server`` child process owning an isolated process group."""
 
@@ -481,35 +477,33 @@ class LlamaServerProcess:
         binary: Path,
         model_path: Path,
         context_length: int = 8192,
+        parallel_slots: int = 1,
         n_gpu_layers: int = -1,
-        parallel: int = 4,
-        cont_batching: bool = True,
-        no_jinja: bool = False,
-        chat_format: str | None = None,
         n_threads: int | None = None,
         n_threads_batch: int | None = None,
         n_batch: int | None = None,
-        flash_attn: bool | None = None,
-        use_mlock: bool | None = None,
-        type_k: int | str | None = None,
-        type_v: int | str | None = None,
+        flash_attn: str | None = None,
+        use_mlock: bool = False,
+        type_k: str | None = None,
+        type_v: str | None = None,
         host: str = "127.0.0.1",
         port: int | None = None,
         startup_timeout: float | None = None,
     ) -> None:
         self.binary = Path(binary)
         self.model_path = Path(model_path)
-        self.context_length = int(context_length)
+        self.context_length = _positive_int("context_length", context_length)
+        self.parallel_slots = _positive_int("parallel_slots", parallel_slots)
         self.n_gpu_layers = int(n_gpu_layers)
-        self.parallel = max(1, int(parallel))
-        self.cont_batching = bool(cont_batching)
-        self.no_jinja = bool(no_jinja)
-        self.chat_format = chat_format
+        if flash_attn is not None and flash_attn not in FLASH_ATTN_VALUES:
+            raise ValueError(
+                f"flash_attn must be one of {sorted(FLASH_ATTN_VALUES)}, got {flash_attn!r}"
+            )
         self.n_threads = n_threads
         self.n_threads_batch = n_threads_batch
         self.n_batch = n_batch
         self.flash_attn = flash_attn
-        self.use_mlock = use_mlock
+        self.use_mlock = bool(use_mlock)
         self.type_k = type_k
         self.type_v = type_v
         self.host = host
@@ -537,30 +531,32 @@ class LlamaServerProcess:
         self._resource_id: str | None = None
 
     def build_command(self) -> list[str]:
+        """The llama-server command line.
+
+        Every slot gets the full ``context_length``: the server divides
+        ``--ctx-size`` evenly across ``--parallel`` slots. The chat template
+        is the one embedded in the GGUF (``--jinja``); muse never passes
+        ``--chat-template``.
+        """
         cmd = [
             str(self.binary),
             "-m", str(self.model_path),
             "--host", self.host,
             "--port", str(self.port),
-            "--ctx-size", str(self.context_length),
+            "--ctx-size", str(self.context_length * self.parallel_slots),
+            "--parallel", str(self.parallel_slots),
             "-ngl", str(self.n_gpu_layers),
-            "--parallel", str(self.parallel),
+            "--jinja",
         ]
-        if self.cont_batching:
-            cmd.append("--cont-batching")
-        if self.no_jinja:
-            cmd.append("--no-jinja")
-        elif self.chat_format:
-            cmd.extend(["--chat-template", str(self.chat_format)])
-        if self.flash_attn is True:
-            cmd.append("--flash-attn")
+        if self.flash_attn is not None:
+            cmd.extend(["--flash-attn", self.flash_attn])
         if self.n_threads is not None:
             cmd.extend(["-t", str(self.n_threads)])
         if self.n_threads_batch is not None:
             cmd.extend(["-tb", str(self.n_threads_batch)])
         if self.n_batch is not None:
             cmd.extend(["-b", str(self.n_batch)])
-        if self.use_mlock is True:
+        if self.use_mlock:
             cmd.append("--mlock")
         if self.type_k is not None:
             cmd.extend(["-ctk", str(self.type_k)])

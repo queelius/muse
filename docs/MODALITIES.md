@@ -850,16 +850,23 @@ image, then converts it to a mesh.
 
 ## Chat and vision models
 
-For `POST /v1/chat/completions`, use an enabled `chat/completion` model
-with `supports_vision`, such as `smolvlm-256m-instruct`. Put text and
+For `POST /v1/chat/completions` with images, use an enabled
+`chat/completion` model with `supports_vision`, such as
+`smolvlm-256m-instruct`. GGUF chat models run on `llama-server` and are
+text-only for now (`supports_vision: false`). Put text and
 `image_url` parts in a message's `content` array. Muse counts images
 across the **whole conversation**. A second image requires
 `supports_multi_image`. Check for 400 `vision_not_supported` or
 `too_many_images` before retrying with another model.
 
-See the [vision client example](CHAT_COMPLETION.md#vision-and-raw-prompts)
-and [chat guide](CHAT_COMPLETION.md) for streaming, the managed GGUF
-runtime, `/v1/completions` and the `/completion` compatibility path.
+Request fields are forwarded to the backend unchanged or rejected with
+400 naming the field; responses carry the catalog id as `model`. Each
+`llama-server` slot gets the full `context_length`, and
+`parallel_slots` (default 1) sets how many requests run at once. See the
+[vision client example](CHAT_COMPLETION.md#vision-and-raw-prompts) and
+[chat guide](CHAT_COMPLETION.md) for the field rules, streaming, the
+managed GGUF runtime, `/v1/completions` and the `/completion`
+compatibility path.
 
 ## Adding a modality
 

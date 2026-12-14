@@ -90,9 +90,12 @@ Modality backends implementing modality-specific protocols
   `MUSE_CATALOG_DIR` env override); writes are atomic (write-then-rename).
 - `muse.core.resolvers` + `muse.core.resolvers_hf`: URI -> `ResolvedModel`
   dispatch for `muse pull hf://...`. `HFResolver` sniffs each HF repo
-  (`.gguf` siblings -> `chat/completion` / LlamaCppModel; sentence-
-  transformers tag -> `embedding/text` / SentenceTransformerModel).
-  GGUF `@variant` is required; no magic default. A split variant
+  (`.gguf` siblings -> `chat/completion` / LlamaServerModel, whatever
+  the pipeline tag; sentence-transformers tag -> `embedding/text` /
+  SentenceTransformerModel). GGUF `@variant` is required; no magic
+  default. It is a quant tag or an exact file name, selects model weights
+  only (never `mmproj*`), and a tag matching several model files is a
+  resolve error listing them. A split variant
   (`*-00001-of-0000N.gguf`) downloads every shard, records the first as
   `gguf_file` (what llama.cpp opens), and fails to resolve if a shard is
   missing from the repo (`muse.core.gguf.gguf_shard_files`). Search implemented for
@@ -113,11 +116,6 @@ Modality backends implementing modality-specific protocols
   point at a URI; the curated id is preserved as the catalog key even
   when the URI would synthesize a different one, so newbie-friendly ids
   like `qwen3.5-4b-q4` survive end-to-end.
-- `muse.core.chat_formats`: loads `src/muse/chat_formats.yaml` (hand-
-  edited map from HF repo substring to llama-cpp-python `chat_format`
-  string + `supports_tools` flag). Consulted by the HF resolver when
-  synthesizing GGUF manifests. First-match-wins; case-insensitive
-  substring on `hf_repo`. More-specific patterns must come first.
 - `muse.core.registry.ModalityRegistry`: keyed by `(modality, model_id)`.
   First registered model per modality is the default for that modality.
   `register(modality, model, manifest=...)` stores the MANIFEST verbatim;
@@ -145,7 +143,7 @@ Each modality subpackage (`src/muse/modalities/<mime_name>/`) contains:
 - `protocol.py`: Protocol + Result dataclass(es) for this modality
 - `routes.py`: defines `build_router(registry) -> APIRouter`
 - `codec.py`: modality-specific encoding (wav/opus for audio; png/jpeg for images; base64 float32 for embeddings; SSE+OpenAI chunk shape for chat)
-- `runtimes/` (optional): *generic* runtime classes that serve many models from one implementation. `chat_completion/runtimes/llama_cpp.py:LlamaCppModel` wraps any GGUF; `embedding_text/runtimes/sentence_transformers.py:SentenceTransformerModel` wraps any sentence-transformers repo. Runtime class paths are referenced by resolver-synthesized manifests.
+- `runtimes/` (optional): *generic* runtime classes that serve many models from one implementation. `chat_completion/runtimes/llama_server.py:LlamaServerModel` serves any GGUF through a managed `llama-server`; `embedding_text/runtimes/sentence_transformers.py:SentenceTransformerModel` wraps any sentence-transformers repo. Runtime class paths are referenced by resolver-synthesized manifests.
 - `backends/` (optional): *private helpers* used by this modality's own model scripts. NOT a plugin surface. Only `audio_speech/backends/` exists (`base.py` with `voices_dir` + `BaseModel`; `transformers.py` with the Narro engine Soprano delegates to).
 - `audio_transcription/` was muse's first modality with multipart/form-data uploads (OpenAI Whisper wire shape). `routes.py` handles UploadFile + Form fields inline. As of v0.21.0, `image_generation/` is the second multipart consumer (`/v1/images/edits` + `/v1/images/variations`); v0.25.0 adds `image_upscale/` (`/v1/images/upscale`) as the third. Shared helpers live in `muse.modalities._common` (`uploads`: bounded upload reads, spooled temp files that are removed only after the backend returns, the fallback decode-error heuristic; `audio_decode`: TorchCodec decoding with typed errors; `audio_codec`: PCM16/WAV/Opus; `streaming`: the producer-thread SSE helper; `inference`: `run_locked`, `cap`, `check_text_batch`, `offload_call`, `result_images`, `produce_each`; `fields`: shared Form-field parsing; `video_codec`: mp4/webm/frames encoding; `gguf`: llama.cpp loading; `probe_audio`: the probe WAV; see docs/MODALITIES.md). Image inputs go through `_common/images` (typed 413/400 errors, decode off-loop); image routes run backend call plus encoding through `_common/inference.offload_call`. Routes look backends up with `registry.get_or_404(modality, model)` and read `registry.capabilities(modality, model)` (always a dict). Positive size caps read `config.get_positive(key)`.
 - `text_classification/` is muse's first modality whose internal MIME tag (`text/classification`) is broader than its primary URL route (`/v1/moderations`). The wire path is OpenAI-specific; v0.35.0 added the second route `/v1/text/classifications` on the same modality tag, sharing dataclasses + protocols. Two runtimes coexist: `HFTextClassifier` (existing, for fine-tuned classifier heads) and `HFZeroShotPipeline` (v0.35.0, wraps `transformers.pipeline("zero-shot-classification")`). Capability flags `supports_classification` and `supports_zero_shot` on the manifest gate which routes / runtime calls each model accepts: a request with `candidate_labels` against a model with `supports_zero_shot=False` returns 400 `zero_shot_not_supported`; the inverse mismatch returns 400 `candidate_labels_required`, and `/v1/moderations` against a zero-shot-only model returns 400 `classification_not_supported`. The HF plugin's `_resolve` dispatches to either runtime by the `zero-shot-classification` task alone; muse never reads the repo name. See docs/MODALITIES.md for the shared text caps.
@@ -173,19 +171,27 @@ Each `Model` class:
 - Prefers `local_dir` over `hf_repo` when loading weights.
 - Defers heavy imports (torch, transformers, diffusers, kokoro, llama_cpp) to inside `__init__` (via an `_ensure_deps()` helper that lazy-imports into module-level sentinels). Tests patch the module-level names directly; the `_ensure_deps` check `if X is None` short-circuits when tests have pre-populated mocks. `muse --help` and `muse pull` must work without any ML deps installed.
 
-### Capability precedence
+### GGUF chat capabilities
 
-For resolver-pulled GGUFs, the `chat_format` and `supports_tools` fields
-in the catalog's persisted manifest come from layered lookups:
-
-1. MANIFEST `capabilities.chat_format` (user-set explicitly) -- highest
-2. `src/muse/chat_formats.yaml` pattern match on `hf_repo` at resolve time
-3. None -- falls through to llama-cpp-python's GGUF-metadata autodetection
+GGUF chat runs on `llama-server` with the chat template embedded in the
+GGUF (`--jinja`); muse passes no `--chat-template` and has no
+template-name table. The resolver writes deterministic facts into the
+persisted manifest: `supports_tools` is true when the repo's chat template
+text formats tools (absent when there is no template; never from the repo
+name), `supports_vision: false` (no `--mmproj` yet), `parallel_slots: 1`
+and `context_length` (at most 8192). Each slot gets the full
+`context_length`: `--ctx-size context_length*parallel_slots --parallel
+parallel_slots`. The old keys `parallel`, `chat_format`, `chat_template`,
+`no_jinja`, `cont_batching` and `cache_prompt` are a load error naming the
+replacement, and a catalog entry naming the removed `LlamaCppModel` fails
+at load with "remove and pull again". Request fields are forwarded to
+`llama-server` unchanged or rejected with 400 (docs/CHAT_COMPLETION.md
+"Request fields").
 
 At `load_backend` time, `manifest.capabilities` is merged into the
 runtime constructor's kwargs (caller kwargs win). This lets generic
-runtimes like `LlamaCppModel` receive `gguf_file`, `chat_template`,
-`context_length`, etc. without the worker layer knowing those keys
+runtimes like `LlamaServerModel` receive `gguf_file`, `context_length`,
+`parallel_slots`, etc. without the worker layer knowing those keys
 exist. The generic runtime also gets `model_id` injected, since one
 class serves many models.
 
@@ -252,8 +258,8 @@ measurements bucket in `LoadDirector.observed_peak`, matching what
 `muse models probe` persists. (CI cannot catch a regression here: a
 CPU-only host degrades `auto` to cpu.)
 
-New GGUF chat pulls use the managed `llama-server` binary. Python-binding
-wheels still apply to GGUF decision models and older manifests.
+GGUF chat models use the managed `llama-server` binary. Python-binding
+wheels apply only to GGUF decision models.
 See [GGUF placement](docs/INTERNALS.md#device-placement).
 
 `muse models set-gpu-layers <id> <N|--all|--clear>`
@@ -780,8 +786,7 @@ Commits follow Conventional Commits with a scope (`feat(pixelart): ...`,
   10MB; read per-call so changes take effect without a server restart).
 - **Auto-restart is always on.** No --no-autorestart flag in this iteration. Workers that can't stay up through 10 restart attempts are marked dead; `POST /v1/admin/workers/{port}/restart` revives one (or restart `muse serve`).
 - **Enable/disable is catalog state; loaded/unloaded is runtime state (v0.40.0+).** The two are decoupled. `enabled: true` means "in service; allowed to lazy-load." `loaded` (visible via `/v1/models` and `muse models list`'s `enabled_loaded` glyph) means "currently resident on a worker." LRU eviction unloads without disabling; `muse models warmup` loads without bumping refcount. Operator-driven `muse models enable/disable` flips the catalog bit and (when the supervisor is running with `MUSE_ADMIN_TOKEN`) syncs runtime state via `enable_model` / `disable_model`; lazy-load and eviction paths use `load_model_into_worker` / `unload_model_from_worker` which skip the catalog flip.
-- **Tool-use asymmetry (known landmine).** llama-cpp-python's `chatml-function-calling` handler parses tool calls *out* of a model's response into structured `tool_calls`, but does NOT format tool *result* messages (role=`tool`) back to the model in a way Qwen's chat template always recognizes. The muse-side contract is correct (verified by `tests/modalities/chat_completion/test_routes_messages_passthrough.py`); the asymmetry is upstream. Larger models (Qwen3.5-9B+) tolerate it in context; smaller models (Qwen3.5-4B) often ignore the tool result and give a generic "I don't have access to tools" reply. Tracked by `tests/integration/test_remote_tools.py::test_observe_tool_result_content_influences_next_response` (xfail-style watchdog). Upstream: [abetlen/llama-cpp-python#2063](https://github.com/abetlen/llama-cpp-python/issues/2063).
-- **The `model` field in chat responses is the catalog id**, not the GGUF filesystem path. `LlamaCppModel._dict_to_chat_result` and `_dict_to_chat_chunk` override `response["model"]` with the muse catalog id (not the `resp.get("model") or fallback` pattern that lets llama-cpp's internal `model_path` win). Applies to both non-streaming responses and every streaming chunk.
+- **The `model` field in chat responses is the catalog id**, not the GGUF filesystem path. Backends return OpenAI (or native llama-server) response dicts; the route's `codec.stamp` sets `model` to the catalog id and `system_fingerprint` to muse's provenance value (removed when muse has none) on every response and streaming chunk, and passes every other field (usage, timings) through unchanged.
 - **CLI is typer + rich (v0.39.0+).** Per-subcommand parameter binding lives in `src/muse/cli.py` as typer command functions; the heavy logic lives in `src/muse/cli_impl/<command>.py`. New subcommands add a `@app.command(...)` plus a sibling `cli_impl/*.py` module; do not put logic in `cli.py`. Long-form output that goes to a TTY is rendered via `rich.Table` from `cli_impl/console.py`'s shared `Console`; non-TTY output (subprocess, pipe, redirect) is plain text with no ANSI and no truncation, so `muse models list | grep` always sees full content. Status encoding for `models list` and `refresh --all` uses single colored glyphs (`STATUS_STYLE` in `cli_impl/console.py`): `●` enabled, `○` disabled, `★` recommended, `·` available; `✓` ok, `✗` failed for refresh outcomes. `--json` is the canonical machine-readable output across `list` / `probe` / `refresh`.
 - **CLI exit codes propagate through `main` (v0.48.0).** Commands signal errors with `raise typer.Exit(<code>)`. `muse.cli:main` runs the app with `standalone_mode=False`, where click handles `typer.Exit` itself and *returns* the code as `app()`'s value rather than raising; `main` now returns that int (None -> 0) so the shipped `muse` binary actually exits nonzero on error. Before v0.48.0 `main` discarded the return and always exited 0; the `python -m muse.cli` subprocess tests hit `app()` in standalone mode (correct exit), so they never caught it. New `main()`-level exit-code regressions belong in `tests/cli_impl/test_set_device_cli.py`.
 - **CLI runtime state reads the PUBLIC `/v1/models`, not admin endpoints (v0.47.4).** `muse models list`'s `enabled_loaded` glyph and `muse models info`'s header + worker-status block derive "is this model loaded right now?" from the public `GET /v1/models` `loaded` flag (no `MUSE_ADMIN_TOKEN` required). The shared `muse.cli_impl.runtime_state` module (`fetch_public_models` + `loaded_ids`) centralizes the fetch, failure policy (None = unreachable; both `list` and the `info` "loaded?" predicate treat it identically via `loaded_ids`), and httpx-log quieting. `muse models info` still prefers the admin API first for rich worker pid/uptime/restart detail and falls back to the public loaded state, rendering `loaded (set MUSE_ADMIN_TOKEN for worker pid / uptime / restarts)` instead of faking detail or falsely claiming the supervisor is unreachable. Before v0.47.4 these read admin-only endpoints, so anyone without a token saw every model as `enabled_unloaded` and "supervisor unreachable" even against a live server.
@@ -876,11 +881,9 @@ muse pull hf://sentence-transformers/all-MiniLM-L6-v2
 ```
 
 The HF resolver sniffs the repo (`.gguf` -> chat/completion via
-`LlamaCppModel`; sentence-transformers tag -> embedding/text via
+`LlamaServerModel`; sentence-transformers tag -> embedding/text via
 `SentenceTransformerModel`), persists a synthesized manifest in
-`~/.muse/catalog.json`. For chat/completion, the resolver also
-consults `src/muse/chat_formats.yaml` for the right llama-cpp
-`chat_format` string. `muse search <query> --modality chat/completion
+`~/.muse/catalog.json`. `muse search <query> --modality chat/completion
 --max-size-gb N` helps discover candidates. See `docs/RESOLVERS.md`.
 
 **3. Script path (for one-offs with custom code).** Models that need
@@ -954,7 +957,7 @@ Intended for experimentation, not routine extension.
 
 ```
 tests/
-├── core/                 # resolvers, catalog, curated, chat_formats, discovery, registry, server
+├── core/                 # resolvers, catalog, curated, discovery, registry, server
 ├── modalities/<name>/    # protocol + codec + routes + client for each modality
 ├── models/               # one test per bundled model script (fully mocked)
 ├── cli_impl/             # worker, search, supervisor (in-process e2e marked @pytest.mark.slow)

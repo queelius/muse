@@ -24,7 +24,7 @@ from muse.observability.status import capture as capture_status
 
 
 MODEL = "placement-test"
-BACKEND = "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel"
+BACKEND = "muse.modalities.decision_evaluation.runtimes.llama_cpp:DecisionLlamaCppModel"
 
 
 class Probe:

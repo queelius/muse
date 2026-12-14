@@ -501,7 +501,7 @@ def _curated_resolver_kwargs(entry, modality: str | None = None) -> dict[str, An
     """Resolver-pull options a curated entry contributes, plus `--modality`.
 
     The capabilities overlay carries runtime settings such as
-    trust_remote_code or chat_format into the persisted manifest.
+    trust_remote_code or parallel_slots into the persisted manifest.
     """
     if entry is None:
         return {"modality_override": modality} if modality is not None else {}

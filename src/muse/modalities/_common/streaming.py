@@ -67,7 +67,7 @@ def _threaded_sse_events(
     open_stream: Callable[[], Iterable[Any]],
     encode: Callable[[Any], dict],
     done_events: Sequence[dict],
-    error_event: Callable[[], dict],
+    error_event: Callable[[BaseException | None], dict],
     label: str,
     queue_depth: int,
     poll_seconds: float,
@@ -80,8 +80,9 @@ def _threaded_sse_events(
     returns the backend iterator; the iterator is closed explicitly when the
     stream ends or the client leaves. `encode` turns one item into an SSE
     event on the event loop. A backend or encoding failure is logged with
-    `label` and becomes `error_event()` followed by `done_events`; so the
-    client never sees backend text. `on_finish` runs on the producer thread
+    `label` and becomes `error_event(exc)` followed by `done_events`; `exc`
+    is the backend's exception (None for other failures), and the event
+    decides what of it the client may see. `on_finish` runs on the producer thread
     after the lock is released, or when the producer never ran.
 
     Returns the generator and an async `stop()` that sets the cancel flag,
@@ -91,7 +92,7 @@ def _threaded_sse_events(
     cancelled = threading.Event()
     producer_done = threading.Event()
     finish_lock = threading.Lock()
-    state = {"producer_started": False, "finished": False}
+    state: dict[str, Any] = {"producer_started": False, "finished": False, "error": None}
 
     def _finish() -> None:
         with finish_lock:
@@ -153,8 +154,9 @@ def _threaded_sse_events(
                         break
                     if not _enqueue(item):
                         break
-            except Exception:
+            except Exception as exc:
                 logger.exception("%s stream backend failed", label)
+                state["error"] = exc
                 failure_reported = _enqueue(error_sentinel)
             finally:
                 if stream is not None:
@@ -184,7 +186,7 @@ def _threaded_sse_events(
         except Exception:
             logger.exception("%s stream producer failed to start", label)
             _finish()
-            yield error_event()
+            yield error_event(None)
             for event in done_events:
                 yield event
             return
@@ -198,7 +200,7 @@ def _threaded_sse_events(
                         yield event
                     return
                 if item is error_sentinel:
-                    yield error_event()
+                    yield error_event(state["error"])
                     for event in done_events:
                         yield event
                     return
@@ -206,7 +208,7 @@ def _threaded_sse_events(
                     event = encode(item)
                 except Exception:
                     logger.exception("%s stream encoding failed", label)
-                    yield error_event()
+                    yield error_event(None)
                     for done in done_events:
                         yield done
                     return

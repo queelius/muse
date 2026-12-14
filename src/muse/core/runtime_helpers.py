@@ -27,9 +27,9 @@ from typing import Any
 from muse.core.memory_probe import cuda_runtime_available
 
 
-# Active llama.cpp context (KV cache) when a GGUF manifest sets none:
-# LlamaCppModel's default, and the cap the chat HF resolver applies to a
-# repo's trained context (recorded separately as max_context_length).
+# Per-request llama.cpp context when a GGUF manifest sets none, and the cap
+# the chat HF resolver applies to a repo's trained context (recorded
+# separately as max_context_length).
 # Lives here, not in the runtime, because hf.py plugins load single-file
 # and may not import modality packages.
 GGUF_DEFAULT_CONTEXT_LENGTH = 8192

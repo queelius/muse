@@ -60,9 +60,7 @@ def test_resolve_single_gguf_file_and_stage(tmp_path):
     caps = m["capabilities"]
     assert caps["gguf_file"] == src.name
     assert caps["device"] == "auto"
-    assert caps["parallel"] == 4
-    assert caps["cont_batching"] is True
-    assert caps["cache_prompt"] is True
+    assert caps["parallel_slots"] == 1
     assert caps["context_length"] == GGUF_DEFAULT_CONTEXT_LENGTH
 
     assert rm.artifact_provenance == (
@@ -217,13 +215,30 @@ def test_resolve_rejects_invalid_paths_and_symlinks(tmp_path):
         resolve(f"file://{link_dir}")
 
 
-def test_resolve_applies_chat_format_hints(tmp_path):
+def test_resolve_sets_explicit_llama_server_capabilities(tmp_path):
     gguf = tmp_path / "Llama-3.2-3B-Instruct-Q4_K_M.gguf"
     gguf.write_bytes(b"GGUF-llama")
 
-    rm = resolve(f"file://{gguf}")
-    caps = rm.manifest["capabilities"]
-    assert "chat_format" in caps or "supports_tools" in caps
+    caps = resolve(f"file://{gguf}").manifest["capabilities"]
+    assert caps["parallel_slots"] == 1
+    assert caps["supports_vision"] is False
+    # Nothing is derived from the file name.
+    assert "chat_format" not in caps
+    assert "supports_tools" not in caps
+
+
+def test_directory_ignores_vision_projector(tmp_path):
+    (tmp_path / "model-Q4_K_M.gguf").write_bytes(b"GGUF-weights")
+    (tmp_path / "mmproj-F16.gguf").write_bytes(b"GGUF-projector")
+    rm = resolve(f"file://{tmp_path}")
+    assert rm.manifest["capabilities"]["gguf_file"] == "model-Q4_K_M.gguf"
+
+
+def test_explicit_vision_projector_is_refused(tmp_path):
+    projector = tmp_path / "mmproj-F16.gguf"
+    projector.write_bytes(b"GGUF-projector")
+    with pytest.raises(ResolverError, match="mmproj"):
+        resolve(f"file://{projector}")
 
 
 def test_download_falls_back_to_copy_on_exdev(tmp_path):
@@ -373,11 +388,8 @@ def test_curated_borrowed_stars_v21_entries():
             {
                 "device": "auto",
                 "memory_gb": 0.6,
-                "parallel": 4,
-                "cont_batching": True,
-                "cache_prompt": True,
-                "no_jinja": True,
-                "context_length": 8192,
+                "parallel_slots": 4,
+                "context_length": 2048,
             },
         ),
         "borrowed-stars-npc-lfm2.5-350m": (
@@ -386,10 +398,8 @@ def test_curated_borrowed_stars_v21_entries():
             {
                 "device": "auto",
                 "memory_gb": 0.45,
-                "parallel": 4,
-                "cont_batching": True,
-                "cache_prompt": True,
-                "context_length": 8192,
+                "parallel_slots": 4,
+                "context_length": 2048,
             },
         ),
         "borrowed-stars-npc-gemma3-1b": (
@@ -398,10 +408,8 @@ def test_curated_borrowed_stars_v21_entries():
             {
                 "device": "auto",
                 "memory_gb": 0.85,
-                "parallel": 4,
-                "cont_batching": True,
-                "cache_prompt": True,
-                "context_length": 8192,
+                "parallel_slots": 4,
+                "context_length": 2048,
             },
         ),
     }

@@ -59,8 +59,8 @@ probe honors the pin automatically (it constructs via `load_backend`).
 
 **Managed GGUFs.** Current `hf://` and `file://` GGUF chat pulls use
 `LlamaServerModel`. Its supervised `llama-server` binary is selected by
-the `llama_server.*` settings. Existing Python-binding manifests and
-GGUF decision models use the separate wheel settings below.
+the `llama_server.*` settings. GGUF decision models use the separate
+wheel settings below.
 
 **CUDA llama-cpp-python wheels (v0.62.1).** pip's source build is CPU-only
 without `nvcc`. `install.llama_cpp_wheel: cu130` (env `MUSE_LLAMA_CPP_WHEEL`)
@@ -72,7 +72,7 @@ binary-only from the abetlen cu130 index, capped at the verified version in
 `<=` requirement makes pip download the newest ~800 MB wheel first. The wheel step
 uses `--no-cache-dir` because the index serves signed one-off URLs pip never reuses. The wheel does not ship libcudart/libcublas and its RPATH is
 `$ORIGIN`, so `llama_cuda.prepare_llama_cpp()` dlopens them RTLD_GLOBAL from
-`site-packages/nvidia/*/lib` before `import llama_cpp` (both GGUF runtimes'
+`site-packages/nvidia/*/lib` before `import llama_cpp` (the decision runtime's
 `_ensure_deps`, `placement.native_gpu_offload/backend`, and the supervisor's
 `_QUERY` capability script, which also adds them to its cache identity).
 With `cpu_only=True` (a cpu placement or 0 GPU layers) it first sets

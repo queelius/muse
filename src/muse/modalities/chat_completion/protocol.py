@@ -1,101 +1,35 @@
-"""Chat completion modality: OpenAI-shape chat + tool calling.
+"""Chat completion protocol.
 
-Types mirror OpenAI's ChatCompletion / ChatCompletionChunk structure
-exactly at the wire level (dict passthrough for messages, tool_calls,
-tool_choice, response_format) but the ChatModel Protocol is
-backend-agnostic. Backends translate their native format into
-ChatResult / ChatChunk and return them.
+Backends speak the OpenAI wire shape directly: `chat` returns a
+`chat.completion` object as a plain dict and `chat_stream` yields
+`chat.completion.chunk` dicts. A backend with raw prompt completions also
+has `complete` / `complete_stream`, returning the shape of the route the
+client called (`native=True` is llama-server's `/completion`, otherwise
+OpenAI's `text_completion`). The route sets `model` to the catalog id and
+`system_fingerprint` to muse's provenance value; everything else in the
+backend's response reaches the client unchanged.
+
+Request fields: the route forwards every request field except `model`,
+`messages` / `prompt` and `stream` as keyword arguments. A backend that
+cannot honour every field declares the ones it can in `request_fields`;
+the route rejects any other field with 400 before calling it. A backend
+without `request_fields` receives every field.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Iterator, Literal, Protocol, runtime_checkable
+from typing import Any, Iterator, Protocol, runtime_checkable
 
 
-Role = Literal["system", "user", "assistant", "tool"]
+class BackendRequestError(Exception):
+    """The backend refused the request (llama-server answered 4xx).
 
-
-@dataclass
-class ChatMessage:
-    """Input message. Primarily for type-checking tests; routes
-    accept raw dicts and pass them through so backends can see
-    fields we haven't modeled yet (logprobs, name, etc.)."""
-    role: Role
-    content: str | None = None
-    tool_calls: list[dict] | None = None
-    tool_call_id: str | None = None
-    name: str | None = None
-
-
-@dataclass
-class ChatChoice:
-    """One choice in a non-streaming response.
-
-    `message` is a raw dict (OpenAI shape) so backends can include
-    tool_calls, refusal, or future fields without us modeling them.
+    The route relays `status` and `message` to the client.
     """
-    index: int
-    message: dict
-    finish_reason: str | None
 
-
-@dataclass
-class ChatResult:
-    """Non-streaming chat response. Mirrors OpenAI ChatCompletion."""
-    id: str
-    model_id: str
-    created: int
-    choices: list[ChatChoice]
-    usage: dict
-    metadata: dict = field(default_factory=dict)
-
-
-@dataclass
-class ChatChunk:
-    """Streaming delta. Mirrors OpenAI ChatCompletionChunk.
-
-    `delta` is a partial message dict: {role?, content?, tool_calls?}.
-    Clients accumulate across chunks by choice_index.
-    """
-    id: str
-    model_id: str
-    created: int
-    choice_index: int
-    delta: dict
-    finish_reason: str | None
-    metadata: dict = field(default_factory=dict)
-
-
-@dataclass
-class CompletionChoice:
-    """One choice in a non-streaming text completion response."""
-    index: int
-    text: str
-    finish_reason: str | None = None
-    logprobs: dict | None = None
-
-
-@dataclass
-class CompletionResult:
-    """Non-streaming text completion response. Mirrors OpenAI Completion."""
-    id: str
-    model_id: str
-    created: int
-    choices: list[CompletionChoice]
-    usage: dict
-    metadata: dict = field(default_factory=dict)
-
-
-@dataclass
-class CompletionChunk:
-    """Streaming text completion delta. Mirrors OpenAI Completion chunk."""
-    id: str
-    model_id: str
-    created: int
-    choice_index: int
-    text: str
-    finish_reason: str | None = None
-    metadata: dict = field(default_factory=dict)
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(f"{status}: {message}")
+        self.status = status
+        self.message = message
 
 
 @runtime_checkable
@@ -105,16 +39,8 @@ class ChatModel(Protocol):
 
     model_id: str
 
-    def chat(
-        self,
-        messages: list[dict],
-        **kwargs: Any,
-    ) -> ChatResult:
+    def chat(self, messages: list[dict], **fields: Any) -> dict:
         ...
 
-    def chat_stream(
-        self,
-        messages: list[dict],
-        **kwargs: Any,
-    ) -> Iterator[ChatChunk]:
+    def chat_stream(self, messages: list[dict], **fields: Any) -> Iterator[dict]:
         ...

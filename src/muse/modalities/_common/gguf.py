@@ -1,10 +1,11 @@
-"""GGUF (llama.cpp) loading shared by the chat and decision runtimes.
+"""GGUF (llama.cpp) helpers for the decision and llama-server chat runtimes.
 
-Both runtimes keep their own module-level `Llama` sentinel (tests patch
-it there) and call these helpers for the parts that must not drift: the
-CUDA-wheel preparation before `import llama_cpp`, the on-disk checks, and
-native GPU placement (an explicit GPU device the build cannot serve is an
-error, never a silent CPU fallback).
+The decision runtime keeps its own module-level `Llama` sentinel (tests
+patch it there) and calls these helpers for the parts that must not drift:
+the CUDA-wheel preparation before `import llama_cpp`, the on-disk checks,
+and native GPU placement (an explicit GPU device the build cannot serve is
+an error, never a silent CPU fallback). The llama-server chat runtime uses
+the on-disk check and the cpu-only test.
 """
 from __future__ import annotations
 

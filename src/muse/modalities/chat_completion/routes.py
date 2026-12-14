@@ -1,49 +1,35 @@
-"""/v1/chat/completions router.
+"""/v1/chat/completions, /v1/completions and /completion routers.
 
-Two call shapes:
-  - stream=False (default): non-streaming. Calls ChatModel.chat() once,
-    returns OpenAI ChatCompletion JSON.
-  - stream=True: SSE. Producer thread calls ChatModel.chat_stream() and
-    pushes ChatChunk items into an asyncio.Queue; the response iterator
-    reads from the queue and serializes to SSE `data:` lines plus a
-    final `data: [DONE]` sentinel.
+Request fields follow one rule: every field is forwarded to the backend
+unchanged, or the request is rejected with 400 naming the field. Muse owns
+`model` (routing; responses always carry the catalog id), `stream`, the
+request-size limits below (422 when exceeded) and image inputs (decoded
+here and refused for a model without vision). Unknown fields are
+forwarded: llama-server validates the fields it implements. A backend
+that cannot honour every field lists the ones it can in `request_fields`.
 
-The producer thread is the shared `_common.streaming` helper (also used by
-audio/speech), started on the first iteration of the response body, so we
-do not buffer tokens on the server and an early disconnect cannot strand
-the producer holding the model lock. Every token dispatches as produced.
+Streaming runs the backend iterator on the shared `_common.streaming`
+producer thread, started on the first iteration of the response body, so
+tokens dispatch as produced and an early disconnect cannot strand the
+producer holding the model lock.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import time
-import uuid
 from typing import Any
 
 from fastapi import APIRouter
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
 from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.streaming import threaded_sse_response
 from muse.modalities._native_offload import run_native_offload
-from muse.modalities.chat_completion.codec import (
-    DONE_SENTINEL,
-    chunk_to_sse_data,
-    completion_chunk_to_llama_sse_data,
-    completion_chunk_to_sse_data,
-    completion_result_to_llama_dict,
-    completion_result_to_openai_dict,
-    result_to_openai_dict,
-)
-from muse.modalities.chat_completion.protocol import (
-    CompletionChoice,
-    CompletionChunk,
-    CompletionResult,
-)
+from muse.modalities.chat_completion.codec import DONE_SENTINEL, sse_data, stamp
+from muse.modalities.chat_completion.protocol import BackendRequestError
 from muse.modalities._common.images import (
     ImageInputError,
     close_decoded_images,
@@ -64,259 +50,107 @@ _MAX_IMAGES = 16
 _MAX_OUTPUT_TOKENS = 32_768
 _STREAM_QUEUE_DEPTH = 64
 _STREAM_POLL_SECONDS = 0.1
-_STANDARD_BACKEND_KEYS = frozenset({
-    "temperature", "top_p", "max_tokens", "stop", "seed", "tools",
-    "tool_choice", "response_format", "logprobs", "top_logprobs",
-    "grammar", "cache_prompt",
-})
-_COMPLETION_STANDARD_BACKEND_KEYS = frozenset({
-    "temperature", "top_p", "max_tokens", "n_predict", "stop", "seed",
-    "cache_prompt", "grammar", "logprobs", "echo",
-})
+# Every name llama-server reads as the output-token limit. Each is bounded
+# like max_tokens, and a request may send only one.
+_TOKEN_LIMIT_FIELDS = ("max_tokens", "max_completion_tokens", "n_predict")
 
 
-class ChatCompletionRequest(BaseModel):
-    """OpenAI-shape request. Most fields are passthrough to the backend."""
+class _ForwardedRequest(BaseModel):
+    """Fields muse validates; every other field is kept and forwarded."""
+    model_config = ConfigDict(extra="allow")
+
     model: str | None = None
-    messages: list[dict] = Field(..., min_length=1, max_length=_MAX_MESSAGES)
     stream: bool = False
+    max_tokens: int | None = Field(default=None, ge=1, le=_MAX_OUTPUT_TOKENS)
+    max_completion_tokens: int | None = Field(default=None, ge=1, le=_MAX_OUTPUT_TOKENS)
+    n_predict: int | None = Field(default=None, ge=1, le=_MAX_OUTPUT_TOKENS)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
-    max_tokens: int | None = Field(default=None, ge=1, le=_MAX_OUTPUT_TOKENS)
-    stop: str | list[str] | None = None
-    seed: int | None = None
+    n_probs: int | None = Field(default=None, ge=0, le=20)
+
+    def forwarded_fields(self, *, exclude: set[str]) -> dict[str, Any]:
+        """The fields the backend receives. A null field counts as absent."""
+        return self.model_dump(
+            exclude_none=True, exclude={"model", "stream", *exclude},
+        )
+
+
+class ChatCompletionRequest(_ForwardedRequest):
+    """OpenAI chat request plus any llama-server field.
+
+    The declared fields document the common ones (OpenAPI, MCP tools);
+    undeclared fields are forwarded the same way.
+    """
+    messages: list[dict] = Field(..., min_length=1, max_length=_MAX_MESSAGES)
     tools: list[dict] | None = Field(default=None, max_length=_MAX_TOOLS)
     tool_choice: str | dict | None = None
     response_format: dict | None = None
+    stop: str | list[str] | None = None
+    seed: int | None = None
     logprobs: bool | None = None
     top_logprobs: int | None = Field(default=None, ge=0, le=20)
     grammar: str | None = None
     cache_prompt: bool | None = None
-    extra_body: dict | None = None
-
-    @field_validator("messages")
-    @classmethod
-    def _non_empty_messages(cls, v: list[dict]) -> list[dict]:
-        if not v:
-            raise ValueError("messages must be non-empty")
-        return v
-
-    @field_validator("extra_body")
-    @classmethod
-    def _no_standard_key_override(cls, value: dict | None) -> dict | None:
-        if not value:
-            return value
-        overlap = sorted(_STANDARD_BACKEND_KEYS.intersection(value))
-        if overlap:
-            raise ValueError(
-                "extra_body cannot override validated top-level fields: "
-                + ", ".join(overlap)
-            )
-        # Common aliases can otherwise bypass max_tokens and hand a backend
-        # an effectively unlimited generation request.
-        token_aliases = sorted({"max_new_tokens", "max_length"}.intersection(value))
-        if token_aliases:
-            raise ValueError(
-                "use the bounded top-level max_tokens field instead of: "
-                + ", ".join(token_aliases)
-            )
-        return value
-
-    def backend_kwargs(self) -> dict:
-        """Dict of kwargs to forward to ChatModel.chat()/chat_stream().
-
-        Omits `model` (routing metadata) and `stream` (handled by the
-        route, not the backend). extra_body spreads in raw.
-        """
-        out: dict[str, Any] = {}
-        for key in (
-            "temperature", "top_p", "max_tokens", "stop", "seed",
-            "tools", "tool_choice", "response_format", "logprobs",
-            "top_logprobs", "grammar", "cache_prompt",
-        ):
-            val = getattr(self, key)
-            if val is not None:
-                out[key] = val
-        if self.extra_body:
-            out.update(self.extra_body)
-        return out
 
 
-class TextCompletionRequest(BaseModel):
-    """OpenAI `/v1/completions` and native llama-server `/completion` request."""
-    model: str | None = None
+class TextCompletionRequest(_ForwardedRequest):
+    """OpenAI `/v1/completions` or native llama-server `/completion` request."""
     prompt: str | list[str]
-    max_tokens: int | None = Field(default=None, ge=1, le=_MAX_OUTPUT_TOKENS)
-    n_predict: int | None = Field(default=None, ge=1, le=_MAX_OUTPUT_TOKENS)
-    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
-    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     stop: str | list[str] | None = None
     seed: int | None = None
-    stream: bool = False
-    cache_prompt: bool | None = None
-    grammar: str | None = None
     logprobs: int | None = Field(default=None, ge=0, le=20)
-    echo: bool = False
-    extra_body: dict | None = None
-
-    @field_validator("extra_body")
-    @classmethod
-    def _no_standard_key_override(cls, value: dict | None) -> dict | None:
-        if not value:
-            return value
-        overlap = sorted(_COMPLETION_STANDARD_BACKEND_KEYS.intersection(value))
-        if overlap:
-            raise ValueError(
-                "extra_body cannot override validated top-level fields: "
-                + ", ".join(overlap)
-            )
-        token_aliases = sorted({"max_new_tokens", "max_length"}.intersection(value))
-        if token_aliases:
-            raise ValueError(
-                "use the bounded top-level max_tokens field instead of: "
-                + ", ".join(token_aliases)
-            )
-        return value
-
-    def effective_max_tokens(self) -> int | None:
-        return self.max_tokens if self.max_tokens is not None else self.n_predict
-
-    def effective_prompt(self) -> str:
-        if isinstance(self.prompt, str):
-            return self.prompt
-        if len(self.prompt) == 0:
-            raise ValueError("prompt list must be non-empty")
-        if len(self.prompt) > 1:
-            raise ValueError(
-                "batch prompts (list with more than 1 element) are not "
-                "supported; pass a single string prompt"
-            )
-        return self.prompt[0]
-
-    def backend_kwargs(self) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        max_tokens = self.effective_max_tokens()
-        if max_tokens is not None:
-            out["max_tokens"] = max_tokens
-        for key in (
-            "temperature", "top_p", "stop", "seed",
-            "cache_prompt", "grammar", "logprobs",
-        ):
-            val = getattr(self, key)
-            if val is not None:
-                out[key] = val
-        if self.echo:
-            out["echo"] = True
-        if self.extra_body:
-            out.update(self.extra_body)
-        return out
+    grammar: str | None = None
+    cache_prompt: bool | None = None
+    echo: bool | None = None
 
 
-def _normalize_completion_result(
-    raw: Any, *, model_id: str,
-) -> CompletionResult:
-    """Normalize either a CompletionResult or a native dict into CompletionResult."""
-    if isinstance(raw, CompletionResult):
-        return raw
-    if not isinstance(raw, dict):
-        raise TypeError(
-            f"completion backend returned unsupported type {type(raw).__name__}"
+def _field_error(model: Any, model_id: str, fields: dict[str, Any]) -> Any:
+    """A 400 response for fields muse will not forward, else None."""
+    if "extra_body" in fields:
+        return error_response(
+            400, "unsupported_parameter",
+            "extra_body is not a request field; send backend fields at the "
+            "top level of the body (the OpenAI SDK's extra_body does this)",
         )
+    limits = [name for name in _TOKEN_LIMIT_FIELDS if name in fields]
+    if len(limits) > 1:
+        return error_response(
+            400, "conflicting_parameters",
+            f"send one output-token limit, not {', '.join(limits)}",
+        )
+    accepted = getattr(model, "request_fields", None)
+    if accepted is not None:
+        unsupported = sorted(set(fields) - set(accepted))
+        if unsupported:
+            return error_response(
+                400, "unsupported_parameter",
+                f"model {model_id!r} does not support: {', '.join(unsupported)} "
+                f"(supported: {', '.join(sorted(accepted))})",
+            )
+    return None
 
-    text = str(raw.get("content") if "content" in raw else raw.get("text", ""))
-    finish_reason = raw.get("finish_reason")
-    if finish_reason is None:
-        if raw.get("stopped_limit") or raw.get("stop_type") == "limit":
-            finish_reason = "length"
-        elif (
-            raw.get("stopped_eos")
-            or raw.get("stopped_word")
-            or raw.get("stop_type") in ("eos", "word")
-            or raw.get("stop")
-        ):
-            finish_reason = "stop"
+
+def _rejected(e: BackendRequestError) -> Any:
+    return error_response(e.status, "backend_rejected", f"llama-server: {e.message}")
+
+
+def _stream_error_event(label: str):
+    def _event(exc: BaseException | None = None) -> dict:
+        if isinstance(exc, BackendRequestError):
+            payload = {"error": {
+                "code": "backend_rejected",
+                "message": f"llama-server: {exc.message}",
+                "type": "invalid_request_error",
+            }}
         else:
-            finish_reason = "stop"
-
-    prompt_tokens = int(
-        raw.get("tokens_evaluated", raw.get("prompt_tokens", 0)) or 0
-    )
-    completion_tokens = int(
-        raw.get("tokens_predicted", raw.get("completion_tokens", 0)) or 0
-    )
-    if isinstance(raw.get("usage"), dict):
-        usage = raw["usage"]
-    else:
-        usage = {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        }
-
-    metadata: dict[str, Any] = {
-        "tokens_evaluated": prompt_tokens,
-        "tokens_predicted": completion_tokens,
-    }
-    for key in (
-        "timings", "stopped_eos", "stopped_limit",
-        "stopped_word", "stopping_word", "stop_type",
-    ):
-        if key in raw:
-            metadata[key] = raw[key]
-
-    return CompletionResult(
-        id=str(raw.get("id") or f"cmpl-{uuid.uuid4().hex[:24]}"),
-        model_id=model_id,
-        created=int(raw.get("created") or int(time.time())),
-        choices=[CompletionChoice(
-            index=0,
-            text=text,
-            finish_reason=finish_reason,
-            logprobs=raw.get("logprobs"),
-        )],
-        usage=usage,
-        metadata=metadata,
-    )
-
-
-def _normalize_completion_chunk(
-    raw: Any, *, model_id: str, comp_id: str, created: int,
-) -> CompletionChunk:
-    """Normalize either a CompletionChunk or a native stream dict into CompletionChunk."""
-    if isinstance(raw, CompletionChunk):
-        return raw
-    if not isinstance(raw, dict):
-        raise TypeError(
-            f"completion stream backend yielded unsupported type {type(raw).__name__}"
-        )
-
-    text = str(raw.get("content") if "content" in raw else raw.get("text", ""))
-    finish_reason = raw.get("finish_reason")
-    if finish_reason is None and raw.get("stop"):
-        if raw.get("stopped_limit") or raw.get("stop_type") == "limit":
-            finish_reason = "length"
-        else:
-            finish_reason = "stop"
-
-    metadata = {
-        key: raw[key]
-        for key in (
-            "tokens_predicted", "tokens_evaluated", "timings",
-            "stopped_eos", "stopped_limit", "stopped_word",
-            "stopping_word", "stop_type",
-        )
-        if key in raw
-    }
-
-    return CompletionChunk(
-        id=str(raw.get("id") or comp_id),
-        model_id=model_id,
-        created=int(raw.get("created") or created),
-        choice_index=int(raw.get("index", 0)),
-        text=text,
-        finish_reason=finish_reason,
-        metadata=metadata,
-    )
+            # No backend paths, driver text or secrets in a server failure.
+            payload = {"error": {
+                "code": "internal_error",
+                "message": f"{label} streaming backend failed; see server logs",
+                "type": "server_error",
+            }}
+        return {"event": "error", "data": json.dumps(payload)}
+    return _event
 
 
 class _ImageDecodeError(Exception):
@@ -495,29 +329,33 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         text=("text/event-stream",),
     )
 
+    async def _fingerprint(model_id: str) -> str | None:
+        # One catalog read per request, off the event loop.
+        from muse.core.provenance import lookup_revision, system_fingerprint
+        return system_fingerprint(await asyncio.to_thread(lookup_revision, model_id))
+
     @router.post("/v1/chat/completions", responses=responses)
     async def chat_completions(req: ChatCompletionRequest):
         model = registry.get_or_404(MODALITY, req.model)
-
         # The registry keys every model by its model_id, so the resolved
         # model's id is what answered (req.model may have been None).
         effective_id = model.model_id
+        fields = req.forwarded_fields(exclude={"messages"})
+        rejected = _field_error(model, effective_id, fields)
+        if rejected is not None:
+            return rejected
 
-        # Read capability flags from the registry manifest (NOT instance
-        # attrs) so resolver-pulled VLMs whose capabilities live in the
-        # synthesized manifest are correctly gated.
+        # Capability flags come from the registry manifest (not instance
+        # attrs) so resolver-pulled models are gated by what they declare.
         caps = registry.capabilities(MODALITY, effective_id)
-        supports_vision = caps.get("supports_vision", False)
-        supports_multi_image = caps.get("supports_multi_image", False)
 
-        # Pre-dispatch: decode image_url content parts and validate
-        # capability flags BEFORE branching on stream/non-stream so that
-        # errors always surface as 400 (never as mid-stream SSE errors).
+        # Decode image_url parts and check capabilities BEFORE branching on
+        # stream, so these errors are always a 400, never a mid-stream event.
         try:
             messages = await _decode_image_parts(
                 req.messages,
-                supports_vision=supports_vision,
-                supports_multi_image=supports_multi_image,
+                supports_vision=caps.get("supports_vision", False),
+                supports_multi_image=caps.get("supports_multi_image", False),
                 model_id=effective_id,
             )
         except _ImageDecodeError as e:
@@ -526,48 +364,15 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             return error_response(400, e.code, e.message)
 
         decoded_images = _decoded_message_images(messages)
+        fingerprint = await _fingerprint(effective_id)
 
-        # One catalog read per request, off the event loop.
-        from muse.core.provenance import lookup_revision, system_fingerprint
-        fingerprint = system_fingerprint(
-            await asyncio.to_thread(lookup_revision, effective_id)
-        )
-
-        kwargs = req.backend_kwargs()
-
-        # If the request asks for tool calling, warn when the loaded
-        # model isn't known to support it. Tool-call quality is a
-        # property of the model + chat_format combination; muse doesn't
-        # block the request, but a warning lets the user know structured
-        # tool_calls may not appear and the model may emit raw text in
-        # `content` instead.
-        if req.tools is not None:
-            # Read supports_tools from the manifest capabilities first (same
-            # source as the vision flags above) so resolver-pulled GGUFs,
-            # whose tool support lives in the synthesized manifest rather
-            # than on the instance, are gated correctly; fall back to the
-            # instance attribute for bundled scripts that set it directly.
-            supports = caps.get("supports_tools", getattr(model, "supports_tools", None))
-            if supports is False:
-                logger.warning(
-                    "model %s is not known to support tool calling; "
-                    "structured tool_calls may not appear in the response",
-                    getattr(model, "model_id", "?"),
-                )
-            elif supports is None:
-                logger.warning(
-                    "tool support for model %s is unknown; "
-                    "structured tool_calls may not appear in the response. "
-                    "If you know this model works, set "
-                    "capabilities.chat_format in its manifest "
-                    "(see docs/CHAT_COMPLETION.md)",
-                    getattr(model, "model_id", "?"),
-                )
+        def _stamped(obj: Any) -> Any:
+            return stamp(obj, model_id=effective_id, system_fingerprint=fingerprint)
 
         if not req.stream:
             def _call_chat():
                 with model._inference_lock:
-                    return model.chat(messages, **kwargs)
+                    return model.chat(messages, **fields)
             abandoned = False
             try:
                 result = await run_native_offload(
@@ -576,127 +381,77 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                         lambda _result: close_decoded_images(decoded_images)
                     ),
                 )
+            except BackendRequestError as e:
+                return _rejected(e)
             except asyncio.CancelledError:
                 abandoned = True
                 raise
             finally:
                 if not abandoned:
                     close_decoded_images(decoded_images)
-            return result_to_openai_dict(result, system_fingerprint=fingerprint)
-
-        def _error_event() -> dict:
-            # A structured mid-stream failure without backend paths, driver
-            # text, or secrets.
-            payload = {"error": {
-                "code": "internal_error",
-                "message": "chat streaming backend failed; see server logs",
-                "type": "server_error",
-            }}
-            return {"event": "error", "data": json.dumps(payload)}
+            return _stamped(result)
 
         return threaded_sse_response(
             lock=model._inference_lock,
-            open_stream=lambda: model.chat_stream(messages, **kwargs),
-            encode=lambda chunk: {
-                "data": chunk_to_sse_data(chunk, system_fingerprint=fingerprint),
-            },
+            open_stream=lambda: model.chat_stream(messages, **fields),
+            encode=lambda chunk: {"data": sse_data(_stamped(chunk))},
             done_events=({"data": DONE_SENTINEL},),
-            error_event=_error_event,
+            error_event=_stream_error_event("chat"),
             label="chat",
             queue_depth=_STREAM_QUEUE_DEPTH,
             poll_seconds=_STREAM_POLL_SECONDS,
             on_finish=lambda: close_decoded_images(decoded_images),
         )
 
-    async def _handle_completion(
-        req: TextCompletionRequest, *, llama_native: bool,
-    ):
+    async def _handle_completion(req: TextCompletionRequest, *, native: bool):
         model = registry.get_or_404(MODALITY, req.model)
         effective_id = model.model_id
 
-        try:
-            prompt = req.effective_prompt()
-        except ValueError as e:
-            return error_response(400, "invalid_prompt", str(e))
-
-        kwargs = req.backend_kwargs()
-
-        if not req.stream:
-            complete_fn = getattr(model, "complete", None)
-            if not callable(complete_fn):
-                return error_response(
-                    400,
-                    "completions_not_supported",
-                    f"model {effective_id!r} does not support text completions",
-                )
-
-            fingerprint = None
-            if not llama_native:
-                from muse.core.provenance import lookup_revision, system_fingerprint
-                fingerprint = system_fingerprint(
-                    await asyncio.to_thread(lookup_revision, effective_id)
-                )
-
-            def _call_complete():
-                with model._inference_lock:
-                    return complete_fn(prompt, **kwargs)
-
-            raw = await run_native_offload(_call_complete)
-            result = _normalize_completion_result(raw, model_id=effective_id)
-            if llama_native:
-                return completion_result_to_llama_dict(result)
-            return completion_result_to_openai_dict(
-                result, system_fingerprint=fingerprint,
+        if isinstance(req.prompt, list) and len(req.prompt) != 1:
+            return error_response(
+                400, "invalid_prompt",
+                "prompt must be a string or a list with exactly one string",
             )
+        fields = req.forwarded_fields(exclude={"prompt"})
+        rejected = _field_error(model, effective_id, fields)
+        if rejected is not None:
+            return rejected
 
-        complete_stream_fn = getattr(model, "complete_stream", None)
-        if not callable(complete_stream_fn):
+        method = "complete_stream" if req.stream else "complete"
+        backend = getattr(model, method, None)
+        if not callable(backend):
             return error_response(
                 400,
                 "completions_not_supported",
-                f"model {effective_id!r} does not support streaming text completions",
+                f"model {effective_id!r} does not support text completions",
             )
 
-        fingerprint = None
-        if not llama_native:
-            from muse.core.provenance import lookup_revision, system_fingerprint
-            fingerprint = system_fingerprint(
-                await asyncio.to_thread(lookup_revision, effective_id)
+        # The native shape has no system_fingerprint.
+        fingerprint = None if native else await _fingerprint(effective_id)
+
+        def _stamped(obj: Any) -> Any:
+            return stamp(
+                obj, model_id=effective_id, system_fingerprint=fingerprint,
+                fingerprint=not native,
             )
 
-        comp_id = f"cmpl-{uuid.uuid4().hex[:24]}"
-        created = int(time.time())
+        if not req.stream:
+            def _call_complete():
+                with model._inference_lock:
+                    return backend(req.prompt, native=native, **fields)
+            try:
+                result = await run_native_offload(_call_complete)
+            except BackendRequestError as e:
+                return _rejected(e)
+            return _stamped(result)
 
-        def _error_event() -> dict:
-            payload = {"error": {
-                "code": "internal_error",
-                "message": "completion streaming backend failed; see server logs",
-                "type": "server_error",
-            }}
-            return {"event": "error", "data": json.dumps(payload)}
-
-        def _encode_chunk(raw_chunk: Any) -> dict:
-            chunk = _normalize_completion_chunk(
-                raw_chunk,
-                model_id=effective_id,
-                comp_id=comp_id,
-                created=created,
-            )
-            if llama_native:
-                return {"data": completion_chunk_to_llama_sse_data(chunk)}
-            return {
-                "data": completion_chunk_to_sse_data(
-                    chunk, system_fingerprint=fingerprint,
-                ),
-            }
-
-        done_events = () if llama_native else ({"data": DONE_SENTINEL},)
         return threaded_sse_response(
             lock=model._inference_lock,
-            open_stream=lambda: complete_stream_fn(prompt, **kwargs),
-            encode=_encode_chunk,
-            done_events=done_events,
-            error_event=_error_event,
+            open_stream=lambda: backend(req.prompt, native=native, **fields),
+            encode=lambda chunk: {"data": sse_data(_stamped(chunk))},
+            # llama-server's native stream ends without a [DONE] line.
+            done_events=() if native else ({"data": DONE_SENTINEL},),
+            error_event=_stream_error_event("completion"),
             label="completion",
             queue_depth=_STREAM_QUEUE_DEPTH,
             poll_seconds=_STREAM_POLL_SECONDS,
@@ -704,10 +459,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
 
     @router.post("/v1/completions", responses=responses)
     async def text_completions(req: TextCompletionRequest):
-        return await _handle_completion(req, llama_native=False)
+        return await _handle_completion(req, native=False)
 
     @router.post("/completion", responses=responses)
     async def llama_completion(req: TextCompletionRequest):
-        return await _handle_completion(req, llama_native=True)
+        return await _handle_completion(req, native=True)
 
     return router

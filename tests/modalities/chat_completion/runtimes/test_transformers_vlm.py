@@ -235,9 +235,10 @@ def test_chat_text_only_returns_chat_result():
         model_id="vlm-test", hf_repo="any/vlm", device="cpu",
     )
     result = runtime.chat([{"role": "user", "content": "hi"}])
-    assert result.model_id == "vlm-test"
-    assert result.choices[0].message["content"] == "text reply"
-    assert result.choices[0].finish_reason == "stop"
+    assert result["object"] == "chat.completion"
+    assert result["model"] == "vlm-test"
+    assert result["choices"][0]["message"]["content"] == "text reply"
+    assert result["choices"][0]["finish_reason"] == "stop"
     # Processor was called WITHOUT images=
     proc_kwargs = processor.call_args.kwargs
     assert "images" not in proc_kwargs
@@ -269,9 +270,9 @@ def test_chat_completion_tokens_excludes_prompt():
         model_id="vlm", hf_repo="x", device="cpu",
     )
     result = runtime.chat([{"role": "user", "content": "x"}])
-    assert result.usage["prompt_tokens"] == 7
-    assert result.usage["completion_tokens"] == 13
-    assert result.usage["total_tokens"] == 20
+    assert result["usage"]["prompt_tokens"] == 7
+    assert result["usage"]["completion_tokens"] == 13
+    assert result["usage"]["total_tokens"] == 20
 
 
 def test_chat_max_tokens_kwarg_overrides_constructor_default():
@@ -283,6 +284,41 @@ def test_chat_max_tokens_kwarg_overrides_constructor_default():
     runtime.chat([{"role": "user", "content": "x"}], max_tokens=64)
     gen_kwargs = model_obj.generate.call_args.kwargs
     assert gen_kwargs["max_new_tokens"] == 64
+
+
+def test_chat_reports_length_when_max_tokens_is_reached():
+    import muse.modalities.chat_completion.runtimes.transformers_vlm as mod
+    _wire_runtime(mod, prompt_len=5, token_count=13)
+    runtime = mod.HFVisionLanguageModel(model_id="m", hf_repo="x", device="cpu")
+    result = runtime.chat([{"role": "user", "content": "x"}], max_tokens=8)
+    assert result["choices"][0]["finish_reason"] == "length"
+
+
+@pytest.mark.parametrize("fields, expected", [
+    ({}, {}),
+    ({"temperature": 0}, {"do_sample": False}),
+    ({"temperature": 0.7}, {"do_sample": True, "temperature": 0.7}),
+    ({"top_p": 0.9}, {"do_sample": True, "top_p": 0.9}),
+    ({"temperature": 0.5, "top_p": 0.9},
+     {"do_sample": True, "temperature": 0.5, "top_p": 0.9}),
+])
+def test_sampling_fields_are_honoured(fields, expected):
+    """generate() ignores temperature/top_p without do_sample; the runtime
+    sets it from the request so the fields take effect."""
+    import muse.modalities.chat_completion.runtimes.transformers_vlm as mod
+    _, model_obj = _wire_runtime(mod)
+    runtime = mod.HFVisionLanguageModel(model_id="m", hf_repo="x", device="cpu")
+    runtime.chat([{"role": "user", "content": "x"}], **fields)
+    gen_kwargs = model_obj.generate.call_args.kwargs
+    gen_kwargs.pop("max_new_tokens")
+    assert gen_kwargs == expected
+
+
+def test_runtime_declares_the_fields_it_honours():
+    import muse.modalities.chat_completion.runtimes.transformers_vlm as mod
+    assert mod.HFVisionLanguageModel.request_fields == frozenset(
+        {"max_tokens", "temperature", "top_p", "seed"},
+    )
 
 
 def test_supports_multi_image_flag_propagates():
@@ -310,12 +346,11 @@ def test_chat_stream_yields_chunks_then_final_finish_reason():
     )
     chunks = list(runtime.chat_stream([{"role": "user", "content": "x"}]))
     assert len(chunks) == 5
-    assert chunks[0].delta == {"role": "assistant"}
-    assert chunks[1].delta == {"content": "he"}
-    assert chunks[2].delta == {"content": "llo"}
-    assert chunks[3].delta == {"content": " world"}
-    assert chunks[4].finish_reason == "stop"
-    assert chunks[4].delta == {}
+    deltas = [c["choices"][0]["delta"] for c in chunks]
+    assert deltas == [{"role": "assistant"}, {"content": "he"}, {"content": "llo"},
+                      {"content": " world"}, {}]
+    assert chunks[4]["choices"][0]["finish_reason"] == "stop"
+    assert all(c["object"] == "chat.completion.chunk" for c in chunks)
 
 
 def test_chat_stream_calls_streamer_end_when_generate_raises():
@@ -481,8 +516,9 @@ def test_chat_stream_first_delta_carries_assistant_role():
     mod.TextIteratorStreamer = MagicMock(return_value=fake_streamer)
     runtime = mod.HFVisionLanguageModel(model_id="m", hf_repo="x", device="cpu")
     chunks = list(runtime.chat_stream([{"role": "user", "content": "x"}]))
-    assert chunks[0].delta == {"role": "assistant"}
-    assert [c.delta for c in chunks[1:]] == [{"content": "hi"}, {}]
+    assert [c["choices"][0]["delta"] for c in chunks] == [
+        {"role": "assistant"}, {"content": "hi"}, {},
+    ]
 
 
 def test_seed_does_not_leak_into_global_rng():

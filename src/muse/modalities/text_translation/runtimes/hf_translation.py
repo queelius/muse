@@ -41,7 +41,7 @@ AutoTokenizer: Any = None
 # Case-insensitive substring markers, first match wins. Order matters
 # only in that none of these markers overlap today; if a future family
 # name could collide with an existing marker, put the more specific
-# pattern first (mirrors the chat_formats.yaml precedent).
+# pattern first.
 _FAMILY_MARKERS: tuple[tuple[str, str], ...] = (
     ("m2m100", "m2m100"),
     ("nllb", "nllb"),

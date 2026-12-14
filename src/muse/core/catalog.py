@@ -201,6 +201,16 @@ def set_gpu_layers_override(model_id: str, n: int | None) -> None:
     _reset_known_models_cache()
 
 
+# Runtimes muse no longer ships. A catalog entry naming one fails at load
+# with this reason instead of an import error.
+REMOVED_BACKENDS = {
+    "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel": (
+        "the in-process llama-cpp-python chat runtime (LlamaCppModel), which "
+        "was removed; GGUF chat models now run on the managed llama-server"
+    ),
+}
+
+
 def _import_backend_module(module_path: str):
     """Local indirection for `importlib.import_module`.
 
@@ -454,9 +464,9 @@ def load_backend(model_id: str, **kwargs) -> Any:
 
     For resolver-pulled models, manifest.capabilities are merged into the
     kwargs (caller's explicit kwargs win). This lets generic runtimes
-    like LlamaCppModel pull `gguf_file`, `chat_template`, `context_length`
-    out of the persisted manifest without the worker having to know
-    those keys exist. `model_id` is also injected so generic runtimes
+    like LlamaServerModel pull `gguf_file`, `context_length`,
+    `parallel_slots` out of the persisted manifest without the worker
+    having to know those keys exist. `model_id` is also injected so generic runtimes
     (one class, many models) know which model they're loading.
     """
     catalog_known = known_models()
@@ -467,6 +477,13 @@ def load_backend(model_id: str, **kwargs) -> Any:
     entry = catalog_known[model_id]
     catalog = _read_catalog()
     entry_data = catalog[model_id]
+    removed = REMOVED_BACKENDS.get(entry.backend_path)
+    if removed is not None:
+        source = entry_data.get("source") or "<uri>"
+        raise RuntimeError(
+            f"model {model_id!r} uses {removed}. Remove the model and pull it "
+            f"again: `muse models remove {model_id}` then `muse pull {source}`"
+        )
     manifest = get_manifest(model_id)
     _validate_model_provenance(model_id, entry, entry_data, manifest)
     # Callers may opt out of publisher code. Enabling it or choosing its
@@ -518,7 +535,7 @@ def load_backend(model_id: str, **kwargs) -> Any:
     #      `muse models set-gpu-layers`)
     #   2. manifest `capabilities.n_gpu_layers` (already in `merged` via the
     #      capabilities splat above)
-    #   3. runtime default (-1 in LlamaCppModel: everything the GPU fits)
+    #   3. runtime default (-1: everything the GPU fits)
     # Applied AFTER the kwargs merge, like device_override, so the operator
     # pin also beats caller kwargs: it is a placement preference.
     gpu_layers = entry_data.get("gpu_layers_override")

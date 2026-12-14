@@ -15,7 +15,7 @@
 #     within the modality across bundled + curated models; pick the lower
 #     tier when unsure). See muse.core.model_notes.
 #   - Optional `capabilities:` mapping (URI entries only): runtime-specific
-#     overrides (e.g. `trust_remote_code: true`, `chat_format`,
+#     overrides (e.g. `trust_remote_code: true`, `parallel_slots`,
 #     `context_length`) that merge into the resolver-synthesized manifest
 #     at pull time. Overlay wins on collision.
 #   - Any entry enabling `trust_remote_code` must set `revision` to a full,
@@ -34,7 +34,7 @@
 # most consistently-available upstreams; lmstudio-community is also
 # well-maintained.
 
-# ---------- chat/completion (GGUF via llama-cpp-python) ----------
+# ---------- chat/completion (GGUF via llama-server) ----------
 
 - id: qwen3.5-4b-q4
   uri: hf://unsloth/Qwen3.5-4B-GGUF@q4_k_m
@@ -47,7 +47,6 @@
     - "Runs on CPU or a small GPU"
     - "Apache 2.0"
   limits:
-    - "Often ignores tool results in multi-step tool loops (llama-cpp formatting); prefer 9B+ for tools"
     - "Text only in muse: the GGUF runtime takes no image input"
     - "Small model: verify facts"
   quality_tier: good
@@ -132,10 +131,10 @@
   modality: chat/completion
   size_gb: 0.33
   description: "Borrowed Stars v2.1 NPC Qwen3.5 0.8B (Q4_K_M): compact NPC dialogue model, Apache 2.0"
-  summary: "Compact Qwen3.5 0.8B fine-tuned for Borrowed Stars NPC dialogue with continuous batching"
+  summary: "Compact Qwen3.5 0.8B fine-tuned for Borrowed Stars NPC dialogue"
   strengths:
     - "Tiny ~330 MB Q4_K_M footprint; runs fast on CPU or small GPU"
-    - "Configured for 4 parallel slots with prompt caching"
+    - "Four parallel slots, 2,048 tokens of context per request"
     - "Apache 2.0"
   limits:
     - "Domain-tuned for NPC dialogue; not a general-purpose assistant"
@@ -144,11 +143,8 @@
   capabilities:
     device: auto
     memory_gb: 0.6
-    parallel: 4
-    cont_batching: true
-    cache_prompt: true
-    no_jinja: true
-    context_length: 8192
+    parallel_slots: 4
+    context_length: 2048
 
 - id: borrowed-stars-npc-lfm2.5-350m
   uri: hf://queelius/borrowed-stars-npc-lfm2.5-350m-GGUF@q4_k_m
@@ -158,7 +154,7 @@
   summary: "Ultra-lightweight 350M LFM2.5 fine-tuned for low-latency Borrowed Stars NPC dialogue"
   strengths:
     - "Ultra-small ~220 MB Q4_K_M footprint; very fast on CPU or GPU"
-    - "Configured for 4 parallel slots with prompt caching"
+    - "Four parallel slots, 2,048 tokens of context per request"
   limits:
     - "Domain-tuned for NPC dialogue; not a general-purpose assistant"
     - "350M parameters: short, focused turns only"
@@ -166,20 +162,18 @@
   capabilities:
     device: auto
     memory_gb: 0.45
-    parallel: 4
-    cont_batching: true
-    cache_prompt: true
-    context_length: 8192
+    parallel_slots: 4
+    context_length: 2048
 
 - id: borrowed-stars-npc-gemma3-1b
   uri: hf://queelius/borrowed-stars-npc-gemma3-1b-32k-GGUF@q4_k_m
   modality: chat/completion
   size_gb: 0.50
   description: "Borrowed Stars v2.1 NPC Gemma 3 1B (Q4_K_M): expressive NPC dialogue model"
-  summary: "Gemma 3 1B fine-tuned for Borrowed Stars NPC dialogue with continuous batching"
+  summary: "Gemma 3 1B fine-tuned for Borrowed Stars NPC dialogue"
   strengths:
     - "Compact ~500 MB Q4_K_M footprint with stronger phrasing than sub-1B peers"
-    - "Configured for 4 parallel slots with prompt caching"
+    - "Four parallel slots, 2,048 tokens of context per request"
   limits:
     - "Domain-tuned for NPC dialogue; not a general-purpose assistant"
     - "Gemma Terms of Use apply"
@@ -187,10 +181,8 @@
   capabilities:
     device: auto
     memory_gb: 0.85
-    parallel: 4
-    cont_batching: true
-    cache_prompt: true
-    context_length: 8192
+    parallel_slots: 4
+    context_length: 2048
 
 # ---------- chat/completion: vision-language models (v0.42.0+) ----------
 # All transformers-runtime VLMs. Bundled smolvlm-256m-instruct is the

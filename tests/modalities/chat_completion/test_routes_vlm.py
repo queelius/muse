@@ -20,6 +20,25 @@ from muse.modalities.chat_completion import routes as routes_mod
 from muse.modalities.chat_completion.routes import build_router
 
 
+def chat_choice(*, index=0, message, finish_reason=None):
+    return {"index": index, "message": message, "finish_reason": finish_reason}
+
+
+def chat_result(*, id, model_id, created, choices, usage=None):
+    out = {"id": id, "object": "chat.completion", "created": created,
+           "model": model_id, "choices": choices}
+    if usage is not None:
+        out["usage"] = usage
+    return out
+
+
+def chat_chunk(*, id, model_id, created, choice_index=0, delta, finish_reason=None):
+    return {"id": id, "object": "chat.completion.chunk", "created": created,
+            "model": model_id,
+            "choices": [{"index": choice_index, "delta": delta,
+                         "finish_reason": finish_reason}]}
+
+
 def _make_data_url(size=(8, 8), color="red"):
     img = Image.new("RGB", size, color)
     buf = BytesIO()
@@ -37,14 +56,11 @@ class _FakeChatModel:
 
     def chat(self, messages, **kwargs):
         self.received_messages = messages
-        from muse.modalities.chat_completion.protocol import (
-            ChatChoice, ChatResult,
-        )
-        return ChatResult(
+        return chat_result(
             id="chatcmpl-test",
             model_id=self.model_id,
             created=0,
-            choices=[ChatChoice(
+            choices=[chat_choice(
                 index=0,
                 message={"role": "assistant", "content": "ok"},
                 finish_reason="stop",
@@ -169,37 +185,6 @@ def test_one_image_per_message_ok_for_multi_image_model():
         ],
     })
     assert r.status_code == 200
-
-
-def test_supports_tools_read_from_manifest_not_instance(caplog):
-    # Resolver-pulled GGUFs carry supports_tools in the synthesized manifest,
-    # not as an instance attr. The route must read it from the manifest: a
-    # manifest-declared supports_tools=True suppresses the "tool support
-    # unknown" warning even though the model instance lacks the attribute. (M6)
-    import logging
-
-    model = _FakeChatModel("gguf-tools", supports_vision=False)
-    assert not hasattr(model, "supports_tools")  # capability lives in manifest only
-
-    registry = ModalityRegistry()
-    registry.register(
-        "chat/completion", model,
-        manifest={"model_id": "gguf-tools",
-                  "capabilities": {"supports_tools": True}},
-    )
-    app = FastAPI()
-    app.include_router(build_router(registry))
-    client = TestClient(app)
-
-    with caplog.at_level(logging.WARNING):
-        r = client.post("/v1/chat/completions", json={
-            "model": "gguf-tools",
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [{"type": "function",
-                       "function": {"name": "f", "parameters": {}}}],
-        })
-    assert r.status_code == 200
-    assert not any("tool" in rec.message.lower() for rec in caplog.records)
 
 
 def test_invalid_content_part_missing_url_returns_400():
@@ -504,12 +489,9 @@ def test_resolver_pulled_vlm_capability_via_manifest():
         model_id = "resolver-pulled-vlm"
 
         def chat(self, messages, **_):
-            from muse.modalities.chat_completion.protocol import (
-                ChatChoice, ChatResult,
-            )
-            return ChatResult(
+            return chat_result(
                 id="x", model_id=self.model_id, created=0,
-                choices=[ChatChoice(
+                choices=[chat_choice(
                     index=0,
                     message={"role": "assistant", "content": "ok"},
                     finish_reason="stop",
