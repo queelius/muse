@@ -585,3 +585,32 @@ class TestConfigRows:
         assert config.get("server.default_max_concurrency") == 0
         assert config.get("server.queue_timeout_seconds") == 300.0
         assert config.get("server.max_queue_depth") == 256
+
+
+async def test_batch_waiters_do_not_fill_the_depth_direct_requests_are_checked_against(monkeypatch):
+    """Batch steps (limits=False) wait without counting toward max_queue_depth
+    for direct callers, but still show in depth()."""
+    import asyncio
+    from muse.cli_impl import queueing
+    monkeypatch.setattr(
+        queueing.config, "get",
+        lambda key, *a, **k: 2 if key == "server.max_queue_depth" else None)
+    gate = queueing.ConcurrencyGate()
+    assert await gate.acquire_slot("m", 1, deadline=None)          # holder
+    batch = [asyncio.ensure_future(gate.acquire_slot("m", 1, deadline=None, limits=False))
+             for _ in range(5)]
+    await asyncio.sleep(0)
+    assert gate.depth("m") == 5
+    direct = [asyncio.ensure_future(gate.acquire_slot("m", 1, deadline=None)) for _ in range(2)]
+    await asyncio.sleep(0)
+    assert gate.depth("m") == 7
+    with pytest.raises(queueing.QueueFull):                         # third direct waiter
+        await gate.acquire_slot("m", 1, deadline=None)
+    with gate.capacity_waiter("m", None, limits=False):
+        with pytest.raises(queueing.QueueFull):
+            with gate.capacity_waiter("m", None):
+                pass
+    for task in batch + direct:
+        task.cancel()
+    await asyncio.gather(*batch, *direct, return_exceptions=True)
+    assert gate.depth("m") == 0 and not gate._exempt

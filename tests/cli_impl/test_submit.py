@@ -563,14 +563,17 @@ class TestGatewaySharedQueue:
             assert state.concurrency_gate.depths() == {"fake-model": 1}
 
             async with _client(app) as c:
-                # The parked batch step fills the depth-1 queue: a direct
-                # request is refused, whatever headers it sends.
+                # The parked batch step does not count toward the depth a
+                # direct request is checked against, so the direct request
+                # is admitted to the queue. It then hits the 0.1 s wait
+                # limit, whatever headers it sends: no header grants the
+                # batch exemption.
                 for headers in ({}, {BATCH_STEP_SCOPE_KEY: "true"},
                                 {"X-Muse-Batch-Step": "1", "X-Muse-Internal-Submit": "x"}):
                     r = await c.post("/v1/audio/speech", headers=headers,
                                      json={"model": "fake-model", "input": "y"})
                     assert r.status_code == 503
-                    assert r.json()["error"]["code"] == "queue_full"
+                    assert r.json()["error"]["code"] == "queue_timeout"
 
             capacity.allowed.add("fake-model")
             state.capacity_notifier.notify(loaded_models=["fake-model"])

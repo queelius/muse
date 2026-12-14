@@ -64,6 +64,11 @@ class ConcurrencyGate:
         self._caps: dict[str, int] = {}
         self._parked: dict[str, int] = {}
         self._entered: dict[str, int] = {}
+        # Batch steps (limits=False) currently waiting, per model. They show
+        # in depth()/depths() but are left out of the depth a direct request
+        # is checked against, so batches cannot make max_queue_depth refuse
+        # direct callers.
+        self._exempt: dict[str, int] = {}
         # Permits still to retire after a live cap decrease (see class doc).
         self._retire: dict[str, int] = {}
         # Captured on every acquire_slot so release_slot can
@@ -108,21 +113,34 @@ class ConcurrencyGate:
     ):
         """Account for requests parked on capacity or another model loader.
 
-        limits=False (batch steps) still counts the waiter but never refuses it.
+        limits=False (batch steps) is never refused, and does not count
+        toward the depth a direct request is checked against.
         """
         with self._mutex:
-            depth = max(0, self._entered.get(model_id, 0) - self._caps.get(model_id, 0))
-            depth += self._parked.get(model_id, 0)
             if limits:
-                self._check_depth(model_id, depth, max_queue_depth)
+                depth = max(0, self._entered.get(model_id, 0) - self._caps.get(model_id, 0))
+                depth += self._parked.get(model_id, 0)
+                self._check_depth(
+                    model_id, depth - self._exempt.get(model_id, 0), max_queue_depth)
+            else:
+                self._exempt_add_locked(model_id, 1)
             self._parked[model_id] = self._parked.get(model_id, 0) + 1
         try:
             yield
         finally:
             with self._mutex:
+                if not limits:
+                    self._exempt_add_locked(model_id, -1)
                 self._parked[model_id] -= 1
                 if self._parked[model_id] == 0:
                     del self._parked[model_id]
+
+    def _exempt_add_locked(self, model_id: str, delta: int) -> None:
+        count = self._exempt.get(model_id, 0) + delta
+        if count > 0:
+            self._exempt[model_id] = count
+        else:
+            self._exempt.pop(model_id, None)
 
     @staticmethod
     def _check_depth(model_id: str, depth: int, max_queue_depth: int | None) -> None:
@@ -184,7 +202,8 @@ class ConcurrencyGate:
         entered = self._entered.get(model_id, 0)
         excess = entered - cap
         if excess >= 0 and limits:
-            self._check_depth(model_id, excess + self._parked.get(model_id, 0), max_queue_depth)
+            depth = excess + self._parked.get(model_id, 0) - self._exempt.get(model_id, 0)
+            self._check_depth(model_id, depth, max_queue_depth)
         self._entered[model_id] = entered + 1
 
     async def _acquire_permit(
@@ -262,6 +281,8 @@ class ConcurrencyGate:
         # depth bound.
         with self._mutex:
             self._check_and_enter_locked(model_id, cap, max_queue_depth, limits)
+            if not limits:
+                self._exempt_add_locked(model_id, 1)
         try:
             await self._acquire_permit(sem, model_id, deadline)
         except BaseException:
@@ -270,6 +291,10 @@ class ConcurrencyGate:
             # acquired on any of these paths, so nothing to release.
             self._decr_entered(model_id)
             raise
+        finally:
+            if not limits:
+                with self._mutex:
+                    self._exempt_add_locked(model_id, -1)
         # Success: entered stays incremented and the semaphore is held until
         # release_slot decrements + releases.
         return True

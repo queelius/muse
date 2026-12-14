@@ -130,7 +130,9 @@ The rules are:
    to the same route. Submit has no ordering rules of its own.
 5. A batch step does not time out in the shared queue and is not refused
    by `server.max_queue_depth`. It waits until it is served or its batch is
-   cancelled.
+   cancelled. Waiting batch steps do not count toward the depth a direct
+   request is checked against, so batches cannot crowd direct callers out.
+   A server holds at most 100 batches of 100 steps.
 6. On a model that declares no concurrency cap, batch steps run one at a
    time, so the rest wait in the shared queue rather than inside the worker.
 
