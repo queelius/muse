@@ -57,7 +57,7 @@ def main(service: str, action: str, *keys: str) -> None:
     from muse.core import config
 
     try:
-        if keys:
+        if action != "url" and keys:
             config.set_values({f"server.{key.lower()}": os.environ[key] for key in keys})
         cfg = config.Config(strict=True)
         host, port = cfg.get("server.host"), cfg.get("server.port")
@@ -65,10 +65,14 @@ def main(service: str, action: str, *keys: str) -> None:
         raise SystemExit(str(exc)) from exc
 
     if action == "url":
+        if "HOST" in keys:
+            host = os.environ["HOST"]
+        if "PORT" in keys:
+            port = os.environ["PORT"]
         host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
         if ":" in host:
             host = f"[{host}]"
-        print(f"http://{host}:{os.getenv('PORT') or port}")
+        print(f"http://{host}:{port}")
         return
 
     print(config.config_path())

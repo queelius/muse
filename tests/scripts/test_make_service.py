@@ -21,9 +21,10 @@ def make(tmp_path):
     env = dict(HOME=str(tmp_path), PATH=f"{tmp_path}:{os.environ['PATH']}",
                PYTHONPATH=str(ROOT / "src"), MUSE_CONFIG=str(tmp_path / "custom.yaml"))
 
-    def run(*args, ok=True):
+    def run(*args, ok=True, extra_env=None):
+        run_env = {**env, **(extra_env or {})}
         result = subprocess.run(
-            ["make", f"PYTHON={sys.executable}", *args], cwd=ROOT, env=env,
+            ["make", f"PYTHON={sys.executable}", *args], cwd=ROOT, env=run_env,
             capture_output=True, text=True, timeout=30,
         )
         assert (result.returncode == 0) == ok, result.stdout + result.stderr
@@ -76,9 +77,16 @@ def test_start_dev_stays_in_foreground(make, tmp_path):
 def test_probe_port_override_is_temporary(make, tmp_path):
     make("llms", "PORT=8200")
     make("llms")
+    make("llms", extra_env={"PORT": "9999"})
     assert (tmp_path / "calls").read_text().splitlines() == [
-        "-fsS http://127.0.0.1:8200/llms.txt", "-fsS http://127.0.0.1:8000/llms.txt",
+        "-fsS http://127.0.0.1:8200/llms.txt",
+        "-fsS http://127.0.0.1:8000/llms.txt",
+        "-fsS http://127.0.0.1:8000/llms.txt",
     ]
+
+
+def test_update_requires_installed_service(make):
+    assert "make service-install" in make("update", ok=False)
 
 
 def test_service_commands_leave_unrelated_units_alone(make, tmp_path):
