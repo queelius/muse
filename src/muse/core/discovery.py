@@ -124,16 +124,31 @@ def discover_models(dirs: list[Path]) -> dict[str, DiscoveredModel]:
     return found
 
 
-def modality_dirs() -> list[Path]:
-    """Modality scan roots: the bundled tree, then `$MUSE_MODALITIES_DIR`.
-
-    Every discovery surface (worker routers, HF plugins, the AST-read
-    seams) walks these roots in this order, so first-found-wins on a
-    MODALITY tag collision means bundled shadows the env dir.
-    """
+def _base_modality_dirs() -> list[Path]:
+    """The bundled tree, then `$MUSE_MODALITIES_DIR`."""
     bundled = Path(__file__).resolve().parents[1] / "modalities"
     env = config.get("paths.modalities_dir")
     return [bundled] + ([Path(env)] if env else [])
+
+
+def modality_dirs() -> list[Path]:
+    """Modality scan roots: the bundled tree, `$MUSE_MODALITIES_DIR`, then
+    the roots of modalities installed `github://` packages bring.
+
+    Every discovery surface (worker routers, HF plugins, the AST-read
+    seams) walks these roots in this order, so first-found-wins on a
+    MODALITY tag collision means bundled shadows the env dir. Package
+    roots follow the catalog (see `muse.core.packages`), so a pull or
+    removal changes this list without a restart.
+    """
+    from muse.core.packages import installed_modality_roots
+
+    return _base_modality_dirs() + list(installed_modality_roots())
+
+
+def base_modality_tags() -> list[str]:
+    """The MODALITY tags of the bundled tree and `$MUSE_MODALITIES_DIR`."""
+    return sorted(tag for tag, _ in _modality_inits(_base_modality_dirs(), "base_modality_tags"))
 
 
 def _modality_inits(dirs: list[Path], label: str):
@@ -186,11 +201,25 @@ def _ast_extract_modality(init_py: Path) -> str | None:
 def _reset_model_optional_paths_cache() -> None:
     """Test seam: clear the memoized default (dirs=None) scans behind
     model_optional_paths() and the other AST-read declaration seams."""
+    global _CACHED_DIRS
     _DECLARATION_CACHE.clear()
     _SEAM_RESULT_CACHE.clear()
+    _CACHED_DIRS = None
 
 
 _SEAM_RESULT_CACHE: dict[str, Any] = {}
+# The `modality_dirs()` the default-scan caches were built against. A
+# package pull or removal changes the list, which drops both caches.
+_CACHED_DIRS: tuple[Path, ...] | None = None
+
+
+def _sync_default_caches() -> None:
+    global _CACHED_DIRS
+    dirs = tuple(modality_dirs())
+    if dirs != _CACHED_DIRS:
+        _DECLARATION_CACHE.clear()
+        _SEAM_RESULT_CACHE.clear()
+        _CACHED_DIRS = dirs
 
 
 def _memoize_default_scan(fn):
@@ -203,6 +232,7 @@ def _memoize_default_scan(fn):
     def wrapper(dirs: list[Path] | None = None):
         if dirs is not None:
             return fn(dirs)
+        _sync_default_caches()
         if fn.__name__ not in _SEAM_RESULT_CACHE:
             _SEAM_RESULT_CACHE[fn.__name__] = fn(None)
         result = _SEAM_RESULT_CACHE[fn.__name__]
@@ -243,8 +273,16 @@ def _ast_extract_literal(init_py: Path, name: str) -> Any:
     """The literal value of a top-level `NAME = <literal>` in an __init__.py,
     without exec; None when absent, computed, or unparsable."""
     try:
-        tree = ast.parse(init_py.read_text())
-    except (OSError, SyntaxError):
+        return literal_from_source(init_py.read_text(), name)
+    except OSError:
+        return None
+
+
+def literal_from_source(source: str, name: str) -> Any:
+    """`_ast_extract_literal` over source text (no file, no exec)."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
         return None
     for node in tree.body:
         if not isinstance(node, ast.Assign):
@@ -260,9 +298,11 @@ def _ast_extract_literal(init_py: Path, name: str) -> Any:
 def _declarations(name: str, dirs: list[Path] | None) -> list[tuple[str, Any]]:
     """[(modality tag, literal NAME)] per modality package, first-found-wins
     per tag. The default scan (dirs=None, over `modality_dirs()`) is
-    memoized for the process lifetime: modality packages cannot change at
-    runtime, and the gateway consults these on the request path."""
+    memoized until that list changes (a package pull or removal); the
+    gateway consults these on the request path."""
     use_cache = dirs is None
+    if use_cache:
+        _sync_default_caches()
     if use_cache and name in _DECLARATION_CACHE:
         return _DECLARATION_CACHE[name]
     out: list[tuple[str, Any]] = []
@@ -400,6 +440,44 @@ def _valid_discovery(value: Any) -> bool:
     )
 
 
+def _top_level_names(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update((a.asname or a.name).split(".")[0] for a in node.names)
+        elif isinstance(node, ast.Assign):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+    return names
+
+
+def check_modality_source(source: str) -> tuple[str, bool]:
+    """Read a modality package's ``__init__.py`` text the way discovery does.
+
+    Without executing it, require a literal ``MODALITY`` string, a
+    well-formed literal ``DISCOVERY`` and a top-level ``build_router``.
+    Returns ``(MODALITY, defines build_light_router)``; raises ValueError
+    naming what is missing.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError) as exc:
+        raise ValueError(f"__init__.py does not parse: {exc}") from None
+    tag = literal_from_source(source, "MODALITY")
+    if not isinstance(tag, str) or not tag:
+        raise ValueError("__init__.py has no literal MODALITY string")
+    if not _valid_discovery(literal_from_source(source, "DISCOVERY")):
+        raise ValueError(
+            "__init__.py has no well-formed literal DISCOVERY "
+            "(see docs/MODALITIES.md, Adding a modality)"
+        )
+    names = _top_level_names(tree)
+    if "build_router" not in names:
+        raise ValueError("__init__.py does not define or import build_router")
+    return tag, "build_light_router" in names
+
+
 @_memoize_default_scan
 def modality_discovery(dirs: list[Path] | None = None) -> dict[str, dict]:
     """{modality tag: DISCOVERY dict} for every modality package that exports
@@ -510,6 +588,21 @@ def discover_modalities(dirs: list[Path]) -> dict[str, Callable]:
     First-found-wins on MODALITY tag collision. Returns {tag: build_router}.
     """
     return {tag: module.build_router for tag, module in _modality_packages(dirs)}
+
+
+def modality_package(tag: str) -> Any | None:
+    """The imported modality package exporting MODALITY ``tag`` (first found
+    over `modality_dirs()`, so bundled, env and package modalities alike),
+    or None. Only that package is imported; one inside the muse tree is
+    imported under its canonical name."""
+    for found, init_py in _modality_inits(modality_dirs(), "modality_package"):
+        if found != tag:
+            continue
+        canonical = _canonical_module_name(init_py.parent)
+        if canonical is not None:
+            return importlib.import_module(canonical)
+        return _load_package(init_py.parent)
+    return None
 
 
 class LightHooks(NamedTuple):

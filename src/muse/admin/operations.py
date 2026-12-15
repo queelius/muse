@@ -62,8 +62,8 @@ def _colocation_group(model_id: str) -> str | None:
          sharing and millisecond adapter hot-swap.
       2. ``llama_server``: thin Python proxies over supervised ``llama-server``
          GGUF subprocesses (identical ``muse[server]`` deps, zero PyTorch).
-      3. ``weightless:<sorted_extras>``: weightless CPU/DSP models with
-         identical ``pip_extras``.
+      3. ``weightless:<sorted_extras>``: bundled weightless CPU/DSP models
+         with identical ``pip_extras`` (never ``github://`` packages).
     """
     from muse.core import config  # noqa: PLC0415
     from muse.core.placement import LLAMA_SERVER_BACKEND  # noqa: PLC0415
@@ -98,7 +98,9 @@ def _colocation_group(model_id: str) -> str | None:
     if backend_path == LLAMA_SERVER_BACKEND:
         return "llama_server"
 
-    if manifest.get("weights") == "none":
+    # A package model imports its code from its own venv's checkout, so it
+    # never shares a worker.
+    if manifest.get("weights") == "none" and "package" not in manifest:
         extras = tuple(sorted(str(x) for x in (getattr(entry, "pip_extras", ()) or ())))
         return f"weightless:{','.join(extras)}"
 

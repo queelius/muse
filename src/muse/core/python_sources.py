@@ -184,13 +184,29 @@ def _source_timeout(deadline: float, command: Sequence[str]) -> float:
     return remaining
 
 
+def fetch_remote(url: str) -> str:
+    """The network seam: the remote git contacts for a reviewed GitHub URL.
+
+    Every fetch of a reviewed source or a `github://` package goes through
+    the URL this returns. Production contacts the URL itself; tests replace
+    this function with one returning a `file://` URL of a local repository.
+    """
+    return url
+
+
 def _run_source_git(
     checkout: Path,
     args: Sequence[str],
     *,
     deadline: float,
+    remote: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    command = ["git", *_GIT_SAFE_CONFIG, "-C", str(checkout), *args]
+    # A command that contacts `remote` may use exactly that URL's transport.
+    protocol = (
+        ("-c", f"protocol.{remote.split('://', 1)[0]}.allow=always")
+        if remote is not None else ()
+    )
+    command = ["git", *_GIT_SAFE_CONFIG, *protocol, "-C", str(checkout), *args]
     # A reviewed URL is meaningless if inherited user configuration can
     # rewrite it, redirect the worktree/object database, or register checkout
     # filters. Preserve ordinary process/TLS/proxy environment while removing
@@ -225,8 +241,9 @@ def _source_git_output(
     args: Sequence[str],
     *,
     deadline: float,
+    remote: str | None = None,
 ) -> str:
-    result = _run_source_git(checkout, args, deadline=deadline)
+    result = _run_source_git(checkout, args, deadline=deadline, remote=remote)
     return (result.stdout or "").strip()
 
 
@@ -277,7 +294,7 @@ def _validate_git_checkout(
     actual_url = _source_git_output(
         checkout, ("remote", "get-url", "origin"), deadline=deadline,
     )
-    if actual_url != spec.url:
+    if actual_url != fetch_remote(spec.url):
         raise RuntimeError(
             f"Python source {spec.name!r} origin changed: {actual_url!r}"
         )
@@ -350,10 +367,11 @@ def _materialize_git_source(
         return target
 
     temp = Path(tempfile.mkdtemp(prefix=f".{spec.revision}.", dir=name_root))
+    remote = fetch_remote(spec.url)
     try:
         _run_source_git(temp, ("init", "--quiet"), deadline=deadline)
         _run_source_git(
-            temp, ("remote", "add", "origin", spec.url), deadline=deadline,
+            temp, ("remote", "add", "origin", remote), deadline=deadline,
         )
         _run_source_git(
             temp, ("sparse-checkout", "init", "--cone"), deadline=deadline,
@@ -368,6 +386,7 @@ def _materialize_git_source(
                 "origin", spec.revision,
             ),
             deadline=deadline,
+            remote=remote,
         )
         _run_source_git(
             temp, ("checkout", "--quiet", "--detach", "FETCH_HEAD"),
@@ -583,3 +602,102 @@ def install_python_sources(
                         spec.name, exc,
                     )
     return tuple(installed)
+
+
+_REF_READ_TIMEOUT = 300
+
+
+def github_repo_url(owner: str, repo: str) -> str:
+    """The reviewed HTTPS URL of one GitHub repository."""
+    url = f"https://github.com/{owner}/{repo}.git"
+    if not _GITHUB_GIT_URL_RE.fullmatch(url):
+        raise ValueError(f"not a GitHub owner/repository: {owner}/{repo}")
+    return url
+
+
+def read_at_commit(
+    url: str, revision: str | None, paths: Sequence[str],
+) -> tuple[str, dict[str, str | None]]:
+    """Resolve ``revision`` to one commit and read text files at that commit.
+
+    ``revision`` is a full commit, a branch or a tag; None means the
+    repository's default branch. A name that is both a branch and a tag is
+    refused, as is an unknown revision or an abbreviated commit
+    (``RevisionError``). Each path maps to its text, or None when the commit
+    has no regular file there. Only git objects are read: nothing is checked
+    out and no repository code runs.
+    """
+    from muse.core.resolvers import RevisionError
+
+    remote = fetch_remote(url)
+    deadline = time.monotonic() + _REF_READ_TIMEOUT
+    with tempfile.TemporaryDirectory(prefix="muse-git-read-") as raw:
+        repo = Path(raw)
+        _run_source_git(repo, ("init", "--quiet", "--bare"), deadline=deadline)
+        _run_source_git(repo, ("remote", "add", "origin", remote), deadline=deadline)
+        if revision is None:
+            refspec = "HEAD"
+        else:
+            listing = _source_git_output(
+                repo, ("ls-remote", "origin"), deadline=deadline, remote=remote,
+            )
+            refs = {
+                name for _sha, _tab, name in
+                (line.partition("\t") for line in listing.splitlines())
+            }
+            matches = [
+                ref for ref in (f"refs/heads/{revision}", f"refs/tags/{revision}")
+                if ref in refs
+            ]
+            if len(matches) > 1:
+                raise RevisionError(
+                    f"revision {revision!r} names both a branch and a tag in "
+                    f"{url}; pass the full commit instead"
+                )
+            if matches:
+                refspec = matches[0]
+            elif COMMIT_RE.fullmatch(revision):
+                refspec = revision
+            else:
+                raise RevisionError(
+                    f"revision {revision!r} is not a branch, a tag or a full "
+                    f"40-character commit of {url}"
+                )
+        try:
+            _run_source_git(
+                repo,
+                ("fetch", "--depth", "1", "--filter=blob:none", "--no-tags",
+                 "origin", refspec),
+                deadline=deadline, remote=remote,
+            )
+        except subprocess.CalledProcessError as exc:
+            if revision is not None and refspec == revision:
+                raise RevisionError(f"commit {revision} is not in {url}") from exc
+            raise
+        commit = _source_git_output(
+            repo, ("rev-parse", "--verify", "FETCH_HEAD^{commit}"), deadline=deadline,
+        )
+        if not COMMIT_RE.fullmatch(commit) or (
+            revision is not None and refspec == revision and commit != revision
+        ):
+            raise RevisionError(f"{url} did not return commit {revision or 'HEAD'}")
+        texts: dict[str, str | None] = {}
+        for path in paths:
+            obj = f"{commit}:{path}"
+            if not _object_exists(repo, obj, deadline, remote) or _source_git_output(
+                repo, ("cat-file", "-t", obj), deadline=deadline, remote=remote,
+            ) != "blob":
+                texts[path] = None
+                continue
+            texts[path] = _run_source_git(
+                repo, ("cat-file", "blob", obj), deadline=deadline, remote=remote,
+            ).stdout
+        return commit, texts
+
+
+def _object_exists(repo: Path, obj: str, deadline: float, remote: str) -> bool:
+    try:
+        _run_source_git(repo, ("cat-file", "-e", obj), deadline=deadline, remote=remote)
+    except subprocess.CalledProcessError:
+        return False
+    return True

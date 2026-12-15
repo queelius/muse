@@ -61,6 +61,7 @@ from muse.core.catalog_models import (
     known_models,
     list_known,
 )
+from muse.core.packages import is_package_entry, verify_installed
 from muse.core.catalog_pull import (
     _bundled_download_spec,
     _installed_muse_requirement,
@@ -363,10 +364,16 @@ def _validate_resolver_catalog_provenance(
             mismatches.append("artifact receipt")
         if expected_revision:
             primary_repo = manifest.get("hf_repo")
+            # The primary revision is the Hub repo's commit, or a code
+            # package's commit (its `git` receipt item).
             primary_revisions = {
                 item.get("revision")
                 for item in expected_receipt
-                if isinstance(item, dict) and item.get("repo_id") == primary_repo
+                if isinstance(item, dict) and (
+                    item.get("kind") == "git"
+                    if "package" in manifest
+                    else item.get("repo_id") == primary_repo
+                )
             } if isinstance(expected_receipt, list) else set()
             if expected_revision not in primary_revisions:
                 mismatches.append("manifest artifact receipt")
@@ -398,6 +405,8 @@ def _validate_model_provenance(
     _validate_remote_code_catalog_pins(model_id, manifest, entry_data)
     _validate_resolver_catalog_provenance(model_id, manifest, entry_data)
     _validate_bundled_catalog_provenance(model_id, entry, entry_data)
+    if is_package_entry(entry_data):
+        verify_installed(model_id, manifest, entry_data)
 
 
 def _stat_if_present(path: str) -> os.stat_result | None:

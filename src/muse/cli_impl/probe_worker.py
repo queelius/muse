@@ -335,11 +335,12 @@ def _run_inference(backend, entry, device: str, cuda) -> tuple[str, int]:
 
 
 def _read_probe_defaults(modality: str) -> dict:
-    """Look up PROBE_DEFAULTS on the modality package; fallback if missing."""
+    """Look up PROBE_DEFAULTS on the modality package (found by discovery,
+    wherever it is installed); fallback if missing."""
     try:
-        import importlib  # noqa: PLC0415
-        module_name = "muse.modalities." + modality.replace("/", "_")
-        mod = importlib.import_module(module_name)
+        from muse.core.discovery import modality_package  # noqa: PLC0415
+
+        mod = modality_package(modality)
         defaults = getattr(mod, "PROBE_DEFAULTS", None)
         if defaults is not None:
             return defaults

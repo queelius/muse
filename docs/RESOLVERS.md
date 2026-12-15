@@ -7,12 +7,13 @@ downloader function) so muse can pull the model without a hand-written
 
 Use a [model script](MODEL_SCRIPTS.md) when a backend needs custom code.
 Use a resolver for a family of models sharing a runtime. Muse ships
-resolvers for Hugging Face and local GGUF files.
+resolvers for Hugging Face, local GGUF files and code packages on GitHub.
 
 ## Providers
 
-A provider is a resolver registered under one URI scheme. Muse ships two:
-`hf://` (Hugging Face Hub) and `file://` (local GGUF files). Every
+A provider is a resolver registered under one URI scheme. Muse ships three:
+`hf://` (Hugging Face Hub), `file://` (local GGUF files) and `github://`
+(code packages, see [GitHub packages](#github-packages)). Every
 provider follows one contract, written in `muse.core.resolvers.Resolver`:
 
 1. **Options.** A provider lists the shared options it honours:
@@ -25,12 +26,13 @@ provider follows one contract, written in `muse.core.resolvers.Resolver`:
    reported in `X-Muse-Model-Revision`. An unknown revision is an error
    (exit 2) and nothing is downloaded.
 3. **Identity.** `resolve` returns an immutable identity: a 40-character
-   commit for the Hub, or a SHA-256 for every local file.
+   commit for the Hub or GitHub, or a SHA-256 for every local file.
 
 | Provider | Options | Identity |
 |---|---|---|
 | `hf://` | `modality`, `revision`, `base` | Hub commit |
 | `file://` | `modality` | SHA-256 of each shard |
+| `github://` | `revision` | Git commit, plus a SHA-256 of the installed files |
 
 `file://` refuses `--revision`. A local file has no revisions; muse
 identifies it by the hashes of its contents, recorded at pull time.
@@ -66,8 +68,148 @@ The CLI says which happened: `<id> installed at revision <commit>`,
 The installed providers and their options are published in
 `GET /v1/capabilities` (`server.pull`) and in one line of `/llms.txt`.
 
-A `github://` provider, for model scripts and modality packages kept in a
-GitHub repository at a commit, is planned. It is not part of this release.
+## GitHub packages
+
+A GitHub repository can offer muse one or more packages. Each package
+provides one model and, optionally, the modality package that model serves.
+The repository describes them in a `muse.yaml` file at its root. Muse reads
+that header as data at a pinned commit, the way it reads a GGUF header, and
+then installs the code with the same mechanism for every package.
+
+```bash
+muse pull github://acme/muse-tools/pixel-tools --revision v1.2.0
+muse pull github://acme/muse-tools/shout          # default branch
+```
+
+### URI and options
+
+- The URI is `github://owner/repo/<package id>`. A URI without a package id
+  works only when the header declares exactly one package. Otherwise the
+  error lists the package ids.
+- `--revision` takes a commit, a tag or a branch. Muse resolves it to one
+  full commit before anything is installed, and stores only that commit.
+  A name that is both a branch and a tag is an error, as is an abbreviated
+  commit. Without `--revision` the pull uses the default branch. A curated
+  entry pins its commit with `revision:`.
+- `--modality` and `--base` are refused with a reason. The header declares
+  the modality, and a package is not a LoRA adapter.
+- `--id` installs the model under another catalog id, as for any provider.
+- A bare-id re-pull (`muse pull <id>`) reinstalls the installed commit.
+
+### The header
+
+The schema is strict. An unknown key or a wrong type is an error that names
+the file and the key.
+
+| Key | Required | Meaning |
+|---|---|---|
+| `packages` | yes | A non-empty list of packages. |
+| `packages[].id` | yes | Lowercase id used in the URI. Unique in the file. |
+| `packages[].model` | yes | The model the package provides (below). |
+| `packages[].modality.path` | no | Directory of a modality package the package brings. |
+| `model.model_id` | yes | Catalog id. Unique in the file. |
+| `model.modality` | yes | Modality tag. It must equal the `MODALITY` of the package's own modality, or name an installed modality. |
+| `model.path` | yes | Directory holding the model code. It is a Python package. |
+| `model.entry` | yes | `module:Class` of the `Model` class. The module starts with the directory name of `path`. |
+| `model.weights` | yes | `none`, or `hf://owner/repo@<full 40-character commit>`. |
+| `model.capabilities` | yes | Passed to the `Model` constructor. `weights: none` requires a positive `memory_gb`. |
+| `model.requirements` | no | pip requirements installed into the model's venv. |
+| `model.description`, `license`, `summary`, `strengths`, `limits`, `quality_tier` | no | Shown in `/v1/models` and `/v1/capabilities`. |
+
+Paths are relative to the repository root and the last directory name is a
+Python identifier. A modality directory must export `MODALITY`,
+`build_router` and a literal `DISCOVERY`, exactly as a bundled modality does
+(see [adding a modality](MODALITIES.md#adding-a-modality)).
+
+A complete example with two packages:
+
+```yaml
+packages:
+  # A model in a modality muse already has.
+  - id: echo-tools
+    model:
+      model_id: echo-tools
+      modality: audio/process
+      path: echo_tools
+      entry: echo_tools.model:Model
+      requirements: ["numpy", "scipy"]
+      weights: none
+      description: Echo and delay effects. CPU, no weights.
+      license: MIT
+      quality_tier: good
+      capabilities:
+        device: cpu
+        memory_gb: 0.5
+        supports_echo: true
+
+  # A model that brings its own modality with new routes.
+  - id: shout
+    model:
+      model_id: shout
+      modality: text/shout
+      path: shout
+      entry: shout.model:Model
+      weights: hf://acme/shout-weights@0123456789abcdef0123456789abcdef01234567
+      license: Apache-2.0
+      capabilities:
+        device: auto
+        memory_gb: 2.0
+    modality:
+      path: modalities/text_shout
+```
+
+### Resolve, install and load
+
+1. **Resolve.** Muse fetches the commit's git objects and reads
+   `muse.yaml`, and the modality's `__init__.py` when the package brings one.
+   It parses both without running them. It checks the `MODALITY` literal,
+   the `DISCOVERY` literal and that `build_router` is defined.
+2. **Checks before install.** A model id that names a bundled script, or a
+   catalog entry from another source, is refused. A modality tag that the
+   bundled tree or `$MUSE_MODALITIES_DIR` already has is refused. Another
+   package may bring the same modality only from the same repository,
+   commit and directory.
+3. **Notice.** The pull log states the repository and commit and that muse
+   will execute the package's code with the server's privileges. There is
+   no sandbox. Pull is an admin operation.
+4. **Install.** Muse checks out only the declared directories at the
+   commit, into the model's venv under `muse-sources/`, using the same
+   sparse checkout as a manifest's `python_sources`. A `.pth` file puts the
+   model directory's parent on the venv's import path. pip installs the
+   requirements. `weights: none` creates an empty `local_dir`. Hub weights
+   download through the normal Hub path at the pinned commit.
+5. **Record.** The catalog stores the URI as `source`, the commit as
+   `revision`, and a receipt item
+   `{kind: git, repo, revision, paths, files_sha256}`. `files_sha256` is a
+   SHA-256 over every installed file of the declared directories, in sorted
+   order, with `__pycache__` skipped.
+6. **Load.** Before a model loads, and before its modality is offered to
+   discovery, muse recomputes the hash. A mismatch is a load error that says
+   to pull again.
+
+Provenance reports the code commit as `X-Muse-Model-Revision`. The
+components in `/v1/capabilities` are a `code` component for
+`github.com/owner/repo` at the commit, plus a `weights` component for Hub
+weights. `X-Muse-Model-Artifacts` is a digest over the components and the
+file hash.
+
+### A new modality without a restart
+
+The gateway reads modality routes from `muse.core.discovery`. The scan
+roots include the modality directory of every installed package, and the
+caches follow the catalog file. So after a pull, `/v1/capabilities`,
+`/llms.txt`, `/openapi.json`, the generated MCP tools and the gateway's
+route check all show the new modality, and its first request starts a
+worker that mounts its router. No restart is needed. The one exception is a
+modality that also exports `build_light_router`: the gateway mounts those
+model-free routes at startup, so that pull says to restart `muse serve`.
+
+### Removal
+
+`muse models remove <id>` drops the catalog entry, which removes the
+model's modality from discovery unless another installed model brings the
+same one. `--purge` also deletes the venv, which holds the checkout, and
+the empty `local_dir`.
 
 ## URI format
 
@@ -87,6 +229,7 @@ hf://Qwen/Qwen3-8B-GGUF@q4_k_m         # GGUF chat model
 hf://Qwen/Qwen3-Embedding-0.6B          # sentence-transformers embedder
 hf://sentence-transformers/all-MiniLM-L6-v2
 file:///absolute/path/to/model.gguf
+github://acme/muse-tools/pixel-tools   # package in a muse.yaml header
 ```
 
 ## Local GGUF files

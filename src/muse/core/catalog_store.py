@@ -197,13 +197,14 @@ def _validated_persisted_manifest(
         if not isinstance(value, str) or not value:
             raise ValueError(f"manifest {field_name} must be a non-empty string")
     raw_provenance = manifest.get("artifact_provenance")
-    has_file_provenance = isinstance(raw_provenance, (list, tuple)) and any(
-        isinstance(item, dict) and item.get("kind") == "file"
+    # Local files and code packages are identified without a Hub repo.
+    has_hubless_provenance = isinstance(raw_provenance, (list, tuple)) and any(
+        isinstance(item, dict) and item.get("kind") in ("file", "git")
         for item in raw_provenance
     )
     hf_repo = manifest.get("hf_repo")
     if not isinstance(hf_repo, str) or (
-        not hf_repo and not allow_empty_hf_repo and not has_file_provenance
+        not hf_repo and not allow_empty_hf_repo and not has_hubless_provenance
     ):
         raise ValueError("manifest hf_repo must be a non-empty string")
     if manifest["model_id"] != catalog_model_id:
@@ -388,6 +389,33 @@ def _validate_file_receipt_item(item: dict, *, path: str) -> None:
         )
 
 
+_GIT_RECEIPT_KEYS = frozenset({"kind", "repo", "revision", "paths", "files_sha256"})
+_COMMIT_HEX_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _validate_git_receipt_item(item: dict, *, path: str) -> None:
+    """A github:// package's receipt: repository, commit, directories, file hash."""
+    unknown = set(item) - _GIT_RECEIPT_KEYS
+    if unknown:
+        raise _CatalogSchemaError(f"{path} has unknown keys: {sorted(unknown)}")
+    repo = item.get("repo")
+    if not isinstance(repo, str) or not repo.startswith("github.com/"):
+        raise _CatalogSchemaError(f"{path}.repo must be github.com/<owner>/<repo>")
+    revision = item.get("revision")
+    if not isinstance(revision, str) or _COMMIT_HEX_RE.fullmatch(revision) is None:
+        raise _CatalogSchemaError(f"{path}.revision must be a full 40-character commit")
+    paths = item.get("paths")
+    if not isinstance(paths, list) or not paths or not all(
+        isinstance(p, str) and p for p in paths
+    ):
+        raise _CatalogSchemaError(f"{path}.paths must be a non-empty list of strings")
+    digest = item.get("files_sha256")
+    if not isinstance(digest, str) or SHA256_HEX_RE.fullmatch(digest) is None:
+        raise _CatalogSchemaError(
+            f"{path}.files_sha256 must be a 64-character SHA-256 hex digest"
+        )
+
+
 def _validate_artifact_receipt(
     value: Any, *, path: str, allow_code: bool = False, allow_file: bool = True,
 ) -> None:
@@ -406,6 +434,9 @@ def _validate_artifact_receipt(
             continue
         if allow_file and item.get("kind") == "file":
             _validate_file_receipt_item(item, path=item_path)
+            continue
+        if item.get("kind") == "git":
+            _validate_git_receipt_item(item, path=item_path)
             continue
         try:
             validate_receipt_item(item, label=item_path)

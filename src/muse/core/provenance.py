@@ -4,7 +4,9 @@ A model's primary revision is the exact HF commit its weights were pulled
 at. Models that combine several artifacts (a LoRA over a base model,
 multi-repo pulls, pinned remote code) also carry a component list and a short
 digest over it, so a downstream pipeline can pin the full weight set.
-A weightless model (`weights: "none"`) has no revision; its one `code`
+A `github://` package reports its code commit as the revision and a digest
+over that commit, any Hub weights and its installed files' hash. A bundled
+weightless model (`weights: "none"`) has no revision; its one `code`
 component carries `revision="muse-<running version>"` and the digest is the
 first 16 hex characters of sha256(f"{script sha256}:{running muse version}"),
 so a muse upgrade that changes the library code the alias script imports
@@ -101,10 +103,30 @@ def _weightless_revision(model_id: str, entry: Mapping) -> ModelRevision:
     return ModelRevision(model_id, None, (component,), digest)
 
 
+def _package_revision(model_id: str, entry: Mapping, manifest: Mapping) -> ModelRevision:
+    """A `github://` package: the code commit is the revision; the digest
+    covers the code commit, any Hub weights and the installed file hash."""
+    package = manifest.get("package")
+    package = package if isinstance(package, Mapping) else {}
+    commit = _hex40(entry.get("revision")) or _hex40(package.get("commit"))
+    components = [ArtifactComponent("code", f"github.com/{package.get('repo', '')}", commit)]
+    prov = entry.get("artifact_provenance")
+    for item in prov if isinstance(prov, list) else ():
+        if isinstance(item, Mapping) and _str(item.get("repo_id")):
+            components.append(ArtifactComponent(
+                "weights", item["repo_id"], _hex40(item.get("revision"))))
+    files = package.get("files_sha256")
+    payload = json.dumps([sorted([c.role, c.repo, c.revision] for c in components), files])
+    digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
+    return ModelRevision(model_id, commit, tuple(components), digest)
+
+
 def model_revision(model_id: str, entry: Mapping, manifest: Mapping,
                    catalog: Mapping[str, Mapping] | None = None) -> ModelRevision:
     entry = entry if isinstance(entry, Mapping) else {}
     manifest = manifest if isinstance(manifest, Mapping) else {}
+    if str(entry.get("source", "")).startswith("github://"):
+        return _package_revision(model_id, entry, manifest)
     if entry.get("weights") == "none":
         return _weightless_revision(model_id, entry)
     if str(entry.get("source", "")).startswith("file://"):

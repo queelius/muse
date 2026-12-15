@@ -124,3 +124,42 @@ print(sorted(discover_models([Path.home() / ".muse" / "models"])))
 If the ID is missing, check the logs for `skipping model script` and
 verify that the script exposes both `MANIFEST` and `Model`. To introduce a
 new request shape, see [adding a modality](MODALITIES.md#adding-a-modality).
+
+## Publishing a package for muse
+
+To share a model, and a modality if it needs new routes, put the code in a
+GitHub repository with a `muse.yaml` header at its root. One repository can
+hold several packages. Others then pull it at a commit:
+
+```bash
+muse pull github://you/muse-tools/text-stats --revision v1.0.0
+```
+
+1. Put the model code in a directory that is a Python package, for example
+   `text_stats/` with an `__init__.py` and a `model.py` holding `Model`.
+   The class follows the same rules as a script's `Model`.
+2. Declare it in `muse.yaml`. The header replaces the script's `MANIFEST`:
+
+   ```yaml
+   packages:
+     - id: text-stats
+       model:
+         model_id: text-stats-demo
+         modality: embedding/text
+         path: text_stats
+         entry: text_stats.model:Model
+         weights: none
+         description: Count characters, words and digits in a string
+         capabilities: {device: cpu, dimensions: 3, memory_gb: 0.5}
+   ```
+
+3. For new routes, add a modality directory that exports `MODALITY`,
+   `build_router` and a literal `DISCOVERY`, as described in
+   [adding a modality](MODALITIES.md#adding-a-modality), and name it under
+   `modality.path`. Import it by its directory name, not as
+   `muse.modalities.<name>`.
+4. Commit, tag and test with `muse pull github://you/repo/<package id>`.
+
+Muse reads the header without running your code, then runs it with the
+server's privileges, so pullers must trust the repository. The full schema
+and the install steps are in [GitHub packages](RESOLVERS.md#github-packages).

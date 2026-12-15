@@ -46,7 +46,10 @@ from muse.core.catalog_store import (
     _write_catalog,
 )
 from muse.core.curated import find_curated, find_curated_by_uri
+from muse.core.discovery import WEIGHTLESS
 from muse.core.hf_seed import drop_unused_seeds, seed_repo
+from muse.core.packages import check_modality_target
+from muse.core.packages import files_sha256 as package_files_sha256
 from muse.core.pip_install import install_into_venv
 from muse.core.python_sources import install_python_sources
 from muse.core.remote_code import validate_snapshot_code
@@ -267,8 +270,17 @@ def validate_pull_modality(modality: str) -> None:
         )
 
 
-def _persisted_modality(model_id: str) -> str | None:
-    """The modality an earlier resolver pull persisted for `model_id`."""
+def _persisted_modality(model_id: str, uri: str) -> str | None:
+    """The modality an earlier resolver pull persisted for `model_id`, for
+    a re-pull from `uri`; None when that provider takes no `--modality`
+    (it declares the modality itself)."""
+    from muse.core.resolvers import ResolverError, get_resolver
+
+    try:
+        if "modality" not in get_resolver(uri).options:
+            return None
+    except ResolverError:
+        pass  # no provider for the scheme: the pull's resolve reports it
     entry = _read_catalog().get(model_id)
     manifest = entry.get("manifest") if isinstance(entry, dict) else None
     value = manifest.get("modality") if isinstance(manifest, dict) else None
@@ -475,7 +487,7 @@ def pull(
                 )
             if modality is None and existing_source_id is not None:
                 # A re-pull keeps the modality the first pull settled on.
-                modality = _persisted_modality(existing_source_id)
+                modality = _persisted_modality(existing_source_id, identifier)
             return _pull_via_resolver(
                 identifier, base_override=base_override, modality_override=modality,
                 revision_override=revision,
@@ -512,7 +524,7 @@ def pull(
                 source_uri,
                 model_id_override=identifier,
                 base_override=base_override,
-                modality_override=_persisted_modality(identifier),
+                modality_override=_persisted_modality(identifier, source_uri),
                 revision_override=revision or existing.get("revision"),
                 code_revision_override=existing.get("code_revision"),
             )
@@ -549,7 +561,7 @@ def _pull_uri_as(
     """`pull(uri, model_id=...)`: install a resolver URI under an explicit id."""
     if "://" not in uri:
         raise ValueError(
-            f"--id only applies to resolver URIs (hf://..., file://...), not {uri!r}"
+            f"--id only applies to resolver URIs (hf://..., file://..., github://...), not {uri!r}"
         )
     _validate_model_id_for_fs(model_id)
     curated_owner = find_curated(model_id)
@@ -1023,9 +1035,18 @@ def _pull_bundled_transaction(
     _reset_known_models_cache()
 
 
-def _weightless_local_dir(model_id: str) -> Path:
-    """The empty owned directory a weightless model records as `local_dir`."""
-    return _catalog_dir() / "local" / model_id
+def _ensure_weightless_local_dir(model_id: str) -> Path:
+    """Create the empty owned directory a weightless model records as
+    `local_dir`, `<catalog>/local/<id>`.
+
+    The directory exists so every "model files are present" check stays
+    meaningful without a weightless special case.
+    """
+    local_root = _catalog_dir() / "local"
+    _ensure_owned_directory(local_root, private=True)
+    local_dir = local_root / model_id
+    _ensure_owned_directory(local_dir, private=True)
+    return local_dir
 
 
 def _register_weightless(
@@ -1037,13 +1058,8 @@ def _register_weightless(
 
     There is no download, so no storage-cache lock: nothing under
     `weights/` is created that a concurrent cleaner could misclassify.
-    The directory exists so every "model files are present" check stays
-    meaningful without a weightless special case.
     """
-    local_root = _catalog_dir() / "local"
-    _ensure_owned_directory(local_root, private=True)
-    local_dir = _weightless_local_dir(model_id)
-    _ensure_owned_directory(local_dir, private=True)
+    local_dir = _ensure_weightless_local_dir(model_id)
     with _CATALOG_WRITE_LOCK:
         catalog = _read_catalog()
         replacement = {
@@ -1151,6 +1167,7 @@ def _pull_via_resolver(
         _check_resolver_target(
             model_id, uri, allow_source_change=allow_source_change,
         )
+        check_modality_target(model_id, manifest)
         # Resolver URIs do not reveal their synthesized model id until after
         # resolution. Re-enter with that immutable result so the complete
         # venv/download/catalog mutation runs under the model's lifetime
@@ -1171,6 +1188,7 @@ def _pull_via_resolver(
             )
 
     _check_resolver_target(model_id, uri, allow_source_change=allow_source_change)
+    check_modality_target(model_id, manifest)
 
     # Preserve a prior operator --base pin across a re-pull that omits
     # --base, so re-pulling never silently reverts operator intent.
@@ -1226,6 +1244,9 @@ def _pull_via_resolver(
         from muse.core.hf_repo import pin_lora_base
 
         manifest["base_snapshot"] = asdict(pin_lora_base(capabilities["base_model"], _read_catalog()))
+
+    for notice in getattr(resolved, "notices", ()):
+        logger.warning("%s: %s", model_id, notice)
 
     venvs_root = _catalog_dir() / "venvs"
     _ensure_owned_directory(venvs_root, private=True)
@@ -1288,8 +1309,17 @@ def _pull_resolved_transaction(
                 f"resolver artifact provenance item {index} is not an object"
             )
         artifact_provenance.append(copy.deepcopy(dict(raw_item)))
+    package = manifest.get("package")
+    if package is not None:
+        # The receipt of a code package is its checkout's file hash.
+        digest = package_files_sha256(venv_path, package)
+        package["files_sha256"] = digest
+        for item in artifact_provenance:
+            if item.get("kind") == "git":
+                item["files_sha256"] = digest
     if artifact_provenance:
         manifest["artifact_provenance"] = copy.deepcopy(artifact_provenance)
+    weightless = manifest.get("weights") == WEIGHTLESS
 
     weights_cache = _catalog_dir() / "weights"
     _ensure_owned_directory(weights_cache, private=True)
@@ -1318,8 +1348,11 @@ def _pull_resolved_transaction(
             else ()
         )
         try:
-            with _hf_quiet_if_needed():
-                local_dir = resolved.download(weights_cache)
+            if weightless:
+                local_dir = _ensure_weightless_local_dir(model_id)
+            else:
+                with _hf_quiet_if_needed():
+                    local_dir = resolved.download(weights_cache)
         finally:
             if seeded:
                 drop_unused_seeds(seeded)
@@ -1337,6 +1370,8 @@ def _pull_resolved_transaction(
                 "source": uri,
                 "manifest": manifest,
             }
+            if weightless:
+                entry["weights"] = WEIGHTLESS
             if hf_repo:
                 entry["hf_repo"] = hf_repo
             resolved_revision = manifest.get("revision")

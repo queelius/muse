@@ -242,7 +242,7 @@ ADMIN_OPS: tuple[OperationSpec, ...] = (
         summary="Download weights and install dependencies for a model",
         description=(
             "Accepts a bundled model id, a curated alias or a resolver URI "
-            "(hf://..., file://...). The pull ends with a probe; if it fails the "
+            "(hf://..., file://..., github://...). The pull ends with a probe; if it fails the "
             "model is left installed but disabled. no_probe skips it."
         ),
         params=(

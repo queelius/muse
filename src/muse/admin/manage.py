@@ -307,7 +307,7 @@ def pull_precheck(
             raise _bad(f"`{name}` must not start with '-'")
     for name, value in (("modality", modality), ("id", id)):
         if value is not None and "://" not in identifier:
-            raise _bad(f"`{name}` only applies to resolver URIs (hf://..., file://...)")
+            raise _bad(f"`{name}` only applies to resolver URIs (hf://..., file://..., github://...)")
     if modality is not None:
         try:
             validate_pull_modality(modality)

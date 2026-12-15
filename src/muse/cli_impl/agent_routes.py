@@ -508,10 +508,15 @@ def install_agent_routes(
         return await guide(request, modality, model, q, loaded, full=True)
 
     gateway_openapi = app.openapi
+    # The modality scan roots the cached schema was built from: a package
+    # pull or removal changes them, and the next request rebuilds it.
+    schema_dirs: list[tuple] = [()]
 
     def openapi() -> dict:
-        if app.openapi_schema is None:
+        dirs = tuple(modality_dirs())
+        if app.openapi_schema is None or schema_dirs[0] != dirs:
             app.openapi_schema = merge_openapi(gateway_openapi())
+            schema_dirs[0] = dirs
         return app.openapi_schema
 
     app.openapi = openapi  # type: ignore[method-assign]

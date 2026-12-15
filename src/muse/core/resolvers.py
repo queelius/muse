@@ -117,12 +117,15 @@ class ResolvedModel:
       - allow_patterns: fnmatch patterns (or exact relative paths) of the
         primary repo's files the download fetches. None means the whole
         repo. Pull uses it to seed only those files from the shared HF cache.
+      - notices: plain sentences the pull logs before it installs anything
+        (for example that a package's code will be executed).
     """
     manifest: dict
     backend_path: str
     download: Callable[[Path], Path]
     artifact_provenance: tuple[dict[str, Any], ...] = ()
     allow_patterns: tuple[str, ...] | None = None
+    notices: tuple[str, ...] = ()
 
 
 @dataclass
@@ -159,7 +162,7 @@ class Resolver(ABC):
        provider supports only at a reviewed commit is fetched at that commit
        when no revision is given; a revision resolving elsewhere raises.
     3. Identity. `resolve` returns an immutable identity: a 40-character
-       commit in `manifest["revision"]` (Hub), or content hashes in
+       commit in `manifest["revision"]` (Hub, GitHub), or content hashes in
        `artifact_provenance` (local files). The download fetches exactly
        that identity. `resolve()` checks this before returning.
     """
@@ -326,9 +329,10 @@ def builtin_providers() -> list[dict[str, Any]]:
     Importing a provider module registers it once; a registry cleared since
     then (tests) gets a fresh instance for any bundled scheme it lacks.
     """
-    from muse.core import resolvers_file, resolvers_hf
+    from muse.core import resolvers_file, resolvers_github, resolvers_hf
 
     for scheme, cls in (("file", resolvers_file.FileResolver),
+                        ("github", resolvers_github.GitHubResolver),
                         ("hf", resolvers_hf.HFResolver)):
         if scheme not in _RESOLVERS:
             register_resolver(cls())

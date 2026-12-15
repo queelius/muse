@@ -115,6 +115,19 @@ Modality backends implementing modality-specific protocols
   `muse.core.resolvers` and docs/RESOLVERS.md "Providers". Presets only a person knows (turbo steps, distilled-model CFG)
   are written in `curated.yaml`. Exact reviewed repo-id tables (3D
   families, audio alignment, decision sources) are allowed.
+- `muse.core.resolvers_github` + `muse.core.package_header` +
+  `muse.core.packages`: the `github://` provider. `package_header` is the
+  strict typed parser of a repository's `muse.yaml` (packages, each with one
+  model and an optional modality directory). The provider reads the header
+  and the modality's `__init__.py` at one commit through
+  `python_sources.read_at_commit` (git objects only, no code runs), honours
+  only `--revision`, and returns a manifest with a `package` block and a
+  `git` receipt item. The pull checks the declared directories out with
+  `install_python_sources` into the model's venv and records
+  `files_sha256`; `packages.verify_installed` re-hashes before load, and
+  `packages.installed_modality_roots` feeds the package modalities into
+  `discovery.modality_dirs()` (memoized on the catalog file, so no restart).
+  `python_sources.fetch_remote` is the one network seam tests replace.
 - `muse.core.curated`: loads `src/muse/curated.yaml` (hand-edited
   recommendations list). `find_curated(id)` / `find_curated_by_uri(uri)`.
   Curated entries either alias a bundled script (`bundled: true`) or
@@ -906,7 +919,7 @@ calls the shape-default lambda against the loaded backend.
 
 ## Adding a new model (the common case)
 
-Three paths, in order of least-to-most effort:
+Four paths, in order of least-to-most effort:
 
 **1. Curated alias (easiest; a muse-blessed shortcut).** Edit
 `src/muse/curated.yaml` to add a friendly id that points at an HF URI
@@ -941,6 +954,16 @@ voice presets) get a hand-written script:
 2. Drop it in `~/.muse/models/` or any dir pointed to by `$MUSE_MODELS_DIR`.
 3. `muse pull <model_id>` to install deps + download weights.
 4. `muse serve` picks it up.
+
+**4. GitHub package (code that lives outside muse).** Put the model code,
+and a modality package if it needs new routes, in a GitHub repository with
+a `muse.yaml` header at its root. One repository can hold several
+packages. `muse pull github://owner/repo/<package id> --revision <commit,
+tag or branch>` reads the header at that commit without running it, checks
+the declared directories out into the model's venv, records the commit and
+a hash of the files, and serves the model like any other. Header schema,
+checks and trust notes: `docs/RESOLVERS.md` "GitHub packages"; authoring:
+`docs/MODEL_SCRIPTS.md` "Publishing a package for muse".
 
 Bundled model scripts live in `src/muse/models/<id>.py`. Adding a
 bundled model requires no catalog edits, no registry changes, and no
@@ -998,6 +1021,12 @@ loaded that model. New modalities are transparent to the proxy layer.
 External escape hatch: dropping a modality subpackage into
 `$MUSE_MODALITIES_DIR/<mime_name>/` registers it without forking muse.
 Intended for experimentation, not routine extension.
+
+Outside muse: a modality can ship in a GitHub package (`modality.path` in
+its `muse.yaml`) with the same `MODALITY`, `build_router` and literal
+`DISCOVERY` exports, importing itself by its directory name. A pull adds
+it to discovery without a restart (unless it exports `build_light_router`);
+it may not reuse a tag the bundled tree or `$MUSE_MODALITIES_DIR` has.
 
 ## Test organization
 
