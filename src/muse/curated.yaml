@@ -56,6 +56,78 @@
   capabilities:
     memory_gb: 3.5
 
+
+- id: qwen3.5-2b-q4
+  uri: hf://unsloth/Qwen3.5-2B-GGUF@q4_k_m
+  revision: f6d5376be1edb4d416d56da11e5397a961aca8ae
+  modality: chat/completion
+  size_gb: 1.3
+  description: "Qwen3.5 2B (Q4_K_M): the small tier, fits a 2 GB GPU or CPU"
+  summary: "Smallest general chat model here; fast, with tool calls"
+  strengths:
+    - "Measured 1.6 GB of GPU memory and 122 tokens/s on an RTX 3060 at 8,192 tokens of context"
+    - "Tool calls work from the model's own template"
+    - "Apache 2.0"
+  limits:
+    - "Text only in muse: the GGUF runtime takes no image input"
+    - "Very small model: verify facts and expect weak multi-step reasoning"
+  quality_tier: draft
+  capabilities:
+    memory_gb: 2.0
+
+- id: gemma-4-e4b-q4
+  uri: hf://unsloth/gemma-4-E4B-it-GGUF@q4_k_m
+  revision: bfc15c382204943c3a8fff0c750b94ae2364d7a3
+  modality: chat/completion
+  size_gb: 5.0
+  description: "Gemma 4 E4B instruct (Q4_K_M): a second model family for a 4 to 6 GB GPU"
+  summary: "General chat model from the Gemma 4 family for a 4 to 6 GB GPU"
+  strengths:
+    - "Measured 3.4 GB of GPU memory and 56 tokens/s on an RTX 3060 at 8,192 tokens of context"
+    - "Tool calls work from the model's own template"
+    - "Apache 2.0"
+  limits:
+    - "Text only in muse: the GGUF runtime takes no image input"
+    - "The file is 5 GB on disk although it uses about 3.4 GB of GPU memory"
+  quality_tier: good
+  capabilities:
+    memory_gb: 4.0
+
+- id: qwen3.5-9b-q4
+  uri: hf://unsloth/Qwen3.5-9B-GGUF@q4_k_m
+  revision: 3885219b6810b007914f3a7950a8d1b469d598a5
+  modality: chat/completion
+  size_gb: 5.7
+  description: "Qwen3.5 9B (Q4_K_M): the 8 GB GPU tier"
+  summary: "Stronger general chat model for an 8 GB GPU"
+  strengths:
+    - "Measured 5.6 GB of GPU memory and 49 tokens/s on an RTX 3060 at 8,192 tokens of context"
+    - "Tool calls work from the model's own template"
+    - "Apache 2.0"
+  limits:
+    - "Text only in muse: the GGUF runtime takes no image input"
+  quality_tier: good
+  capabilities:
+    memory_gb: 6.0
+
+- id: gemma-4-12b-q4
+  uri: hf://unsloth/gemma-4-12b-it-GGUF@q4_k_m
+  revision: fc034cfff751157913579611efad8462ac1be606
+  modality: chat/completion
+  size_gb: 7.1
+  description: "Gemma 4 12B instruct (Q4_K_M): the 12 GB GPU tier"
+  summary: "Largest general chat model here; needs a 12 GB GPU"
+  strengths:
+    - "Measured 9.1 GB of GPU memory and 37 tokens/s on an RTX 3060 at 8,192 tokens of context"
+    - "Tool calls work from the model's own template"
+    - "Apache 2.0"
+  limits:
+    - "Text only in muse: the GGUF runtime takes no image input"
+    - "Leaves under 3 GB free on a 12 GB card, so little else stays loaded beside it"
+  quality_tier: good
+  capabilities:
+    memory_gb: 9.5
+
 # Borrowed Stars v2.1 NPC dialogue GGUFs (small, fast, multi-slot llama-server).
 - id: borrowed-stars-npc-qwen3.5-0.8b
   uri: hf://queelius/borrowed-stars-npc-qwen3.5-0.8b-32k-GGUF@q4_k_m
