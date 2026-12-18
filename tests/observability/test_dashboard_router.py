@@ -314,22 +314,26 @@ def test_series_requires_token(client_no_token):
 def test_dashboard_html_is_self_contained(client_with_token):
     r = client_with_token.get("/dashboard")
     assert r.status_code == 200
-    body = r.text
-    # no external resource loads (works internet-exposed / strict CSP)
-    assert not re.search(r'(src|href)\s*=\s*["\']https?://', body)
-    assert body.isascii()
-    assert 'id="resident"' in body
-    assert 'dialog.showModal()' in body
-    assert 'logs.textContent' in body
-    assert 'innerHTML' not in body
-    assert 'read("status")' in body
-    assert 'id="recent"' in body
-    assert 'read("v1/telemetry/logs/"' in body
-    assert 'EventSource' not in body
-    assert '/v1/admin/' not in body
-    assert 'method:' not in body
-    assert 'data.models' in body
-    assert 'data.loading' in body
+    page = r.text
+    script = client_with_token.get("/dashboard/app.js").text
+    styles = client_with_token.get("/dashboard/base.css").text
+    for body in (page, script, styles):
+        # no external resource loads (works internet-exposed / strict CSP)
+        assert not re.search(r'(src|href)\s*=\s*["\']https?://', body)
+        assert not re.search(r'url\(\s*["\']?https?://', body)
+        assert body.isascii()
+    assert 'id="resident"' in page
+    assert 'id="recent"' in page
+    assert 'dialog.showModal()' in script
+    assert 'logs.textContent' in script
+    assert 'innerHTML' not in script
+    assert 'read("status")' in script
+    assert 'read("v1/telemetry/logs/"' in script
+    assert 'EventSource' not in script
+    assert '/v1/admin/' not in script
+    assert 'method:' not in script
+    assert 'data.models' in script
+    assert 'data.loading' in script
 
 
 def test_dashboard_links_resolve_inside_a_mount(client_with_token):
@@ -340,6 +344,9 @@ def test_dashboard_links_resolve_inside_a_mount(client_with_token):
     links = {urljoin(base, url) for url in re.findall(r'<a href="([^"]+)"', page)}
     for path in ("llms.txt", "v1/capabilities", "docs"):
         assert f"http://testserver/tools/muse/{path}" in links
+    files = {urljoin(base, url) for url in re.findall(r'<(?:link|script)[^>]* (?:href|src)="([^"]+)"', page)}
+    for path in ("dashboard/base.css", "dashboard/app.js", "dashboard/themes/dark.css"):
+        assert f"http://testserver/tools/muse/{path}" in files
 
 
 def test_report_and_traces_endpoints(client_with_token):

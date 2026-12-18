@@ -1,0 +1,14 @@
+/* Solarized Dark. Colours based on Solarized by Ethan Schoonover. */
+:root {
+  color-scheme: dark;
+  --bg: #002b36;
+  --surface: #073642;
+  --field: #073642;
+  --border: #0d4352;
+  --border-strong: #586e75;
+  --text: #eee8d5;
+  --text-muted: #93a1a1;
+  --accent: #2aa198;
+  --danger: #f17b6d;
+  --backdrop: #001014cc;
+}

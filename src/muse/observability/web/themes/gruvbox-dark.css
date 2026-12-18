@@ -1,0 +1,14 @@
+/* Gruvbox Dark. Colours based on Gruvbox by Pavel Pertsev. */
+:root {
+  color-scheme: dark;
+  --bg: #282828;
+  --surface: #32302f;
+  --field: #3c3836;
+  --border: #504945;
+  --border-strong: #665c54;
+  --text: #ebdbb2;
+  --text-muted: #bdae93;
+  --accent: #8ec07c;
+  --danger: #fe8019;
+  --backdrop: #1d2021cc;
+}

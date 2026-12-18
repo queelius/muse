@@ -1,0 +1,14 @@
+/* Monokai. Colours based on Monokai by Wimer Hazenberg. */
+:root {
+  color-scheme: dark;
+  --bg: #272822;
+  --surface: #1e1f1c;
+  --field: #3e3d32;
+  --border: #3e3d32;
+  --border-strong: #75715e;
+  --text: #f8f8f2;
+  --text-muted: #cfcfc2;
+  --accent: #a6e22e;
+  --danger: #fd971f;
+  --backdrop: #141411cc;
+}

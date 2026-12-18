@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse &middot; Status</title>
+<link rel="stylesheet" href="dashboard/base.css">
+<link rel="stylesheet" id="theme-dark" href="dashboard/themes/dark.css" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" id="theme-light" href="dashboard/themes/light.css" media="(prefers-color-scheme: light)">
+<script src="dashboard/app.js" defer></script>
+</head><body>
+<main>
+<header>
+  <h1>Muse</h1><span id="node"></span>
+  <span id="status" role="status">Connecting...</span>
+  <label class="theme"><span>Theme</span><select id="theme"><option value="">System</option></select></label>
+  <button id="refresh">Refresh</button>
+</header>
+<form id="auth" hidden>
+  <input type="password" id="token" aria-label="Admin token" placeholder="Admin token" required>
+  <button>Connect</button><p>Saved in this tab only.</p>
+</form>
+<section id="summary" hidden>
+  <dl>
+    <div><dt>Active requests</dt><dd id="active"></dd></div>
+    <div><dt>Waiting for a slot</dt><dd id="waiting"></dd></div>
+    <div><dt>Free VRAM</dt><dd id="vram"></dd></div>
+    <div><dt>Free RAM</dt><dd id="ram"></dd></div>
+  </dl>
+  <h2>Models</h2>
+  <div id="resident"></div>
+  <h2>Recent activity</h2>
+  <ol id="recent"></ol>
+</section>
+<footer>
+  <a href="llms.txt">Agent guide</a><a href="v1/capabilities">Capabilities</a><a href="docs">API docs</a>
+</footer>
+</main>
+<dialog id="dialog" aria-labelledby="model">
+  <div class="actions"><h2 id="model"></h2><button id="reload">Refresh logs</button>
+    <button id="close" autofocus>Close</button></div>
+  <small id="note" role="status"></small><pre id="logs" tabindex="0"></pre>
+</dialog>
+</body></html>

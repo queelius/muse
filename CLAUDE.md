@@ -569,6 +569,11 @@ ticket. Check `auth.telemetry` at `GET /` for the caller's access mode.
 Keep FastAPI imports lazy. `tests/observability/test_public_api.py` guards
 this boundary. See [internals](docs/INTERNALS.md#logs-and-dashboard-access).
 
+The page is static files in `muse/observability/web/` (`index.html` content,
+`base.css` layout through colour tokens, `themes/<id>.css` colours only,
+`themes.json` menu order, `app.js` behaviour), loaded by
+`muse.observability.web_assets`. See [themes](docs/TELEMETRY.md#themes).
+
 ## Agent discovery
 
 Read the [agent guide](docs/AGENT_DISCOVERY.md) for a working request.

@@ -18,6 +18,12 @@ REQUIRED_RUNTIME_FILES = (
     "muse/curated.yaml",
     "muse/modalities/audio_speech/data/narrator.wav",
     "muse/modalities/audio_speech/data/narrator.json",
+    "muse/observability/web/index.html",
+    "muse/observability/web/base.css",
+    "muse/observability/web/app.js",
+    "muse/observability/web/themes.json",
+    "muse/observability/web/themes/dark.css",
+    "muse/observability/web/themes/light.css",
 )
 
 

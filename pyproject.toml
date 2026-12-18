@@ -120,6 +120,8 @@ include = ["muse*"]
 "*" = ["*.yaml", "*.json"]
 # The bundled `narrator` reference voice for qwen3-tts-0.6b-base.
 "muse.modalities.audio_speech" = ["data/*.wav", "data/*.json"]
+# The dashboard page, stylesheet, script and themes.
+"muse.observability" = ["web/*.html", "web/*.css", "web/*.js", "web/themes/*.css"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

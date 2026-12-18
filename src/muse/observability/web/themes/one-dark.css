@@ -1,0 +1,14 @@
+/* One Dark. Colours based on One Dark from Atom. */
+:root {
+  color-scheme: dark;
+  --bg: #282c34;
+  --surface: #21252b;
+  --field: #2c313a;
+  --border: #3e4451;
+  --border-strong: #4b5263;
+  --text: #abb2bf;
+  --text-muted: #9da5b4;
+  --accent: #61afef;
+  --danger: #d19a66;
+  --backdrop: #181a1fcc;
+}

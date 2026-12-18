@@ -73,6 +73,8 @@ all diagnostic links and caller `auth`. The data routes share the
 
 - `GET /dashboard` — public, read-only HTML page. It polls `/status` and
   fetches buffered logs on demand.
+- `GET /dashboard/{file}` and `GET /dashboard/themes/{theme}.css` — public
+  stylesheet, script, theme list and themes for the page.
 - `GET /status` — current inventory (`pools`, `workers`, `models`, `active`,
   `waiting`, `loading`) and five recent events. `?recent=0` omits the tail
   (max 50). `?model=<id>` scopes `models`, `workers`, and `recent`. Pools,
@@ -200,6 +202,30 @@ The read-only page polls `/status` every five seconds while visible.
 Recent activity shows the last five events, newest first, in local time.
 The Logs button opens a snapshot of the last 100 buffered lines. Refresh it on demand.
 The dashboard keeps its admin token in the tab's session storage.
+
+### Themes
+
+The page follows the system's light or dark setting. The Theme menu offers
+the other themes and remembers the choice in the browser's local storage.
+
+The page keeps content, layout and colours in separate files under
+`src/muse/observability/web/`:
+
+- `index.html` is the content. It has no styling.
+- `base.css` is the layout. It names colours only through custom properties
+  such as `var(--bg)` and `var(--text)`.
+- `themes/<id>.css` is one theme. It sets `color-scheme` and the colour
+  properties, nothing else.
+- `themes.json` lists the themes in menu order.
+- `app.js` is the behaviour.
+
+To add a theme, add a file to `themes/` and an entry to `themes.json`.
+`tests/observability/test_dashboard_themes.py` checks that the theme sets
+exactly the properties `base.css` uses and that its text meets WCAG AA
+contrast. Bundled: Dark, Light, High contrast, Solarized Dark and Light,
+Dracula, Nord, Gruvbox Dark and Light, Catppuccin Mocha and Latte, Tokyo
+Night, One Dark, GitHub Light and Dark, and Monokai. A few colours differ
+from the original palettes where the original failed the contrast check.
 
 For an explicitly trusted development or loopback-only deployment, the token
 requirement can be disabled independently of the admin API:

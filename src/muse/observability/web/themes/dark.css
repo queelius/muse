@@ -1,0 +1,14 @@
+/* Dark. Colours based on Muse. */
+:root {
+  color-scheme: dark;
+  --bg: #0d1219;
+  --surface: #141d28;
+  --field: #18222e;
+  --border: #293341;
+  --border-strong: #374455;
+  --text: #eef3f8;
+  --text-muted: #a4b1c1;
+  --accent: #75debf;
+  --danger: #ffaf94;
+  --backdrop: #03070bcc;
+}

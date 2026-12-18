@@ -1,0 +1,14 @@
+/* GitHub Dark. Colours based on GitHub Primer. */
+:root {
+  color-scheme: dark;
+  --bg: #0d1117;
+  --surface: #161b22;
+  --field: #21262d;
+  --border: #30363d;
+  --border-strong: #484f58;
+  --text: #e6edf3;
+  --text-muted: #9198a1;
+  --accent: #4493f8;
+  --danger: #f85149;
+  --backdrop: #010409cc;
+}

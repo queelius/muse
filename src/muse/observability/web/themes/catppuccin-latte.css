@@ -1,0 +1,14 @@
+/* Catppuccin Latte. Colours based on Catppuccin. */
+:root {
+  color-scheme: light;
+  --bg: #eff1f5;
+  --surface: #e6e9ef;
+  --field: #eff1f5;
+  --border: #ccd0da;
+  --border-strong: #acb0be;
+  --text: #4c4f69;
+  --text-muted: #5c5f77;
+  --accent: #179299;
+  --danger: #d20f39;
+  --backdrop: #4c4f6966;
+}

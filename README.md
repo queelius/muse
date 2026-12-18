@@ -729,7 +729,7 @@ Check `auth.telemetry` at `/` for the access mode on your connection.
 |---|---|
 | `GET /status` | Live models, workers, memory pools and recent events. Use `?model=whisper-base` or `?recent=0`. |
 | `GET /snapshot.sqlite` | [Download a cached SQLite file](docs/TELEMETRY.md#offline-analysis) for offline queries. |
-| `GET /dashboard` | Read-only status page with on-demand worker logs. |
+| `GET /dashboard` | Read-only status page with on-demand worker logs and selectable themes. |
 | `GET /v1/telemetry/report` | Compare cold and warm requests by model and modality (`?window=24h`). |
 | `GET /v1/telemetry/series` | Read a time series (`?metric=vram&window=1h`). |
 | `GET /v1/telemetry/profiles` | Durable per-model cold/hot latency and actual/peak VRAM profiles (`?model=<id>`). |

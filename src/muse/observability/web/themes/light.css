@@ -1,0 +1,14 @@
+/* Light. Colours based on Muse. */
+:root {
+  color-scheme: light;
+  --bg: #f6f8fa;
+  --surface: #ffffff;
+  --field: #ffffff;
+  --border: #dde3ea;
+  --border-strong: #c3ccd6;
+  --text: #17202b;
+  --text-muted: #556274;
+  --accent: #0f7a5c;
+  --danger: #b3261e;
+  --backdrop: #0d121966;
+}

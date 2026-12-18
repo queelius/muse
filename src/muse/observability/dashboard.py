@@ -3,6 +3,8 @@
 Wire surface (projected 1-to-1 with `muse status` and `muse telemetry *` via
 `muse.observability.spec`):
   GET  /dashboard                       -- HTMLResponse, UN-GATED shell.
+  GET  /dashboard/{asset}               -- UN-GATED stylesheet, script, theme list.
+  GET  /dashboard/themes/{theme}        -- UN-GATED theme stylesheet.
   GET  /status                          -- gated live inventory (pools, workers, models, recent).
   GET  /snapshot.sqlite                 -- gated recent SQLite export.
   GET  /v1/telemetry/report             -- gated cold/hot request report.
@@ -38,7 +40,6 @@ from sse_starlette.sse import EventSourceResponse
 from muse.admin.auth import _err
 from muse.core import config
 from muse.observability.dashboard_auth import check_dashboard_token, require_dashboard_auth
-from muse.observability.dashboard_html import DASHBOARD_HTML
 from muse.observability.events import decode_evicted_models
 from muse.observability.log_tickets import LogTicketStore
 from muse.observability.profiles import load_profiles
@@ -54,6 +55,7 @@ from muse.observability.spec import (
     parse_duration,
 )
 from muse.observability.status import Inventory, capture
+from muse.observability.web_assets import Asset, dashboard_assets
 
 # Roughly 60 buckets across any requested window.
 _TARGET_BUCKET_COUNT = 60
@@ -113,9 +115,28 @@ def build_dashboard_router(
     if tickets is None:
         tickets = LogTicketStore(config.get("telemetry.log_ticket_ttl_seconds"))
 
+    assets = dashboard_assets()
+
+    def serve(asset: Asset | None) -> Response:
+        if asset is None:
+            raise _err(404, "not_found", "Unknown dashboard file")
+        return Response(
+            asset.body,
+            media_type=asset.media_type,
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
     @router.get("/dashboard", response_class=HTMLResponse, tags=["Observability"])
-    def dashboard() -> HTMLResponse:
-        return HTMLResponse(DASHBOARD_HTML)
+    def dashboard() -> Response:
+        return serve(assets.index)
+
+    @router.get("/dashboard/themes/{theme}", include_in_schema=False)
+    def dashboard_theme(theme: str) -> Response:
+        return serve(assets.themes.get(theme))
+
+    @router.get("/dashboard/{asset}", include_in_schema=False)
+    def dashboard_file(asset: str) -> Response:
+        return serve(assets.files.get(asset))
 
     def build_snapshot() -> bytes:
         return export(state.telemetry_store.path, capture(state, inventory, recent=0))

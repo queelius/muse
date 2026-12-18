@@ -1,0 +1,14 @@
+/* Tokyo Night. Colours based on Tokyo Night by enkia. */
+:root {
+  color-scheme: dark;
+  --bg: #1a1b26;
+  --surface: #16161e;
+  --field: #292e42;
+  --border: #292e42;
+  --border-strong: #414868;
+  --text: #c0caf5;
+  --text-muted: #a9b1d6;
+  --accent: #7aa2f7;
+  --danger: #f7768e;
+  --backdrop: #0d0e14cc;
+}

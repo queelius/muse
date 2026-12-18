@@ -1,0 +1,100 @@
+{
+  "themes": [
+    {
+      "id": "dark",
+      "name": "Dark",
+      "scheme": "dark",
+      "credit": "Muse"
+    },
+    {
+      "id": "light",
+      "name": "Light",
+      "scheme": "light",
+      "credit": "Muse"
+    },
+    {
+      "id": "high-contrast",
+      "name": "High contrast",
+      "scheme": "dark",
+      "credit": "Muse"
+    },
+    {
+      "id": "solarized-dark",
+      "name": "Solarized Dark",
+      "scheme": "dark",
+      "credit": "Solarized by Ethan Schoonover"
+    },
+    {
+      "id": "solarized-light",
+      "name": "Solarized Light",
+      "scheme": "light",
+      "credit": "Solarized by Ethan Schoonover"
+    },
+    {
+      "id": "dracula",
+      "name": "Dracula",
+      "scheme": "dark",
+      "credit": "Dracula by Zeno Rocha"
+    },
+    {
+      "id": "nord",
+      "name": "Nord",
+      "scheme": "dark",
+      "credit": "Nord by Arctic Ice Studio"
+    },
+    {
+      "id": "gruvbox-dark",
+      "name": "Gruvbox Dark",
+      "scheme": "dark",
+      "credit": "Gruvbox by Pavel Pertsev"
+    },
+    {
+      "id": "gruvbox-light",
+      "name": "Gruvbox Light",
+      "scheme": "light",
+      "credit": "Gruvbox by Pavel Pertsev"
+    },
+    {
+      "id": "catppuccin-mocha",
+      "name": "Catppuccin Mocha",
+      "scheme": "dark",
+      "credit": "Catppuccin"
+    },
+    {
+      "id": "catppuccin-latte",
+      "name": "Catppuccin Latte",
+      "scheme": "light",
+      "credit": "Catppuccin"
+    },
+    {
+      "id": "tokyo-night",
+      "name": "Tokyo Night",
+      "scheme": "dark",
+      "credit": "Tokyo Night by enkia"
+    },
+    {
+      "id": "one-dark",
+      "name": "One Dark",
+      "scheme": "dark",
+      "credit": "One Dark from Atom"
+    },
+    {
+      "id": "github-light",
+      "name": "GitHub Light",
+      "scheme": "light",
+      "credit": "GitHub Primer"
+    },
+    {
+      "id": "github-dark",
+      "name": "GitHub Dark",
+      "scheme": "dark",
+      "credit": "GitHub Primer"
+    },
+    {
+      "id": "monokai",
+      "name": "Monokai",
+      "scheme": "dark",
+      "credit": "Monokai by Wimer Hazenberg"
+    }
+  ]
+}

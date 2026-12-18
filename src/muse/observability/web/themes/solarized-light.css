@@ -1,0 +1,14 @@
+/* Solarized Light. Colours based on Solarized by Ethan Schoonover. */
+:root {
+  color-scheme: light;
+  --bg: #fdf6e3;
+  --surface: #eee8d5;
+  --field: #fdf6e3;
+  --border: #ddd6c1;
+  --border-strong: #93a1a1;
+  --text: #073642;
+  --text-muted: #52676f;
+  --accent: #268bd2;
+  --danger: #c3271f;
+  --backdrop: #00212b66;
+}

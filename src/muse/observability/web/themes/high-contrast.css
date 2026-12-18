@@ -1,0 +1,14 @@
+/* High contrast. Colours based on Muse. */
+:root {
+  color-scheme: dark;
+  --bg: #000000;
+  --surface: #000000;
+  --field: #000000;
+  --border: #ffffff;
+  --border-strong: #ffffff;
+  --text: #ffffff;
+  --text-muted: #ffffff;
+  --accent: #ffd400;
+  --danger: #ff8a80;
+  --backdrop: #000000e6;
+}

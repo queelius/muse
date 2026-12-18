@@ -112,6 +112,8 @@ _STATIC_ENDPOINTS: tuple[Endpoint, ...] = (
     Endpoint("GET", "/openapi.json", "discovery"),
     Endpoint("GET", "/v1/models", "discovery"),
     Endpoint("GET", "/dashboard", "discovery"),
+    Endpoint("GET", "/dashboard/{asset}", "discovery"),
+    Endpoint("GET", "/dashboard/themes/{theme}", "discovery"),
     Endpoint("GET", "/favicon.ico", "discovery"),
     # telemetry
     Endpoint("GET", "/status", "telemetry"),

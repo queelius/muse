@@ -1,84 +1,3 @@
-"""Read-only status page using the same bounded HTTP probes as agents."""
-
-DASHBOARD_HTML = r"""<!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Muse &middot; Status</title>
-<style>
-:root { color-scheme:dark; --dim:#a4b1c1; --line:#293341; --accent:#75debf; }
-* { box-sizing:border-box }
-body { margin:0; background:#0d1219; color:#eef3f8; font:14px/1.5 system-ui,sans-serif }
-main { width:min(800px,92%); margin:clamp(24px,9vh,100px) auto }
-header,footer,.row,.actions { display:flex; align-items:center; flex-wrap:wrap; gap:12px }
-header { margin-bottom:24px }
-h1,h2,dl,dd { margin:0 }
-h1 { font-size:23px; font-weight:650; letter-spacing:-.7px }
-h2 { font-size:15px; font-weight:600; margin-right:auto }
-#status { margin-left:auto; font-size:13px }
-#status.live::before { content:""; display:inline-block; width:7px; height:7px;
-  margin-right:7px; border-radius:50%; background:var(--accent) }
-#node,#status,footer,dt,small { color:var(--dim) }
-#status.error { color:#ffaf94 }
-button,input { border:1px solid #374455; border-radius:7px; padding:6px 12px;
-  background:#18222e; color:inherit; font:inherit; font-size:13px }
-button { cursor:pointer }
-button:hover { border-color:var(--accent) }
-input { min-width:0; max-width:70% }
-dl { display:grid; grid-template-columns:repeat(4,1fr); gap:16px; padding:20px;
-  background:#141d28; border:1px solid var(--line); border-radius:12px }
-dd { font-size:23px; font-variant-numeric:tabular-nums }
-dt,small,footer { font-size:13px }
-section h2 { margin:30px 0 10px }
-.row { border-top:1px solid var(--line); padding:14px 0 }
-.row div { flex:1; min-width:0 }
-strong,#node,h2 { overflow-wrap:anywhere }
-strong { font-weight:550 }
-small { display:block; margin-top:3px }
-#recent { margin:0 0 20px; padding:0; font-size:13px; font-variant-numeric:tabular-nums }
-#recent li { display:flex; gap:12px; padding:4px 0; align-items:baseline }
-#recent time,#recent small { color:var(--dim); white-space:nowrap; margin:0 }
-#recent span { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-#recent .failed { color:#ffaf94 }
-footer { border-top:1px solid var(--line); padding-top:16px; gap:18px }
-a { color:inherit; text-underline-offset:4px }
-a:hover { color:var(--accent) }
-dialog { width:min(960px,95%); color:inherit; background:#141d28; border:1px solid #374455; border-radius:12px }
-dialog::backdrop { background:#03070bcc }
-pre { background:#0d1219; max-height:60vh; overflow:auto; padding:12px; white-space:pre-wrap;
-  overflow-wrap:anywhere; font:13px/1.55 ui-monospace,monospace; margin-bottom:0 }
-@media(max-width:580px) { dl { grid-template-columns:1fr 1fr } #status { order:1; width:100% } #refresh { margin-left:auto } }
-</style></head><body>
-<main>
-<header><h1>Muse</h1><span id="node"></span>
-  <span id="status" role="status">Connecting...</span><button id="refresh">Refresh</button>
-</header>
-<form id="auth" hidden>
-  <input type="password" id="token" aria-label="Admin token" placeholder="Admin token" required>
-  <button>Connect</button><p>Saved in this tab only.</p>
-</form>
-<section id="summary" hidden>
-  <dl>
-    <div><dt>Active requests</dt><dd id="active"></dd></div>
-    <div><dt>Waiting for a slot</dt><dd id="waiting"></dd></div>
-    <div><dt>Free VRAM</dt><dd id="vram"></dd></div>
-    <div><dt>Free RAM</dt><dd id="ram"></dd></div>
-  </dl>
-  <h2>Models</h2>
-  <div id="resident"></div>
-  <h2>Recent activity</h2>
-  <ol id="recent"></ol>
-</section>
-<footer>
-  <a href="llms.txt">Agent guide</a><a href="v1/capabilities">Capabilities</a><a href="docs">API docs</a>
-</footer>
-</main>
-<dialog id="dialog" aria-labelledby="model">
-  <div class="actions"><h2 id="model"></h2><button id="reload">Refresh logs</button>
-    <button id="close" autofocus>Close</button></div>
-  <small id="note" role="status"></small><pre id="logs" tabindex="0"></pre>
-</dialog>
-<script>
 "use strict";
 const el = id => document.getElementById(id);
 const key = "muse_dashboard_token";
@@ -221,8 +140,46 @@ el("auth").onsubmit = e => {
   el("token").value = "";
   refresh();
 };
+const themeKey = "muse_dashboard_theme";
+function applyTheme(id) {
+  const primary = el("theme-dark");
+  const secondary = el("theme-light");
+  if (id) {
+    primary.href = "dashboard/themes/" + encodeURIComponent(id) + ".css";
+    primary.media = "all";
+    secondary.media = "not all";
+  } else {
+    primary.href = "dashboard/themes/dark.css";
+    primary.media = "(prefers-color-scheme: dark)";
+    secondary.media = "(prefers-color-scheme: light)";
+  }
+}
+async function loadThemes() {
+  const select = el("theme");
+  const saved = localStorage.getItem(themeKey) || "";
+  applyTheme(saved);
+  try {
+    const response = await fetch("dashboard/themes.json", {signal: AbortSignal.timeout(10000)});
+    for (const theme of (await response.json()).themes) {
+      const option = document.createElement("option");
+      option.value = theme.id;
+      option.textContent = theme.name;
+      select.append(option);
+    }
+  } catch (e) { return; }
+  select.value = saved;
+  if (select.value !== saved) {
+    localStorage.removeItem(themeKey);
+    applyTheme("");
+  }
+}
+el("theme").onchange = e => {
+  const id = e.target.value;
+  if (id) localStorage.setItem(themeKey, id); else localStorage.removeItem(themeKey);
+  applyTheme(id);
+};
+loadThemes();
 el("refresh").onclick = refresh;
 document.addEventListener("visibilitychange", refresh);
 setInterval(() => { if (el("auth").hidden) refresh(); },5000);
 refresh();
-</script></body></html>"""

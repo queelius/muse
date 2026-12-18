@@ -1,0 +1,14 @@
+/* Nord. Colours based on Nord by Arctic Ice Studio. */
+:root {
+  color-scheme: dark;
+  --bg: #2e3440;
+  --surface: #3b4252;
+  --field: #434c5e;
+  --border: #434c5e;
+  --border-strong: #4c566a;
+  --text: #eceff4;
+  --text-muted: #c3cad6;
+  --accent: #88c0d0;
+  --danger: #e5949b;
+  --backdrop: #242933cc;
+}

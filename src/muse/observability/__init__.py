@@ -35,14 +35,13 @@ __all__ = [
     "Sampler",
     "VramTracker",
     "build_dashboard_router",
-    "DASHBOARD_HTML",
     "require_dashboard_auth",
     "check_dashboard_token",
 ]
 
 
 def __getattr__(name: str):
-    if name in ("build_dashboard_router", "DASHBOARD_HTML"):
+    if name == "build_dashboard_router":
         from muse.observability import dashboard
         return getattr(dashboard, name)
     if name in ("require_dashboard_auth", "check_dashboard_token"):

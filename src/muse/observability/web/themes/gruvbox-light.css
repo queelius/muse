@@ -1,0 +1,14 @@
+/* Gruvbox Light. Colours based on Gruvbox by Pavel Pertsev. */
+:root {
+  color-scheme: light;
+  --bg: #fbf1c7;
+  --surface: #f2e5bc;
+  --field: #fbf1c7;
+  --border: #d5c4a1;
+  --border-strong: #bdae93;
+  --text: #3c3836;
+  --text-muted: #665c54;
+  --accent: #427b58;
+  --danger: #9d0006;
+  --backdrop: #28282866;
+}

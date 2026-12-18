@@ -1,0 +1,14 @@
+/* GitHub Light. Colours based on GitHub Primer. */
+:root {
+  color-scheme: light;
+  --bg: #ffffff;
+  --surface: #f6f8fa;
+  --field: #ffffff;
+  --border: #d0d7de;
+  --border-strong: #afb8c1;
+  --text: #1f2328;
+  --text-muted: #59636e;
+  --accent: #0969da;
+  --danger: #d1242f;
+  --backdrop: #1f232866;
+}
