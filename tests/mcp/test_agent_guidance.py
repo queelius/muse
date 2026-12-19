@@ -205,3 +205,13 @@ def test_admin_only_instructions_skip_inference(fake_http):
     srv = MCPServer(client=fake_http(), filter_kind="admin")
     assert "muse_describe" not in srv._server.instructions
     assert "job_id" in srv._server.instructions
+
+
+def test_mcp_auth_guidance_uses_unified_token_phrasing():
+    assert "admin token" not in INSTRUCTIONS.lower()
+    for entry in ADMIN_TOOLS:
+        desc = entry.tool.description or ""
+        assert "admin token" not in desc.lower(), entry.tool.name
+        if entry.tool.name == "muse_list_models":
+            assert "discovery" in desc.lower()
+            assert "no admin token" not in desc.lower()

@@ -77,13 +77,14 @@ fails until something else changes), `retry_after_seconds` when muse has a \
 measured basis for one, and the facts behind a capacity or queue refusal.
 """
 _ADMIN_INSTRUCTIONS = """\
-Admin tools need the server's admin token, except muse_list_models and \
-muse_search_models. Pull, enable and probe are long-running and return \
-a job_id; poll muse_get_jobs. Enabled models load on demand, so enabling is \
-not needed before a call. muse_remove_model, muse_disable_model and \
-muse_pull_model (a re-pull replaces weights; a failed probe disables the \
-model) can take a model out of service: confirm with the user first. \
-muse_release_idle unloads every idle model at once to free the GPU.
+Server management tools require a bearer token (MUSE_TOKEN or a scoped token \
+covering the route), except muse_search_models (which queries Hugging Face \
+locally); muse_list_models requires discovery access. Pull, enable and probe \
+are long-running and return a job_id; poll muse_get_jobs. Enabled models \
+load on demand, so enabling is not needed before a call. muse_remove_model, \
+muse_disable_model and muse_pull_model (a re-pull replaces weights; a failed \
+probe disables the model) can take a model out of service: confirm with the \
+user first. muse_release_idle unloads every idle model at once to free the GPU.
 """
 INSTRUCTIONS = _INFERENCE_INSTRUCTIONS + _ADMIN_INSTRUCTIONS
 

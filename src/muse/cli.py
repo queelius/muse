@@ -153,10 +153,40 @@ def _resolve_serve_device(cli_device: "Device | None") -> str:
     return config.get("server.device", override=override)
 
 
+def _warn_if_no_auth_configured() -> None:
+    """Warn at `muse serve` startup when closed-by-default auth has zero tokens."""
+    from muse.core import auth
+
+    try:
+        policy = auth.load_policy()
+    except Exception:  # noqa: BLE001
+        return
+    if not policy.anonymous_scope.is_empty():
+        return
+    if any(not spec.is_expired() for spec in policy.tokens):
+        return
+    try:
+        has_db_tokens = bool(
+            policy.auth_db.list_active(
+                include_all=True, named_sets=policy.named_sets,
+            )
+        )
+    except Exception:  # noqa: BLE001
+        return
+    if not has_db_tokens:
+        log.warning(
+            "Starting with no configured tokens (auth.token / auth.db / "
+            "tokens.yaml) and auth.anonymous_scope=none: all protected "
+            "endpoints will return 503 until you set MUSE_TOKEN (or "
+            "auth.token), mint a token with `muse auth mint --write`, or "
+            "configure MUSE_ANONYMOUS_SCOPE."
+        )
+
+
 @app.command("serve")
 def serve(
     host: Annotated[Optional[str], typer.Option(
-        help="Bind address ($MUSE_HOST or server.host, default 0.0.0.0)",
+        help="Bind address ($MUSE_HOST or server.host, default 127.0.0.1)",
     )] = None,
     port: Annotated[Optional[int], typer.Option(
         min=1, max=65535, help="Bind port ($MUSE_PORT or server.port, default 8000)",
@@ -172,17 +202,25 @@ def serve(
     """Start the HTTP gateway and load models into workers on demand."""
     from muse.cli_impl.serve import run_serve
     from muse.core import config
-    cfg = config.Config(strict=True)
     try:
+        cfg = config.validated_config()
         bind_host = cfg.get("server.host", override=host)
         bind_port = cfg.get("server.port", override=port)
+        effective_device = _resolve_serve_device(device)
     except config.ConfigError as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    raise typer.Exit(run_serve(
-        host=bind_host,
-        port=bind_port,
-        device=_resolve_serve_device(device),
-    ) or 0)
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    _warn_if_no_auth_configured()
+    try:
+        rc = run_serve(
+            host=bind_host,
+            port=bind_port,
+            device=effective_device,
+        )
+    except config.ConfigError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    raise typer.Exit(rc or 0)
 
 
 @app.command("mcp")

@@ -74,9 +74,15 @@ status: ## Show systemd status and gateway overview
 	@systemctl --user status "$(SERVICE)" --no-pager || true
 	@echo "---"
 	@url="$(URL)" || exit 1; \
-	body="$$(curl -fsS "$$url/" 2>/dev/null)" \
-		&& printf '%s\n' "$$body" | "$(PYTHON)" -m json.tool \
-		|| echo "Server not reachable at $$url"
+	auth=(); \
+	if [ -n "$${MUSE_TOKEN:-}" ]; then auth=(-H "Authorization: Bearer $$MUSE_TOKEN"); fi; \
+	if ! curl -fsS "$$url/health" >/dev/null 2>&1; then \
+		echo "Server not reachable at $$url"; \
+	elif body="$$(curl -fsS "$${auth[@]}" "$$url/" 2>/dev/null)"; then \
+		printf '%s\n' "$$body" | "$(PYTHON)" -m json.tool; \
+	else \
+		echo "Server healthy at $$url, but GET / requires MUSE_TOKEN"; \
+	fi
 
 logs: ## Tail recent service logs
 	journalctl --user -u "$(SERVICE)" -n 80 -f
@@ -90,7 +96,10 @@ health: ## Check gateway and worker health
 	@curl -fsS "$(URL)/health" | "$(PYTHON)" -m json.tool
 
 llms: ## Print the live /llms.txt guide
-	@curl -fsS "$(URL)/llms.txt"
+	@url="$(URL)" || exit 1; \
+	auth=(); \
+	if [ -n "$${MUSE_TOKEN:-}" ]; then auth=(-H "Authorization: Bearer $$MUSE_TOKEN"); fi; \
+	curl -fsS "$${auth[@]}" "$$url/llms.txt"
 
 gpu: ## Show GPU VRAM usage and active compute processes
 	@nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu --format=csv

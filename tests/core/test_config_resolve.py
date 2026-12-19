@@ -319,3 +319,103 @@ def test_get_positive_falls_back_on_none(monkeypatch):
     assert cfg.get_positive("limits.audio_cls_max_bytes") == (
         cfg.SETTINGS_BY_KEY["limits.audio_cls_max_bytes"].default
     )
+
+
+@pytest.mark.parametrize("env_var,value", [
+    ("MUSE_ADMIN_TOKEN", "legacy-secret"),
+    ("MUSE_INFERENCE_TOKEN", "legacy-secret"),
+    ("MUSE_TELEMETRY_REQUIRE_AUTH", "true"),
+    ("MUSE_ADMIN_TRUSTED_CIDRS", "127.0.0.1/32"),
+])
+def test_strict_config_rejects_removed_071_env_vars(tmp_path, monkeypatch, env_var, value):
+    monkeypatch.setenv(env_var, value)
+    with pytest.raises(cfg.ConfigError) as exc_info:
+        cfg.Config(path=tmp_path / "missing.yaml", strict=True).validate()
+    msg = str(exc_info.value)
+    assert env_var in msg
+    assert "MUSE_TOKEN" in msg and "auth.token" in msg
+
+
+def test_empty_removed_env_var_is_not_treated_as_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "")
+    cfg.Config(path=tmp_path / "missing.yaml", strict=True).validate()
+
+
+@pytest.mark.parametrize("yaml_body,legacy_key", [
+    ("admin:\n  token: old\n", "admin.token"),
+    ("admin:\n  trusted_cidrs:\n    - 127.0.0.1/32\n", "admin.trusted_cidrs"),
+    ("server:\n  inference_token: old\n", "server.inference_token"),
+    ("telemetry:\n  require_auth: true\n", "telemetry.require_auth"),
+])
+def test_strict_config_rejects_removed_071_yaml_keys(tmp_path, yaml_body, legacy_key):
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml_body)
+    with pytest.raises(cfg.ConfigError) as exc_info:
+        cfg.Config(path=path, strict=True).validate()
+    msg = str(exc_info.value)
+    assert legacy_key in msg
+    assert "auth.token" in msg and "MUSE_TOKEN" in msg
+
+
+def test_serve_cli_handles_removed_config_cleanly_even_with_host_and_port_env(
+    tmp_path, monkeypatch,
+):
+    from typer.testing import CliRunner
+
+    from muse.cli import app
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("admin:\n  token: old-secret\n")
+    monkeypatch.setenv("MUSE_CONFIG", str(config_file))
+    monkeypatch.setenv("MUSE_HOST", "127.0.0.1")
+    monkeypatch.setenv("MUSE_PORT", "8000")
+
+    result = CliRunner().invoke(app, ["serve"])
+    assert result.exit_code == 2
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert "admin.token" in result.output
+    assert "MUSE_TOKEN" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_serve_cli_help_shows_loopback_default():
+    from typer.testing import CliRunner
+
+    from muse.cli import app
+
+    result = CliRunner().invoke(app, ["serve", "--help"])
+    assert result.exit_code == 0
+    assert "default 127.0.0.1" in result.output
+    assert "default 0.0.0.0" not in result.output
+
+
+def test_serve_cli_warns_when_closed_with_zero_tokens(tmp_path, monkeypatch, caplog):
+    from typer.testing import CliRunner
+
+    from muse.cli import app
+    from muse.core import auth
+
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    monkeypatch.delenv("MUSE_CONFIG", raising=False)
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_ANONYMOUS_SCOPE", raising=False)
+    monkeypatch.delenv("MUSE_AUTH_DB", raising=False)
+    monkeypatch.delenv("MUSE_AUTH_TOKENS_FILE", raising=False)
+    monkeypatch.setattr("muse.cli_impl.serve.run_serve", lambda **kw: 0)
+    auth.reset_policy_cache()
+
+    try:
+        with caplog.at_level("WARNING", logger="muse"):
+            res = CliRunner().invoke(app, ["serve"])
+        assert res.exit_code == 0, res.output
+        assert any("no configured tokens" in r.message for r in caplog.records)
+
+        caplog.clear()
+        monkeypatch.setenv("MUSE_TOKEN", "configured-secret")
+        auth.reset_policy_cache()
+        with caplog.at_level("WARNING", logger="muse"):
+            res2 = CliRunner().invoke(app, ["serve"])
+        assert res2.exit_code == 0, res2.output
+        assert not any("no configured tokens" in r.message for r in caplog.records)
+    finally:
+        auth.reset_policy_cache()

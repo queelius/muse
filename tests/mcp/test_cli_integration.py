@@ -140,7 +140,10 @@ class TestRunMcpServer:
         assert "warning: could not reach muse server" in captured.err
         assert rc == 0
 
-    def test_admin_filter_without_token_warns(self, monkeypatch, capsys):
+    @pytest.mark.parametrize("filter_kind", ["all", "admin", "inference"])
+    def test_stdio_without_token_warns_for_every_filter(
+        self, monkeypatch, capsys, filter_kind,
+    ):
         from muse.cli_impl.mcp_server import run_mcp_server
 
         def fake_asyncio_run(coro):
@@ -157,11 +160,51 @@ class TestRunMcpServer:
                 http=False, port=8088,
                 server_url="http://test",
                 token=None,
-                filter_kind="admin",
+                filter_kind=filter_kind,
             )
         captured = capsys.readouterr()
-        assert "warning: --filter admin without MUSE_TOKEN" in captured.err
+        assert f"warning: --filter {filter_kind} without MUSE_TOKEN" in captured.err
+        assert "401 missing_token" in captured.err
+        assert "admin_disabled" not in captured.err
         assert rc == 0
+
+    def test_http_without_token_returns_one_cleanly(self, monkeypatch, capsys):
+        from muse.cli_impl.mcp_server import run_mcp_server
+
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
+        with (
+            patch("muse.mcp.client.MuseClient.health", return_value={"status": "ok"}),
+            patch("muse.cli_impl.mcp_server.config.get", return_value=None),
+        ):
+            rc = run_mcp_server(
+                http=True, port=8088,
+                server_url="http://test",
+                token=None,
+                filter_kind="all",
+            )
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "error:" in captured.err and "MUSE_TOKEN" in captured.err
+        assert "Streamable HTTP on" not in captured.err
+
+    def test_http_runtime_error_returns_one_cleanly(self, monkeypatch, capsys):
+        from muse.cli_impl.mcp_server import run_mcp_server
+
+        def fake_asyncio_run(coro):
+            coro.close()
+            raise RuntimeError("transport failed")
+
+        monkeypatch.setattr("muse.cli_impl.mcp_server.asyncio.run", fake_asyncio_run)
+        with patch("muse.mcp.client.MuseClient.health", return_value={"status": "ok"}):
+            rc = run_mcp_server(
+                http=True, port=8088,
+                server_url="http://test",
+                token="secret",
+                filter_kind="all",
+            )
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "error: transport failed" in captured.err
 
     def test_invalid_filter_returns_2(self, monkeypatch, capsys):
         from muse.cli_impl.mcp_server import run_mcp_server

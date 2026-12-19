@@ -273,6 +273,8 @@ def test_discovery_reports_actual_access_for_this_request(gateway_client, monkey
         assert access["admin"] == access["telemetry"] == expected_inf
         guide = gateway_client.get("/llms.txt")
         assert ("MUSE_TOKEN" in guide.text) == (expected_inf == "bearer")
+        assert ("-e MUSE_TOKEN=<token>" in guide.text) == (expected_inf == "bearer")
+        assert "ranks waiting cold models" not in guide.text
         for r in (root, caps, guide):
             assert "example-value" not in r.text
             assert "no-store" in r.headers["cache-control"]

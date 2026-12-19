@@ -2,7 +2,7 @@
 
 Ten tools cover the admin + live status surface (`/status`, `/v1/admin/*`):
 
-  - muse_list_models           public catalog overview (/v1/models)
+  - muse_list_models           enabled model catalog overview (/v1/models)
   - muse_get_status            live pools, workers, queues, and models (/status)
   - muse_search_models         resolver-search for pullable HF repos
   - muse_pull_model            download weights + install deps
@@ -17,10 +17,11 @@ Long-running ops (pull, probe, enable) return a job_id to the LLM and
 hint at polling via muse_get_jobs. An ``AdminClientError`` is reported
 by ``MCPServer.call_handler`` as an ``admin_api_error`` block.
 
-Auth: each handler that calls AdminClient methods inherits the token
-the MuseClient was constructed with (from MUSE_TOKEN by default).
-``muse_list_models`` works without a token because /v1/models is
-unauthenticated; it falls through to MuseClient.list_models().
+Auth: each handler inherits the bearer token the MuseClient was
+constructed with (from MUSE_TOKEN by default). Under default
+closed-by-default auth (`auth.anonymous_scope: none`), all server routes
+— including `/v1/models` (`muse_list_models`) — require a token covering
+their scope; only `muse_search_models` runs locally against Hugging Face.
 """
 from __future__ import annotations
 
@@ -159,11 +160,12 @@ ADMIN_TOOLS.extend([
             title="List enabled models",
             annotations=_READ,
             description=(
-                "List the enabled models (the public /v1/models list) with "
-                "id, modality, capabilities and `loaded` (resident now; a "
-                "cold model loads on its first request). Disabled and "
-                "not-yet-pulled models are not listed: use "
-                "muse_search_models for those. No admin token needed."
+                "List the enabled models (/v1/models) with id, modality, "
+                "capabilities and `loaded` (resident now; a cold model loads "
+                "on its first request). Disabled and not-yet-pulled models "
+                "are not listed: use muse_search_models for those. Requires "
+                "discovery access (MUSE_TOKEN or a token covering discovery, "
+                "unless auth.anonymous_scope permits discovery)."
             ),
             inputSchema={
                 "type": "object",
@@ -230,7 +232,7 @@ ADMIN_TOOLS.extend([
                 "query. Use this to discover candidate models before "
                 "calling muse_pull_model. Filter by modality and "
                 "max size to narrow the result set. Runs in this MCP "
-                "process against the Hugging Face Hub; no admin token needed."
+                "process against the Hugging Face Hub; no server token needed."
             ),
             inputSchema={
                 "type": "object",
@@ -274,7 +276,7 @@ ADMIN_TOOLS.extend([
                 "left disabled. If the job fails because the repo's "
                 "metadata does not identify its modality, retry with "
                 "`modality`; muse never guesses from repo names. "
-                "Requires admin token."
+                "Requires admin access (MUSE_TOKEN or a token covering admin)."
             ),
             inputSchema={
                 "type": "object",
@@ -334,7 +336,8 @@ ADMIN_TOOLS.extend([
             description=(
                 "Remove a model from muse's catalog. Pass purge=true "
                 "to also delete its per-model venv. Refuses to remove "
-                "loaded models; disable first. Requires admin token."
+                "loaded models; disable first. Requires admin access "
+                "(MUSE_TOKEN or a token covering admin)."
             ),
             inputSchema={
                 "type": "object",
@@ -363,7 +366,8 @@ ADMIN_TOOLS.extend([
                 "Enable a pulled model: marks it enabled in the catalog "
                 "and loads it into a worker. Not needed to use an enabled "
                 "model: inference calls load it on demand. Long-running: "
-                "returns job_id; poll muse_get_jobs. Requires admin token."
+                "returns job_id; poll muse_get_jobs. Requires admin access "
+                "(MUSE_TOKEN or a token covering admin)."
             ),
             inputSchema={
                 "type": "object",
@@ -383,7 +387,8 @@ ADMIN_TOOLS.extend([
             description=(
                 "Disable a model: marks it disabled in the catalog and "
                 "unloads it from its worker, so requests for it fail until "
-                "it is enabled again. Synchronous. Requires admin token."
+                "it is enabled again. Synchronous. Requires admin access "
+                "(MUSE_TOKEN or a token covering admin)."
             ),
             inputSchema={
                 "type": "object",
@@ -403,7 +408,8 @@ ADMIN_TOOLS.extend([
             description=(
                 "Measure a model's VRAM/RAM by loading + running "
                 "representative inference. Long-running: returns "
-                "job_id; poll muse_get_jobs. Requires admin token."
+                "job_id; poll muse_get_jobs. Requires admin access "
+                "(MUSE_TOKEN or a token covering admin)."
             ),
             inputSchema={
                 "type": "object",
@@ -439,7 +445,8 @@ ADMIN_TOOLS.extend([
                 "timeouts. Models in use, and models sharing a worker with "
                 "one, stay loaded. Returns `released` and `skipped` (with a "
                 "reason each). Released models reload on their next request. "
-                "Synchronous. Requires admin token."
+                "Synchronous. Requires admin access "
+                "(MUSE_TOKEN or a token covering admin)."
             ),
             inputSchema={"type": "object", "properties": {}},
         ),
@@ -455,7 +462,8 @@ ADMIN_TOOLS.extend([
                 "jobs when called without job_id. State machine: "
                 "pending -> running -> done | failed. Use after "
                 "muse_pull_model, muse_enable_model, or muse_probe_model "
-                "to track progress. Requires admin token."
+                "to track progress. Requires admin access "
+                "(MUSE_TOKEN or a token covering admin)."
             ),
             inputSchema={
                 "type": "object",

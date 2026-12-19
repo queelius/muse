@@ -666,8 +666,9 @@ def _error_lines(*, full: bool) -> list[str]:
         "`retry_after_seconds` (and `Retry-After`) appears only with a measured basis. "
         "Capacity and queue refusals carry their facts (pool, required_gb, available_gb, "
         "queue_depth, queue_limit, waited_seconds, blocked_by).",
-        "- `X-Muse-Priority: <-10..10>` (default 0) ranks waiting cold models when memory "
-        "frees; it never reorders one model's slots and never preempts running work.",
+        "- `X-Muse-Priority: <-10..10>` (default 0) is accepted on requests and "
+        "forwarded by `/v1/batches`; capacity wakeups broadcast to all waiters, "
+        "per-model slots are FIFO, and running work is never preempted.",
     ]
     if full:
         from muse.core.error_codes import GATEWAY_ERRORS
@@ -746,9 +747,13 @@ def render_llms_txt(
         "",
         "Use `muse_describe` to choose a tool. Media results are saved to local files.",
     ]
+    mcp_needs_token = any(
+        auth.get(key) == "bearer" for key in ("inference", "admin", "telemetry")
+    )
+    token_flag = " -e MUSE_TOKEN=<token>" if mcp_needs_token else ""
     lines += [
         "",
-        f"`claude mcp add muse -e MUSE_SERVER={shlex.quote(base)} -- {install}`",
+        f"`claude mcp add muse -e MUSE_SERVER={shlex.quote(base)}{token_flag} -- {install}`",
         "",
         "## Discovery",
         "",

@@ -527,6 +527,71 @@ SETTINGS_BY_KEY: dict[str, Setting] = {s.key: s for s in SETTINGS}
 SENSITIVE_ENV = frozenset(s.env for s in SETTINGS if s.sensitive)
 SETTINGS_BY_ENV: dict[str, Setting] = {s.env: s for s in SETTINGS}
 
+# Removed 0.71 auth settings: fail loudly at startup with explicit migration
+# guidance instead of silently ignoring them or raising a generic unknown-key
+# error.
+REMOVED_ENV_MIGRATIONS: dict[str, str] = {
+    "MUSE_ADMIN_TOKEN": (
+        "MUSE_ADMIN_TOKEN was removed in Muse 0.72. "
+        "Migrate to MUSE_TOKEN (or auth.token in config.yaml) for a root "
+        "bearer token, or mint a scoped token in auth.db with "
+        "`muse auth mint --write`."
+    ),
+    "MUSE_INFERENCE_TOKEN": (
+        "MUSE_INFERENCE_TOKEN was removed in Muse 0.72. "
+        "Migrate to MUSE_TOKEN (or auth.token in config.yaml) for bearer "
+        "auth, and configure MUSE_ANONYMOUS_SCOPE / auth.anonymous_scope "
+        "(default: none) for any unauthenticated access."
+    ),
+    "MUSE_TELEMETRY_REQUIRE_AUTH": (
+        "MUSE_TELEMETRY_REQUIRE_AUTH was removed in Muse 0.72. "
+        "Telemetry and dashboard routes now use unified auth: set "
+        "MUSE_TOKEN (or auth.token) and configure MUSE_ANONYMOUS_SCOPE / "
+        "auth.anonymous_scope (e.g. `discovery | telemetry` for anonymous "
+        "telemetry reads)."
+    ),
+    "MUSE_ADMIN_TRUSTED_CIDRS": (
+        "MUSE_ADMIN_TRUSTED_CIDRS was removed in Muse 0.72. "
+        "IP-based admin trust is replaced by Bearer token auth: set "
+        "MUSE_TOKEN (or auth.token) or mint scoped tokens with "
+        "`muse auth mint --write`, and use MUSE_ANONYMOUS_SCOPE / "
+        "auth.anonymous_scope if unauthenticated access is explicitly desired."
+    ),
+}
+
+REMOVED_KEY_MIGRATIONS: dict[str, str] = {
+    "admin.token": (
+        "config key 'admin.token' was removed in Muse 0.72. "
+        "Migrate to auth.token (or MUSE_TOKEN) for a root bearer token, "
+        "or mint a scoped token in auth.db with `muse auth mint --write`."
+    ),
+    "admin.trusted_cidrs": (
+        "config key 'admin.trusted_cidrs' was removed in Muse 0.72. "
+        "Migrate to auth.token (or MUSE_TOKEN) and auth.anonymous_scope "
+        "(or MUSE_ANONYMOUS_SCOPE)."
+    ),
+    "server.inference_token": (
+        "config key 'server.inference_token' was removed in Muse 0.72. "
+        "Migrate to auth.token (or MUSE_TOKEN) and auth.anonymous_scope "
+        "(or MUSE_ANONYMOUS_SCOPE)."
+    ),
+    "telemetry.require_auth": (
+        "config key 'telemetry.require_auth' was removed in Muse 0.72. "
+        "Migrate to auth.token (or MUSE_TOKEN) and auth.anonymous_scope "
+        "(or MUSE_ANONYMOUS_SCOPE)."
+    ),
+}
+
+
+def _check_removed_env_vars(*, strict: bool) -> None:
+    """Reject (strict) or warn on removed 0.71 auth environment variables."""
+    for env_name, guidance in REMOVED_ENV_MIGRATIONS.items():
+        raw = os.environ.get(env_name)
+        if raw is not None and raw.strip() != "":
+            if strict:
+                raise ConfigError(guidance)
+            logger.warning("%s; ignoring", guidance)
+
 # Bootstrap keys: env+default ONLY. config.yaml lives at
 # <paths.catalog_dir>/config.yaml (or the explicit paths.config_file
 # override), so the file that would carry a config.yaml value for
@@ -593,6 +658,22 @@ class Config:
             return {}
         cleaned: dict = {}
         for group, leaves in data.items():
+            if isinstance(leaves, dict) and group not in _GROUPS:
+                removed_in_group = [
+                    f"{group}.{leaf}"
+                    for leaf in leaves
+                    if f"{group}.{leaf}" in REMOVED_KEY_MIGRATIONS
+                ]
+                if removed_in_group:
+                    for key in removed_in_group:
+                        self._reject(
+                            f"{REMOVED_KEY_MIGRATIONS[key]} (found in {self._path})"
+                        )
+                    for leaf in leaves:
+                        key = f"{group}.{leaf}"
+                        if key not in REMOVED_KEY_MIGRATIONS:
+                            self._reject(f"unknown config key {key!r} in {self._path}")
+                    continue
             if group not in _GROUPS:
                 self._reject(f"unknown config section {group!r} in {self._path}")
                 continue
@@ -603,6 +684,11 @@ class Config:
                 continue
             for leaf, val in leaves.items():
                 key = f"{group}.{leaf}"
+                if key in REMOVED_KEY_MIGRATIONS:
+                    self._reject(
+                        f"{REMOVED_KEY_MIGRATIONS[key]} (found in {self._path})"
+                    )
+                    continue
                 if key not in SETTINGS_BY_KEY:
                     self._reject(f"unknown config key {key!r} in {self._path}")
                     continue
@@ -684,6 +770,7 @@ class Config:
 
     def validate(self) -> "Config":
         """Resolve every setting, raising on any strict-mode defect."""
+        _check_removed_env_vars(strict=self._strict)
         self.file_values()
         for setting in SETTINGS:
             self.get(setting.key)

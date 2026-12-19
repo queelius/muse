@@ -52,12 +52,13 @@ def run_mcp_server(
             file=sys.stderr,
         )
 
-    if filter_kind == "admin" and not (
-        token or config.get("auth.token")
-    ):
+    effective_token = (token or config.get("auth.token") or "").strip()
+    if not http and not effective_token:
         print(
-            "warning: --filter admin without MUSE_TOKEN; "
-            "admin tools will return admin_disabled per call",
+            f"warning: --filter {filter_kind} without MUSE_TOKEN; "
+            "protected server routes will return 401 missing_token "
+            "(or 503 if the server has no tokens configured) and "
+            "unauthenticated discovery may register 0 generated inference tools",
             file=sys.stderr,
         )
 
@@ -66,6 +67,14 @@ def run_mcp_server(
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+
+    if http and not effective_token:
+        print(
+            "error: MCP HTTP transport requires a bearer token. "
+            "Set MUSE_TOKEN (or pass --token) before starting `muse mcp --http`.",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         if http:
@@ -84,6 +93,9 @@ def run_mcp_server(
                 file=sys.stderr,
             )
             asyncio.run(server.run_stdio())
+    except RuntimeError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 0
     return 0
