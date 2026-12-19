@@ -23,8 +23,8 @@ file or launch environment. The file is cached per process.
 `make config` shows the active file and the host and port resolved in
 your shell. `make config HOST=127.0.0.1 PORT=9000` saves both values in
 the same YAML file used by `muse config set`. Supply either value alone
-to leave the other unchanged. The default `0.0.0.0` listens on all IPv4
-interfaces. Choose `127.0.0.1` for local access only.
+to leave the other unchanged. The default `127.0.0.1` listens on loopback
+only; set `0.0.0.0` explicitly for LAN access.
 
 - `make service-install` writes and enables the systemd user unit for
   login. `make start` starts it now. If the unit is missing, the command
@@ -145,13 +145,13 @@ lists.
 ## `muse config` CLI
 
 Each command sends one request to the server's admin API (`/v1/admin/config*`),
-so it needs `MUSE_SERVER` and the admin token like every management command.
-`--json` prints the response body unchanged.
+so it needs `MUSE_SERVER` and `MUSE_TOKEN` (or a token covering `admin`) like
+every management command. `--json` prints the response body unchanged.
 
 | Command | Effect |
 |---|---|
 | `muse config generate [--force]` | Write a fully-commented `config.yaml` from the registry (every setting, default, env name). Every leaf is commented out at its default, so the file overrides nothing until you uncomment a group header and a leaf. Refuses to overwrite without `--force`. |
-| `muse config show` | Every setting's effective value AND source (default / file / env). Both bearer tokens are shown as `set` or `unset`. |
+| `muse config show` | Every setting's effective value AND source (default / file / env). `auth.token` is shown as `set` or `unset`. |
 | `muse config path` | Print the resolved config-file path. |
 | `muse config get <key>` | Print one effective value with the same token redaction. |
 | `muse config set <key> <value>` | Validate and atomically write one value into the file (preserves other keys). |
@@ -380,8 +380,9 @@ limit. The worker also checks the route's own byte, pixel or duration caps.
 
 Disabling `telemetry.enabled` stops recording and sampling, skips the
 worker log buffer and removes `/dashboard`, `/status`, `/snapshot.sqlite`
-and `/v1/telemetry/*`. With telemetry enabled, `telemetry.require_auth`
-protects the data and logs by default. The HTML shell is public.
+and `/v1/telemetry/*`. With telemetry enabled, data and log routes belong
+to the `telemetry` auth group (requiring a token covering `telemetry` by
+default); the HTML/CSS/JS shell is public.
 
 `telemetry.retention_days` controls pruning of the local store. The
 [SQLite download](TELEMETRY.md#offline-analysis) has shorter, fixed windows.

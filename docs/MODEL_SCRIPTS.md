@@ -44,18 +44,26 @@ class Model:
         )
 ```
 
-Start a gateway after installing the script.
+Start a gateway with a bearer token (or keep an already-running gateway),
+then pull the script through it from a second terminal. Muse watches the
+model script directories and reloads newly dropped-in, edited, or removed
+scripts on the next lookup, so you do not need to restart `muse serve`.
 
 ```bash
-muse pull text-stats-demo
+export MUSE_TOKEN="$(openssl rand -hex 32)"
 muse serve --host 127.0.0.1 --port 8000
 ```
 
-From a second terminal, check the model ID and send a request.
+From a second terminal with the same `MUSE_TOKEN`, pull the script, check
+the model ID, and send a request.
 
 ```bash
-curl -fsS 'http://127.0.0.1:8000/v1/capabilities?model=text-stats-demo'
+export MUSE_TOKEN=...  # same value as the server
+muse pull text-stats-demo
+curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" \
+  'http://127.0.0.1:8000/v1/capabilities?model=text-stats-demo'
 curl -fsS http://127.0.0.1:8000/v1/embeddings \
+  -H "Authorization: Bearer $MUSE_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"model":"text-stats-demo","input":"Muse 12"}'
 ```
@@ -63,7 +71,7 @@ curl -fsS http://127.0.0.1:8000/v1/embeddings \
 Expect `data[0].embedding` to contain `[7.0, 2.0, 2.0]`. The model runs
 on the CPU. The first pull sets up the Python environment and can require
 network access for dependencies. See [agent discovery](AGENT_DISCOVERY.md)
-for authenticated requests.
+and [auth](AUTH.md) for scoped credentials.
 
 ## MANIFEST schema
 

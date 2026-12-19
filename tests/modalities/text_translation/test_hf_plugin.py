@@ -1,8 +1,8 @@
 """Tests for the text/translation HF resolver plugin.
 
 Mirrors tests/modalities/text_summarization/test_hf_plugin.py in shape.
-Also pins the cross-plugin disambiguation behavior described in
-docs/superpowers/specs/2026-07-09-text-translation-design.md: a repo
+Also pins the cross-plugin disambiguation behavior (archived design spec in
+docs/HISTORY.md): a repo
 tagged BOTH `summarization` and `translation` resolves to translation
 only when its config declares a translation-only architecture (marian,
 m2m_100); otherwise it is left to text/summarization's plugin. The repo

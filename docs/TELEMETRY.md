@@ -26,7 +26,7 @@ trace's `stream` field still distinguishes streaming and buffered requests.
 ## CLI
 
 Every observability HTTP endpoint projects 1-to-1 to the CLI (using
-`MUSE_SERVER` / `--server` and `MUSE_ADMIN_TOKEN` / `--token`, with automatic
+`MUSE_SERVER` / `--server` and `MUSE_TOKEN` / `--token`, with automatic
 local SQLite fallback for store-backed queries or `--offline`):
 
 ```bash
@@ -159,12 +159,12 @@ event count. The file has a 16 MiB size limit. A failed initial build returns
 503. Later failures leave the last complete file available. Times use Unix
 seconds. The export excludes log lines and request and response bodies.
 
-Use curl and the SQLite CLI on a trusted connection. For a gated download,
-add `-H "Authorization: Bearer $MUSE_ADMIN_TOKEN"` to the curl command.
+Use curl and the SQLite CLI on a trusted connection. Send
+`-H "Authorization: Bearer $MUSE_TOKEN"` (or a token covering `telemetry`).
 
 ```bash
 base=${MUSE_SERVER:-http://127.0.0.1:8000}
-curl -fsS "$base/snapshot.sqlite" -o snapshot.sqlite
+curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" "$base/snapshot.sqlite" -o snapshot.sqlite
 sqlite3 -readonly snapshot.sqlite 'SELECT key, value FROM metadata'
 sqlite3 -readonly snapshot.sqlite '
   SELECT model_id, pool, count(*) AS requests, sum(cold) AS cold,
@@ -190,18 +190,20 @@ are sent. Use the trace for end-to-end time.
 
 ## Dashboard authentication
 
-The dashboard shell is public while telemetry is enabled. Check
-`GET /` for the dashboard URL and `auth.telemetry` for this connection.
-By default the data endpoints require `admin.token`. A direct client
-matching `admin.trusted_cidrs` can access them without a token. See the
-[access settings](CONFIG.md#access-to-the-gateway) for the scope of that
-exemption. Disabling `telemetry.enabled` also removes the shell and data
+The dashboard HTML/CSS/JS shell (`GET /dashboard`, `/dashboard/{asset}`,
+`/dashboard/themes/{theme}`) is public while telemetry is enabled. The data
+and log endpoints belong to the `telemetry` auth group and require a bearer
+token (`MUSE_TOKEN` or a scoped token covering `telemetry`; see
+[auth](AUTH.md)). Disabling `telemetry.enabled` removes the shell and data
 routes.
 
 The read-only page polls `/status` every five seconds while visible.
 Recent activity shows the last five events, newest first, in local time.
 The Logs button opens a snapshot of the last 100 buffered lines. Refresh it on demand.
-The dashboard keeps its admin token in the tab's session storage.
+The dashboard keeps its bearer token in the tab's session storage. SSE log
+tickets minted via `POST /v1/telemetry/logs-ticket` are bound to the
+minting principal and are invalidated immediately if that token or account
+is revoked.
 
 ### Themes
 
@@ -227,34 +229,29 @@ Dracula, Nord, Gruvbox Dark and Light, Catppuccin Mocha and Latte, Tokyo
 Night, One Dark, GitHub Light and Dark, and Monokai. A few colours differ
 from the original palettes where the original failed the contrast check.
 
-For an explicitly trusted development or loopback-only deployment, the token
-requirement can be disabled independently of the admin API:
-
-```yaml
-telemetry:
-  require_auth: false
-```
-
-or:
+For an explicitly trusted loopback-only development server, anonymous
+read-only telemetry access can be enabled through `auth.anonymous_scope`
+(or `anonymous:` in `tokens.yaml`):
 
 ```bash
-MUSE_TELEMETRY_REQUIRE_AUTH=false muse serve --host 127.0.0.1
+MUSE_ANONYMOUS_SCOPE='discovery | (telemetry & GET)' muse serve --host 127.0.0.1
 ```
 
-Do not disable telemetry authentication on a publicly reachable bind. Request
-metadata, model names, resource history, and worker logs can contain sensitive
-operational information. The default remains `true`.
+Do not grant anonymous telemetry access on a publicly reachable bind.
+Request metadata, model names, resource history, and worker logs can
+contain sensitive operational information. The default `auth.anonymous_scope`
+remains `none`.
 
 Relevant settings:
 
 ```yaml
 telemetry:
   enabled: true
-  require_auth: true
   retention_days: 7
   sample_interval_seconds: 10.0
   trace_sample_interval_seconds: 0.25
   log_buffer_kb: 64
+  log_ticket_ttl_seconds: 60.0
 ```
 
 The ordinary interval controls idle/background samples. While at least one

@@ -82,7 +82,7 @@ audio generation models are scheduled by the same four physical signals.
 
 Muse has one scheduler: the gateway's shared queue. A caller reaches it
 either with a direct request to a modality route or through
-`POST /v1/submit`, which turns each step of a batch into such a request.
+`POST /v1/batches`, which turns each step of a batch into such a request.
 
 ### The shared queue
 
@@ -112,7 +112,7 @@ this order:
 enters only the score in step 3, so it decides which cold model is loaded
 next when several wait for memory. It does not reorder requests waiting
 for a slot on one model (first come, first served), never preempts a
-running request and never evicts a busy model. `/v1/submit` sends a step's
+running request and never evicts a busy model. `/v1/batches` sends a step's
 `priority` as this header.
 
 `server.max_queue_depth` caps how many requests may wait per model; the
@@ -125,20 +125,20 @@ refusal it was blocked by); see
 The shared queue needs no API changes. OpenAI SDK clients, `curl`, MCP
 bridges and independent agents all go through it.
 
-### Batches: `POST /v1/submit`
+### Batches: `POST /v1/batches`
 
-Implemented in `src/muse/cli_impl/submit.py`. A batch is 1 to 100 steps.
-Each step is an ordinary call to an existing modality route. Submit holds
-the dependency graph, passes binary outputs from one step to the next on
-the server, keeps results for polling, and cancels. It does not schedule.
-The rules are:
+Implemented in `src/muse/cli_impl/batches.py`. A batch is 1 to 100 steps.
+Each step is an ordinary call to an existing modality route. The batch
+runner holds the dependency graph, passes binary outputs from one step to
+the next on the server, keeps results for polling, and cancels. It does
+not schedule. The rules are:
 
 1. A step is ready when every step it depends on has succeeded.
 2. If a dependency fails, is skipped or is cancelled, the step is skipped.
 3. A ready step is sent at once, as an ordinary request to the gateway,
    with its `priority` as the `X-Muse-Priority` header.
 4. From then on the shared queue treats it exactly like a direct request
-   to the same route. Submit has no ordering rules of its own.
+   to the same route. The batch runner has no ordering rules of its own.
 5. A batch step does not time out in the shared queue and is not refused
    by `server.max_queue_depth`. It waits until it is served or its batch is
    cancelled. Waiting batch steps do not count toward the depth a direct
@@ -162,11 +162,11 @@ gateway's forward timeout (300 s) while still waiting. A model with
 
 | Method & path | Status | Purpose |
 | --- | --- | --- |
-| `POST /v1/submit` | `202 Accepted` | Accept a batch of 1 to 100 steps; returns `batch_id` and the initial step states. |
-| `GET /v1/submit` | `200 OK` | List tracked batches with status summaries. |
-| `GET /v1/submit/{batch_id}` | `200 OK` | Batch state, per-step states, timings, errors and output metadata. |
-| `GET /v1/submit/{batch_id}/steps/{step_id}/output` | `200 OK` | A finished step's raw response body with its original `Content-Type`. |
-| `DELETE /v1/submit/{batch_id}` | `200 OK` | Cancel every step that has not finished. |
+| `POST /v1/batches` | `202 Accepted` | Accept a batch of 1 to 100 steps; returns `batch_id` and the initial step states. |
+| `GET /v1/batches` | `200 OK` | List tracked batches with status summaries. |
+| `GET /v1/batches/{batch_id}` | `200 OK` | Batch state, per-step states, timings, errors and output metadata. |
+| `GET /v1/batches/{batch_id}/steps/{step_id}/output` | `200 OK` | A finished step's raw response body with its original `Content-Type`. |
+| `DELETE /v1/batches/{batch_id}` | `200 OK` | Cancel every step that has not finished. |
 
 #### Step schema
 
@@ -204,7 +204,7 @@ Step fields:
 - `priority`: optional integer, sent as `X-Muse-Priority` (clamped to
   -10..10 by the gateway).
 
-`POST /v1/submit` rejects a malformed batch at once, before running any
+`POST /v1/batches` rejects a malformed batch at once, before running any
 step: bad shape, too many steps, duplicate or invalid ids, an unknown step
 reference, a dependency cycle, or a `(method, path)` that matches no
 modality route (`404` or `405`, using the gateway's own route table). Model
@@ -224,9 +224,11 @@ downloads, encodes or re-uploads intermediate audio, image or video.
 ```bash
 set -euo pipefail
 base=${MUSE_SERVER:-http://127.0.0.1:8000}
+auth=(-H "Authorization: Bearer $MUSE_TOKEN")
 
 # 1. Submit a multi-step DAG with server-side binary chaining
-batch_id=$(curl -fsS -X POST "$base/v1/submit" \
+batch_id=$(curl -fsS -X POST "$base/v1/batches" \
+  "${auth[@]}" \
   -H 'Content-Type: application/json' \
   -d '{
     "steps": [
@@ -247,35 +249,33 @@ batch_id=$(curl -fsS -X POST "$base/v1/submit" \
     ]
   }' | jq -er '.batch_id')
 
-# 2. Inspect batch progress (or list all batches with GET /v1/submit)
-curl -fsS "$base/v1/submit/$batch_id" | jq '{state, steps: (.steps | map({id, state}))}'
+# 2. Inspect batch progress (or list all batches with GET /v1/batches)
+curl -fsS "${auth[@]}" "$base/v1/batches/$batch_id" | jq '{state, steps: (.steps | map({id, state}))}'
 
 # 3. Download raw step outputs once completed
-curl -fsS "$base/v1/submit/$batch_id/steps/line1/output" --output line1.wav
-curl -fsS "$base/v1/submit/$batch_id/steps/align1/output" | jq .
+curl -fsS "${auth[@]}" "$base/v1/batches/$batch_id/steps/line1/output" --output line1.wav
+curl -fsS "${auth[@]}" "$base/v1/batches/$batch_id/steps/align1/output" | jq .
 
 # 4. Cancel a batch (optional)
-curl -fsS -X DELETE "$base/v1/submit/$batch_id"
+curl -fsS -X DELETE "${auth[@]}" "$base/v1/batches/$batch_id"
 ```
-
-Add `-H "Authorization: Bearer $MUSE_INFERENCE_TOKEN"` when the gateway
-requires inference authentication.
 
 #### Limits and trade-offs
 
 - **Bounded retention and artifact memory cap.** Completed batches and
-  buffered step outputs are held in gateway memory under strict retention
+  buffered step outputs are held in gateway memory under strict retention,
+  per-step output (64 MiB; larger outputs fail with `step_output_too_large`),
   and total byte ceilings. Fetch outputs promptly after completion; old
   batches are reaped and oversized artifacts are bounded to protect gateway
   RAM.
 - **In memory, not durable.** Restarting `muse serve` discards batches
   and their outputs. Use an external workflow engine for durable retries.
-- **Cancellation.** `DELETE /v1/submit/{batch_id}` cancels every step that
+- **Cancellation.** `DELETE /v1/batches/{batch_id}` cancels every step that
   has not finished, including steps waiting in the shared queue or running
   in a worker. A worker may finish a step it already started, but the
   result is dropped.
 - **Direct requests or a batch.** Use direct requests for interactive or
-  streaming calls and drop-in SDK clients. Use `POST /v1/submit` for
+  streaming calls and drop-in SDK clients. Use `POST /v1/batches` for
   dependent steps, fan-out and server-side binary chaining.
 
 ## Related documents

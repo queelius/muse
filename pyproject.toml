@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 # abandoned 2010s placeholder; `pymuse`/`musepy` are owned by the
 # astronomy community (ESO's MUSE instrument). The Python import path,
 # CLI binary, GitHub repo, and project identity stay `muse`; only the
-# PyPI label is `museq`. See docs/superpowers/specs/ for context.
+# PyPI label is `museq`. See docs/HISTORY.md for archived design context.
 name = "museq"
 version = "0.71.1"
 authors = [

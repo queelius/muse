@@ -2,7 +2,7 @@
 
 Use the [route index](../README.md#http-endpoints) to find the HTTP path.
 For the models and examples available on your gateway, read
-`/llms-full.txt?modality=<tag>` or the [capabilities document](AGENT_DISCOVERY.md).
+`/llms.txt?modality=<tag>` or the [capabilities document](AGENT_DISCOVERY.md).
 The notes below describe the implementations and their input constraints.
 For a new wire format, see [adding a modality](#adding-a-modality).
 
@@ -41,8 +41,8 @@ used, and `X-Muse-Ignored: speed` names the ignored field. With
 
 ## Designed and saved voices
 
-Designed and saved speech voices (Qwen3-TTS; spec
-`docs/superpowers/specs/2026-11-20-npc-voices-design.md`). `POST
+Designed and saved speech voices (Qwen3-TTS; archived design spec in
+[docs/HISTORY.md](HISTORY.md)). `POST
 /v1/audio/speech` takes an optional `instructions` string (the OpenAI
 `gpt-4o-mini-tts` field, at most 4096 chars), accepted only by models with
 capability `supports_instructions` (else 400 `instructions_not_supported`) and
@@ -53,7 +53,7 @@ speaks from that description (a neutral default when omitted) and ignores
 the bundled read-only `narrator` (about 4 s, package data under
 `audio_speech/data/`), and refuses `instructions`. Neither changes `speed`
 (reported in `X-Muse-Ignored`) and neither has word timestamps. With `stream: true` on CUDA a line streams as it is
-generated (spec `docs/plans/2026-11-26-qwen3-tts-streaming-batching.md`):
+generated (archived streaming plan in [docs/HISTORY.md](HISTORY.md)):
 qwen-tts builds the prompt exactly as for the one-call path and is unwound at
 the talker call (`FastTalker.capture`), the talker's 12 Hz frames come one at
 a time from a loop the runtime owns (`FastTalker.start` / `step`), and the
@@ -887,5 +887,5 @@ if an existing route already fits the task. For a new protocol, follow
 4. Update the [endpoint index](../README.md#http-endpoints). Add route
    and codec tests under `tests/modalities/<name>/`. Check the
    [discovery tests](AGENT_DISCOVERY.md#keep-discovery-current) and open
-   `/llms-full.txt?modality=<tag>` on a fresh gateway. The guide can show
+   `/llms.txt?modality=<tag>` on a fresh gateway. The guide can show
    the request shape before you install a model.

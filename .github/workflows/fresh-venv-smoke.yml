@@ -3,7 +3,7 @@ name: fresh-venv-smoke
 # Smoke-test the fresh-venv install path for each lightweight bundled
 # model. Catches the failure mode where a script's pip_extras misses a
 # transitive dep that from_pretrained pulls in at load time. See
-# docs/superpowers/specs/2026-04-30-fresh-venv-smoke-test-design.md.
+# docs/HISTORY.md for the archived design spec.
 #
 # All matrix.model values are author-controlled (the list below), so
 # there is no injection vector from issue/PR titles or commits.

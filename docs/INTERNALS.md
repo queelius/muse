@@ -131,7 +131,8 @@ full trained context: Qwen3-0.6B 6.65 GB -> 1.66 GB VRAM).
 Known limitation: a split model occupies both VRAM and host RAM, but the
 director accounts it against its resolved device's pool only -- the
 Tier-1 static-offload simplification (automatic offload was evaluated and
-rejected; see docs/superpowers/specs/2026-07-08-gpu-layers-pin-design.md).
+rejected; see [docs/HISTORY.md](HISTORY.md) for the archived GPU-layers pin
+design spec).
 
 ## Lazy loading and memory pressure
 
@@ -374,14 +375,12 @@ free. Raising the cap takes effect on restart.
 
 `queued_ms` records time spent waiting. A successful model load has its
 own timing. `GET /status` includes per-model `queue_depth` even for cold
-models. `GET /v1/admin/memory` reports those models with `loaded: false`.
-When no gate is bound, the admin breakdown omits `queue_depth` and
-capabilities reports `null`.
+models. When no gate is bound, capabilities report `null`.
 
 See [AI-first API design and locality-aware scheduling](SCHEDULING.md) for
-how locality-aware capacity ordering (`CapacityNotifier.wait_for_capacity`)
-and the async `POST /v1/submit` batch/DAG scheduler coordinate multi-agent
-workloads across shared memory pools.
+how locality-aware capacity ordering (`CapacityNotifier`) and the async
+`POST /v1/batches` batch/DAG scheduler coordinate multi-agent workloads
+across shared memory pools.
 
 ## Observability
 
@@ -448,19 +447,21 @@ resolves current colocated model IDs to this key for snapshots and streams.
 returns the buffered history and a subscription together, so new lines
 arrive while a streaming client reads the history.
 
-The HTML shell is public. The data routes check `telemetry.require_auth`,
-the admin credential and trusted direct clients. A protected dashboard
-with no configured credential returns 503 `dashboard_closed` for an
-untrusted client.
-See [dashboard authentication](TELEMETRY.md#dashboard-authentication).
+The HTML/CSS/JS shell is public. The data and log routes belong to the
+`telemetry` auth group and are enforced by gateway admission
+(`AuthAdmissionMiddleware`). With no configured token granting `telemetry`,
+anonymous requests return `503 dashboard_closed`.
+See [dashboard authentication](TELEMETRY.md#dashboard-authentication) and
+[auth](AUTH.md).
 
-The dashboard reads `GET /v1/telemetry/logs?model_id=<id>` using the
-same headers as `GET /status`. For streaming, clients can read
-`GET /v1/telemetry/logs/{model_id}` using the admin bearer header.
-Browser `EventSource` clients can obtain a short-lived ticket via
-`POST /v1/telemetry/logs-ticket` and pass `?ticket=` on the SSE connection.
-A ticket covers the log surface and can be reused for reconnects until
-expiry (default 60 seconds). Keep the admin token out of URLs.
+The dashboard reads `GET /v1/telemetry/logs/{model}?limit=100` using the
+same bearer header as `GET /status`. For streaming, clients can read
+`GET /v1/telemetry/logs/{model}` using a bearer header covering `telemetry`.
+Browser `EventSource` clients can obtain a short-lived, principal-bound
+ticket via `POST /v1/telemetry/logs-ticket` and pass `?ticket=` on the SSE
+connection. A ticket covers only the SSE log stream and can be reused for
+reconnects until expiry (default 60 seconds) or token/account revocation.
+Keep bearer tokens out of URLs.
 
 ### Eviction telemetry
 

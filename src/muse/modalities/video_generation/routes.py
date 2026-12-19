@@ -1,7 +1,7 @@
 """POST /v1/video/generations.
 
-Wire contract documented in
-docs/superpowers/specs/2026-04-28-video-generation-modality-design.md.
+Wire contract documented in docs/MODALITIES.md (archived design spec in
+docs/HISTORY.md).
 
 video/generation is muse's narrative-clip sibling to image/animation:
 longer durations, single play (no `loop` field), mp4 default,

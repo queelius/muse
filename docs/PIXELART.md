@@ -6,12 +6,14 @@ CPU without model weights. If you already have artwork, you can skip the
 generation models and go straight to [pixelizing](#2-pixelize-with-a-hard-palette)
 or [packing frames](#3c-pack-an-existing-sprite-sheet).
 
-These commands assume a running local gateway, Bash, `jq` and `base64`.
-For a protected gateway, include the [inference bearer](AGENT_DISCOVERY.md)
-in each generation and processing request.
+These commands assume a running local gateway with `MUSE_TOKEN` set (see
+[Quick start](../README.md#quick-start)), Bash, `jq` and `base64`. Include
+`-H "Authorization: Bearer $MUSE_TOKEN"` on each generation and processing
+request (or use a scoped token; see [auth](AUTH.md)).
 
 ```bash
 export MUSE=${MUSE_SERVER:-http://127.0.0.1:8000}
+export MUSE_TOKEN=...  # same token configured for `muse serve`
 set -o pipefail
 muse pull pixel-tools
 ```

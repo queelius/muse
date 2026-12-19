@@ -6,10 +6,12 @@ Both routes require an explicit catalog `model`. The text-only request
 supports Choice, Score and Noul questions. The server computes distributions
 over the options for each question.
 
+Start `muse serve` with `MUSE_TOKEN` (see [Quick start](../README.md#quick-start)),
+then pull one or both models from a second terminal with the same `MUSE_TOKEN`:
+
 ```bash
 muse pull decima-base            # CPU, ~0.37 GB
 muse pull decision-0.8b-q8       # llama.cpp, ~0.81 GB
-muse serve
 ```
 
 ## Models

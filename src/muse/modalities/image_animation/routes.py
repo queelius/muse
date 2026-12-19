@@ -1,6 +1,7 @@
 """POST /v1/images/animations.
 
-Wire contract documented in docs/superpowers/specs/2026-04-27-image-animation-modality-design.md.
+Wire contract documented in docs/MODALITIES.md (archived design spec in
+docs/HISTORY.md).
 """
 from __future__ import annotations
 

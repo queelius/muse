@@ -14,8 +14,7 @@ Wire contract (LibreTranslate-compat):
   - GET /languages
 
 This is muse's twentieth modality and its first LibreTranslate-compat
-one. See docs/superpowers/specs/2026-07-09-text-translation-design.md
-for the full design.
+one. See docs/MODALITIES.md (archived design spec in docs/HISTORY.md).
 
 Task 1 shipped the package skeleton: protocol, codec and the
 language-name table. Task 3 (this revision) adds the real FastAPI router

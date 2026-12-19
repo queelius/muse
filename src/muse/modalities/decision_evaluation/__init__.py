@@ -15,8 +15,7 @@ Public surface:
   - the protocol records and errors
 
 Wire contract: a text-only subset of TypeSafe's System One API (Choice,
-Score, Noul) with an explicit Muse catalog `model`. See
-docs/superpowers/specs/2026-10-18-decision-api-design.md.
+Score, Noul) with an explicit Muse catalog `model`. See docs/DECISIONS.md.
 """
 from fastapi import APIRouter
 

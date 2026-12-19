@@ -55,18 +55,19 @@ Choose additional extras when you need them in your current environment.
 
 ## Quick start
 
-Install the system dependency `espeak-ng` for Kokoro. Start a local
-server with an admin token, then pull the model through it from a second
-terminal. The CLI reads the same `MUSE_ADMIN_TOKEN`, and `MUSE_SERVER`
-when the server is not at `http://127.0.0.1:8000`.
+Install the system dependency `espeak-ng` for Kokoro. Muse is
+closed-by-default (`127.0.0.1`, `auth.anonymous_scope: none`), so start a
+local server with a bearer token (`MUSE_TOKEN`), then pull the model
+through it from a second terminal. The CLI reads `MUSE_TOKEN`, and
+`MUSE_SERVER` when the server is not at `http://127.0.0.1:8000`.
 
 ```bash
-export MUSE_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export MUSE_TOKEN="$(openssl rand -hex 32)"
 muse serve --host 127.0.0.1 --port 8000
 ```
 
 ```bash
-export MUSE_ADMIN_TOKEN=...  # the same value
+export MUSE_TOKEN=...  # the same value
 muse pull kokoro-82m
 ```
 
@@ -83,9 +84,10 @@ or use curl. Discovery does not start a worker. The first inference
 request loads the selected model.
 
 ```bash
-curl -fsS http://127.0.0.1:8000/llms.txt
-curl -fsS 'http://127.0.0.1:8000/v1/capabilities?modality=audio/speech'
+curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" http://127.0.0.1:8000/llms.txt
+curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" 'http://127.0.0.1:8000/v1/capabilities?modality=audio/speech'
 curl -fsS http://127.0.0.1:8000/v1/audio/speech \
+  -H "Authorization: Bearer $MUSE_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"input":"Hello world","model":"kokoro-82m","voice":"af_heart"}' \
   --output hello.wav
@@ -94,8 +96,8 @@ curl -fsS http://127.0.0.1:8000/v1/audio/speech \
 ### More requests
 
 Pull the model named in each example first. Use `muse models list` to check
-the catalog. For a server with inference authentication, add
-`-H "Authorization: Bearer $MUSE_INFERENCE_TOKEN"` to proxied requests.
+the catalog. Send `-H "Authorization: Bearer $MUSE_TOKEN"` (or a scoped
+token from `muse auth mint`) with proxied requests.
 
 ```bash
 # Embeddings (accepts single string or list)
@@ -331,7 +333,7 @@ input tokens before inference. Configure the corresponding
 ### Chat and vision with the OpenAI SDK
 
 Install the `openai` Python package and point the client at Muse's `/v1`.
-For a protected gateway, set `MUSE_INFERENCE_TOKEN` in the client environment.
+Set `MUSE_TOKEN` (or a scoped bearer token) in the client environment.
 These examples use `muse pull qwen3.5-4b-q4` and `muse pull smolvlm-instruct`.
 
 ```python
@@ -341,7 +343,7 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="http://127.0.0.1:8000/v1",
-    api_key=os.getenv("MUSE_INFERENCE_TOKEN") or "not-used",
+    api_key=os.getenv("MUSE_TOKEN") or "not-used",
 )
 answer = client.chat.completions.create(
     model="qwen3.5-4b-q4",
@@ -425,7 +427,7 @@ and sends one request to a running server. The [admin endpoints](#admin-endpoint
 table pairs each command with its route.
 
 Each generated command shares the same options. `--server` and `--token`
-override `MUSE_SERVER` and `MUSE_ADMIN_TOKEN`. `--json` prints the response
+override `MUSE_SERVER` and `MUSE_TOKEN`. `--json` prints the response
 body unchanged. `--timeout` bounds the wait; for a job, the wait for it to
 finish. Output is a table on a terminal and plain text when piped. Exit
 codes: 0 success, 1 server error or unreachable server, 2 refused request or
@@ -436,7 +438,7 @@ read the local SQLite store.
 | Command | Description |
 |---|---|
 | `muse serve` | start the HTTP gateway and load models on demand |
-| `muse pull <model-id-or-uri>` | download weights, install deps and run the probe (accepts a bundled id or a resolver URI like `hf://org/repo@variant`; a failed probe exits 1 and leaves the model disabled; `--no-probe` opts out; `--id` names the catalog entry for a URI; `--revision <commit, tag or branch>` installs the commit it resolves to (hf:// only); `--modality <tag>` picks the modality when the repo's Hub metadata does not decide it, since muse never guesses from repo names) |
+| `muse pull <model-id-or-uri>` | download weights, install deps and run the probe (accepts a bundled id or a resolver URI like `hf://org/repo@variant` or `github://owner/repo/pkg`; a failed probe exits 1 and leaves the model disabled; `--no-probe` opts out; `--id` names the catalog entry for a URI; `--revision <commit, tag or branch>` installs the commit it resolves to for `hf://` and `github://`; `--modality <tag>` picks the modality when the repo's Hub metadata does not decide it, since muse never guesses from repo names) |
 | `muse search <query> [--modality M]` | search Hugging Face via the available modality plugins |
 | `muse models list [--modality X]` | list known and pulled models with five-state status (enabled_loaded / enabled_unloaded / disabled / recommended / available) |
 | `muse models info <model-id>` | show the catalog entry, memory and live state |
@@ -531,10 +533,12 @@ settings inventory and precedence rules.
 | `GET /v1/models` | OpenAI-style list of enabled and resident models. |
 | `GET /health` | Gateway and worker health, plus model and modality IDs. |
 
-Both Markdown guides and the capabilities document accept `?modality=audio/speech`
-or `?model=kokoro-82m`. Unknown and mismatched filters return 404. Discovery is
-public and does not load models. Check `auth` on `GET /` for the access mode
-that applies to your connection. In Swagger, [choose the matching bearer credential](docs/AGENT_DISCOVERY.md#try-a-protected-request-in-swagger).
+`/llms.txt` and `/v1/capabilities` accept `?modality=audio/speech` or
+`?model=kokoro-82m`. Unknown and mismatched filters return 404. Discovery
+does not load models. Only `/health` and the static `/dashboard` shell are
+unauthenticated by default (`auth.anonymous_scope: none`); set `MUSE_TOKEN`
+or mint scoped tokens via `muse auth mint` (see [docs/AUTH.md](docs/AUTH.md)).
+In Swagger, [paste your bearer token into MuseBearer](docs/AGENT_DISCOVERY.md#try-a-protected-request-in-swagger).
 
 A route in OpenAPI describes what Muse implements. Check `/v1/capabilities`
 for enabled models and match each route's `requires_any` against the model's
@@ -588,9 +592,10 @@ translation, return a `detail` field for malformed input.
 
 ### Admin endpoints
 
-By default, configure `MUSE_ADMIN_TOKEN` and send `Authorization: Bearer <token>`.
-A direct client in a configured trusted network can also use the admin API.
-See [access settings](docs/CONFIG.md#access-to-the-gateway).
+Configure `MUSE_TOKEN` (or a token covering `admin` in `auth.db` /
+`tokens.yaml`) and send `Authorization: Bearer <token>`. See
+[docs/AUTH.md](docs/AUTH.md) and
+[access settings](docs/CONFIG.md#access-to-the-gateway).
 
 Every admin route has one generated CLI command. Both come from one table,
 `muse.admin.spec.ADMIN_OPS`. A job route returns 202 with a `job_id`. The CLI
@@ -632,19 +637,20 @@ Use `warmup` for a cold model. It does not prevent eviction or reset the
 idle timer of an already loaded model. This gateway has no `pin` or
 `unpin` operation. Check `/status` for current residency.
 
-Configure the admin token before starting the server.
+Configure the bearer token before starting the server.
 
 ```bash
-export MUSE_ADMIN_TOKEN="$(openssl rand -hex 32)"  # or any non-empty value
-muse serve  # admin endpoints now active under the same port
+export MUSE_TOKEN="$(openssl rand -hex 32)"  # or any non-empty value
+muse serve  # binds 127.0.0.1:8000 with admin, discovery, inference and telemetry active
 ```
 
-For callers outside trusted networks, an unconfigured admin API returns
-`503 admin_disabled`. With a token configured, missing or malformed credentials
-return `401 missing_token` and a wrong bearer token returns `403 invalid_token`.
+Without a token covering `admin`, requests to `/v1/admin/*` return
+`503 admin_disabled`. With a token configured, missing credentials return
+`401 missing_token`, invalid credentials return `403 invalid_token`, and
+tokens lacking the route return `403 insufficient_scope`.
 
 ```bash
-TOKEN="$MUSE_ADMIN_TOKEN"
+TOKEN="$MUSE_TOKEN"
 H="Authorization: Bearer $TOKEN"
 
 # enable a pulled model (worker spawns or joins existing venv-group)
@@ -668,7 +674,7 @@ Python (use the AdminClient):
 ```python
 from muse.admin.client import AdminClient
 
-# Reads MUSE_SERVER and MUSE_ADMIN_TOKEN from env when unset.
+# Reads MUSE_SERVER and MUSE_TOKEN from env when unset.
 admin = AdminClient()
 
 job = admin.enable("kokoro-82m")
@@ -680,7 +686,7 @@ print(admin.status())
 ```
 
 The management CLI is a client of this API. It reads the server from
-`MUSE_SERVER` and the bearer from `MUSE_ADMIN_TOKEN`. When no server answers,
+`MUSE_SERVER` and the bearer from `MUSE_TOKEN`. When no server answers,
 it names the URL it tried and exits 1. It never edits the catalog itself.
 
 Online enable warms the model through the same memory admission and eviction
@@ -692,9 +698,12 @@ and blocked until an explicit disable successfully releases it.
 ### Scoped token auth and attenuation
 
 Muse authorizes every endpoint through a single Boolean set algebra
-(`principal -> S ⊆ U`) over its finite discovered endpoint universe. See
-[docs/AUTH.md](docs/AUTH.md) for the grammar (`|`, `&`, `-`, `~`),
-`~/.muse/tokens.yaml`, and `muse auth {explain,check,mint,policy}`.
+(`principal -> S ⊆ U`) over its finite discovered endpoint universe, backed
+by `MUSE_TOKEN`, an isolated `0600` SQLite WAL store (`~/.muse/auth.db`),
+and optional `~/.muse/tokens.yaml`. See [docs/AUTH.md](docs/AUTH.md) for
+the grammar (`|`, `&`, `-`, `~`) and `muse auth` commands
+(`explain`, `check`, `mint`, `list`, `revoke`, `accounts`, `disable-account`,
+`policy`).
 
 | Endpoint | Purpose |
 |---|---|
@@ -738,20 +747,22 @@ Check `auth.telemetry` at `/` for the access mode on your connection.
 
 See the [telemetry API](docs/TELEMETRY.md#http-endpoints) for filters and retention.
 
-The HTML shell is public. Data access follows `telemetry.require_auth`,
-the admin token and trusted networks. Set `MUSE_TELEMETRY_ENABLED=false`
-to disable recording and remove the dashboard and telemetry routes. See
+The HTML/CSS/JS shell is public. Data and log endpoints require a bearer
+token covering `telemetry` (`MUSE_TOKEN` or a scoped token). Set
+`MUSE_TELEMETRY_ENABLED=false` to disable recording and remove the
+dashboard and telemetry routes. See
 [dashboard authentication](docs/TELEMETRY.md#dashboard-authentication).
 
 ```bash
-export MUSE_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export MUSE_TOKEN="$(openssl rand -hex 32)"
 muse serve
 # open http://localhost:8000/dashboard and paste the token in
 ```
 
-For a trusted development or loopback-only server, the dashboard gate can be
-disabled independently with `MUSE_TELEMETRY_REQUIRE_AUTH=false` (the secure
-default remains `true`). The same endpoints project 1-to-1 to the terminal:
+For a trusted loopback-only server, anonymous read-only telemetry can be
+opted into via `MUSE_ANONYMOUS_SCOPE='discovery | (telemetry & GET)'` (the
+secure default remains `none`). The same endpoints project 1-to-1 to the
+terminal:
 
 ```bash
 muse status
@@ -781,7 +792,9 @@ muse mcp --filter admin                   # only admin tools (control panel)
 muse mcp --server http://other:8000       # connect to a remote muse server
 ```
 
-For a server with inference authentication enabled, set `MUSE_INFERENCE_TOKEN` in the MCP process environment. The client uses it for discovery and inference at the configured Muse server. `MUSE_ADMIN_TOKEN` grants access to admin tools.
+Set `MUSE_TOKEN` in the MCP process environment (or pass `--token`). The
+client sends it for discovery, inference, and admin requests, and
+`muse mcp --http` refuses to start without a token configured.
 
 Claude Desktop config (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
 
@@ -794,7 +807,7 @@ Claude Desktop config (`~/Library/Application Support/Claude/claude_desktop_conf
       "env": {
         "MUSE_SERVER": "http://localhost:8000",
         "MUSE_MCP_OUTPUT_DIR": "/Users/you/muse-output",
-        "MUSE_ADMIN_TOKEN": "your-admin-token-here"
+        "MUSE_TOKEN": "your-muse-token-here"
       }
     }
   }

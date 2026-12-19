@@ -1,8 +1,8 @@
 """Admin REST API for runtime model control.
 
 Mounted on the gateway under /v1/admin/*; gated by MUSE_TOKEN (or scoped tokens).
-See docs/superpowers/specs/2026-04-28-admin-api-design.md for the full
-wire contract; this package provides:
+See README.md ("Admin endpoints") and docs/AUTH.md for the live wire contract
+(and docs/HISTORY.md for the archived original design spec); this package provides:
 
   - spec: the admin operation table (one row per route and CLI command)
   - manage: the plain handler function behind each row

@@ -2,8 +2,8 @@
 
 Isolated server on 127.0.0.1:8011 (catalog `~/mpx`, outside `~/.muse`), run from
 the `feature/pixel-assets` worktree, on an RTX 3060 12 GB. Models: `pixel-tools`,
-`flux2-klein-4b` and `klein-pixel-art`. The bar is the spec's "Acceptance" section
-(docs/superpowers/specs/2026-10-28-retro-pixel-assets-design.md); misses are
+`flux2-klein-4b` and `klein-pixel-art`. The bar is the retro pixel-assets
+design spec's "Acceptance" section (archived in `docs/HISTORY.md`); misses are
 reported below and the bar is unchanged. Scratch outputs (images, zips, logs) are
 not committed. They are under
 `.superpowers/sdd/2026-10-28-retro-pixel-assets/live/` (`live/` below).

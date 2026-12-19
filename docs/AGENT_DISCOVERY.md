@@ -2,42 +2,45 @@
 
 Start with a Muse gateway URL. Use `/llms.txt` to choose a task,
 `/v1/capabilities` to select a model and `/openapi.json` to construct the
-request. These reads are public and do not start an inference worker.
+request. By default Muse requires a bearer token (`MUSE_TOKEN`); these
+discovery reads never start an inference worker.
 
 ## Try a complete request
 
 To try a request locally, [install the gateway](../README.md#install),
-then run these commands.
+start `muse serve` with a bearer token, then pull a model through it from
+a second terminal (see [Quick start](../README.md#quick-start)).
 
 ```bash
-muse pull kokoro-82m
+export MUSE_TOKEN="$(openssl rand -hex 32)"
 muse serve --host 127.0.0.1 --port 8000
 ```
 
-In another terminal, use Bash, curl and jq to read the guide and send
-the published example. Set `MUSE_SERVER` to use an existing gateway
-that has `kokoro-82m` enabled.
+In another terminal with the same `MUSE_TOKEN`, pull a model and use Bash,
+`curl` and `jq` to read the guide and send the published example. Set
+`MUSE_SERVER` to use an existing gateway that has `kokoro-82m` enabled.
 
 ```bash
 set -euo pipefail
+export MUSE_TOKEN=...  # same value as the server
+muse pull kokoro-82m
+
 base=${MUSE_SERVER:-http://127.0.0.1:8000}
-curl -fsS "$base/llms-full.txt?modality=audio/speech"
-doc=$(curl -fsS "$base/v1/capabilities?model=kokoro-82m")
+auth=(-H "Authorization: Bearer $MUSE_TOKEN")
+curl -fsS "${auth[@]}" "$base/llms.txt?modality=audio/speech"
+doc=$(curl -fsS "${auth[@]}" "$base/v1/capabilities?model=kokoro-82m")
 model=$(jq -er '.models[] | select(.unservable_reason == null) | .id' <<<"$doc")
 route=$(jq -ec '.modalities[].routes[] | select(.mcp_tool == "muse_speak")' <<<"$doc")
 body=$(jq -c --arg model "$model" '{model: $model, input: "Hello from muse."}' <<<"$route")
 
-auth=()
-if [[ $(jq -r '.server.auth.inference' <<<"$doc") == bearer ]]; then
-  auth=(-H "Authorization: Bearer $MUSE_INFERENCE_TOKEN")
-fi
 curl -fsS -D headers.txt -o hello.wav "${auth[@]}" \
   -H 'Content-Type: application/json' -d "$body" "$base$(jq -r .path <<<"$route")"
 grep -i '^x-muse-' headers.txt
 ```
 
 The result is a WAV file. On a different installation, start with
-`curl -fsS "$base/llms.txt"` to see the available models.
+`curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" "$base/llms.txt"` to see
+the available models.
 
 ## Choose a discovery endpoint
 
@@ -45,8 +48,7 @@ The result is a WAV file. On a different installation, start with
 |---|---|
 | `/` | With `Accept: application/json` or `*/*`, returns links, version, node, access modes, hardware, active modality routes and a summary of loaded, loading and unservable models. |
 | `/.well-known/muse.json` | Links to the guides, schemas, models, health check, enabled diagnostics, and caller `auth`. This lookup skips the catalog. |
-| `/llms.txt` | Queryable Markdown agent guide (`?modality=`, `?model=`, `?q=`, `?loaded=true`, `?full=true`). Unfiltered returns a compact index; narrow queries automatically expand full routes, examples, and MCP tool names inline. |
-| `/llms-full.txt` | Unfiltered full Markdown guide (alias for `/llms.txt?full=true`). |
+| `/llms.txt` | Queryable Markdown agent guide (`?modality=`, `?model=`, `?q=`, `?loaded=true`, `?full=true`). Unfiltered returns a compact index; narrow queries or `?full=true` expand full routes, examples, and MCP tool names inline. |
 | `/v1/capabilities` | Machine-readable `server`, `modalities[]` and `models[]` (`?modality=`, `?model=`, `?q=`, `?loaded=true`). Includes modality declarations even when no model is enabled. |
 | `/openapi.json` | Gateway and modality operations, parameters, request schemas and examples. Browse the Discovery group in `/docs` or read `/redoc`. |
 | `/v1/models` | OpenAI-style `data[]` with model IDs, revisions, `loaded`, `last_loaded_at` and `unservable_reason`. |
@@ -77,34 +79,34 @@ keep it private. See [telemetry](TELEMETRY.md#http-endpoints) for coverage and l
 
 ### Try a protected request in Swagger
 
-Open `/docs` and choose **Authorize**. Paste the token alone into
-**MuseInference** for proxied inference, or **MuseAdmin** for admin and
-protected telemetry requests. Check `auth` at `/` first. The schema is
-shared across callers, so it permits unauthenticated requests for trusted
-peers and open routes. The gateway enforces the actual access mode.
+Open `/docs` and choose **Authorize**. Paste your bearer token (`MUSE_TOKEN`
+or a scoped token from `muse auth mint`) into **MuseBearer**. Check
+`GET /v1/auth/whoami` or `auth` at `/` to inspect the caller's effective
+scope. The OpenAPI schema is shared across callers; the gateway enforces
+the actual scope at admission.
 
 ### Narrow the response
 
-Both guides and the capabilities document accept the same filters.
-Follow the links between guides to keep your selection. With `?model=`,
-both guides flag operations excluded by the model's declared capabilities.
-The full guide fills in the model ID and skips examples for excluded
-operations. For example, `triposr` can turn an image into a mesh, so its
-guide shows a form for `/v1/3d/from-image`. The guide fills in nothing else.
-Replace remaining placeholders such as `<voice>` with values from the
-model's `capabilities` or `options`, and check limits such as input size.
+`/llms.txt` and `/v1/capabilities` accept the same filters.
+With `?model=`, `/llms.txt` flags operations excluded by the model's
+declared capabilities and `?full=true` (or any narrow filter) fills in the
+model ID while skipping examples for excluded operations. For example,
+`triposr` can turn an image into a mesh, so its guide shows a form for
+`/v1/3d/from-image`. The guide fills in nothing else. Replace remaining
+placeholders such as `<voice>` with values from the model's `capabilities`
+or `options`, and check limits such as input size.
 
 ```bash
-curl -fsS "$base/llms.txt?modality=audio/speech"
-curl -fsS "$base/llms.txt?model=kokoro-82m"
-curl -fsS "$base/llms.txt?q=pixel"
-curl -fsS "$base/llms.txt?loaded=true"
-curl -fsSG "$base/v1/capabilities" --data-urlencode 'modality=audio/speech' \
+curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" "$base/llms.txt?modality=audio/speech"
+curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" "$base/llms.txt?model=kokoro-82m"
+curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" "$base/llms.txt?q=pixel"
+curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" "$base/llms.txt?loaded=true"
+curl -fsSG -H "Authorization: Bearer $MUSE_TOKEN" "$base/v1/capabilities" --data-urlencode 'modality=audio/speech' \
   | jq '.models[] | {id, loaded, quality_tier, memory_gb, queue_depth, unservable_reason}'
 ```
 
 A known modality with no enabled model has an empty model list. Request
-`/llms-full.txt?modality=<tag>` to see how to call it before installation.
+`/llms.txt?modality=<tag>` to see how to call it before installation.
 The guide records that a model must be pulled or enabled first.
 An unknown tag, unknown model or mismatched pair returns HTTP 404 with
 `error.code` set to `not_found`. The detailed JSON response keeps a
@@ -152,7 +154,7 @@ rounded estimates cannot guarantee admission. A request that cannot fit
 within the total device capacity or configured budget can fail immediately with 503.
 
 For multi-agent coordination, locality-aware capacity queueing, and async
-multi-step DAG execution with server-side binary chaining (`POST /v1/submit`),
+multi-step DAG execution with server-side binary chaining (`POST /v1/batches`),
 see [AI-first API design and locality-aware scheduling](SCHEDULING.md).
 
 ## Build a request
@@ -171,10 +173,9 @@ operation's `responses.200.content` in OpenAPI for alternatives, such as
   fields. JSON image inputs can use data URLs.
 - If `model_optional` is true, omitting `model` selects the first enabled
   model of that modality in discovery order. Specify an ID for repeatability.
-- Check `server.auth` in capabilities or `auth` at the JSON root. For
-  `inference: bearer`, send the inference credential on proxied calls.
-  Administration uses a separate credential. See
-  [access settings](CONFIG.md#access-to-the-gateway).
+- Check `server.auth` in capabilities or `auth` at the JSON root. Send
+  `Authorization: Bearer $MUSE_TOKEN` (or a scoped token covering the route).
+  See [auth](AUTH.md) and [access settings](CONFIG.md#access-to-the-gateway).
 
 ### Voices and light routes
 
@@ -227,7 +228,7 @@ Every error the gateway builds uses one envelope:
 
 A gateway refusal arrives before any response starts, so a `stream: true`
 request gets this JSON body with the error status, not an SSE event. A
-`/v1/submit` step that fails keeps the gateway's error object verbatim in
+`/v1/batches` step that fails keeps the gateway's error object verbatim in
 `steps[].error_detail` (and `"code: message"` in `error`). MCP tool errors
 keep every field beside the `error` text.
 
@@ -289,7 +290,7 @@ waiting for memory. When memory frees and several cold models are waiting,
 a model's score counts its highest waiting priority (see
 [the shared queue](SCHEDULING.md#the-shared-queue)). It does not reorder
 requests waiting for a slot on one model (first come, first served) and
-never preempts or evicts running work. `/v1/submit` sends each step's
+never preempts or evicts running work. `/v1/batches` sends each step's
 `priority` as this header.
 
 ## Record provenance and timing
@@ -338,10 +339,10 @@ the full JSON document or `muse://models/kokoro-82m` for one model.
 Use `muse://models/{id}` with a percent-encoded ID. Reading a resource
 fetches live state, so you can check `loaded` before and after a tool call.
 
-The local client sends admin credentials only to admin operations. If
-the gateway requires an inference bearer, use the authenticated HTTP
-example above. `muse mcp --http` serves Streamable HTTP at `/mcp` and
-requires an admin token to protect its own transport.
+The local client sends `MUSE_TOKEN` (or `--token`) as the bearer token on
+discovery, inference, and admin requests. `muse mcp --http` serves
+Streamable HTTP at `/mcp` and refuses to start without a token configured
+to protect its own transport.
 
 ### Tool discovery and access
 
