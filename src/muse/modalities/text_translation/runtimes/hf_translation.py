@@ -145,7 +145,7 @@ class TranslationRuntime:
             self._family, src, self._device, dtype,
         )
         self._tokenizer = AutoTokenizer.from_pretrained(src)
-        torch_dtype = dtype_for_name(dtype, torch_module=torch)
+        torch_dtype = dtype_for_name(dtype, torch_module=torch, device=self._device)
         kwargs: dict[str, Any] = {}
         if torch_dtype is not None:
             kwargs["torch_dtype"] = torch_dtype

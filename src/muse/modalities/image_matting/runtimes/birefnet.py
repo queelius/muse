@@ -171,11 +171,13 @@ class BiRefNetRuntime:
         self._input_size = int(input_size)
         self._device = select_device(device, torch_module=torch)
         self._dtype_name = (
-            ("float16" if self._device == "cuda" else "float32")
+            ("float16" if self._device.startswith("cuda") else "float32")
             if dtype == "auto"
             else dtype
         )
-        self._torch_dtype = dtype_for_name(self._dtype_name, torch_module=torch)
+        self._torch_dtype = dtype_for_name(
+            self._dtype_name, torch_module=torch, device=self._device
+        )
 
         src = resolve_model_source(local_dir or hf_repo)
         logger.info(

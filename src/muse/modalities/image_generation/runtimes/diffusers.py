@@ -52,24 +52,40 @@ def _call_default(pipe: Any, name: str) -> int | float | None:
     return value
 
 
-def _local_has_fp16_variant(src: str) -> bool:
-    """Whether the local snapshot at ``src`` holds ``.fp16.`` variant weights.
+def _local_weight_variants(src: str) -> tuple[bool, bool]:
+    """Detect ``.fp16.`` and bare weight files in a local snapshot directory.
 
     The image_generation HF downloader fetches ONLY the ``.fp16.`` files when
     a repo ships them (sd-turbo/sdxl-turbo) and ONLY the bare weights
-    otherwise (flux-schnell and other bf16-only repos). The runtime must
-    request ``variant="fp16"`` in the first case (so from_pretrained finds the
-    fp16 files) and ``variant=None`` in the second (else from_pretrained
-    raises because no fp16 files exist). Mirroring the downloader, detect the
-    variant from the files actually on disk. Returns False when ``src`` is a
-    bare repo id (not a local dir), which keeps the safe no-variant path.
+    otherwise (flux-schnell and other bf16-only repos). Local / ``file://``
+    directories (e.g. a full clone) may contain both bare fp32 weights and
+    ``.fp16.`` weights side by side.
+
+    Returns ``(has_fp16, has_bare)``:
+      - ``has_fp16``: True if at least one ``.fp16.`` safetensors/bin weight
+        file exists anywhere under ``src``.
+      - ``has_bare``: True if bare (no variant suffix) safetensors/bin weight
+        files exist under ``src``, and — when ``has_fp16`` is True — every
+        subdirectory holding ``.fp16.`` weights also holds a bare weight file
+        so ``variant=None`` can load every component without missing weights.
+
+    Returns ``(False, False)`` when ``src`` is a bare repo id (not a local
+    dir), which keeps the safe no-variant path.
     """
     p = Path(src)
     if not p.is_dir():
-        return False
-    return any(".fp16." in f.name for f in p.rglob("*.safetensors")) or any(
-        ".fp16." in f.name for f in p.rglob("*.bin")
-    )
+        return False, False
+    fp16_dirs: set[Path] = set()
+    bare_dirs: set[Path] = set()
+    for pattern in ("*.safetensors", "*.bin"):
+        for f in p.rglob(pattern):
+            if ".fp16." in f.name:
+                fp16_dirs.add(f.parent)
+            elif len(f.name.split(".")) == 2:
+                bare_dirs.add(f.parent)
+    has_fp16 = bool(fp16_dirs)
+    has_bare = bool(bare_dirs) and (not has_fp16 or fp16_dirs <= bare_dirs)
+    return has_fp16, has_bare
 
 
 # Sentinels patched by tests; populated by _ensure_deps at runtime.
@@ -208,13 +224,17 @@ class DiffusersText2ImageModel:
             "loading diffusers pipeline from %s (model_id=%s, device=%s, dtype=%s)",
             load_src, model_id, self._device, dtype,
         )
-        # Request the fp16 variant whenever the local snapshot actually
-        # holds .fp16. weights (sd-turbo/sdxl-turbo, where the downloader
-        # fetched ONLY the .fp16. files); otherwise from_pretrained raises
-        # for repos that ship no fp16 files (e.g. flux-schnell). Kept
-        # decoupled from effective CPU float32 upcasting so pulled .fp16.
-        # snapshots still load cleanly on CPU with torch_dtype=torch.float32 (H6).
-        use_fp16_variant = _local_has_fp16_variant(load_src)
+        # Request variant="fp16" when the local snapshot holds .fp16. weights
+        # AND either the caller requested fp16 OR only .fp16. weights exist on
+        # disk (sd-turbo/sdxl-turbo pulled by muse, where the downloader
+        # fetched ONLY .fp16. files — even when CPU upcasts torch_dtype to
+        # float32). On dual-variant local dirs holding both bare fp32 and
+        # .fp16. weights, explicit float32/bfloat16 requests keep variant=None
+        # so full-precision weights on disk are loaded directly (H6).
+        has_fp16, has_bare = _local_weight_variants(load_src)
+        use_fp16_variant = has_fp16 and (
+            dtype in ("float16", "fp16") or not has_bare
+        )
         self._pipe = AutoPipelineForText2Image.from_pretrained(
             load_src,
             torch_dtype=torch_dtype,

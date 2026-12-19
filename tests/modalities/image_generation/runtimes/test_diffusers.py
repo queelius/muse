@@ -333,6 +333,72 @@ def test_fp16_variant_requested_when_snapshot_has_fp16_weights(tmp_path):
     assert fake_class.from_pretrained.call_args.kwargs["torch_dtype"] is fake_torch.float32
 
 
+def test_dual_variant_snapshot_prefers_bare_weights_for_explicit_float32(tmp_path):
+    """Dual-variant local dirs (both bare fp32 and .fp16. weights on disk)
+    must prefer bare weights (variant=None) when the caller requests float32
+    or bfloat16, while still using variant='fp16' for float16 requests."""
+    (tmp_path / "unet").mkdir()
+    (tmp_path / "unet" / "diffusion_pytorch_model.safetensors").write_bytes(b"fp32")
+    (tmp_path / "unet" / "diffusion_pytorch_model.fp16.safetensors").write_bytes(b"fp16")
+    fake_class = MagicMock()
+    fake_class.from_pretrained.return_value = _patched_pipe()
+    fake_torch = MagicMock()
+
+    with patch(
+        "muse.modalities.image_generation.runtimes.diffusers.AutoPipelineForText2Image",
+        fake_class,
+    ), patch(
+        "muse.modalities.image_generation.runtimes.diffusers.torch",
+        fake_torch,
+    ):
+        for device, dtype, expected_variant, expected_dtype in (
+            ("cpu", "float32", None, fake_torch.float32),
+            ("cuda", "float32", None, fake_torch.float32),
+            ("cuda", "bfloat16", None, fake_torch.bfloat16),
+            ("cuda", "float16", "fp16", fake_torch.float16),
+            ("cpu", "float16", "fp16", fake_torch.float32),
+        ):
+            fake_class.reset_mock()
+            DiffusersText2ImageModel(
+                hf_repo="org/repo",
+                local_dir=str(tmp_path),
+                device=device,
+                dtype=dtype,
+                model_id="m",
+            )
+            assert _variant_kwarg(fake_class) == expected_variant
+            assert fake_class.from_pretrained.call_args.kwargs["torch_dtype"] is expected_dtype
+
+
+def test_partial_bare_snapshot_keeps_fp16_variant_when_fp16_dir_lacks_bare(tmp_path):
+    """If an fp16 component dir lacks bare weights while another component has
+    bare weights, variant='fp16' is still required so the fp16 component loads."""
+    (tmp_path / "unet").mkdir()
+    (tmp_path / "unet" / "diffusion_pytorch_model.fp16.safetensors").write_bytes(b"fp16")
+    (tmp_path / "safety_checker").mkdir()
+    (tmp_path / "safety_checker" / "model.safetensors").write_bytes(b"bare")
+    fake_class = MagicMock()
+    fake_class.from_pretrained.return_value = _patched_pipe()
+    fake_torch = MagicMock()
+
+    with patch(
+        "muse.modalities.image_generation.runtimes.diffusers.AutoPipelineForText2Image",
+        fake_class,
+    ), patch(
+        "muse.modalities.image_generation.runtimes.diffusers.torch",
+        fake_torch,
+    ):
+        DiffusersText2ImageModel(
+            hf_repo="org/repo",
+            local_dir=str(tmp_path),
+            device="cpu",
+            dtype="float32",
+            model_id="m",
+        )
+    assert _variant_kwarg(fake_class) == "fp16"
+    assert fake_class.from_pretrained.call_args.kwargs["torch_dtype"] is fake_torch.float32
+
+
 def test_generate_with_init_image_uses_img2img_pipeline():
     """When init_image is set, runtime calls AutoPipelineForImage2Image."""
     from PIL import Image

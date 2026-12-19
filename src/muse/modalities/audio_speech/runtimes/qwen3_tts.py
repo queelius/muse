@@ -189,7 +189,10 @@ class Qwen3TTSRuntime:
         device_map = "cuda:0" if resolved == "cuda" else resolved
         load_kwargs: dict[str, Any] = {"device_map": device_map}
         torch_dtype = dtype_for_name(
-            dtype if resolved.startswith("cuda") else "fp32", torch)
+            dtype if resolved.startswith("cuda") else "fp32",
+            torch,
+            device=resolved,
+        )
         if torch_dtype is not None:
             load_kwargs["dtype"] = torch_dtype
         on_cuda = resolved.startswith("cuda")

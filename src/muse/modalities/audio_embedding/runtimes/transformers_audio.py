@@ -281,7 +281,7 @@ class AudioEmbeddingRuntime:
                     "sampling_rate; set capabilities.sample_rate"
                 )
         self._sample_rate = int(sample_rate)
-        torch_dtype = dtype_for_name(dtype, torch_module=torch)
+        torch_dtype = dtype_for_name(dtype, torch_module=torch, device=self._device)
         kwargs: dict[str, Any] = dict(hub_kwargs)
         if torch_dtype is not None:
             kwargs["torch_dtype"] = torch_dtype

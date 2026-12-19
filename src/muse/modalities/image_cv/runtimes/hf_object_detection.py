@@ -93,7 +93,7 @@ class HFObjectDetectionRuntime:
             )
         self.model_id = model_id
         self._device = select_device(device, torch_module=torch)
-        self._dtype = dtype_for_name(dtype, torch_module=torch)
+        self._dtype = dtype_for_name(dtype, torch_module=torch, device=self._device)
         src = local_dir or hf_repo
         with LoadTimer(f"loading detection model from {src}", logger):
             self._processor = AutoImageProcessor.from_pretrained(src)

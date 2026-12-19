@@ -106,7 +106,7 @@ class HFAudioClassifier:
         # Audio past this is never decoded (capabilities.max_duration_seconds).
         self._max_duration_seconds = float(max_duration_seconds)
         self._device = select_device(device, torch_module=torch)
-        self._dtype = dtype_for_name(dtype, torch_module=torch)
+        self._dtype = dtype_for_name(dtype, torch_module=torch, device=self._device)
         src = local_dir or hf_repo
         with LoadTimer(f"loading audio classifier from {src}", logger):
             self._extractor = AutoFeatureExtractor.from_pretrained(src)

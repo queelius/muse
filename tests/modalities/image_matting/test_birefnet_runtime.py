@@ -146,6 +146,38 @@ def test_birefnet_loads_with_runtime_helpers_cpu_and_cuda(monkeypatch):
     )
 
 
+def test_birefnet_indexed_cuda_auto_and_cpu_fp16_upcast(monkeypatch):
+    fake_model = _FakeSegModel(mode="list")
+    fake_auto = MagicMock()
+    fake_auto.from_pretrained.return_value = fake_model
+
+    monkeypatch.setattr(birefnet_mod, "torch", _fake_torch(cuda=True))
+    monkeypatch.setattr(birefnet_mod, "AutoModelForImageSegmentation", fake_auto)
+
+    # Indexed multi-GPU device ("cuda:1") with dtype="auto" picks float16.
+    rt_gpu1 = BiRefNetRuntime(
+        hf_repo="ZhengPeng7/BiRefNet_lite",
+        device="cuda:1",
+        dtype="auto",
+        model_id="birefnet-lite",
+    )
+    assert rt_gpu1._device == "cuda:1"
+    assert rt_gpu1._dtype_name == "float16"
+    assert fake_auto.from_pretrained.call_args.kwargs["torch_dtype"] == "torch.float16"
+
+    # Explicit float16 pinned to CPU upcasts to float32 via dtype_for_name(..., device=).
+    fake_auto.from_pretrained.reset_mock()
+    monkeypatch.setattr(birefnet_mod, "torch", _fake_torch(cuda=False))
+    rt_cpu = BiRefNetRuntime(
+        hf_repo="ZhengPeng7/BiRefNet_lite",
+        device="cpu",
+        dtype="float16",
+        model_id="birefnet-lite",
+    )
+    assert rt_cpu._device == "cpu"
+    assert fake_auto.from_pretrained.call_args.kwargs["torch_dtype"] == "torch.float32"
+
+
 @pytest.mark.parametrize("output_mode", ["list", "logits_obj", "tensor"])
 def test_birefnet_matte_all_output_shapes(monkeypatch, output_mode):
     fake_model = _FakeSegModel(mode=output_mode)

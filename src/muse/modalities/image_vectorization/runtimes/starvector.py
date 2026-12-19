@@ -122,7 +122,7 @@ class StarVectorRuntime:
                 "StarVector fp16 is not reliable on CPU; loading fp32 instead"
             )
             dtype = "fp32"
-        self._dtype = dtype_for_name(dtype, torch_module=torch)
+        self._dtype = dtype_for_name(dtype, torch_module=torch, device=self._device)
         self._default_max_new_tokens = int(max_new_tokens)
         source = str(Path(local_dir)) if local_dir else hf_repo
         load_kwargs: dict[str, Any] = {

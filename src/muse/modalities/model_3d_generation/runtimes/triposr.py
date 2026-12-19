@@ -158,7 +158,7 @@ class TripoSRRuntime:
 
         self.model_id = model_id
         self._device = select_device(device, torch_module=torch)
-        self._dtype = dtype_for_name(dtype, torch_module=torch)
+        self._dtype = dtype_for_name(dtype, torch_module=torch, device=self._device)
         self._chunk_size = int(chunk_size)
         self._mc_resolution = int(mc_resolution)
         self._has_vertex_color = bool(has_vertex_color)
