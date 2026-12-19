@@ -649,14 +649,18 @@ class TestM12DisableRestartFailure:
             patch("muse.admin.operations._shutdown_workers"),  # no-op shutdown
         ):
             # Also need known_models to return our test-model. The cache is
-            # keyed by catalog identity; inject the current key so the
-            # memoized fast path serves the fake entries.
+            # keyed by (catalog_key, script_dirs_key); inject the current key
+            # so the memoized fast path serves the fake entries.
             from muse.core import catalog_models as cat_mod
             fake_entry = MagicMock()
             fake_entry.extra = {}
+            cache_key = (
+                cat_mod._catalog_cache_key(),
+                cat_mod._script_dirs_cache_key(cat_mod._model_dirs()),
+            )
             monkeypatch.setattr(
                 cat_mod, "_known_models_cache",
-                (cat_mod._catalog_cache_key(),
+                (cache_key,
                  {"test-model": fake_entry, "sibling-model": fake_entry}),
             )
 
@@ -711,9 +715,13 @@ class TestM12DisableRestartFailure:
         from muse.core import catalog_models as cat_mod
         fake_entry = MagicMock()
         fake_entry.extra = {}
+        cache_key = (
+            cat_mod._catalog_cache_key(),
+            cat_mod._script_dirs_cache_key(cat_mod._model_dirs()),
+        )
         monkeypatch.setattr(
             cat_mod, "_known_models_cache",
-            (cat_mod._catalog_cache_key(), {"only-model": fake_entry}),
+            (cache_key, {"only-model": fake_entry}),
         )
 
         with patch("muse.admin.operations._shutdown_workers") as mock_shutdown:
