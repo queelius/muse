@@ -24,7 +24,7 @@ async def test_gateway_misses_with_model_filters_do_not_reach_workers():
                 assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
             for path in ("/status", "/llms.txt"):
                 assert (await c.post(path, json={"model": "draft"})).status_code == 404
-            # No admin token is configured, so the admin surface is closed and
+            # No MUSE_TOKEN is configured, so the admin surface is closed and
             # an unknown admin operation is refused before routing, like a
             # known one (docs/AUTH.md, "HTTP status and error code semantics").
             r = await c.post("/v1/admin/models/draft/pin", json={"model": "draft"})

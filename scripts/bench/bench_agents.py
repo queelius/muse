@@ -158,7 +158,8 @@ def sandbox(
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
         "MUSE_CATALOG_DIR": tmp, "MUSE_CONFIG": str(Path(tmp) / "config.yaml"),
         "MUSE_QUEUE_TIMEOUT_SECONDS": "0", "MUSE_TELEMETRY_ENABLED": "true",
-        "MUSE_TELEMETRY_REQUIRE_AUTH": "false", "MUSE_INFERENCE_TOKEN": "",
+        "MUSE_TOKEN": "",
+        "MUSE_ANONYMOUS_SCOPE": "discovery | inference | batches | telemetry",
     }):
         config.reset_config()
         try:
