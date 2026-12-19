@@ -7,7 +7,7 @@ For architectural invariants and living subsystem references, read:
 - [CLAUDE.md](CLAUDE.md) — concise architectural invariants and non-obvious contracts
 - [docs/INTERNALS.md](docs/INTERNALS.md) — supervisor, gateway, worker lifecycle, `LoadDirector`, memory sizing, observability
 - [docs/AUTH.md](docs/AUTH.md) — `MUSE_TOKEN`, `auth.db`, set-algebra scopes, single-point admission
-- [docs/SCHEDULING.md](docs/SCHEDULING.md) — shared queue, locality ordering, `/v1/batches` DAG runner
+- [docs/SCHEDULING.md](docs/SCHEDULING.md) — shared queue, broadcast capacity wakeups, `/v1/batches` DAG runner
 - [docs/CONFIG.md](docs/CONFIG.md) — declarative settings registry and GPU/host configuration
 - [docs/MODALITIES.md](docs/MODALITIES.md) — per-modality contracts and adding a modality
 - [docs/MODEL_SCRIPTS.md](docs/MODEL_SCRIPTS.md) & [docs/RESOLVERS.md](docs/RESOLVERS.md) — drop-in scripts, `hf://`, `file://`, and `github://` packages

@@ -1,4 +1,4 @@
-# AI-first API design and locality-aware scheduling
+# AI-first API design and request scheduling
 
 Muse keeps its HTTP surface standard and decision-ready for LLM
 callers while handling physical memory scheduling in the gateway. Agents
@@ -68,15 +68,15 @@ can already avoid thrashing by grouping its own calls: 10 TTS lines, then
 
 ## Division of labor
 
-Muse stays **semantically dumb and physically locality-aware**:
+Muse stays **semantically dumb and memory-aware**:
 
 | Responsibility | Owner | Inputs used |
 | --- | --- | --- |
 | *What* and *why*: model and quality selection, interactive vs. batchable intent, step dependencies, relative priority, quality vs. co-residency tradeoffs | AI agent / client | Task requirements, `/v1/capabilities`, `/v1/telemetry/profiles`, `/status` |
-| *When* and *what stays in VRAM*: cross-caller admission, wake order, co-residency, aging | Muse gateway (the shared queue) | `model_id`, `memory_gb`, `priority`, `wait_time` |
+| *When* and *what stays in VRAM*: cross-caller admission, capacity wakeups, co-residency, eviction | Muse gateway (the shared queue) | `model_id`, `memory_gb`, pool headroom, LRU eviction |
 
 The scheduler has zero modality-specific logic. Speech, chat, vision, and
-audio generation models are scheduled by the same four physical signals.
+audio generation models are scheduled by the same physical memory signals.
 
 ## One scheduler, two ways in
 
@@ -94,26 +94,20 @@ A model may declare `capabilities.max_concurrency` (else
 for the model, first come first served.
 
 When a request cannot be admitted because memory is held by other models or
-a load is in progress, it parks on the gateway event loop for up to
+a load is in progress, it arms a `WaiterHandle` before attempting acquire
+(missed-wakeup-free) and parks on the gateway event loop for up to
 `server.queue_timeout_seconds`. When capacity frees up (a request finishes,
-an eviction completes, or a load settles), the notifier wakes waiters in
-this order:
+an eviction completes, or a load settles), `CapacityNotifier.notify()`
+broadcasts to every armed waiter so each re-checks capacity against
+`LoadDirector` and either proceeds or re-arms.
 
-1. **Already resident.** Waiters whose model is loaded wake first, at no
-   load cost.
-2. **Fits without eviction.** Next come waiters whose `memory_gb` fits in
-   free pool memory, smaller first, then older.
-3. **One cold model.** Otherwise one model wins, by a score from its number
-   of waiters, the highest `X-Muse-Priority` among them, and the age of its
-   oldest waiter. A waiter older than 30 seconds wins over that score.
-
-**`X-Muse-Priority`.** Any direct request may send `X-Muse-Priority:
-<integer>`, -10 to 10, default 0 (clamped; a non-integer counts as 0). It
-enters only the score in step 3, so it decides which cold model is loaded
-next when several wait for memory. It does not reorder requests waiting
-for a slot on one model (first come, first served), never preempts a
-running request and never evicts a busy model. `/v1/batches` sends a step's
-`priority` as this header.
+**`X-Muse-Priority`.** Direct requests may send `X-Muse-Priority:
+<integer>` (-10 to 10, default 0; clamped, non-integers count as 0) and
+`/v1/batches` forwards each step's `priority` as this header. Capacity
+wakeups use simple broadcast (no priority tiers or preemption), and
+per-model concurrency slots are strictly first come, first served; a
+waiting request never preempts a running request and never evicts a busy
+model.
 
 `server.max_queue_depth` caps how many requests may wait per model; the
 next one gets `503 queue_full`. A request that waits past the limit gets
@@ -154,8 +148,7 @@ the submitting caller when the batch was accepted.
 
 Why rule 6: a worker runs one inference per model at a time (its inference
 lock). Twenty requests sent to it at once would queue inside the worker,
-where the gateway cannot see them, and the later ones would hit the
-gateway's forward timeout (300 s) while still waiting. A model with
+where the gateway cannot see or cancel them. A model with
 `max_concurrency` set uses that cap for batch steps too.
 
 #### Endpoints
