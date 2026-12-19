@@ -316,3 +316,52 @@ def test_file_source_identity_keeps_case_and_literal_at(tmp_path):
     assert _same_source(upper, upper)
     assert not _same_source(upper, f"file://{tmp_path}/Example@two.gguf")
     assert not _same_source(upper, f"file://{tmp_path}/example@one.gguf")
+
+
+def test_legacy_resolver_entry_without_source_requires_repull(
+    _isolate, resolver, no_install,
+):
+    from muse.core.catalog import CatalogError
+
+    (_isolate / "catalog.json").write_text(json.dumps({
+        "foo-gguf": {
+            "hf_repo": "alice/Foo-GGUF",
+            "manifest": {
+                "model_id": "foo-gguf",
+                "modality": "chat/completion",
+                "hf_repo": "alice/Foo-GGUF",
+                "backend_path": "fake.mod:Cls",
+            },
+            "enabled": True,
+        },
+    }))
+    _reset_read_catalog_cache()
+
+    with pytest.raises(CatalogError, match="re-pull"):
+        pull("hf://alice/Foo-GGUF@q4_k_m")
+    assert resolver.downloads == []
+
+
+def test_invalid_existing_source_requires_repull(
+    _isolate, resolver, no_install,
+):
+    from muse.core.catalog import CatalogError
+
+    (_isolate / "catalog.json").write_text(json.dumps({
+        "foo-gguf": {
+            "source": "not-a-valid-uri",
+            "hf_repo": "alice/Foo-GGUF",
+            "manifest": {
+                "model_id": "foo-gguf",
+                "modality": "chat/completion",
+                "hf_repo": "alice/Foo-GGUF",
+                "backend_path": "fake.mod:Cls",
+            },
+            "enabled": True,
+        },
+    }))
+    _reset_read_catalog_cache()
+
+    with pytest.raises(CatalogError, match="re-pull"):
+        pull("hf://alice/Foo-GGUF@q4_k_m")
+    assert resolver.downloads == []

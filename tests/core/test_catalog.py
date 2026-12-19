@@ -331,9 +331,11 @@ def test_remove_with_purge_deletes_venv(tmp_catalog):
     python.parent.mkdir()
     python.touch(mode=0o700)
     (venv_path / "marker").write_text("present")
+    weights_dir = tmp_catalog / "weights" / "bark-small"
+    weights_dir.mkdir(parents=True)
     with patch("muse.core.catalog_pull.create_venv"), \
          patch("muse.core.catalog_pull.install_into_venv"), \
-         patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
+         patch("muse.core.catalog_pull.snapshot_download", return_value=str(weights_dir)), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
         pull("bark-small")
     remove("bark-small", purge=True)
@@ -369,9 +371,11 @@ def test_remove_with_purge_preserves_venv_referenced_by_other_entry(tmp_catalog)
 
 def test_remove_with_purge_tolerates_missing_venv(tmp_catalog):
     """purge=True must not raise if the venv directory is already gone."""
+    weights_dir = tmp_catalog / "weights" / "bark-small"
+    weights_dir.mkdir(parents=True)
     with patch("muse.core.catalog_pull.create_venv"), \
          patch("muse.core.catalog_pull.install_into_venv"), \
-         patch("muse.core.catalog_pull.snapshot_download", return_value="/fake"), \
+         patch("muse.core.catalog_pull.snapshot_download", return_value=str(weights_dir)), \
          patch("muse.core.catalog_pull.check_system_packages", return_value=[]):
         pull("bark-small")
     venv_path = tmp_catalog / "venvs" / "bark-small"
@@ -705,11 +709,10 @@ def test_remove_with_purge_preserves_weights_referenced_by_other_entry(
     assert catalog["sibling"]["local_dir"] == str(weights_dir)
 
 
-def test_remove_with_purge_leaves_external_weights(tmp_catalog):
-    """A local_dir outside ~/.muse/weights/ (typically the HF shared
-    cache at ~/.cache/huggingface) must NOT be rmtree'd, even under
-    purge=True. muse does not own that cache."""
-    from muse.core.catalog import _write_catalog
+def test_remove_with_purge_rejects_external_weights_before_unregistering(tmp_catalog):
+    """A local_dir outside ~/.muse/weights/ is refused before unregistering
+    with clear re-pull guidance, leaving external files untouched."""
+    from muse.core.catalog import CatalogError, _write_catalog
 
     # Outside the weights tree.
     external_weights = tmp_catalog / "outside" / "hf_cache" / "models--foo"
@@ -729,12 +732,13 @@ def test_remove_with_purge_leaves_external_weights(tmp_catalog):
         },
     })
 
-    remove("y", purge=True)
+    with pytest.raises(CatalogError, match="re-pull"):
+        remove("y", purge=True)
 
-    assert external_weights.exists(), \
-        "external cache must be left alone (not under ~/.muse/weights/)"
+    assert external_weights.exists(), "external cache must never be deleted"
     assert (external_weights / "model.safetensors").exists()
-    assert not venv_path.exists(), "venv still gets purged"
+    assert venv_path.exists()
+    assert "y" in _read_catalog()
 
 
 def test_remove_with_purge_rejects_weights_root_before_unregistering(tmp_catalog):
@@ -1311,17 +1315,12 @@ def test_resolver_repull_preserves_latest_operator_state(tmp_catalog):
     assert persisted["gpu_layers_override"] == 24
 
 
-def test_read_catalog_backfills_enabled_for_legacy_entries(tmp_catalog):
-    """Old catalog.json entries without `enabled` are treated as enabled.
-
-    This is the migration path: no destructive writes, just a default
-    when reading. Existing entries stay valid after the schema change.
-    """
+def test_read_catalog_does_not_backfill_missing_enabled(tmp_catalog):
+    """_read_catalog returns stored rows as-is without legacy enabled backfill."""
     import json
     from muse.core.catalog import _catalog_path
     p = _catalog_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    # Write a legacy entry (no `enabled` field)
     p.write_text(json.dumps({
         "legacy-model": {
             "pulled_at": "...",
@@ -1333,7 +1332,7 @@ def test_read_catalog_backfills_enabled_for_legacy_entries(tmp_catalog):
     }))
 
     catalog = _read_catalog()
-    assert catalog["legacy-model"]["enabled"] is True
+    assert "enabled" not in catalog["legacy-model"]
 
 
 def test_is_enabled_helper_returns_true_for_entry_with_flag(tmp_catalog):
@@ -2318,8 +2317,8 @@ def test_load_backend_merges_persisted_capabilities_into_kwargs(tmp_catalog):
     assert kwargs["device"] == "cpu"
 
 
-def test_load_backend_refuses_removed_chat_runtime(tmp_catalog):
-    """A manifest naming the removed in-process runtime fails with the fix."""
+def test_load_backend_reports_repull_for_unavailable_backend(tmp_catalog):
+    """A manifest naming a removed or missing backend fails with re-pull guidance."""
     _write_persisted_resolver_entry(
         tmp_catalog,
         model_id="old-gguf",
@@ -2329,14 +2328,29 @@ def test_load_backend_refuses_removed_chat_runtime(tmp_catalog):
     )
     _reset_known_models_cache()
 
-    with patch("muse.core.catalog._import_backend_module") as importer:
-        with pytest.raises(RuntimeError) as exc:
-            load_backend("old-gguf", device="cpu")
-    importer.assert_not_called()
+    with pytest.raises(RuntimeError) as exc:
+        load_backend("old-gguf", device="cpu")
     message = str(exc.value)
-    assert "was removed" in message
+    assert "unavailable backend" in message
     assert "muse models remove old-gguf" in message
     assert "muse pull hf://org/Old-GGUF" in message
+
+
+def test_load_backend_preserves_missing_third_party_dependency_error(tmp_catalog):
+    """A missing third-party dep inside a valid backend module is not masked."""
+    _write_persisted_resolver_entry(
+        tmp_catalog,
+        model_id="dep-model",
+        hf_repo="org/Dep",
+        backend_path="muse.fake.runtime:Model",
+    )
+    _reset_known_models_cache()
+
+    err = ModuleNotFoundError("No module named 'third_party_dep'", name="third_party_dep")
+    with patch("muse.core.catalog._import_backend_module", side_effect=err):
+        with pytest.raises(ModuleNotFoundError) as exc:
+            load_backend("dep-model", device="cpu")
+    assert exc.value.name == "third_party_dep"
 
 
 def test_load_backend_caller_kwargs_override_manifest_capabilities(tmp_catalog):

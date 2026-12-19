@@ -61,8 +61,8 @@ def _owned_weights_purge_path(
     weights_root: Path,
     *,
     model_id: str,
-) -> Path | None:
-    """Return an owned weights target; preserve legitimate external caches."""
+) -> Path:
+    """Return an owned weights target inside ``weights_root``."""
     try:
         resolved_root = weights_root.expanduser().resolve()
         resolved_path = Path(raw_path).expanduser().resolve()
@@ -77,10 +77,12 @@ def _owned_weights_purge_path(
         )
     try:
         relative = resolved_path.relative_to(resolved_root)
-    except ValueError:
-        # Legacy bundled pulls may live in Hugging Face's shared cache. Muse
-        # does not own an external location, so unregister while preserving it.
-        return None
+    except ValueError as exc:
+        raise CatalogError(
+            f"refusing to purge model {model_id!r}: catalog local_dir "
+            f"{resolved_path} is outside Muse's owned weights root "
+            f"{resolved_root}; remove without --purge and re-pull it"
+        ) from exc
 
     # Hugging Face snapshots contain symlinks into a sibling ``blobs``
     # directory. Removing only ``snapshots/<commit>`` reclaims almost no
@@ -175,9 +177,9 @@ def _remove_locked(model_id: str, *, purge: bool = False) -> None:
       - rmtree the venv directory unless another catalog entry references it.
       - rmtree a Muse-owned artifact bundle, or the complete Hugging Face
         cache repository containing the entry's snapshot, IF no other
-        catalog entry references that ownership unit. Legacy bundled pulls
-        stored in the shared HF cache (`~/.cache/huggingface`) are left alone;
-        Muse does not own that location.
+        catalog entry references that ownership unit. Entries pointing
+        outside Muse's owned weights root fail with `CatalogError` before
+        unregistering.
       - rmtree a weightless model's empty owned `<catalog>/local/<id>` dir.
 
     Tolerates either path being already gone. Once catalog removal commits,

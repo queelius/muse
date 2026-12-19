@@ -27,6 +27,7 @@ from muse.core.catalog_locks import (
 from muse.core.catalog_remove import (
     _owned_weights_purge_path,
     _purge_owned_directory,
+    _strict_owned_purge_path,
 )
 from muse.core.catalog_store import (
     _CATALOG_WRITE_LOCK,
@@ -532,21 +533,35 @@ def inspect_storage(*, include_shared: bool = True) -> StorageReport:
             ))
             continue
         raw_weights_path = Path(str(raw_weights)).expanduser()
-        try:
-            owned_target = _owned_weights_purge_path(
-                str(raw_weights), weights_root, model_id=model_id,
-            )
-        except CatalogError as exc:
-            weights_references_safe = False
-            issues.append(StorageIssue(
-                "unsafe-reference", model_id, raw_weights_path, str(exc),
-            ))
+        if isinstance(entry, dict) and entry.get("weights") == "none":
+            try:
+                _strict_owned_purge_path(
+                    str(raw_weights),
+                    catalog_dir / "local",
+                    field_name="local_dir",
+                    model_id=model_id,
+                    root_label="local",
+                )
+            except CatalogError as exc:
+                weights_references_safe = False
+                issues.append(StorageIssue(
+                    "unsafe-reference", model_id, raw_weights_path, str(exc),
+                ))
         else:
-            if owned_target is None and hf_cache is not None:
-                shared_root = _top_level_owned_path(raw_weights, hf_cache)
-                if shared_root is not None and shared_root.name.startswith("models--"):
-                    shared_repo_refs.add(shared_root)
-                    shared_hf_models.append(model_id)
+            try:
+                _owned_weights_purge_path(
+                    str(raw_weights), weights_root, model_id=model_id,
+                )
+            except CatalogError as exc:
+                weights_references_safe = False
+                issues.append(StorageIssue(
+                    "unsafe-reference", model_id, raw_weights_path, str(exc),
+                ))
+                if hf_cache is not None:
+                    shared_root = _top_level_owned_path(raw_weights, hf_cache)
+                    if shared_root is not None and shared_root.name.startswith("models--"):
+                        shared_repo_refs.add(shared_root)
+                        shared_hf_models.append(model_id)
         if not raw_weights_path.exists():
             issues.append(StorageIssue(
                 "missing-reference", model_id, raw_weights_path,

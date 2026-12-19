@@ -626,10 +626,7 @@ def _source_key(uri: str) -> tuple[str, str]:
 
 
 def _same_source(a: str, b: str) -> bool:
-    try:
-        return _source_key(a) == _source_key(b)
-    except Exception:  # noqa: BLE001 - unparseable legacy value
-        return a == b
+    return _source_key(a) == _source_key(b)
 
 
 def _check_resolver_target(
@@ -660,19 +657,23 @@ def _check_resolver_target(
         return
     existing_source = existing.get("source")
     if isinstance(existing_source, str) and existing_source:
+        try:
+            _source_key(existing_source)
+        except (ValueError, ResolverError) as exc:
+            raise CatalogError(
+                f"catalog entry {model_id!r} has an invalid source "
+                f"{existing_source!r}; remove and re-pull it: "
+                f"`muse models remove {model_id}` then `muse pull {uri}`"
+            ) from exc
         if _same_source(existing_source, uri):
             return
         owner = existing_source
     elif "manifest" in existing:
-        # Legacy resolver entry without a recorded source URI.
-        repo = str(existing.get("hf_repo") or "")
-        try:
-            new_repo = _source_key(uri)[1]
-        except Exception:  # noqa: BLE001
-            new_repo = uri
-        if repo.lower() == new_repo:
-            return
-        owner = repo or "another source"
+        raise CatalogError(
+            f"catalog entry {model_id!r} uses an unsupported legacy format "
+            f"(missing 'source'); remove and re-pull it: "
+            f"`muse models remove {model_id}` then `muse pull {uri}`"
+        )
     else:
         # Bundled-shaped entry whose script is gone: nothing to protect.
         return

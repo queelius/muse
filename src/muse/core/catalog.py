@@ -202,16 +202,6 @@ def set_gpu_layers_override(model_id: str, n: int | None) -> None:
     _reset_known_models_cache()
 
 
-# Runtimes muse no longer ships. A catalog entry naming one fails at load
-# with this reason instead of an import error.
-REMOVED_BACKENDS = {
-    "muse.modalities.chat_completion.runtimes.llama_cpp:LlamaCppModel": (
-        "the in-process llama-cpp-python chat runtime (LlamaCppModel), which "
-        "was removed; GGUF chat models now run on the managed llama-server"
-    ),
-}
-
-
 def _import_backend_module(module_path: str):
     """Local indirection for `importlib.import_module`.
 
@@ -486,13 +476,6 @@ def load_backend(model_id: str, **kwargs) -> Any:
     entry = catalog_known[model_id]
     catalog = _read_catalog()
     entry_data = catalog[model_id]
-    removed = REMOVED_BACKENDS.get(entry.backend_path)
-    if removed is not None:
-        source = entry_data.get("source") or "<uri>"
-        raise RuntimeError(
-            f"model {model_id!r} uses {removed}. Remove the model and pull it "
-            f"again: `muse models remove {model_id}` then `muse pull {source}`"
-        )
     manifest = get_manifest(model_id)
     _validate_model_provenance(model_id, entry, entry_data, manifest)
     # Callers may opt out of publisher code. Enabling it or choosing its
@@ -510,8 +493,20 @@ def load_backend(model_id: str, **kwargs) -> Any:
 
     validate_snapshot_code(Path(entry_data["local_dir"]), entry.extra)
     module_path, class_name = entry.backend_path.split(":", 1)
-    module = _import_backend_module(module_path)
-    cls = getattr(module, class_name)
+    try:
+        module = _import_backend_module(module_path)
+        cls = getattr(module, class_name)
+    except (ModuleNotFoundError, AttributeError) as exc:
+        if isinstance(exc, ModuleNotFoundError) and exc.name and not (
+            module_path == exc.name or module_path.startswith(f"{exc.name}.")
+        ):
+            raise
+        source = entry_data.get("source") or model_id
+        raise RuntimeError(
+            f"model {model_id!r} references unavailable backend "
+            f"{entry.backend_path!r}; remove and re-pull it: "
+            f"`muse models remove {model_id}` then `muse pull {source}`"
+        ) from exc
     local_dir = entry_data["local_dir"]
     # entry.extra holds capabilities from either the bundled MANIFEST
     # (read live from source by known_models() each call) or the persisted

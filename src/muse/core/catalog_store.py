@@ -705,10 +705,6 @@ def _cached_rows() -> dict:
         return _catalog_read_failure(p, cached, "invalid UTF-8")
     except OSError as exc:
         return _catalog_read_failure(p, cached, f"cannot read file: {exc}")
-    # Backfill enabled=True for pre-enable-flag entries (migration path).
-    # Non-destructive: only affects the in-memory dict on read.
-    for entry in data.values():
-        entry.setdefault("enabled", True)
     _read_catalog_cache = (opened_key, data)
     return data
 
