@@ -224,8 +224,14 @@ def shared_worker_gpu_pool(state: SupervisorState, model_id: str) -> str | None:
     """The card of an existing worker ``model_id`` would share, else None.
 
     The director's GPU placement asks this before choosing a card, so a
-    model joining a colocated worker (same venv, a LoRA family, the
-    llama-server proxies) is admitted against that worker's card only.
+    model that must share a worker process (same venv or a LoRA family
+    sharing base weights) is admitted against that worker's card only.
+
+    ``llama_server`` proxies are excluded from GPU affinity: each
+    ``LlamaServerModel`` spawns an independent ``llama-server`` subprocess
+    with zero shared VRAM, so forcing them onto one card would defeat
+    multi-GPU spreading. Same-card proxies can still colocate in
+    ``_load_on_shared_worker`` when the director places them on the same card.
     """
     python_path = _catalog_python_path(model_id)
     with state.lock:
@@ -237,7 +243,7 @@ def shared_worker_gpu_pool(state: SupervisorState, model_id: str) -> str | None:
         if python_path is not None and spec.python_path == python_path:
             return spec.gpu_pool
     group = _colocation_group(model_id) if running else None
-    if group is None:
+    if group is None or group == "llama_server":
         return None
     for spec, models in running:
         if any(_colocation_group(model) == group for model in models):

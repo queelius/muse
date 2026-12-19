@@ -165,6 +165,46 @@ def test_vram_tracker_captures_peak_for_each_active_request(monkeypatch):
     assert seen[0][1]["gpu_used_gb"] == 8.0
 
 
+def test_vram_tracker_isolates_per_card_peaks_on_multi_gpu(monkeypatch):
+    """High #4: multi-GPU requests report only their own card's VRAM, never the sum."""
+    import muse.observability.sampler as smod
+    from muse.core.memory_probe import GpuCard
+
+    cards = [
+        GpuCard(position=0, index=0, name="GPU0", uuid="GPU-0", total_gb=24.0, pool="cuda:0"),
+        GpuCard(position=1, index=1, name="GPU1", uuid="GPU-1", total_gb=24.0, pool="cuda:1"),
+    ]
+    free_by_pos = {0: 6.0, 1: 20.0}  # used: cuda:0 = 18.0 GB, cuda:1 = 4.0 GB
+    monkeypatch.setattr(smod._memory_probe, "configured_gpus", lambda: list(cards))
+    monkeypatch.setattr(smod, "gpu_free_gb", lambda pos=None: free_by_pos[0 if pos is None else pos])
+    monkeypatch.setattr(smod, "gpu_total_gb", lambda pos=None: 24.0)
+    monkeypatch.setattr(smod, "cpu_free_gb", lambda: 32.0)
+
+    tracker = VramTracker()
+    seen = []
+    sampler = Sampler(
+        interval=10,
+        active_interval=0.01,
+        loaded_fn=lambda: {},
+        inflight_fn=lambda: 0,
+        record_fn=lambda event, **fields: seen.append((event, fields)),
+        vram_tracker=tracker,
+    )
+
+    tracker.begin("req-a")
+    tracker.begin("req-b")
+    tracker.begin("req-unobserved")
+    sampler.sample_once()
+
+    # Aggregate sample event still reports summed multi-GPU usage (18 + 4 = 22 GB).
+    assert seen[0][1]["gpu_used_gb"] == 22.0
+    # Per-request finish isolates each model to its own card.
+    assert tracker.finish("req-a", pool="cuda:0") == 18.0
+    assert tracker.finish("req-b", pool="cuda:1") == 4.0
+    # Unknown specific card never falls back to the 22 GB cross-card aggregate.
+    assert tracker.finish("req-unobserved", pool="cuda:2") is None
+
+
 @pytest.mark.parametrize("active_interval", [0, -1, float("inf"), float("nan"), True])
 def test_rejects_invalid_active_interval(active_interval):
     with pytest.raises(ValueError, match="active_interval"):

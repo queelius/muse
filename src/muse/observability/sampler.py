@@ -21,6 +21,7 @@ names so patched globals are actually observed at call time.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 import threading
 import time
@@ -30,23 +31,46 @@ from muse.core.memory_probe import cpu_free_gb, gpu_free_gb, gpu_total_gb
 from muse.core import memory_probe as _memory_probe
 
 
-def _all_cards_vram() -> tuple[float | None, float | None]:
-    """(free, total) VRAM summed over every card muse uses.
+def _sample_cards_vram() -> tuple[float | None, float | None, dict[str, float]]:
+    """(free, total, per_pool_used) VRAM across muse's configured GPU cards.
 
-    One card reads exactly as before. With several, the sample describes
-    muse's whole GPU set; per-card figures are in ``/status``.
+    One card reads via the module-top no-arg functions (preserving monkeypatch
+    hooks and single-GPU ``"cuda"`` behavior). With several cards, each card's
+    used VRAM is recorded under its pool name (``"cuda:0"``, ``"cuda:1"``, ...)
+    so per-request VRAM tracking isolates each model to its own card, while
+    the aggregate free/total describes muse's whole GPU set for ``sample``
+    telemetry events.
     """
     try:
         cards = _memory_probe.configured_gpus()
     except Exception:  # noqa: BLE001 - a sample must never raise
         cards = []
     if len(cards) <= 1:
-        return gpu_free_gb(), gpu_total_gb()
-    free = [gpu_free_gb(c.position) for c in cards]
-    total = [gpu_total_gb(c.position) for c in cards]
-    if any(v is None for v in free) or any(v is None for v in total):
-        return None, None
-    return sum(free), sum(total)
+        free = gpu_free_gb()
+        total = gpu_total_gb()
+        per_pool: dict[str, float] = {}
+        if free is not None and total is not None:
+            per_pool["cuda"] = max(0.0, total - free)
+        return free, total, per_pool
+    free_list: list[float | None] = []
+    total_list: list[float | None] = []
+    per_pool = {}
+    for card in cards:
+        f = gpu_free_gb(card.position)
+        t = gpu_total_gb(card.position)
+        free_list.append(f)
+        total_list.append(t)
+        if f is not None and t is not None:
+            per_pool[card.pool] = max(0.0, t - f)
+    if any(v is None for v in free_list) or any(v is None for v in total_list):
+        return None, None, per_pool
+    return sum(free_list), sum(total_list), per_pool
+
+
+def _all_cards_vram() -> tuple[float | None, float | None]:
+    """(free, total) VRAM summed over every card muse uses."""
+    free, total, _ = _sample_cards_vram()
+    return free, total
 from muse.observability._lifecycle import finite_number, join_bounded
 from muse.observability.recorder import record
 
@@ -68,6 +92,7 @@ class VramTracker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._active: dict[str, float | None] = {}
+        self._active_by_pool: dict[str, dict[str, float]] = {}
         self._wake_fn: Callable[[], None] | None = None
 
     def set_wake_fn(self, wake_fn: Callable[[], None]) -> None:
@@ -77,20 +102,45 @@ class VramTracker:
         with self._lock:
             was_empty = not self._active
             self._active[request_id] = None
+            self._active_by_pool[request_id] = {}
         if was_empty and self._wake_fn is not None:
             self._wake_fn()
 
-    def observe(self, used_gb: float | None) -> None:
-        if used_gb is None:
+    def observe(
+        self,
+        used_gb: float | None,
+        *,
+        per_pool: Mapping[str, float] | None = None,
+    ) -> None:
+        if used_gb is None and not per_pool:
             return
         with self._lock:
-            for request_id, peak in self._active.items():
-                if peak is None or used_gb > peak:
-                    self._active[request_id] = used_gb
+            if used_gb is not None:
+                for request_id, peak in self._active.items():
+                    if peak is None or used_gb > peak:
+                        self._active[request_id] = used_gb
+            if per_pool:
+                for peaks in self._active_by_pool.values():
+                    for pool, val in per_pool.items():
+                        if val is None:
+                            continue
+                        prev = peaks.get(pool)
+                        if prev is None or val > prev:
+                            peaks[pool] = val
 
-    def finish(self, request_id: str) -> float | None:
+    def finish(self, request_id: str, *, pool: str | None = None) -> float | None:
         with self._lock:
-            return self._active.pop(request_id, None)
+            overall = self._active.pop(request_id, None)
+            by_pool = self._active_by_pool.pop(request_id, None) or {}
+        if pool is not None:
+            if pool in by_pool:
+                return by_pool[pool]
+            # For a specific multi-GPU card ("cuda:0", "cuda:1", ...), never
+            # fall back to the cross-card aggregate sum; returning None avoids
+            # corrupting model-profiles.json with another card's VRAM.
+            if pool.startswith("cuda:"):
+                return None
+        return overall
 
     @property
     def active_count(self) -> int:
@@ -141,7 +191,7 @@ class Sampler:
         self._wake.set()
 
     def sample_once(self) -> None:
-        free_vram_gb, total_vram_gb = _all_cards_vram()
+        free_vram_gb, total_vram_gb, per_pool_used = _sample_cards_vram()
         gpu_used_gb = None
         if free_vram_gb is not None and total_vram_gb is not None:
             gpu_used_gb = max(0.0, total_vram_gb - free_vram_gb)
@@ -157,7 +207,7 @@ class Sampler:
             in_flight_count=in_flight_count,
         )
         if self.vram_tracker is not None:
-            self.vram_tracker.observe(gpu_used_gb)
+            self.vram_tracker.observe(gpu_used_gb, per_pool=per_pool_used)
 
     def start(self) -> bool:
         """Start sampling unless an externally-owned stop is already set."""

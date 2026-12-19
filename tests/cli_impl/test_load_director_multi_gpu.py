@@ -120,9 +120,11 @@ def test_eviction_on_one_card_never_admits_a_load_on_another():
     _resident(director, probe, "idle0", "cuda:0", 2.0, port=9001)
     with pytest.raises(OperationError) as exc:
         director.acquire("m", manifest=_manifest(4.0))
-    # 1 + 2 GB on cuda:0 and 3 GB on cuda:1: neither card alone fits 4 GB,
-    # so nothing is evicted even though the cards together have 6 GB.
-    assert disabled == []
+    # cuda:0 tries evicting idle0 (actual live VRAM could exceed its 2 GB
+    # static estimate), freeing 2 GB -> 3 GB on cuda:0 and 3 GB on cuda:1.
+    # Neither card alone fits 4 GB, so m is still refused even though the
+    # cards together now have 6 GB free.
+    assert disabled == ["idle0"]
     # Nothing in muse is busy, so nothing muse does will free the cards.
     assert exc.value.code == "insufficient_memory"
     assert exc.value.retryable is False
@@ -131,9 +133,148 @@ def test_eviction_on_one_card_never_admits_a_load_on_another():
     assert exc.value.details["pools"][0]["short_gb"] == 1.0
     message = str(exc.value)
     assert "on any GPU" in message
-    assert "cuda:0: 1.00 GB loadable + 2.00 GB idle" in message
+    assert "cuda:0: 3.00 GB loadable + 0.00 GB idle" in message
     assert "short 1.00 GB" in message
     assert "cuda:1: 3.00 GB loadable + 0.00 GB idle" in message
+
+
+def test_underestimated_idle_model_is_evicted_when_live_vram_exceeds_estimate():
+    """High #2: static estimate shortfall must not block eviction on a live card."""
+    probe = CardsProbe({"cuda:0": 6.0, "cuda:1": 6.0}, {"cuda:0": 24.0, "cuda:1": 24.0})
+    disabled: list[str] = []
+    ports = iter(range(9100, 9200))
+
+    def enable(model_id):
+        claim = director.in_flight_loads[model_id]
+        probe.free[claim.pool] -= claim.memory_gb
+        return next(ports)
+
+    def disable(model_id):
+        disabled.append(model_id)
+        # Actual live VRAM released (18 GB) far exceeds static estimate (8 GB).
+        rec = director._evicting.get(model_id)
+        if rec is not None and rec.pool in probe.free:
+            probe.free[rec.pool] += 18.0
+
+    director = LoadDirector(
+        enable_fn=enable, disable_fn=disable, memory_probe=probe,
+        gpu_headroom_gb=1.0, gpu_pools=POOLS[:2],
+    )
+    director._drain_observed_peak_writebacks = lambda: None
+    _resident(director, probe, "idle0", "cuda:0", 8.0, port=9001)
+    _resident(director, probe, "idle1", "cuda:1", 8.0, port=9002)
+
+    # 16 GB > (6 - 1) + 8 = 13 GB static estimate, but <= 24 - 1 = 23 GB capacity.
+    director.acquire("big", manifest=_manifest(16.0))
+    assert director.loaded["big"].pool == "cuda:0"
+    assert disabled == ["idle0"]
+    assert "idle1" in director.loaded
+
+
+def test_over_capacity_model_refuses_without_evicting_underestimated_idle():
+    """High #2 guard: never evict when required_gb > total_gb - headroom."""
+    probe = CardsProbe({"cuda:0": 6.0, "cuda:1": 6.0}, {"cuda:0": 24.0, "cuda:1": 24.0})
+    director, disabled = _director(probe, POOLS[:2])
+    director.gpu_headroom_gb = 1.0
+    _resident(director, probe, "idle0", "cuda:0", 8.0, port=9001)
+
+    with pytest.raises(OperationError) as exc:
+        director.acquire("too-big", manifest=_manifest(23.5))
+    assert exc.value.code == "model_too_large_for_device"
+    assert exc.value.retryable is False
+    assert disabled == []
+
+
+def test_eviction_insufficient_memory_falls_back_to_next_card():
+    """High #3a: if cuda:0 eviction fails with insufficient_memory, try cuda:1."""
+    probe = CardsProbe({"cuda:0": 1.0, "cuda:1": 2.0})
+    disabled: list[str] = []
+    ports = iter(range(9100, 9200))
+
+    def enable(model_id):
+        claim = director.in_flight_loads[model_id]
+        probe.free[claim.pool] -= claim.memory_gb
+        return next(ports)
+
+    def disable(model_id):
+        disabled.append(model_id)
+        if model_id == "stuck0":
+            raise RuntimeError("cuda:0 unload failed")
+        rec = director._evicting.get(model_id)
+        if rec is not None and rec.pool in probe.free:
+            probe.free[rec.pool] += rec.memory_gb
+
+    director = LoadDirector(
+        enable_fn=enable, disable_fn=disable, memory_probe=probe,
+        gpu_headroom_gb=0.0, gpu_pools=POOLS[:2],
+    )
+    director._drain_observed_peak_writebacks = lambda: None
+    _resident(director, probe, "stuck0", "cuda:0", 6.0, port=9001)
+    _resident(director, probe, "idle1", "cuda:1", 6.0, port=9002)
+
+    director.acquire("m", manifest=_manifest(5.0))
+    assert director.loaded["m"].pool == "cuda:1"
+    assert disabled == ["stuck0", "idle1"]
+
+
+def test_eviction_memory_busy_falls_back_to_next_card():
+    """High #3b: if cuda:0 victim turns busy during eviction, fall back to cuda:1."""
+    probe = CardsProbe({"cuda:0": 1.0, "cuda:1": 2.0})
+    disabled: list[str] = []
+    ports = iter(range(9100, 9200))
+
+    def enable(model_id):
+        claim = director.in_flight_loads[model_id]
+        probe.free[claim.pool] -= claim.memory_gb
+        return next(ports)
+
+    def disable(model_id):
+        disabled.append(model_id)
+        if model_id == "hot0":
+            raise OperationError("model_in_use", "sibling turned hot", status=503)
+        rec = director._evicting.get(model_id)
+        if rec is not None and rec.pool in probe.free:
+            probe.free[rec.pool] += rec.memory_gb
+
+    director = LoadDirector(
+        enable_fn=enable, disable_fn=disable, memory_probe=probe,
+        gpu_headroom_gb=0.0, gpu_pools=POOLS[:2],
+    )
+    director._drain_observed_peak_writebacks = lambda: None
+    _resident(director, probe, "hot0", "cuda:0", 6.0, port=9001)
+    _resident(director, probe, "idle1", "cuda:1", 6.0, port=9002)
+
+    director.acquire("m", manifest=_manifest(5.0))
+    assert director.loaded["m"].pool == "cuda:1"
+    assert disabled == ["hot0", "idle1"]
+
+
+def test_eviction_fallback_preserves_retryable_when_one_card_was_busy():
+    """High #3c: busy on cuda:0 + short on cuda:1 stays retryable memory_busy."""
+    probe = CardsProbe({"cuda:0": 1.0, "cuda:1": 2.0})
+    ports = iter(range(9100, 9200))
+
+    def enable(model_id):
+        return next(ports)
+
+    def disable(model_id):
+        if model_id == "hot0":
+            raise OperationError("model_in_use", "sibling turned hot", status=503)
+        # idle1 only frees 1 GB, leaving cuda:1 short (3 < 5 GB)
+        probe.free["cuda:1"] += 1.0
+
+    director = LoadDirector(
+        enable_fn=enable, disable_fn=disable, memory_probe=probe,
+        gpu_headroom_gb=0.0, gpu_pools=POOLS[:2],
+    )
+    director._drain_observed_peak_writebacks = lambda: None
+    _resident(director, probe, "hot0", "cuda:0", 6.0, port=9001)
+    _resident(director, probe, "idle1", "cuda:1", 1.0, port=9002)
+
+    with pytest.raises(OperationError) as exc:
+        director.acquire("m", manifest=_manifest(5.0))
+    assert exc.value.code == "memory_busy"
+    assert exc.value.retryable is True
 
 
 def test_model_larger_than_every_card_is_permanent():
@@ -247,6 +388,49 @@ def test_shared_worker_gpu_pool_follows_same_venv_worker(monkeypatch):
     monkeypatch.setattr(operations, "_catalog_python_path", lambda mid: "/other/py")
     monkeypatch.setattr(operations, "_colocation_group", lambda mid: None)
     assert operations.shared_worker_gpu_pool(state, "stranger") is None
+
+
+def test_llama_server_models_spread_across_gpus_instead_of_pinning_to_one(monkeypatch):
+    """High #1: llama_server colocation must not pin all GGUF LLMs onto GPU 0."""
+    from muse.admin import operations
+    from muse.cli_impl.supervisor import SupervisorState, WorkerSpec
+
+    spec_a = WorkerSpec(
+        models=["llm-a"], python_path="/venvs/llm-a/bin/python", port=9001, gpu_pool="cuda:0",
+    )
+    spec_a.status = "running"
+    state = SupervisorState(workers=[spec_a], device="auto")
+
+    monkeypatch.setattr(
+        operations, "_catalog_python_path", lambda mid: f"/venvs/{mid}/bin/python",
+    )
+    monkeypatch.setattr(
+        operations, "_colocation_group",
+        lambda mid: "llama_server" if mid.startswith("llm-") else "lora_base:base",
+    )
+
+    # Second llama_server model has no GPU affinity -> can spread onto cuda:1.
+    assert operations.shared_worker_gpu_pool(state, "llm-b") is None
+
+    # End-to-end with LoadDirector on a 2x24 GB host: two 18 GB GGUFs spread.
+    probe = CardsProbe({"cuda:0": 24.0, "cuda:1": 24.0})
+    director, disabled = _director(
+        probe, POOLS[:2],
+        affinity=lambda mid: operations.shared_worker_gpu_pool(state, mid),
+    )
+    director.acquire("llm-a", manifest=_manifest(18.0))
+    assert director.loaded["llm-a"].pool == "cuda:0"
+    director.acquire("llm-b", manifest=_manifest(18.0))
+    assert director.loaded["llm-b"].pool == "cuda:1"
+    assert disabled == []
+
+    # Meanwhile a LoRA family STILL pins to its base worker's card.
+    base_spec = WorkerSpec(
+        models=["base"], python_path="/venvs/base/bin/python", port=9002, gpu_pool="cuda:1",
+    )
+    base_spec.status = "running"
+    state.workers.append(base_spec)
+    assert operations.shared_worker_gpu_pool(state, "lora-1") == "cuda:1"
 
 
 def test_gpu_model_never_joins_a_worker_on_another_card():

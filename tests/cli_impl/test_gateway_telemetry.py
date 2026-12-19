@@ -222,6 +222,58 @@ class TestRequestTelemetry:
         assert fields["stream"] is True
         assert fields["peak_vram_gb"] == 5.5
 
+    def test_multi_gpu_solo_card_profile_uses_own_card_vram_not_sum(self, monkeypatch, tmp_path):
+        """High #4: solo model on cuda:1 records cuda:1's VRAM, not cuda:0+cuda:1."""
+        from muse.cli_impl.load_director import LoadEntry
+        from muse.observability.profiles import load_profiles, record_request_observations
+        from muse.observability.sampler import VramTracker
+
+        captured = _capture_records(monkeypatch)
+        state = _make_state_with_director(acquire_port=9002)
+        state.director.loaded = {
+            "model-a": LoadEntry(
+                model_id="model-a", worker_port=9001, memory_gb=18.0,
+                refcount=0, last_touched_at=0.0, loaded_at=0.0, pool="cuda:0",
+            ),
+            "fake-model": LoadEntry(
+                model_id="fake-model", worker_port=9002, memory_gb=4.0,
+                refcount=0, last_touched_at=0.0, loaded_at=0.0, pool="cuda:1",
+            ),
+        }
+        tracker = VramTracker()
+        state.telemetry_vram_tracker = tracker
+
+        # Simulate a sampler tick occurring during the request (cuda:0=18GB, cuda:1=4GB, sum=22GB).
+        orig_begin = tracker.begin
+
+        def begin_and_sample(request_id):
+            orig_begin(request_id)
+            tracker.observe(22.0, per_pool={"cuda:0": 18.0, "cuda:1": 4.0})
+
+        monkeypatch.setattr(tracker, "begin", begin_and_sample)
+
+        client = TestClient(build_gateway(state=state))
+        with _patch_get_manifest(manifest=_CHAT_MANIFEST), patch(
+            "muse.cli_impl.gateway.httpx.AsyncClient"
+        ) as mock_cls:
+            _wire_async_client_json(mock_cls, response_status=200)
+            response = client.post(
+                "/v1/chat/completions",
+                json={"model": "fake-model", "messages": []},
+            )
+
+        assert response.status_code == 200
+        req_fields = [fields for event, fields in captured if event == "request"][0]
+        assert req_fields["pool"] == "cuda:1"
+        assert req_fields["solo_gpu"] is True
+        assert req_fields["peak_vram_gb"] == 4.0
+
+        prof_path = tmp_path / "model-profiles.json"
+        record_request_observations([{"type": "request", **req_fields}], path=prof_path)
+        prof = load_profiles(path=prof_path)["fake-model"]["cuda"]
+        assert prof["actual_vram_gb"] == 4.0
+        assert prof["peak_vram_gb"] == 4.0
+
     def test_disabled_telemetry_still_meters_without_sampling_or_recording(self, monkeypatch):
         monkeypatch.setenv("MUSE_TELEMETRY_ENABLED", "false")
         config.reset_config()

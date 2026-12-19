@@ -1720,10 +1720,17 @@ def _start_vram_tracking(state: Any, request_id: str) -> Any | None:
         return None
 
 
-def _finish_vram_tracking(tracker: Any, request_id: str) -> float | None:
+def _finish_vram_tracking(
+    tracker: Any, request_id: str, *, pool: str | None = None,
+) -> float | None:
     if tracker is None:
         return None
     try:
+        if pool is not None:
+            try:
+                return tracker.finish(request_id, pool=pool)
+            except TypeError:
+                return tracker.finish(request_id)
         return tracker.finish(request_id)
     except Exception:  # noqa: BLE001
         logger.warning("request VRAM tracking failed to finish", exc_info=True)
@@ -1782,9 +1789,14 @@ async def _route_via_director(
         if finished or not persist:
             return
         finished = True
-        peak_vram_gb = _finish_vram_tracking(vram_tracker, trace.request_id)
         is_stream = isinstance(response, StreamingResponse)
         trace.finish_forward(force=is_stream)
+        pool, solo_gpu = _snapshot_trace_pool_and_solo_gpu(
+            state, model_id, trace.pool,
+        )
+        peak_vram_gb = _finish_vram_tracking(
+            vram_tracker, trace.request_id, pool=pool,
+        )
         fields = trace.record_fields(
             status=(
                 getattr(response, "status_code", None)
@@ -1792,9 +1804,6 @@ async def _route_via_director(
             ),
             stream=is_stream,
             peak_vram_gb=peak_vram_gb,
-        )
-        pool, solo_gpu = _snapshot_trace_pool_and_solo_gpu(
-            state, model_id, fields.get("pool"),
         )
         if pool and not fields.get("pool"):
             fields["pool"] = pool

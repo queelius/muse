@@ -518,9 +518,15 @@ class LoadDirector:
         # the unlocked eviction window: another thread may have loaded
         # the model already, or stolen our victim, or pushed yet more
         # memory pressure. Re-decide is the correct recovery.
+        excluded_gpu_pools: set[str] = set()
+        failed_gpu_pools: dict[str, Exception] = {}
         while True:
             decision = self._decide(
-                model_id, manifest=manifest, bump_refcount=bump_refcount,
+                model_id,
+                manifest=manifest,
+                bump_refcount=bump_refcount,
+                excluded_gpu_pools=excluded_gpu_pools,
+                failed_gpu_pools=failed_gpu_pools,
             )
             phase = decision[0]
 
@@ -547,6 +553,8 @@ class LoadDirector:
                 # iteration is bounded by self.inflight_wait_timeout_seconds.
                 claim = decision[1]
                 self._wait_for_in_flight(model_id, claim)
+                excluded_gpu_pools.clear()
+                failed_gpu_pools.clear()
                 # Loop and re-decide. Either the entry is now hot (winner
                 # succeeded) or it's still cold (winner raised or was
                 # killed without calling _abort) and this thread will
@@ -558,13 +566,27 @@ class LoadDirector:
                 # for already-loaded models can hot-acquire during the
                 # disable_fn + memory-release-poll window. Eviction
                 # raises OperationError(503) if it can't free enough.
+                from muse.admin.operations import OperationError
+
                 _, shortfall_gb, device, required_gb = decision
-                self._evict_lru_until_fits(
-                    model_id=model_id,
-                    shortfall_gb=shortfall_gb,
-                    device=device,
-                    required_gb=required_gb,
-                )
+                try:
+                    self._evict_lru_until_fits(
+                        model_id=model_id,
+                        shortfall_gb=shortfall_gb,
+                        device=device,
+                        required_gb=required_gb,
+                    )
+                except OperationError as exc:
+                    target_pool = self._resolve_pool_device(device)
+                    if (
+                        len(self.gpu_pools) > 1
+                        and target_pool in self.gpu_pools
+                        and exc.code in ("memory_busy", "insufficient_memory")
+                    ):
+                        excluded_gpu_pools.add(target_pool)
+                        failed_gpu_pools[target_pool] = exc
+                        continue
+                    raise
                 # Re-enter the decision phase. State may have changed:
                 # another thread may have loaded our model, or evicted
                 # additional models, or grown the memory pressure.
@@ -1331,7 +1353,13 @@ class LoadDirector:
     # ------------------------------------------------------------------
 
     def _decide(
-        self, model_id: str, *, manifest: dict, bump_refcount: bool = True,
+        self,
+        model_id: str,
+        *,
+        manifest: dict,
+        bump_refcount: bool = True,
+        excluded_gpu_pools: set[str] | frozenset[str] = frozenset(),
+        failed_gpu_pools: dict[str, Exception] | None = None,
     ) -> tuple:
         """Prepare native placement unlocked, then recheck before admission."""
         affinity = None
@@ -1340,6 +1368,8 @@ class LoadDirector:
         decision = self._decide_locked(
             model_id, manifest=manifest, bump_refcount=bump_refcount,
             gpu_affinity=affinity,
+            excluded_gpu_pools=excluded_gpu_pools,
+            failed_gpu_pools=failed_gpu_pools,
         )
         if decision[0] != "prepare_native":
             return decision
@@ -1361,6 +1391,8 @@ class LoadDirector:
                 model_id, manifest=manifest, bump_refcount=bump_refcount,
                 native_device=device, prepared=(snapshot, entry), placement_error=failure,
                 gpu_affinity=affinity,
+                excluded_gpu_pools=excluded_gpu_pools,
+                failed_gpu_pools=failed_gpu_pools,
             )
         except OperationError as exc:
             if exc.code == "model_placement_changed":
@@ -1374,6 +1406,8 @@ class LoadDirector:
         self, model_id: str, *, manifest: dict, bump_refcount: bool,
         native_device: str | None = None, prepared: tuple[dict, dict] | None = None,
         placement_error: Exception | None = None, gpu_affinity: str | None = None,
+        excluded_gpu_pools: set[str] | frozenset[str] = frozenset(),
+        failed_gpu_pools: dict[str, Exception] | None = None,
     ) -> tuple:
         """Classify current ownership and admit only under the lock.
 
@@ -1486,6 +1520,8 @@ class LoadDirector:
                 choice = self._choose_gpu_locked(
                     model_id, memory_gb,
                     [gpu_affinity] if gpu_affinity in self.gpu_pools else self.gpu_pools,
+                    excluded_pools=excluded_gpu_pools,
+                    failed_pools=failed_gpu_pools or {},
                 )
                 if choice[0] == "evict":
                     return ("evict_and_retry", choice[2], choice[1], memory_gb)
@@ -1559,41 +1595,105 @@ class LoadDirector:
             return ("load", claim)
 
     def _choose_gpu_locked(
-        self, model_id: str, memory_gb: float, pools: list[str],
+        self,
+        model_id: str,
+        memory_gb: float,
+        pools: list[str],
+        *,
+        excluded_pools: set[str] | frozenset[str] = frozenset(),
+        failed_pools: dict[str, Exception] | None = None,
     ) -> tuple:
         """Pick the card for a GPU load. Callers hold self.lock.
 
         The one placement rule: the first card, in configured order, where
         the model fits in free memory without evicting anything; else the
-        first card where evicting idle models on that card makes it fit;
-        else a capacity error naming each card's shortfall. Returns
-        ``("fit", pool)`` or ``("evict", pool, shortfall_gb)``.
+        first non-excluded card where evicting idle models on that card can
+        make it fit (preferring cards whose estimated idle memory covers the
+        shortfall, then any card with evictable idle models whose capacity
+        fits the model, since live VRAM freed on eviction can exceed static
+        weights estimates); else a capacity error naming each card's
+        shortfall. Returns ``("fit", pool)`` or
+        ``("evict", pool, shortfall_gb)``.
         """
         from muse.admin.operations import OperationError
 
+        failed_map = failed_pools or {}
         busy_ports = self._busy_worker_ports_locked()
-        rows: list[tuple[str, float, float, float | None]] = []
+        rows: list[tuple[str, float, float, float | None, bool, bool]] = []
         for pool in pools:
             _, available_gb = self._available_for_device(pool)
-            effective = available_gb - self._reserved_for_pool(pool)
-            if memory_gb <= effective:
+            reserved = self._reserved_for_pool(pool)
+            effective = available_gb - reserved
+            hard = self._hard_capacity_for_device(pool)
+            if (hard is None or memory_gb <= hard) and memory_gb <= effective:
                 return ("fit", pool)
-            evictable = sum(
-                entry.memory_gb for entry in self.loaded.values()
+            idle_entries = [
+                entry for entry in self.loaded.values()
                 if entry.pool == pool and entry.worker_port not in busy_ports
                 and entry.model_id not in self._blocked_models
-            )
-            rows.append((pool, effective, evictable, self._hard_capacity_for_device(pool)))
-        for pool, effective, evictable, hard in rows:
-            if (hard is None or memory_gb <= hard) and memory_gb <= effective + evictable:
+            ]
+            evictable = sum(entry.memory_gb for entry in idle_entries)
+            has_evictable = bool(idle_entries)
+            budget, headroom = self._pool_limits(pool)
+            budget_can_fit = True
+            if budget is not None:
+                # Mirror _pressure_victim_locked: only a configured budget
+                # proves evicting every idle model is futile.
+                busy_gb = sum(
+                    entry.memory_gb for entry in self.loaded.values()
+                    if entry.pool == pool and entry.worker_port in busy_ports
+                )
+                blocked_idle_gb = sum(
+                    entry.memory_gb for entry in self.loaded.values()
+                    if entry.pool == pool and entry.worker_port not in busy_ports
+                    and entry.model_id in self._blocked_models
+                )
+                evicting_gb = sum(
+                    r.memory_gb for r in self._evicting.values() if r.pool == pool
+                )
+                protected = busy_gb + blocked_idle_gb + evicting_gb
+                budget_can_fit = max(0.0, budget - protected - headroom) - reserved >= memory_gb
+            rows.append((pool, effective, evictable, hard, has_evictable, budget_can_fit))
+
+        # Prefer cards whose static estimates already cover the shortfall.
+        for pool, effective, evictable, hard, has_evictable, budget_can_fit in rows:
+            if (
+                pool not in excluded_pools
+                and has_evictable
+                and budget_can_fit
+                and (hard is None or memory_gb <= hard)
+                and memory_gb <= effective + evictable
+            ):
                 return ("evict", pool, memory_gb - effective)
-        transient = any(
-            entry.pool in pools and entry.worker_port in busy_ports
-            for entry in self.loaded.values()
-        ) or any(
-            mid != model_id and rec.pool in pools for mid, rec in self.in_flight_loads.items()
-        ) or any(rec.pool is None or rec.pool in pools for rec in self._evicting.values())
-        permanent = all(hard is not None and memory_gb > hard for *_, hard in rows)
+
+        # Actual live VRAM freed on eviction can exceed weights-on-disk
+        # estimates (KV cache, activations), matching single-GPU
+        # _pressure_victim_locked. Still refuse cards whose capacity
+        # (total_gb - headroom, or configured budget) cannot fit memory_gb.
+        for pool, effective, _evictable, hard, has_evictable, budget_can_fit in rows:
+            if (
+                pool not in excluded_pools
+                and has_evictable
+                and budget_can_fit
+                and (hard is None or memory_gb <= hard)
+            ):
+                return ("evict", pool, memory_gb - effective)
+
+        transient = (
+            any(
+                entry.pool in pools and entry.worker_port in busy_ports
+                for entry in self.loaded.values()
+            )
+            or any(
+                mid != model_id and rec.pool in pools for mid, rec in self.in_flight_loads.items()
+            )
+            or any(rec.pool is None or rec.pool in pools for rec in self._evicting.values())
+            or any(
+                pool in pools and getattr(err, "code", None) == "memory_busy"
+                for pool, err in failed_map.items()
+            )
+        )
+        permanent = all(hard is not None and memory_gb > hard for _, _, _, hard, _, _ in rows)
         cards = [
             {
                 "pool": pool,
@@ -1602,7 +1702,7 @@ class LoadDirector:
                 "capacity_gb": None if hard is None else round(hard, 2),
                 "short_gb": round(max(0.0, memory_gb - max(0.0, effective) - evictable), 2),
             }
-            for pool, effective, evictable, hard in rows
+            for pool, effective, evictable, hard, _, _ in rows
         ]
         details = "; ".join(
             f"{c['pool']}: {c['loadable_gb']:.2f} GB loadable + {c['idle_gb']:.2f} GB idle"
