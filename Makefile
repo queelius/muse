@@ -23,9 +23,8 @@ help: ## Show available targets
 		/^[a-zA-Z0-9_-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 ##@ Development
-start-dev: HOST ?= 127.0.0.1
 start-dev: ## Run locally with debug logs (Ctrl+C to stop)
-	$(MUSE) --log-level DEBUG serve --host "$(HOST)" $(if $(PORT),--port "$(PORT)")
+	$(MUSE) --log-level DEBUG serve --host "$(if $(HOST),$(HOST),127.0.0.1)" $(if $(PORT),--port "$(PORT)")
 
 test: ## Run fast tests
 	"$(PYTHON)" -m pytest -m "not slow" -q

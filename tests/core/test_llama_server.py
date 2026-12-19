@@ -506,26 +506,34 @@ def test_llama_server_process_start_health_and_clean_stop(tmp_path):
             #!{sys.executable}
             import http.server
             import signal
+            import socketserver
             import sys
 
             port = int(sys.argv[sys.argv.index("--port") + 1])
             hits = [0]
+
+            class LocalHTTPServer(http.server.HTTPServer):
+                def server_bind(self):
+                    socketserver.TCPServer.server_bind(self)
+                    self.server_name, self.server_port = self.server_address[:2]
 
             class Handler(http.server.BaseHTTPRequestHandler):
                 def do_GET(self):
                     if self.path == "/health":
                         hits[0] += 1
                         code = 503 if hits[0] == 1 else 200
+                        body = b'{{"status":"ok"}}'
                         self.send_response(code)
+                        self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
-                        self.wfile.write(b'{{"status":"ok"}}')
+                        self.wfile.write(body)
                     else:
                         self.send_response(404)
                         self.end_headers()
                 def log_message(self, *args):
                     pass
 
-            server = http.server.HTTPServer(("127.0.0.1", port), Handler)
+            server = LocalHTTPServer(("127.0.0.1", port), Handler)
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
             server.serve_forever()
             """
