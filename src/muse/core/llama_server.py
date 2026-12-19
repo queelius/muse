@@ -62,7 +62,11 @@ _STDERR_READ_BYTES = 8 * 1024
 _PROBE_TIMEOUT_SECONDS = 5.0
 _PROBE_TTL_SECONDS = 30.0
 _probe_lock = threading.Lock()
-_probe_results: dict[Path, tuple[tuple, float, str]] = {}
+# path -> (binary identity, expiry, backend or None for "no GPU device").
+_probe_results: dict[Path, tuple[tuple, float, str | None]] = {}
+# One probe per binary at a time; concurrent callers wait for its answer.
+_probe_inflight: dict[Path, threading.Lock] = {}
+_NO_DEVICE = object()
 _DOWNLOAD_TIMEOUT_SECONDS = 300.0
 _GITHUB_RELEASE_BASE = "https://github.com/ggml-org/llama.cpp/releases/download"
 
@@ -376,8 +380,10 @@ def probe_llama_server(binary: Path | None = None) -> tuple[bool, str | None]:
 
     Returns ``(gpu_offload, gpu_backend)`` where ``gpu_backend`` is
     ``"cuda"``, ``"metal"``, ``"vulkan"``, or ``None``. Models often share
-    an executable. Reuse a successful backend detection briefly, never
-    a failure or a reading of free memory.
+    an executable, so a reading (a GPU backend, or no GPU device) is reused
+    for ``_PROBE_TTL_SECONDS`` while the binary and its device environment
+    are unchanged. A failed probe (timeout, nonzero exit) is never reused.
+    Concurrent callers for one binary share a single probe.
     """
     exe = binary if binary is not None else find_llama_server_binary()
     if exe is None or not _is_executable_file(exe):
@@ -395,20 +401,54 @@ def probe_llama_server(binary: Path | None = None) -> tuple[bool, str | None]:
                     "GGML_VK_VISIBLE_DEVICES", "VK_ICD_FILENAMES", "VK_DRIVER_FILES",
                     "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "GGML_BACKEND_PATH",
                 )))
+
+    def cached() -> tuple[bool, str | None] | None:
+        with _probe_lock:
+            hit = _probe_results.get(path)
+        if hit and hit[0] == identity and time.monotonic() < hit[1]:
+            return hit[2] is not None, hit[2]
+        return None
+
+    if (reading := cached()) is not None:
+        return reading
     with _probe_lock:
-        cached = _probe_results.get(path)
-        if cached and cached[0] == identity and time.monotonic() < cached[1]:
-            return True, cached[2]
-    result = _probe_devices(exe, env)
-    if result is not None:
+        inflight = _probe_inflight.setdefault(path, threading.Lock())
+    with inflight:
+        if (reading := cached()) is not None:
+            return reading
+        result = _probe_devices(exe, env)
+        if result is None:
+            return False, None
+        backend = None if result is _NO_DEVICE else result
         with _probe_lock:
             if len(_probe_results) >= 32:
                 _probe_results.clear()
-            _probe_results[path] = identity, time.monotonic() + _PROBE_TTL_SECONDS, result
-    return result is not None, result
+            _probe_results[path] = identity, time.monotonic() + _PROBE_TTL_SECONDS, backend
+    return backend is not None, backend
 
 
-def _probe_devices(exe: Path, env: dict[str, str]) -> str | None:
+def _device_lines(output: str) -> list[str]:
+    """The entries under ``Available devices:``; log lines are ignored.
+
+    A CUDA build on a host without a card logs ``failed to initialize CUDA``
+    and then lists ``(none)``: only the list decides.
+    """
+    lines = output.splitlines()
+    try:
+        start = next(i for i, line in enumerate(lines) if line.strip() == "Available devices:")
+    except StopIteration:
+        return []
+    devices = []
+    for line in lines[start + 1:]:
+        if not line.strip() or not line[:1].isspace():
+            break
+        if line.strip() != "(none)":
+            devices.append(line.strip())
+    return devices
+
+
+def _probe_devices(exe: Path, env: dict[str, str]):
+    """A backend name, ``_NO_DEVICE``, or None when the probe itself failed."""
     try:
         result = subprocess.run(
             [str(exe), "--list-devices"],
@@ -428,14 +468,13 @@ def _probe_devices(exe: Path, env: dict[str, str]) -> str | None:
         )
         return None
 
-    output = f"{result.stdout}\n{result.stderr}"
-    if _CUDA_DEVICE_RE.search(output):
-        return "cuda"
-    if _METAL_DEVICE_RE.search(output):
-        return "metal"
-    if _VULKAN_DEVICE_RE.search(output):
-        return "vulkan"
-    return None
+    devices = _device_lines(f"{result.stdout}\n{result.stderr}")
+    for pattern, backend in (
+        (_CUDA_DEVICE_RE, "cuda"), (_METAL_DEVICE_RE, "metal"), (_VULKAN_DEVICE_RE, "vulkan"),
+    ):
+        if any(pattern.search(device) for device in devices):
+            return backend
+    return _NO_DEVICE
 
 
 def _child_env_for_binary(binary: Path, *, pin_gpu: bool = False) -> dict[str, str]:

@@ -64,6 +64,15 @@ probe honors the pin automatically (it constructs via `load_backend`).
 the `llama_server.*` settings. GGUF decision models use the separate
 wheel settings below.
 
+Whether an `auto` GGUF chat model offloads to a GPU comes from
+`llama-server --list-devices` (`muse.core.llama_server.probe_llama_server`).
+Only the entries under `Available devices:` count. A CUDA build on a host
+without a card logs `failed to initialize CUDA` and lists `(none)`, so the
+model is placed on the CPU. A reading (a GPU backend, or no GPU) is reused
+for 30 s while the binary and its device environment are unchanged.
+Concurrent callers share one probe. A failed probe (timeout, nonzero exit)
+is never reused and places the model on the CPU.
+
 **CUDA llama-cpp-python wheels (v0.62.1).** pip's source build is CPU-only
 without `nvcc`. `install.llama_cpp_wheel: cu130` (env `MUSE_LLAMA_CPP_WHEEL`)
 makes `muse pull` / `muse models refresh` install llama-cpp-python

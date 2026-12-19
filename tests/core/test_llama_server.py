@@ -204,6 +204,9 @@ def test_ensure_binary_downloads_extracts_and_symlinks(tmp_path, monkeypatch):
         ("Available devices:\n  Metal: Apple M3 Max\n", (True, "metal")),
         ("Available devices:\n  Vulkan0: NVIDIA RTX 3060\n", (True, "vulkan")),
         ("Available devices:\n", (False, None)),
+        ("Available devices:\n  (none)\n", (False, None)),
+        ("Available devices:\n  (none)\nCUDA0: printed after the list\n", (False, None)),
+        ("CUDA0 mentioned before the list\nAvailable devices:\n  Vulkan0: AMD\n", (True, "vulkan")),
     ],
 )
 def test_probe_llama_server_parses_devices(tmp_path, monkeypatch, stdout, expected):
@@ -211,6 +214,62 @@ def test_probe_llama_server_parses_devices(tmp_path, monkeypatch, stdout, expect
     completed = subprocess.CompletedProcess([str(exe), "--list-devices"], 0, stdout, "")
     monkeypatch.setattr(llama_server.subprocess, "run", lambda *a, **kw: completed)
     assert llama_server.probe_llama_server(exe) == expected
+
+
+# Captured from a CUDA build of b12728 on frodo after its card was removed.
+_CUDA_BUILD_WITHOUT_CARD = subprocess.CompletedProcess(
+    ["llama-server", "--list-devices"], 0,
+    "Available devices:\n  (none)\n",
+    "0.00.060.953 E ggml_cuda_init: failed to initialize CUDA: "
+    "no CUDA-capable device is detected\n",
+)
+
+
+def test_cuda_build_without_a_card_has_no_gpu(tmp_path, monkeypatch):
+    exe = _make_executable(tmp_path / "llama-server")
+    monkeypatch.setattr(llama_server.subprocess, "run", lambda *a, **kw: _CUDA_BUILD_WITHOUT_CARD)
+    assert llama_server.probe_llama_server(exe) == (False, None)
+
+
+def test_no_gpu_reading_is_reused_like_a_gpu_reading(tmp_path, monkeypatch):
+    exe = _make_executable(tmp_path / "llama-server")
+    calls = []
+
+    def run(*a, **kw):
+        calls.append(a)
+        return _CUDA_BUILD_WITHOUT_CARD
+
+    monkeypatch.setattr(llama_server.subprocess, "run", run)
+    for _ in range(5):
+        assert llama_server.probe_llama_server(exe) == (False, None)
+    assert len(calls) == 1
+
+
+def test_concurrent_callers_share_one_probe(tmp_path, monkeypatch):
+    import threading
+
+    exe = _make_executable(tmp_path / "llama-server")
+    calls = []
+    release = threading.Event()
+
+    def probe(path, env):
+        calls.append(path)
+        release.wait(5)
+        return "cuda"
+
+    monkeypatch.setattr(llama_server, "_probe_devices", probe)
+    results = []
+    threads = [
+        threading.Thread(target=lambda: results.append(llama_server.probe_llama_server(exe)))
+        for _ in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    release.set()
+    for thread in threads:
+        thread.join(5)
+    assert results == [(True, "cuda")] * 8
+    assert len(calls) == 1
 
 
 def test_device_probe_reuse_is_bounded_and_retries_failures(tmp_path, monkeypatch):
