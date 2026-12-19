@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from muse.core import llama_server, placement
+from muse.core import config, llama_server, placement
 from muse.core.ports import find_free_port
 from muse.core.registry import ModalityRegistry
 
@@ -49,7 +49,7 @@ def test_find_binary_explicit_non_executable_raises(tmp_path):
 def test_find_binary_managed_beats_path(tmp_path, monkeypatch):
     managed = _make_executable(tmp_path / "bin" / llama_server._BINARY_NAME)
     path_bin = _make_executable(tmp_path / "other" / llama_server._BINARY_NAME)
-    monkeypatch.setattr(llama_server, "_config_get", lambda key, default, env=None: default)
+    monkeypatch.delenv("MUSE_LLAMA_SERVER_BINARY", raising=False)
     monkeypatch.setattr(llama_server, "_managed_bin_dir", lambda: tmp_path / "bin")
     monkeypatch.setattr(llama_server.shutil, "which", lambda _name: str(path_bin))
     assert llama_server.find_llama_server_binary() == managed
@@ -57,14 +57,14 @@ def test_find_binary_managed_beats_path(tmp_path, monkeypatch):
 
 def test_find_binary_falls_back_to_which(tmp_path, monkeypatch):
     path_bin = _make_executable(tmp_path / "other" / llama_server._BINARY_NAME)
-    monkeypatch.setattr(llama_server, "_config_get", lambda key, default, env=None: default)
+    monkeypatch.delenv("MUSE_LLAMA_SERVER_BINARY", raising=False)
     monkeypatch.setattr(llama_server, "_managed_bin_dir", lambda: tmp_path / "bin")
     monkeypatch.setattr(llama_server.shutil, "which", lambda _name: str(path_bin))
     assert llama_server.find_llama_server_binary() == path_bin
 
 
 def test_find_binary_returns_none_when_absent(tmp_path, monkeypatch):
-    monkeypatch.setattr(llama_server, "_config_get", lambda key, default, env=None: default)
+    monkeypatch.delenv("MUSE_LLAMA_SERVER_BINARY", raising=False)
     monkeypatch.setattr(llama_server, "_managed_bin_dir", lambda: tmp_path / "bin")
     monkeypatch.setattr(llama_server.shutil, "which", lambda _name: None)
     assert llama_server.find_llama_server_binary() is None
@@ -128,7 +128,7 @@ def _make_tar_gz(entries: list[tuple[str, bytes | None, str | None]]) -> bytes:
 
 
 def test_ensure_binary_downloads_extracts_and_symlinks(tmp_path, monkeypatch):
-    monkeypatch.setattr(llama_server, "_config_get", lambda key, default, env=None: default)
+    monkeypatch.delenv("MUSE_LLAMA_SERVER_BINARY", raising=False)
     monkeypatch.setattr(llama_server, "_managed_bin_dir", lambda: tmp_path / "bin")
     monkeypatch.setattr(llama_server.shutil, "which", lambda _name: None)
     monkeypatch.setattr(llama_server.platform, "system", lambda: "Linux")
@@ -305,6 +305,104 @@ def test_probe_llama_server_handles_timeout(tmp_path, monkeypatch):
 
     monkeypatch.setattr(llama_server.subprocess, "run", _timeout)
     assert llama_server.probe_llama_server(exe) == (False, None)
+
+
+@pytest.mark.parametrize("failure_mode", ["timeout", "nonzero"])
+def test_concurrent_failing_probes_share_one_probe(tmp_path, monkeypatch, failure_mode):
+    import threading
+
+    exe = _make_executable(tmp_path / "llama-server")
+    calls = []
+    barrier = threading.Barrier(8)
+    hold = threading.Event()
+
+    def _run(*a, **kw):
+        calls.append(a[0])
+        # Hold briefly on the first probe so all concurrent waiters coalesce
+        # onto the same in-flight Future instead of serializing N timeouts.
+        if len(calls) == 1:
+            hold.wait(0.15)
+        if failure_mode == "timeout":
+            raise subprocess.TimeoutExpired(cmd=a[0], timeout=5.0)
+        return subprocess.CompletedProcess(a[0], 1, "", "probe failed")
+
+    monkeypatch.setattr(llama_server.subprocess, "run", _run)
+    results: list[tuple[bool, str | None]] = []
+    results_lock = threading.Lock()
+
+    def _worker():
+        barrier.wait(5)
+        res = llama_server.probe_llama_server(exe)
+        with results_lock:
+            results.append(res)
+
+    threads = [threading.Thread(target=_worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+
+    assert results == [(False, None)] * 8
+    assert len(calls) == 1
+    # A later sequential call after the failed flight finishes still retries.
+    assert llama_server.probe_llama_server(exe) == (False, None)
+    assert len(calls) == 2
+
+
+def test_probe_and_spawned_server_scrub_sensitive_env(tmp_path, monkeypatch):
+    assert config.SENSITIVE_ENV, "expected sensitive env vars to be defined"
+    for key in config.SENSITIVE_ENV:
+        monkeypatch.setenv(key, f"secret-{key}")
+    monkeypatch.setenv("MUSE_TEST_NON_SENSITIVE", "keep-me")
+
+    # 1. probe_llama_server must not leak SENSITIVE_ENV to `llama-server --list-devices`.
+    probe_exe = _make_executable(tmp_path / "llama-server")
+    captured_probe_env: dict[str, str] = {}
+
+    def _fake_run(*a, **kw):
+        captured_probe_env.update(kw["env"])
+        return subprocess.CompletedProcess(a[0], 0, "Available devices:\n  (none)\n", "")
+
+    monkeypatch.setattr(llama_server.subprocess, "run", _fake_run)
+    assert llama_server.probe_llama_server(probe_exe) == (False, None)
+    assert captured_probe_env.get("MUSE_TEST_NON_SENSITIVE") == "keep-me"
+    for key in config.SENSITIVE_ENV:
+        assert key not in captured_probe_env
+
+    # 2. Spawned LlamaServerProcess must also not inherit SENSITIVE_ENV.
+    seen_file = tmp_path / "child_env.txt"
+    fake_bin = _make_executable(
+        tmp_path / "env-check-llama-server",
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import os, sys
+            with open({str(seen_file)!r}, "w", encoding="utf-8") as fh:
+                for k in sorted(os.environ):
+                    fh.write(f"{{k}}={{os.environ[k]}}\\n")
+            sys.exit(1)
+            """
+        ),
+    )
+    model_file = tmp_path / "tiny.gguf"
+    model_file.write_bytes(b"GGUF")
+    proc = llama_server.LlamaServerProcess(
+        binary=fake_bin,
+        model_path=model_file,
+        port=find_free_port(),
+        startup_timeout=5.0,
+    )
+    with pytest.raises(RuntimeError, match="exited before becoming healthy"):
+        proc.start()
+
+    child_env = dict(
+        line.split("=", 1)
+        for line in seen_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert child_env.get("MUSE_TEST_NON_SENSITIVE") == "keep-me"
+    for key in config.SENSITIVE_ENV:
+        assert key not in child_env
 
 
 # ---------------------------------------------------------------------------

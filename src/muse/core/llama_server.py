@@ -7,6 +7,7 @@ process-group ownership and leader pinning invariants are preserved.
 from __future__ import annotations
 
 import atexit
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 import logging
 import os
 import platform
@@ -64,8 +65,8 @@ _PROBE_TTL_SECONDS = 30.0
 _probe_lock = threading.Lock()
 # path -> (binary identity, expiry, backend or None for "no GPU device").
 _probe_results: dict[Path, tuple[tuple, float, str | None]] = {}
-# One probe per binary at a time; concurrent callers wait for its answer.
-_probe_inflight: dict[Path, threading.Lock] = {}
+# One probe per (binary, identity) at a time; concurrent callers share its result.
+_probe_inflight: dict[tuple[Path, tuple], Future[tuple[bool, str | None]]] = {}
 _NO_DEVICE = object()
 _DOWNLOAD_TIMEOUT_SECONDS = 300.0
 _GITHUB_RELEASE_BASE = "https://github.com/ggml-org/llama.cpp/releases/download"
@@ -75,21 +76,8 @@ _METAL_DEVICE_RE = re.compile(r"\bMetal\b", re.IGNORECASE)
 _VULKAN_DEVICE_RE = re.compile(r"\bVulkan\d*\b", re.IGNORECASE)
 
 
-def _config_get(key: str, default: Any, env: str | None = None) -> Any:
-    """Read a config setting with safe fallback if the key is not registered yet."""
-    try:
-        return config.get(key)
-    except KeyError:
-        if env:
-            raw = os.environ.get(env)
-            if raw is not None and raw.strip() != "":
-                return raw.strip()
-        return default
-
-
 def _managed_bin_dir() -> Path:
-    raw = _config_get("paths.catalog_dir", "~/.muse", "MUSE_CATALOG_DIR")
-    return Path(str(raw)).expanduser() / "bin"
+    return Path(str(config.get("paths.catalog_dir"))).expanduser() / "bin"
 
 
 def _managed_binary_path() -> Path:
@@ -111,9 +99,7 @@ def find_llama_server_binary(binary_path: str | Path | None = None) -> Path | No
     """
     explicit = binary_path
     if explicit is None:
-        explicit = _config_get(
-            "llama_server.binary_path", None, "MUSE_LLAMA_SERVER_BINARY",
-        )
+        explicit = config.get("llama_server.binary_path")
     if explicit is not None and str(explicit).strip() != "":
         candidate = Path(str(explicit)).expanduser()
         if not _is_executable_file(candidate):
@@ -330,14 +316,8 @@ def ensure_llama_server_binary(
     if existing is not None:
         return existing
 
-    tag = str(
-        release_tag
-        or _config_get("llama_server.release_tag", DEFAULT_RELEASE_TAG, "MUSE_LLAMA_SERVER_RELEASE")
-    ).strip()
-    raw_variant = str(
-        variant
-        or _config_get("llama_server.variant", DEFAULT_VARIANT, "MUSE_LLAMA_SERVER_VARIANT")
-    ).strip().lower()
+    tag = str(release_tag or config.get("llama_server.release_tag")).strip()
+    raw_variant = str(variant or config.get("llama_server.variant")).strip().lower()
     resolved_variant = _detect_auto_variant() if raw_variant == "auto" else raw_variant
 
     asset_names = _release_asset_names(tag, resolved_variant)
@@ -382,8 +362,9 @@ def probe_llama_server(binary: Path | None = None) -> tuple[bool, str | None]:
     ``"cuda"``, ``"metal"``, ``"vulkan"``, or ``None``. Models often share
     an executable, so a reading (a GPU backend, or no GPU device) is reused
     for ``_PROBE_TTL_SECONDS`` while the binary and its device environment
-    are unchanged. A failed probe (timeout, nonzero exit) is never reused.
-    Concurrent callers for one binary share a single probe.
+    are unchanged. A failed probe (timeout, nonzero exit) is not cached for
+    later callers, while concurrent callers share the in-flight probe's
+    result (both successes and failures/timeouts).
     """
     exe = binary if binary is not None else find_llama_server_binary()
     if exe is None or not _is_executable_file(exe):
@@ -402,29 +383,48 @@ def probe_llama_server(binary: Path | None = None) -> tuple[bool, str | None]:
                     "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "GGML_BACKEND_PATH",
                 )))
 
-    def cached() -> tuple[bool, str | None] | None:
-        with _probe_lock:
-            hit = _probe_results.get(path)
+    inflight_key = (path, identity)
+    with _probe_lock:
+        hit = _probe_results.get(path)
         if hit and hit[0] == identity and time.monotonic() < hit[1]:
             return hit[2] is not None, hit[2]
-        return None
+        pending = _probe_inflight.get(inflight_key)
+        owner = pending is None
+        if pending is None:
+            pending = Future()
+            _probe_inflight[inflight_key] = pending
 
-    if (reading := cached()) is not None:
-        return reading
-    with _probe_lock:
-        inflight = _probe_inflight.setdefault(path, threading.Lock())
-    with inflight:
-        if (reading := cached()) is not None:
-            return reading
+    if not owner:
+        # Share successes AND failures/timeouts without re-probing per waiter.
+        try:
+            return pending.result(timeout=_PROBE_TIMEOUT_SECONDS + 2.0)
+        except FutureTimeoutError:
+            return False, None
+
+    try:
         result = _probe_devices(exe, env)
         if result is None:
-            return False, None
-        backend = None if result is _NO_DEVICE else result
+            reading: tuple[bool, str | None] = (False, None)
+        else:
+            backend = None if result is _NO_DEVICE else result
+            with _probe_lock:
+                if len(_probe_results) >= 32:
+                    _probe_results.clear()
+                _probe_results[path] = (
+                    identity,
+                    time.monotonic() + _PROBE_TTL_SECONDS,
+                    backend,
+                )
+            reading = (backend is not None, backend)
+        pending.set_result(reading)
+        return reading
+    except BaseException as exc:
+        if not pending.done():
+            pending.set_exception(exc)
+        raise
+    finally:
         with _probe_lock:
-            if len(_probe_results) >= 32:
-                _probe_results.clear()
-            _probe_results[path] = identity, time.monotonic() + _PROBE_TTL_SECONDS, backend
-    return backend is not None, backend
+            _probe_inflight.pop(inflight_key, None)
 
 
 def _device_lines(output: str) -> list[str]:
@@ -480,11 +480,15 @@ def _probe_devices(exe: Path, env: dict[str, str]):
 def _child_env_for_binary(binary: Path, *, pin_gpu: bool = False) -> dict[str, str]:
     """Prepare child environment so bundled shared libraries beside ``binary`` load.
 
+    Strips ``config.SENSITIVE_ENV`` so neither ``llama-server --list-devices``
+    probes (which run inside the supervisor) nor spawned server processes
+    inherit server auth tokens.
+
     ``pin_gpu`` (the serving process) pins the child to muse's first
     configured card; inside a worker that is the worker's own card. An
     empty ``CUDA_VISIBLE_DEVICES`` (GPUs hidden for a CPU placement) is kept.
     """
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if k not in config.SENSITIVE_ENV}
     if pin_gpu:
         from muse.core.memory_probe import gpu_child_env
         gpu_child_env(env)
@@ -549,12 +553,7 @@ class LlamaServerProcess:
         self.port = int(port) if port is not None else _pick_ephemeral_port(host)
         self.base_url = f"http://{self.host}:{self.port}"
         if startup_timeout is None:
-            raw_timeout = _config_get(
-                "llama_server.startup_timeout_seconds",
-                DEFAULT_STARTUP_TIMEOUT_SECONDS,
-                "MUSE_LLAMA_SERVER_STARTUP_TIMEOUT",
-            )
-            self.startup_timeout = float(raw_timeout)
+            self.startup_timeout = float(config.get("llama_server.startup_timeout_seconds"))
         else:
             self.startup_timeout = float(startup_timeout)
 

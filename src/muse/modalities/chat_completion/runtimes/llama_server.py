@@ -160,6 +160,12 @@ class LlamaServerModel:
             _raise_for_status(resp)
             yield from _iter_sse_json(resp)
 
+    @property
+    def usable(self) -> bool:
+        """False once the child ``llama-server`` has exited; worker ``/health``
+        then reports 503 so the supervisor replaces the worker."""
+        return self._server.is_alive()
+
     def close(self) -> None:
         try:
             self._client.close()

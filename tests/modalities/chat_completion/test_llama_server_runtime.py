@@ -8,7 +8,10 @@ from pathlib import Path
 import httpx
 import pytest
 
+from fastapi.testclient import TestClient
+
 from muse.core.registry import ModalityRegistry
+from muse.core.server import create_app
 from muse.modalities.chat_completion.protocol import BackendRequestError
 from muse.modalities.chat_completion.runtimes import llama_server as rt
 
@@ -36,11 +39,16 @@ def _make_runtime(
             self.parallel_slots = skw["parallel_slots"]
             self.context_length = skw["context_length"]
             self.base_url = "http://127.0.0.1:9999"
+            self.alive = True
 
         def start(self):
             return None
 
+        def is_alive(self) -> bool:
+            return self.alive
+
         def stop(self, timeout=5.0):
+            self.alive = False
             stopped.append(True)
 
     monkeypatch.setattr(rt, "ensure_llama_server_binary", lambda **_: fake_bin)
@@ -259,3 +267,29 @@ def test_complete_stream_yields_upstream_chunks(tmp_path, monkeypatch):
          "tokens_predicted": 2, "timings": {"predicted_ms": 10}},
     ]
     model.close()
+
+
+def test_usable_tracks_server_liveness_and_worker_health(tmp_path, monkeypatch):
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
+    model, _, _ = _make_runtime(tmp_path, monkeypatch, transport)
+
+    reg = ModalityRegistry()
+    reg.register("chat/completion", model)
+    client = TestClient(create_app(registry=reg, routers={}))
+
+    assert model.usable is True
+    healthy = client.get("/health")
+    assert healthy.status_code == 200
+    assert healthy.json()["status"] == "ok"
+
+    # Simulate the child llama-server dying after startup.
+    model._server.alive = False
+    assert model.usable is False
+    unhealthy = client.get("/health")
+    assert unhealthy.status_code == 503
+    body = unhealthy.json()
+    assert body["status"] == "unusable"
+    assert body["unusable_models"] == ["npc-qwen"]
+
+    model.close()
+    assert model.usable is False
