@@ -70,3 +70,9 @@ def test_kokoro_extra_uses_reviewed_adapter_version(pyproject):
     extras = pyproject["project"]["optional-dependencies"]["audio-kokoro"]
     assert "kokoro==0.9.4" in extras
     assert all(not requirement.startswith("misaki") for requirement in extras)
+
+
+def test_python_version_classifiers_cover_ci_matrix(pyproject):
+    classifiers = set(pyproject["project"]["classifiers"])
+    for minor in ("3.10", "3.11", "3.12", "3.13", "3.14"):
+        assert f"Programming Language :: Python :: {minor}" in classifiers

@@ -375,7 +375,7 @@ libraries. Every subcommand supports `--json`.
 | --- | --- |
 | `muse auth explain <expr>` | Parse a scope expression against `U` and print canonical form, groups, modalities, and exact endpoints. |
 | `muse auth check <expr> <METHOD> <PATH>` | Test whether `<expr>` allows one `METHOD PATH` (exit 0 allowed, 1 denied, 2 syntax error). |
-| `muse auth mint --name N --scope S [--account A] [--ttl SEC] [--write] [--file PATH]` | Generate a `muse_...` bearer token, print the raw secret once, and with `--write` persist its SHA-256 digest into `auth.db` (or `--file` `tokens.yaml`). Refuses empty scopes unless `--allow-empty`. |
+| `muse auth mint --name N --scope S [--account A] [--ttl SEC] [--write] [--db PATH] [--file PATH]` | Generate a `muse_...` bearer token, print the raw secret once, and with `--write` persist its SHA-256 digest into `auth.db` (or `--file` `tokens.yaml`). Refuses empty scopes unless `--allow-empty`. |
 | `muse auth list [--account A]` | List active static and `auth.db` tokens (never secrets or hashes). |
 | `muse auth revoke <token_id>` | Cascade-revoke an `auth.db` token and all derived descendants atomically. |
 | `muse auth accounts` | List accounts stored in `auth.db`. |
@@ -424,7 +424,7 @@ muse auth policy --json
   `auth.token`, and `auth.anonymous_scope`.
 - [Agent discovery and model provenance](AGENT_DISCOVERY.md) — `/llms.txt`,
   `/v1/capabilities`, and scoped discovery.
-- [AI-first API design and locality-aware scheduling](SCHEDULING.md) —
+- [AI-first API design and request scheduling](SCHEDULING.md) —
   `/v1/batches` batch/DAG execution and per-step validation.
 - [Telemetry](TELEMETRY.md) — dashboard authentication and principal-bound
   SSE log tickets.

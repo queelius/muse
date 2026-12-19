@@ -153,9 +153,9 @@ a configured budget can supply an estimate. Missing measurements and
 rounded estimates cannot guarantee admission. A request that cannot fit
 within the total device capacity or configured budget can fail immediately with 503.
 
-For multi-agent coordination, locality-aware capacity queueing, and async
+For multi-agent coordination, broadcast capacity queueing, and async
 multi-step DAG execution with server-side binary chaining (`POST /v1/batches`),
-see [AI-first API design and locality-aware scheduling](SCHEDULING.md).
+see [AI-first API design and request scheduling](SCHEDULING.md).
 
 ## Build a request
 
@@ -252,7 +252,7 @@ keep every field beside the `error` text.
 | `model_cleanup_required` | 503 | false | A failed load or restart left an uncertain worker. | Ask the operator to disable the model through the admin API or restart muse. |
 | `worker_unavailable` | 502 | true | The worker connection failed; the supervisor restarts crashed workers. | Retry. |
 | `worker_timeout` | 504 | false | The worker did not answer within the gateway timeout. | Send smaller work; the worker may still be busy with this request. |
-| `cuda_oom` | 503 | true | The GPU ran out of memory during inference, after the gateway's one retry. | Retry later or reduce the request size. |
+| `cuda_oom` | 503 | true | The GPU ran out of memory during inference. | Retry later or reduce the request size. |
 | `server_shutting_down` | 503 | true | The server is stopping. | Retry once it is back. |
 | `upload_capacity` | 503 | true | The gateway's upload buffer is full. | Retry. |
 | `upload_timeout` | 408 | true | The request body did not arrive within `server.upload_timeout_seconds`. | Retry on a faster link. |
@@ -273,7 +273,7 @@ keep every field beside the `error` text.
 | `missing_token` | 401 | false | Endpoint requires a Bearer token and none was sent. | Send `Authorization: Bearer <token>`. |
 | `invalid_token` | 403 | false | Bearer token is unrecognized, expired, or revoked. | Supply a valid active token. |
 | `insufficient_scope` | 403 | false | Authenticated token does not grant this method and path. | Use a token whose scope covers the endpoint (check `GET /v1/auth/whoami`). |
-| `admin_disabled` | 503 | false | No configured token grants admin access. | Ask the operator to configure an admin token. |
+| `admin_disabled` | 503 | false | No configured token grants admin access. | Ask the operator to configure a token covering `admin` (`MUSE_TOKEN`, `auth.token`, or `auth.db`). |
 | `dashboard_closed` | 503 | false | No configured token grants telemetry/dashboard access. | Ask the operator to configure a token covering `telemetry`. |
 | `endpoint_disabled` | 503 | false | No configured token grants access to this endpoint. | Ask the operator to configure a token covering this route. |
 | `client_disconnected` | 499 | false | The client went away (recorded only). | Nothing. |
@@ -282,16 +282,15 @@ keep every field beside the `error` text.
 See [auth](AUTH.md) for token scopes and attenuation; errors produced by a
 model's worker keep their own codes.
 
-### Priority among waiting requests
+### Priority header (`X-Muse-Priority`)
 
 `X-Muse-Priority: <integer>` (-10 to 10, default 0; values outside the
-range are clamped, non-integers count as 0) orders requests that are
-waiting for memory. When memory frees and several cold models are waiting,
-a model's score counts its highest waiting priority (see
-[the shared queue](SCHEDULING.md#the-shared-queue)). It does not reorder
-requests waiting for a slot on one model (first come, first served) and
-never preempts or evicts running work. `/v1/batches` sends each step's
-`priority` as this header.
+range are clamped, non-integers count as 0) is accepted on direct requests
+and forwarded from each step's `priority` by `/v1/batches`. Capacity
+wakeups broadcast to all armed waiters without priority tiers or
+preemption, and per-model concurrency slots are strictly first come, first
+served; a waiting request never preempts or evicts running work (see
+[the shared queue](SCHEDULING.md#one-scheduler-two-ways-in)).
 
 ## Record provenance and timing
 
@@ -317,7 +316,7 @@ Register the local bridge against a gateway that allows inference from
 this client. Copy the command from its `/llms.txt`. For example,
 
 ```bash
-claude mcp add muse -e MUSE_SERVER=http://127.0.0.1:8000 -- uvx --from "museq[mcp]>=0.70" muse mcp
+claude mcp add muse -e MUSE_SERVER=http://127.0.0.1:8000 -e MUSE_TOKEN=<token> -- uvx --from "museq[mcp]>=0.70" muse mcp
 ```
 
 `server.mcp.install` sets the server's minor release as a minimum client
@@ -360,10 +359,13 @@ appear on the speech tool and be absent from the saved-voice tools.
   encodes them into the path and sends the other fields as query parameters
   for GET and DELETE, or as the request body for POST and PATCH.
 - Use `--filter inference` to omit admin tools or `--filter admin` for
-  administration only. `muse_list_models` and `muse_search_models` work
-  without an admin token. Poll `muse_get_jobs` with the `job_id` returned by
-  pull, enable and probe. `muse_release_idle` unloads every model with no
-  request in flight and lists what it released and skipped.
+  administration only. Only `muse_search_models` runs locally without a
+  server token; `muse_list_models` requires discovery access (`MUSE_TOKEN`
+  or a token covering `discovery`, unless `auth.anonymous_scope` allows
+  it), and management tools require admin access. Poll `muse_get_jobs`
+  with the `job_id` returned by pull, enable and probe. `muse_release_idle`
+  unloads every model with no request in flight and lists what it released
+  and skipped.
 - `muse_pull_model` (and `POST /v1/admin/models/pull`) takes
   `identifier` plus `modality`, `revision`, `id`, `base` and `no_probe`.
   `revision` is a commit, tag or branch; the pull installs the commit it

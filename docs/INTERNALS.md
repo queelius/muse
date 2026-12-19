@@ -377,9 +377,9 @@ free. Raising the cap takes effect on restart.
 own timing. `GET /status` includes per-model `queue_depth` even for cold
 models. When no gate is bound, capabilities report `null`.
 
-See [AI-first API design and locality-aware scheduling](SCHEDULING.md) for
-how locality-aware capacity ordering (`CapacityNotifier`) and the async
-`POST /v1/batches` batch/DAG scheduler coordinate multi-agent workloads
+See [AI-first API design and request scheduling](SCHEDULING.md) for
+how broadcast capacity wakeups (`CapacityNotifier`) and the async
+`POST /v1/batches` DAG runner coordinate multi-agent workloads
 across shared memory pools.
 
 ## Observability

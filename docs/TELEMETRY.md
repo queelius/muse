@@ -26,8 +26,9 @@ trace's `stream` field still distinguishes streaming and buffered requests.
 ## CLI
 
 Every observability HTTP endpoint projects 1-to-1 to the CLI (using
-`MUSE_SERVER` / `--server` and `MUSE_TOKEN` / `--token`, with automatic
-local SQLite fallback for store-backed queries or `--offline`):
+`MUSE_SERVER` / `--server` and `MUSE_TOKEN` / `--token`; pass `--offline`
+on store-backed read commands to query the local `telemetry.db` directly
+without a running server):
 
 ```bash
 muse status                                        # GET /status
@@ -40,7 +41,7 @@ muse telemetry profiles                            # GET /v1/telemetry/profiles
 muse telemetry logs kokoro-82m --limit 50          # GET /v1/telemetry/logs/{model}
 muse telemetry logs kokoro-82m --follow            # live SSE stream
 muse telemetry snapshot ./snapshot.sqlite          # GET /snapshot.sqlite
-muse telemetry db                                  # local telemetry.db stats
+muse telemetry db                                  # GET /v1/admin/telemetry/db (server telemetry.db stats)
 muse telemetry export trace.json --since 7d --format json
 muse telemetry export trace.csv --since 7d --format csv
 muse telemetry prune --older-than 14d --dry-run

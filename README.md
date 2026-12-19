@@ -34,8 +34,14 @@ Send inference requests over HTTP or use the generated MCP tools.
 
 ## Install
 
-Use Python 3.10 or newer. From the repository root, install the gateway
-and CLI in a virtual environment.
+Use Python 3.10 or newer. Install the gateway and CLI from PyPI (published
+under `museq`; the CLI command and Python import remain `muse`):
+
+```bash
+python -m pip install "museq[server]"
+```
+
+Or install in editable mode from a local git checkout:
 
 ```bash
 python -m pip install -e ".[server]"
@@ -343,7 +349,7 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="http://127.0.0.1:8000/v1",
-    api_key=os.getenv("MUSE_TOKEN") or "not-used",
+    api_key=os.environ["MUSE_TOKEN"],
 )
 answer = client.chat.completions.create(
     model="qwen3.5-4b-q4",
@@ -391,9 +397,9 @@ that needs space can evict idle models earlier.
 queue depth and pool, plus the space available for another load. The
 [agent benchmark](docs/benchmarks/2026-12-12-agent-residency.md)
 compares clients making the same requests with different information.
-For multi-agent workloads, Muse pairs locality-aware capacity queueing on
-sync routes with an async `POST /v1/batches` batch/DAG API; see
-[AI-first API design and scheduling](docs/SCHEDULING.md).
+For multi-agent workloads, Muse pairs broadcast capacity queueing on
+sync routes with an async `POST /v1/batches` DAG runner; see
+[AI-first API design and request scheduling](docs/SCHEDULING.md).
 
 `muse models list` shows a five-state status indicator: `enabled_loaded`
 (filled circle) for resident workers, `enabled_unloaded` (half circle)
@@ -786,7 +792,7 @@ command for the current server.
 
 ```bash
 muse mcp                                  # stdio mode
-muse mcp --http --port 8088               # Streamable HTTP, requires an admin token
+muse mcp --http --port 8088               # Streamable HTTP, requires MUSE_TOKEN (or --token)
 muse mcp --filter inference               # only inference tools (no admin)
 muse mcp --filter admin                   # only admin tools (control panel)
 muse mcp --server http://other:8000       # connect to a remote muse server
@@ -821,9 +827,10 @@ the output dir; to pass local files, set `MUSE_MCP_ALLOWED_PATH_PREFIXES` to
 a colon-separated list of directories (it replaces the cwd default; the
 output dir is always readable and writable, so outputs can be fed back in).
 
-Use `--filter inference` to omit admin tools. For administration, listing
-models and searching the Hub work without admin credentials. Pull, enable
-and probe return a `job_id` to poll with `muse_get_jobs`.
+Use `--filter inference` to omit admin tools. Only `muse_search_models`
+runs locally without a server token; `muse_list_models` requires discovery
+access and management tools require admin access (`MUSE_TOKEN` or a scoped
+token). Pull, enable and probe return a `job_id` to poll with `muse_get_jobs`.
 
 ## Architecture
 
