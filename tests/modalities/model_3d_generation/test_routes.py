@@ -474,9 +474,6 @@ def test_image_route_enforces_shared_decoded_pixel_cap(monkeypatch):
 def test_image_route_backend_exception_no_temp_file_left():
     """Even when the backend raises, no temp files should be left (no temp file
     is created in the new PIL-based flow)."""
-    import os
-    import glob
-    import tempfile
     inputs_seen: list = []
 
     backend = MagicMock()

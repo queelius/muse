@@ -1,7 +1,6 @@
 """Tests for muse.models.bark_small: Bark TTS adapter."""
 
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -56,7 +55,7 @@ class TestBarkModel:
 
     def test_synthesize_with_voice_preset(self):
         adapter = self._make_adapter()
-        result = adapter.synthesize("Hello", voice="v2/en_speaker_3")
+        adapter.synthesize("Hello", voice="v2/en_speaker_3")
         adapter._processor.assert_called_once()
         call_kwargs = adapter._processor.call_args
         assert call_kwargs[1]["voice_preset"] == "v2/en_speaker_3"

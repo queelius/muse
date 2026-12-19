@@ -16,7 +16,7 @@ from muse.modalities.text_translation.runtimes.hf_translation import (
 from muse.modalities.text_translation.runtimes.nllb_codes import ISO_TO_FLORES
 import muse.modalities.text_translation.runtimes.hf_translation as _runtime_module
 from muse.core.runtime_helpers import (
-    dtype_for_name, select_device, set_inference_mode,
+    select_device, set_inference_mode,
 )
 
 

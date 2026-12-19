@@ -13,7 +13,6 @@ Usage:
 import argparse
 import base64
 import json
-import sys
 import time
 
 import requests

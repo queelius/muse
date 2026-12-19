@@ -16,7 +16,7 @@ from muse.modalities.audio_generation.runtimes.stable_audio import (
 )
 import muse.modalities.audio_generation.runtimes.stable_audio as _runtime_module
 from muse.core.runtime_helpers import (
-    dtype_for_name, select_device, set_inference_mode,
+    select_device,
 )
 
 

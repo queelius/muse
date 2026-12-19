@@ -1,6 +1,5 @@
 """Tests for ImageModel protocol."""
 import numpy as np
-import pytest
 
 from muse.modalities.image_generation.protocol import ImageModel, ImageResult
 

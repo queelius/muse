@@ -3,7 +3,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-import pytest
 
 from muse.modalities.audio_speech.protocol import AudioChunk, AudioResult, TTSModel
 

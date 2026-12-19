@@ -201,7 +201,7 @@ def test_a_stale_cached_digest_never_links_different_bytes(tmp_path):
 
 def test_a_keeper_replaced_while_linking_is_not_linked(tmp_path):
     a, b = _venv(tmp_path, "a"), _venv(tmp_path, "b")
-    x, y = _put(a, "lib.so", b"payload"), _put(b, "lib.so", b"payload")
+    _x, _y = _put(a, "lib.so", b"payload"), _put(b, "lib.so", b"payload")
     real_link = os.link
 
     def swap_keeper_first(src, dst):

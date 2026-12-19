@@ -69,7 +69,6 @@ def test_module_is_import_light():
 
 import json
 import logging
-import math
 import struct
 
 from muse.modalities.image_generation.runtimes._lora import (
@@ -211,7 +210,7 @@ def test_components_that_agree_share_the_factor(tmp_path):
 ], ids=["disagree", "pattern", "r0", "alpha-str", "alpha-bool", "alpha-inf",
         "bad-json", "not-object"])
 def test_ambiguous_or_bad_metadata_gives_1_with_warning(tmp_path, caplog, md):
-    p = _write_safetensors(tmp_path / "pytorch_lora_weights.safetensors", _LORA_KEYS, md)
+    _write_safetensors(tmp_path / "pytorch_lora_weights.safetensors", _LORA_KEYS, md)
     with caplog.at_level(logging.WARNING):
         assert derive_lora_scale_factor(tmp_path, model_id="m") == 1.0
     assert any(r.levelno == logging.WARNING and "m:" in r.getMessage()

@@ -313,7 +313,6 @@ class BatchedTalker:
         if padded == length and not self.padded_prefill:
             return self.ft._layers(embeds, view, start=0, masked=False)
         self.prefill_lengths.add(padded)
-        st = self.st
         key = ("prefill", padded, embeds.dtype)
         entry = self._graphs.get(key)
         if entry is None:

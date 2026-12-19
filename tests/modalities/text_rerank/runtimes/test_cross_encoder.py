@@ -10,7 +10,7 @@ from muse.modalities.text_rerank.runtimes.cross_encoder import (
 )
 import muse.modalities.text_rerank.runtimes.cross_encoder as _runtime_module
 from muse.core.runtime_helpers import (
-    dtype_for_name, select_device, set_inference_mode,
+    select_device,
 )
 
 

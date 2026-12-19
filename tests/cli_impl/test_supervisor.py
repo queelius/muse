@@ -2,7 +2,6 @@
 import json
 import os
 import signal
-from pathlib import Path
 from unittest.mock import patch, MagicMock, call
 
 import pytest
@@ -1029,9 +1028,9 @@ class TestRunSupervisorMonitor:
             # boot under lazy load (it watches state.workers, which can
             # grow at any time).
             assert mock_thread_cls.call_count >= 1
-            for call in mock_thread_cls.call_args_list:
-                assert call.kwargs.get("daemon") is True
-                assert call.kwargs.get("target") is not None
+            for thread_call in mock_thread_cls.call_args_list:
+                assert thread_call.kwargs.get("daemon") is True
+                assert thread_call.kwargs.get("target") is not None
             mock_thread.start.assert_called()
 
     def test_run_supervisor_sets_stop_event_on_exit(self, tmp_catalog):
@@ -1075,7 +1074,6 @@ class TestSupervisorState:
         assert s.started_at >= 0.0
 
     def test_default_state_has_rlock(self):
-        import threading
         s = SupervisorState()
         # An RLock can be acquired twice from the same thread without deadlock
         with s.lock:

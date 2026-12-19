@@ -20,7 +20,6 @@ from muse.cli_impl.auth_routes import build_auth_router
 from muse.core import config
 from muse.core.auth import (
     DERIVED_PREFIX,
-    EMPTY,
     TOKEN_PREFIX,
     UNIVERSAL,
     AuthPolicy,

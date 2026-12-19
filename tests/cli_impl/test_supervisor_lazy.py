@@ -16,7 +16,6 @@ These tests verify:
 """
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,7 +30,6 @@ from muse.cli_impl.supervisor import (
     WorkerSpec,
     clear_supervisor_state,
     get_supervisor_state,
-    set_supervisor_state,
     spawn_worker,
     validate_catalog_at_boot,
 )
@@ -1351,7 +1349,7 @@ class TestUnloadReleasesLockDuringSlowIO:
             # the full slow-shutdown duration (~0.3s remaining).
             t0 = time.perf_counter()
             with state.lock:
-                snapshot = list(state.workers)
+                list(state.workers)
             elapsed = time.perf_counter() - t0
             assert elapsed < 0.05, (
                 f"state.lock was held during shutdown for {elapsed:.3f}s; "
@@ -1418,7 +1416,7 @@ class TestUnloadReleasesLockDuringSlowIO:
 
             t0 = time.perf_counter()
             with state.lock:
-                snapshot = list(state.workers)
+                list(state.workers)
             elapsed = time.perf_counter() - t0
             assert elapsed < 0.05, (
                 f"state.lock held during restart-in-place for {elapsed:.3f}s; "
@@ -1474,7 +1472,7 @@ class TestUnloadReleasesLockDuringSlowIO:
 
             t0 = time.perf_counter()
             with state.lock:
-                snapshot = list(state.workers)
+                list(state.workers)
             elapsed = time.perf_counter() - t0
             assert elapsed < 0.05, (
                 f"state.lock held during disable_model shutdown for "
@@ -3044,7 +3042,6 @@ class TestWeightsSizeDedup:
 
     def _mk(self, tmp_path, files):
         # files: dict of relpath -> size_bytes
-        import os
         for rel, size in files.items():
             p = tmp_path / rel
             p.parent.mkdir(parents=True, exist_ok=True)

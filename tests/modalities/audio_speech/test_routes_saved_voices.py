@@ -19,7 +19,7 @@ from muse.modalities._common.audio_decode import (
 from muse.modalities.audio_speech import DISCOVERY
 from muse.modalities.audio_speech import routes
 from muse.modalities.audio_speech.protocol import (
-    UnknownVoiceError, VoiceError, VoiceUnreadableError,
+    VoiceError, VoiceUnreadableError,
 )
 from muse.modalities.audio_speech.routes import build_router
 from muse.modalities.audio_speech.voices import StoredVoice

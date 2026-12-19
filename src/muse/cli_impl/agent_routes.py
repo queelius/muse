@@ -15,7 +15,6 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
 from muse.admin.auth import is_trusted_lan_request
-from muse.core import config
 from muse.core.capabilities import (
     LINKS, UnknownFilter, _format_route_line, render_llms_txt, route_requirement,
 )

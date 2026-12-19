@@ -6,7 +6,6 @@ needing librosa / ffmpeg.
 """
 from unittest.mock import MagicMock
 
-import pytest
 from fastapi.testclient import TestClient
 
 from muse.core.registry import ModalityRegistry

@@ -1,6 +1,5 @@
 """Protocol + dataclass tests for image/cv."""
 import numpy as np
-import pytest
 
 from muse.modalities.image_cv.protocol import (
     DepthEstimator,

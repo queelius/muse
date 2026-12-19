@@ -15,7 +15,7 @@ import pytest
 
 import muse.modalities.image_segmentation.runtimes.sam2_runtime as sam_mod
 from muse.modalities.image_segmentation.protocol import (
-    MaskRecord, SegmentationResult,
+    SegmentationResult,
 )
 from muse.modalities.image_segmentation.runtimes.sam2_runtime import (
     SAM2Runtime,
@@ -24,7 +24,7 @@ from muse.modalities.image_segmentation.runtimes.sam2_runtime import (
 )
 import muse.modalities.image_segmentation.runtimes.sam2_runtime as _runtime_module
 from muse.core.runtime_helpers import (
-    dtype_for_name, select_device, set_inference_mode,
+    select_device,
 )
 
 

@@ -1,5 +1,4 @@
 """Codec: ClassificationResult + threshold to OpenAI moderations envelope."""
-import pytest
 
 from muse.modalities.text_classification import ClassificationResult
 from muse.modalities.text_classification.codec import (

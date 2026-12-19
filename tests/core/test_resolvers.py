@@ -4,8 +4,6 @@ The resolver module only defines the ABCs, dataclasses, and registry
 dispatch. Concrete resolvers (hf://, etc.) live in separate modules
 and register themselves at import time.
 """
-from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 

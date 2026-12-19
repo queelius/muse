@@ -427,7 +427,6 @@ def test_reference_lora_scale_factor_scales_adapter_weight(monkeypatch):
 
 @pytest.mark.parametrize("factor", [0, -0.0625, float("nan"), float("inf"), "x", True])
 def test_reference_lora_scale_factor_must_be_finite_and_positive(monkeypatch, factor):
-    events: list = []
     monkeypatch.setattr(f"{MOD}.resolve_model_source", lambda ref: "/w/klein-base")
     cls = MagicMock()
     for name, obj in (

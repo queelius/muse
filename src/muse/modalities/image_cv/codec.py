@@ -27,9 +27,7 @@ from typing import Any
 
 from muse.modalities.image_cv.protocol import (
     DepthResult,
-    KeypointDetection,
     KeypointResult,
-    ObjectDetection,
     ObjectDetectionResult,
 )
 

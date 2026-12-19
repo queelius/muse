@@ -182,7 +182,6 @@ def test_register_attaches_inference_lock_per_backend():
     backends do NOT share one. Replaces the older module-global
     per-modality lock that serialized unrelated models on the same
     worker."""
-    import threading
 
     class _FakeA:
         model_id = "a"

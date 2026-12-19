@@ -387,7 +387,6 @@ def test_remove_with_purge_reports_all_filesystem_cleanup_failures(
     tmp_catalog, monkeypatch,
 ):
     """A failed purge is observable, while independent targets are attempted."""
-    from muse.core import catalog as catalog_module
     from muse.core.catalog import CatalogError, _write_catalog
 
     venv_path = tmp_catalog / "venvs" / "broken"
@@ -426,7 +425,6 @@ def test_remove_with_purge_requires_fd_safe_recursive_deletion(
     tmp_catalog, monkeypatch,
 ):
     """Platforms without symlink-safe rmtree fail closed and report it."""
-    from muse.core import catalog as catalog_module
     from muse.core.catalog import CatalogError, _write_catalog
 
     venv_path = tmp_catalog / "venvs" / "unsafe-platform"
@@ -561,7 +559,7 @@ def test_remove_with_purge_cleans_resolver_weights(tmp_catalog):
     ~/.muse/weights/ tree. Otherwise a user pulling and removing 10
     large models accumulates 100GB+ of orphans the muse CLI cannot
     clean up."""
-    from muse.core.catalog import _catalog_path, _read_catalog, _write_catalog
+    from muse.core.catalog import _read_catalog, _write_catalog
 
     weights_root = tmp_catalog / "weights"
     weights_dir = weights_root / "resolver-pulled-x"
@@ -711,7 +709,7 @@ def test_remove_with_purge_leaves_external_weights(tmp_catalog):
     """A local_dir outside ~/.muse/weights/ (typically the HF shared
     cache at ~/.cache/huggingface) must NOT be rmtree'd, even under
     purge=True. muse does not own that cache."""
-    from muse.core.catalog import _read_catalog, _write_catalog
+    from muse.core.catalog import _write_catalog
 
     # Outside the weights tree.
     external_weights = tmp_catalog / "outside" / "hf_cache" / "models--foo"
@@ -790,7 +788,7 @@ def test_remove_with_purge_tolerates_missing_weights_dir(tmp_catalog):
 
 def test_remove_default_leaves_resolver_weights(tmp_catalog):
     """Without purge=True, weights persist (mirrors apt-remove semantics)."""
-    from muse.core.catalog import _read_catalog, _write_catalog
+    from muse.core.catalog import _write_catalog
 
     weights_root = tmp_catalog / "weights"
     weights_dir = weights_root / "w"

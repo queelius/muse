@@ -10,7 +10,6 @@ results not influencing the model's response. The first thing to
 verify is that the tool result message is reaching the backend at all,
 with all its OpenAI-shape fields (tool_call_id, name, content) intact.
 """
-from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient

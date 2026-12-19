@@ -1019,7 +1019,6 @@ class TestAsyncClientLifecycle:
         """If client.stream(...).__aenter__ raises, AsyncClient.aclose
         MUST be awaited so the connection-pool slot is released."""
         import httpx
-        from muse.cli_impl import gateway as gateway_mod
 
         routes = [WorkerRoute("bark-small", "http://127.0.0.1:9001")]
         app = _gateway(routes)

@@ -1,10 +1,7 @@
 """Route tests for /v1/audio/transcriptions and /v1/audio/translations."""
-import io
-import json
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from muse.core.registry import ModalityRegistry

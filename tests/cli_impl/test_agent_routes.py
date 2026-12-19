@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
 
 from muse.cli_impl import agent_routes
 from muse.core.discovery import modality_discovery

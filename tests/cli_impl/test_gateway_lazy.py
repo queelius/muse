@@ -23,7 +23,6 @@ import copy
 import sys
 import threading
 from contextlib import contextmanager
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx

@@ -17,7 +17,6 @@ ever blocking the fast suite.
 from __future__ import annotations
 
 import os
-from typing import Iterable
 
 import pytest
 

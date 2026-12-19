@@ -20,7 +20,6 @@ from muse.modalities.audio_generation import (
     AudioGenerationResult,
     build_router,
 )
-from muse.modalities.audio_generation.codec import UnsupportedFormatError
 
 
 def _fake_backend(*, model_id="stable-audio-open-1.0", samples=4410, sr=44100, channels=1):

@@ -6,7 +6,6 @@ import logging
 import pytest
 
 from muse.core.discovery import modality_discovery
-from muse.core.registry import ModalityRegistry
 
 ROUTE = (
     '{"method": "POST", "path": "/v1/x", "request_content_type": "application/json",'

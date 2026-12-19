@@ -10,7 +10,6 @@ subprocess reaches through the inherited MUSE_SERVER and MUSE_ADMIN_TOKEN.
 No per-modality subcommands — those would be hardcoded modality→verb
 mappings (the anti-pattern this CLI design rejects).
 """
-import os
 import json
 import subprocess
 import sys

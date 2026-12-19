@@ -84,7 +84,7 @@ def _patched_runtime(
         # last_hidden_state shape [B, T, H]; the runtime takes [:, 0]
         # which is the CLS token row. Build a 3D tensor whose [:, 0]
         # equals embedding_arr.
-        seq_arr = np.array([[
+        np.array([[
             embedding_arr[0],   # CLS row -> what we'll get extracted
             np.zeros_like(embedding_arr[0]),  # filler row
         ]], dtype=np.float32)

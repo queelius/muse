@@ -18,7 +18,6 @@ from muse.core.catalog import (
     _write_catalog,
 )
 from muse.core.storage import (
-    StorageInspectionError,
     automatic_prune_before_pull,
     execute_prune,
     inspect_storage,

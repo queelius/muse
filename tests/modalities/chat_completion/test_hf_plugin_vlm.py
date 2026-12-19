@@ -11,7 +11,6 @@ Five tests:
 """
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from muse.modalities.chat_completion.hf import HF_PLUGIN
 from muse.core.resolvers import ResolvedModel

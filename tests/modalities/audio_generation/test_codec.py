@@ -112,7 +112,7 @@ def test_encode_wav_rejects_mismatched_shape_for_channels():
 
 def test_encode_flac_returns_bytes_when_soundfile_available():
     """Skip if soundfile not installed locally."""
-    sf = pytest.importorskip("soundfile")
+    pytest.importorskip("soundfile")
     out = encode_flac(_mono(), 44100, channels=1)
     assert isinstance(out, bytes)
     # FLAC stream marker is "fLaC".

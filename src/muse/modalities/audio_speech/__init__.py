@@ -191,4 +191,7 @@ __all__ = [
     "AudioResult",
     "TTSModel",
     "TimestampsUnavailableError",
+    "UnknownVoiceError",
+    "VoiceError",
+    "VoiceUnreadableError",
 ]

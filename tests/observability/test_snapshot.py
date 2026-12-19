@@ -10,7 +10,8 @@ from fastapi import HTTPException
 
 from muse.observability import snapshot
 from muse.observability.events import event_to_row
-from tests.observability.test_dashboard_router import (
+# Fixtures, used as test parameters (ruff cannot see that).
+from tests.observability.test_dashboard_router import (  # noqa: F401
     _isolate_operator_config, client_with_token, client_no_token,
 )
 

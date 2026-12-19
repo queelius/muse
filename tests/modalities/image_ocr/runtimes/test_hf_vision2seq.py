@@ -247,7 +247,7 @@ def test_local_dir_preferred_over_hf_repo():
     not the HF repo id."""
     import muse.modalities.image_ocr.runtimes.hf_vision2seq as mod
     processor, model_obj = _wire_basic_runtime(mod)
-    runtime = mod.HFVision2SeqRuntime(
+    mod.HFVision2SeqRuntime(
         model_id="m",
         hf_repo="microsoft/trocr-base-printed",
         local_dir="/tmp/local-snapshot",

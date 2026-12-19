@@ -21,10 +21,8 @@ M12: disable_model leaves a consistent state when _restart_worker_inplace
 """
 from __future__ import annotations
 
-import json
 import threading
 import time
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -36,8 +34,6 @@ from muse.cli_impl.supervisor import (
 )
 from muse.core.catalog import (
     _CATALOG_WRITE_LOCK,
-    _KNOWN_MODELS_LOCK,
-    _catalog_path,
     _read_catalog,
     _reset_known_models_cache,
     _reset_read_catalog_cache,
@@ -104,7 +100,6 @@ class TestH3MonitorSnapshot:
                 removal_done.set()
 
         monitor_errors = []
-        original_check = None
 
         call_count = [0]
 
@@ -630,7 +625,6 @@ class TestM12DisableRestartFailure:
         self._make_catalog(tmp_path)
 
         from muse.admin.operations import (
-            OperationError,
             disable_model,
             find_worker_for_model,
         )

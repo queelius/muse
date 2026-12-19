@@ -354,7 +354,7 @@ def test_after_request_never_refetches(fake_http, media_env, caps_doc, monkeypat
     """The post-call list_changed check compares cached documents only, so a
     hung muse cannot add discovery timeouts to every tool call."""
     srv = MCPServer(client=fake_http(caps=caps_doc), filter_kind="inference")
-    srv.tools  # warm the cache
+    _ = srv.tools  # warm the cache
     monkeypatch.setattr(server_mod, "CACHE_SECONDS", 0.0)  # cache now stale
 
     class Sess:

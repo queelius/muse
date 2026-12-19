@@ -2,7 +2,6 @@
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-import pytest
 
 
 def test_manifest_has_required_fields():
@@ -140,7 +139,6 @@ def test_nv_embed_passes_max_length():
 
 def test_nv_embed_normalizes_output_to_unit_length():
     """NV-Embed doesn't L2-normalize internally; backend must."""
-    import torch
     with patch("muse.models.nv_embed_v2.AutoModel") as mock_cls:
         # Non-unit-length tensor so we can verify normalization happened
         raw = [[3.0, 4.0] + [0.0] * 4094]

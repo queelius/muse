@@ -3,10 +3,8 @@
 Uses a FakeModel that implements ChatModel Protocol. No llama-cpp deps.
 """
 import json
-from typing import Iterator
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from muse.core.registry import ModalityRegistry

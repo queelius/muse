@@ -1,5 +1,4 @@
 """Tests for EmbeddingsModel protocol."""
-import pytest
 
 from muse.modalities.embedding_text.protocol import EmbeddingsModel, EmbeddingResult
 

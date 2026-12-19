@@ -102,7 +102,7 @@ embeddings = [
 ]
 
 # Development
-dev = ["pytest", "pytest-cov", "pytest-asyncio", "pytest-timeout", "packaging>=23.0", "tomli; python_version < \"3.11\""]
+dev = ["pytest", "pytest-cov", "pytest-asyncio", "pytest-timeout", "packaging>=23.0", "tomli; python_version < \"3.11\"", "ruff==0.17.8"]
 
 [project.scripts]
 muse = "muse.cli:main"
@@ -122,6 +122,22 @@ include = ["muse*"]
 "muse.modalities.audio_speech" = ["data/*.wav", "data/*.json"]
 # The dashboard page, stylesheet, script and themes.
 "muse.observability" = ["web/*.html", "web/*.css", "web/*.js", "web/themes/*.css"]
+
+# Lint gate: pyflakes-level errors plus a few rules that catch real bugs.
+# Style is not enforced. CI runs `ruff check` (the version pinned in `dev`).
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["F", "E9", "PLE", "B006", "B018", "B023"]
+
+[tool.ruff.lint.per-file-ignores]
+# A model script exports its runtime as `Model` (`import X as Model`).
+"src/muse/models/*.py" = ["F401"]
+# The catalog facade re-exports its submodules' names.
+"src/muse/core/catalog.py" = ["F401"]
+# Fixtures imported from another test module are passed as parameters.
+"tests/**" = ["F811"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

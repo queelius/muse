@@ -6,8 +6,6 @@ import stat
 import subprocess
 import sys
 import threading
-import time
-from pathlib import Path
 
 import pytest
 import yaml
@@ -18,14 +16,10 @@ from muse.core.auth import (
     EMPTY,
     TOKEN_PREFIX,
     UNIVERSAL,
-    AuthDecision,
-    AuthPolicy,
     DerivedTokenStore,
     Endpoint,
     Principal,
-    ScopeExpr,
     ScopeSyntaxError,
-    TokenSpec,
     classify_endpoint,
     endpoint_universe,
     generate_token,

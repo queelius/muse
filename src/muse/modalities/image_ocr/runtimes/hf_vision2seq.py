@@ -24,7 +24,7 @@ import logging
 from typing import Any
 
 from muse.core.image_preprocessing import (
-    ImageProcessorError, build_image_processor,
+    build_image_processor,
 )
 from muse.core.runtime_helpers import (
     LoadTimer, dtype_for_name, select_device, set_inference_mode,

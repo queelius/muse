@@ -706,7 +706,7 @@ class LlamaServerProcess:
                 if not self.is_alive():
                     tail = self.stderr_tail()
                     raise RuntimeError(
-                        f"llama-server exited before becoming healthy"
+                        "llama-server exited before becoming healthy"
                         + (f": {tail}" if tail else "")
                     )
                 try:

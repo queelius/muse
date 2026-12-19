@@ -1,4 +1,3 @@
-import os
 import pytest
 from muse.core import config as cfg
 
