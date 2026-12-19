@@ -64,6 +64,9 @@ VALID_GROUPS: frozenset[str] = frozenset({
 
 # The longest scope expression accepted from a request (``POST /v1/auth/derive``).
 MAX_REQUEST_SCOPE_CHARS = 8192
+# Bounds protecting recursive-descent parsing and evaluation from pathological nesting/chains.
+MAX_SCOPE_TOKENS = 1024
+MAX_SCOPE_DEPTH = 64
 
 _SHA256_RE = re.compile(r"^(?:sha256:)?([0-9a-fA-F]{64})$", re.IGNORECASE)
 _TEMPLATE_SEG_RE = re.compile(r"^\{[^{}/]+\}$")
@@ -409,59 +412,62 @@ class _NotNode(_Node):
 
 @dataclass(frozen=True)
 class _AndNode(_Node):
-    left: _Node
-    right: _Node
+    children: tuple[_Node, ...]
     prec: int = _PREC_AND
 
     def matches(self, endpoint: Endpoint) -> bool:
-        return self.left.matches(endpoint) and self.right.matches(endpoint)
+        return all(child.matches(endpoint) for child in self.children)
 
     def render(self) -> str:
-        lhs = self.left.render()
-        rhs = self.right.render()
-        if self.left.prec < self.prec:
-            lhs = f"({lhs})"
-        if self.right.prec < self.prec:
-            rhs = f"({rhs})"
-        return f"{lhs} & {rhs}"
+        parts: list[str] = []
+        for child in self.children:
+            rendered = child.render()
+            if child.prec < self.prec:
+                rendered = f"({rendered})"
+            parts.append(rendered)
+        return " & ".join(parts)
 
 
 @dataclass(frozen=True)
 class _SubNode(_Node):
     left: _Node
-    right: _Node
+    subtracted: tuple[_Node, ...]
     prec: int = _PREC_SUB
 
     def matches(self, endpoint: Endpoint) -> bool:
-        return self.left.matches(endpoint) and not self.right.matches(endpoint)
+        return self.left.matches(endpoint) and not any(
+            child.matches(endpoint) for child in self.subtracted
+        )
 
     def render(self) -> str:
         lhs = self.left.render()
-        rhs = self.right.render()
         if self.left.prec < self.prec:
             lhs = f"({lhs})"
-        if self.right.prec <= self.prec:
-            rhs = f"({rhs})"
-        return f"{lhs} - {rhs}"
+        rhs_parts: list[str] = []
+        for child in self.subtracted:
+            rhs = child.render()
+            if child.prec <= self.prec:
+                rhs = f"({rhs})"
+            rhs_parts.append(rhs)
+        return f"{lhs} - " + " - ".join(rhs_parts)
 
 
 @dataclass(frozen=True)
 class _OrNode(_Node):
-    left: _Node
-    right: _Node
+    children: tuple[_Node, ...]
     prec: int = _PREC_OR
 
     def matches(self, endpoint: Endpoint) -> bool:
-        return self.left.matches(endpoint) or self.right.matches(endpoint)
+        return any(child.matches(endpoint) for child in self.children)
 
     def render(self) -> str:
-        lhs = self.left.render()
-        rhs = self.right.render()
-        if self.left.prec < self.prec:
-            lhs = f"({lhs})"
-        if self.right.prec < self.prec:
-            rhs = f"({rhs})"
-        return f"{lhs} | {rhs}"
+        parts: list[str] = []
+        for child in self.children:
+            rendered = child.render()
+            if child.prec < self.prec:
+                rendered = f"({rendered})"
+            parts.append(rendered)
+        return " | ".join(parts)
 
 
 _UNIVERSAL_NODE = _UniversalNode()
@@ -483,7 +489,9 @@ def _make_and(left: _Node, right: _Node) -> _Node:
         return right
     if isinstance(right, _UniversalNode):
         return left
-    return _AndNode(left, right)
+    lhs = left.children if isinstance(left, _AndNode) else (left,)
+    rhs = right.children if isinstance(right, _AndNode) else (right,)
+    return _AndNode(lhs + rhs)
 
 
 def _make_sub(left: _Node, right: _Node) -> _Node:
@@ -491,7 +499,9 @@ def _make_sub(left: _Node, right: _Node) -> _Node:
         return _EMPTY_NODE
     if isinstance(right, _EmptyNode):
         return left
-    return _SubNode(left, right)
+    if isinstance(left, _SubNode):
+        return _SubNode(left.left, (*left.subtracted, right))
+    return _SubNode(left, (right,))
 
 
 def _make_or(left: _Node, right: _Node) -> _Node:
@@ -501,10 +511,17 @@ def _make_or(left: _Node, right: _Node) -> _Node:
         return right
     if isinstance(right, _EmptyNode):
         return left
-    return _OrNode(left, right)
+    lhs = left.children if isinstance(left, _OrNode) else (left,)
+    rhs = right.children if isinstance(right, _OrNode) else (right,)
+    return _OrNode(lhs + rhs)
 
 
-def _validate_route(method: str | None, raw_path: str) -> _RouteNode:
+def _validate_route(
+    method: str | None,
+    raw_path: str,
+    *,
+    allow_unknown_routes: bool = False,
+) -> _Node:
     if any(ch in _ROUTE_WILDCARD_CHARS for ch in raw_path):
         raise ScopeSyntaxError(
             f"wildcards are not allowed in route scope {raw_path!r}; "
@@ -514,8 +531,12 @@ def _validate_route(method: str | None, raw_path: str) -> _RouteNode:
     index = _universe_index()
     if method is not None:
         if (method, norm_path) not in index.exact:
+            if allow_unknown_routes:
+                return _EMPTY_NODE
             raise ScopeSyntaxError(f"unknown route {method} {norm_path!r}")
     elif norm_path not in index.by_path:
+        if allow_unknown_routes:
+            return _EMPTY_NODE
         raise ScopeSyntaxError(f"unknown route {norm_path!r}")
     return _RouteNode(method=method, path=norm_path)
 
@@ -687,13 +708,25 @@ def _tokenize(text: str, named_keys: frozenset[str]) -> list[_Token]:
                 if "-" in candidate and candidate in named_keys:
                     tokens.append(_Token("IDENT", candidate, start))
                     i = j
+                    if len(tokens) > MAX_SCOPE_TOKENS:
+                        raise ScopeSyntaxError(
+                            f"scope expression exceeds maximum of {MAX_SCOPE_TOKENS} tokens"
+                        )
                     continue
             while i < n and text[i] in _IDENT_CHARS:
                 i += 1
             tokens.append(_Token("IDENT", text[start:i], start))
+            if len(tokens) > MAX_SCOPE_TOKENS:
+                raise ScopeSyntaxError(
+                    f"scope expression exceeds maximum of {MAX_SCOPE_TOKENS} tokens"
+                )
             continue
         raise ScopeSyntaxError(f"unexpected character {ch!r} at position {i}")
 
+    if len(tokens) > MAX_SCOPE_TOKENS:
+        raise ScopeSyntaxError(
+            f"scope expression exceeds maximum of {MAX_SCOPE_TOKENS} tokens"
+        )
     tokens.append(_Token("EOF", "", n))
     return tokens
 
@@ -704,11 +737,26 @@ class _Parser:
         tokens: list[_Token],
         named_sets: Mapping[str, Any],
         resolving: frozenset[str],
+        *,
+        allow_unknown_routes: bool = False,
+        depth: int = 0,
     ) -> None:
         self._tokens = tokens
         self._pos = 0
         self._named_sets = named_sets
         self._resolving = resolving
+        self._allow_unknown_routes = allow_unknown_routes
+        self._depth = depth
+
+    def _enter_depth(self) -> None:
+        self._depth += 1
+        if self._depth > MAX_SCOPE_DEPTH:
+            raise ScopeSyntaxError(
+                f"scope expression exceeds maximum nesting depth of {MAX_SCOPE_DEPTH}"
+            )
+
+    def _exit_depth(self) -> None:
+        self._depth -= 1
 
     def _peek(self, offset: int = 0) -> _Token:
         idx = self._pos + offset
@@ -760,7 +808,11 @@ class _Parser:
     def _parse_unary(self) -> _Node:
         if self._peek().kind == "NOT":
             self._advance()
-            return _make_not(self._parse_unary())
+            self._enter_depth()
+            try:
+                return _make_not(self._parse_unary())
+            finally:
+                self._exit_depth()
         return self._parse_atom()
 
     def _parse_atom(self) -> _Node:
@@ -769,7 +821,11 @@ class _Parser:
             self._advance()
             if self._peek().kind == "RPAREN":
                 raise ScopeSyntaxError(f"empty parentheses at position {tok.pos}")
-            inner = self._parse_union()
+            self._enter_depth()
+            try:
+                inner = self._parse_union()
+            finally:
+                self._exit_depth()
             if self._peek().kind != "RPAREN":
                 cur = self._peek()
                 raise ScopeSyntaxError(
@@ -784,7 +840,11 @@ class _Parser:
 
         if tok.kind == "PATH":
             self._advance()
-            return _validate_route(None, tok.value)
+            return _validate_route(
+                None,
+                tok.value,
+                allow_unknown_routes=self._allow_unknown_routes,
+            )
 
         if tok.kind == "MODALITY":
             self._advance()
@@ -797,7 +857,11 @@ class _Parser:
             # Method-prefixed exact route: e.g. `POST /v1/audio/speech`
             if val.upper() in VALID_METHODS and self._peek().kind == "PATH":
                 path_tok = self._advance()
-                return _validate_route(val.upper(), path_tok.value)
+                return _validate_route(
+                    val.upper(),
+                    path_tok.value,
+                    allow_unknown_routes=self._allow_unknown_routes,
+                )
 
             if val == "all":
                 return _UNIVERSAL_NODE
@@ -814,11 +878,17 @@ class _Parser:
                 target = self._named_sets[val]
                 if isinstance(target, ScopeExpr):
                     return target._node
-                expanded = _parse_scope_node(
-                    target,
-                    named_sets=self._named_sets,
-                    resolving=self._resolving | {val},
-                )
+                self._enter_depth()
+                try:
+                    expanded = _parse_scope_node(
+                        target,
+                        named_sets=self._named_sets,
+                        resolving=self._resolving | {val},
+                        allow_unknown_routes=self._allow_unknown_routes,
+                        depth=self._depth,
+                    )
+                finally:
+                    self._exit_depth()
                 return expanded
 
             raise ScopeSyntaxError(
@@ -835,9 +905,16 @@ def _parse_scope_node(
     *,
     named_sets: Mapping[str, Any] | None = None,
     resolving: frozenset[str] = frozenset(),
+    allow_unknown_routes: bool = False,
+    depth: int = 0,
 ) -> _Node:
     if isinstance(spec, ScopeExpr):
         return spec._node
+
+    if depth > MAX_SCOPE_DEPTH:
+        raise ScopeSyntaxError(
+            f"scope expression exceeds maximum nesting depth of {MAX_SCOPE_DEPTH}"
+        )
 
     sets = named_sets or {}
     named_keys = frozenset(sets.keys())
@@ -846,11 +923,21 @@ def _parse_scope_node(
         if not spec.strip():
             raise ScopeSyntaxError("empty scope expression")
         tokens = _tokenize(spec, named_keys)
-        return _Parser(tokens, sets, resolving).parse()
+        return _Parser(
+            tokens,
+            sets,
+            resolving,
+            allow_unknown_routes=allow_unknown_routes,
+            depth=depth,
+        ).parse()
 
     if isinstance(spec, (list, tuple)):
         if len(spec) == 0:
             return _EMPTY_NODE
+        if len(spec) > MAX_SCOPE_TOKENS:
+            raise ScopeSyntaxError(
+                f"scope list exceeds maximum of {MAX_SCOPE_TOKENS} items"
+            )
         positives: list[_Node] = []
         negatives: list[_Node] = []
         for idx, item in enumerate(spec):
@@ -868,11 +955,23 @@ def _parse_scope_node(
                         f"missing scope expression after {stripped[0]!r} at index {idx}"
                     )
                 negatives.append(
-                    _parse_scope_node(rest, named_sets=sets, resolving=resolving)
+                    _parse_scope_node(
+                        rest,
+                        named_sets=sets,
+                        resolving=resolving,
+                        allow_unknown_routes=allow_unknown_routes,
+                        depth=depth + 1,
+                    )
                 )
             else:
                 positives.append(
-                    _parse_scope_node(stripped, named_sets=sets, resolving=resolving)
+                    _parse_scope_node(
+                        stripped,
+                        named_sets=sets,
+                        resolving=resolving,
+                        allow_unknown_routes=allow_unknown_routes,
+                        depth=depth + 1,
+                    )
                 )
 
         acc: _Node = _EMPTY_NODE
@@ -891,14 +990,28 @@ def parse_scope(
     spec: str | Sequence[str] | ScopeExpr,
     *,
     named_sets: Mapping[str, str | Sequence[str] | ScopeExpr] | None = None,
+    allow_unknown_routes: bool = False,
 ) -> ScopeExpr:
     """Parse a scope string or list shorthand into a :class:`ScopeExpr`.
 
     Raises :class:`ScopeSyntaxError` on invalid syntax, unknown atoms, or
-    cyclic named-set references.
+    cyclic named-set references. When ``allow_unknown_routes=True`` (used only
+    when hydrating persisted ``auth.db`` rows whose ``github://`` package route
+    may have been removed), exact routes no longer in ``U`` evaluate to empty
+    rather than raising.
     """
-    node = _parse_scope_node(spec, named_sets=named_sets)
-    return ScopeExpr(raw=node.render(), _node=node)
+    try:
+        node = _parse_scope_node(
+            spec,
+            named_sets=named_sets,
+            allow_unknown_routes=allow_unknown_routes,
+        )
+        rendered = node.render()
+    except RecursionError:
+        raise ScopeSyntaxError(
+            f"scope expression exceeds maximum nesting depth of {MAX_SCOPE_DEPTH}"
+        ) from None
+    return ScopeExpr(raw=rendered, _node=node)
 
 
 UNIVERSAL: ScopeExpr = parse_scope("*")
@@ -1116,6 +1229,13 @@ class AuthPolicy:
             )
 
             if matched_static is not None:
+                if (
+                    matched_static.account_id
+                    and self.auth_db.is_account_disabled(matched_static.account_id)
+                ):
+                    matched_static = None
+
+            if matched_static is not None:
                 return Principal(
                     id=matched_static.token_id,
                     name=matched_static.name,
@@ -1162,7 +1282,14 @@ class AuthPolicy:
         """Return ``True`` if at least one active static or DB token grants ``endpoint``."""
         current = time.time() if now is None else float(now)
         for spec in self.tokens:
-            if not spec.is_expired(now=current) and spec.scope.matches(endpoint):
+            if (
+                not spec.is_expired(now=current)
+                and not (
+                    spec.account_id
+                    and self.auth_db.is_account_disabled(spec.account_id)
+                )
+                and spec.scope.matches(endpoint)
+            ):
                 return True
         for spec in self.auth_db.list_active(
             include_all=True, now=current, named_sets=self.named_sets,
@@ -1539,12 +1666,22 @@ def _build_policy(
     )
 
 
+def _format_utc_iso(ts: float) -> str:
+    return (
+        datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
 def write_token_entry(
     tokens_path: Path,
     *,
     name: str,
     scope: str,
     secret_sha256: str,
+    account_id: str | None = None,
+    expires_at: float | None = None,
 ) -> Path:
     """Atomically add or update a token entry in ``tokens_path`` with mode ``0o600``."""
     target = Path(tokens_path).expanduser()
@@ -1555,6 +1692,10 @@ def write_token_entry(
     normalized_digest = _normalize_sha256(secret_sha256)
     if normalized_digest is None:
         raise ValueError("secret_sha256 must be a valid sha256:<64-hex> digest")
+
+    clean_account = account_id.strip() if isinstance(account_id, str) and account_id.strip() else None
+    parsed_expires = _parse_timestamp(expires_at)
+    formatted_expires = _format_utc_iso(parsed_expires) if parsed_expires is not None else None
 
     target.parent.mkdir(mode=securefs.PRIVATE_DIR_MODE, parents=True, exist_ok=True)
 
@@ -1571,20 +1712,34 @@ def write_token_entry(
     parse_scope(scope, named_sets=raw_sets)
 
     entries = list(existing.get("tokens") or [])
-    new_entry = {
+    new_entry: dict[str, Any] = {
         "name": clean_name,
         "sha256": normalized_digest,
         "scope": scope,
     }
+    if clean_account is not None:
+        new_entry["account_id"] = clean_account
+    if formatted_expires is not None:
+        new_entry["expires_at"] = formatted_expires
+
     updated = False
     for idx, item in enumerate(entries):
         if isinstance(item, dict) and item.get("name") == clean_name:
             merged = dict(item)
             merged.pop("secret", None)
             merged.pop("secret_sha256", None)
+            merged.pop("account", None)
             merged["name"] = clean_name
             merged["sha256"] = normalized_digest
             merged["scope"] = scope
+            if clean_account is not None:
+                merged["account_id"] = clean_account
+            else:
+                merged.pop("account_id", None)
+            if formatted_expires is not None:
+                merged["expires_at"] = formatted_expires
+            else:
+                merged.pop("expires_at", None)
             entries[idx] = merged
             updated = True
             break

@@ -248,6 +248,8 @@ def _mint_command(
                 name=clean_name,
                 scope=parsed.raw,
                 secret_sha256=digest,
+                account_id=account_id,
+                expires_at=expires_at,
             )
         except (ScopeSyntaxError, ValueError, OSError) as exc:
             typer.echo(f"error: {exc}", err=True)
@@ -301,14 +303,25 @@ def _mint_command(
     typer.echo(f"Scope:  {parsed.raw}")
     if written_to is not None:
         typer.echo(f"Written to: {written_to} (mode 0600)")
-    elif file is not None:
-        snippet = yaml.safe_dump(
-            [{"name": clean_name, "sha256": digest, "scope": parsed.raw}],
-            sort_keys=False,
-        ).rstrip()
-        typer.echo("")
-        typer.echo("YAML entry:")
-        typer.echo(snippet)
+    else:
+        typer.echo(
+            "Note: token was NOT persisted (pass --write to save to auth.db, "
+            "or --write --file <path> to save to tokens.yaml)."
+        )
+        if file is not None:
+            entry: dict[str, Any] = {
+                "name": clean_name,
+                "sha256": digest,
+                "scope": parsed.raw,
+            }
+            if account_id is not None:
+                entry["account_id"] = account_id
+            if expires_at is not None:
+                entry["expires_at"] = _fmt_timestamp(expires_at)
+            snippet = yaml.safe_dump([entry], sort_keys=False).rstrip()
+            typer.echo("")
+            typer.echo("YAML entry:")
+            typer.echo(snippet)
 
 
 def _list_command(
@@ -316,25 +329,33 @@ def _list_command(
         Optional[str],
         typer.Option("--account", help="Filter tokens to a single account ID."),
     ] = None,
+    db: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--db",
+            help="Explicit auth.db path (defaults to auth.db_path or <catalog_dir>/auth.db).",
+        ),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """List active static and auth.db tokens (never secrets or hashes)."""
     try:
-        policy = load_policy()
-    except ScopeSyntaxError as exc:
+        explicit_db = get_auth_db(db_path=db.expanduser()) if db is not None else None
+        policy = load_policy(auth_db=explicit_db)
+        specs = [s for s in policy.tokens if not s.is_expired()]
+        if account:
+            specs = [s for s in specs if s.account_id == account]
+            db_specs = policy.auth_db.list_active(
+                account_id=account, named_sets=policy.named_sets,
+            )
+        else:
+            db_specs = policy.auth_db.list_active(
+                include_all=True, named_sets=policy.named_sets,
+            )
+    except (AuthDBError, ScopeSyntaxError, OSError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2)
 
-    specs = [s for s in policy.tokens if not s.is_expired()]
-    if account:
-        specs = [s for s in specs if s.account_id == account]
-        db_specs = policy.auth_db.list_active(
-            account_id=account, named_sets=policy.named_sets,
-        )
-    else:
-        db_specs = policy.auth_db.list_active(
-            include_all=True, named_sets=policy.named_sets,
-        )
     seen = {s.token_id for s in specs}
     for spec in db_specs:
         if spec.token_id not in seen:
@@ -374,11 +395,22 @@ def _list_command(
 
 def _revoke_command(
     token_id: Annotated[str, typer.Argument(help="Token ID in auth.db to cascade-revoke.")],
+    db: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--db",
+            help="Explicit auth.db path (defaults to auth.db_path or <catalog_dir>/auth.db).",
+        ),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """Revoke a token in auth.db and all derived descendants atomically."""
-    auth_db = get_auth_db()
-    revoked_ids = auth_db.revoke(token_id)
+    try:
+        auth_db = get_auth_db(db_path=db.expanduser()) if db is not None else get_auth_db()
+        revoked_ids = auth_db.revoke(token_id)
+    except (AuthDBError, OSError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2)
     if not revoked_ids:
         typer.echo(f"error: active token {token_id!r} not found in auth.db", err=True)
         raise typer.Exit(1)
@@ -395,11 +427,22 @@ def _revoke_command(
 
 
 def _accounts_command(
+    db: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--db",
+            help="Explicit auth.db path (defaults to auth.db_path or <catalog_dir>/auth.db).",
+        ),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """List accounts stored in auth.db."""
-    auth_db = get_auth_db()
-    accounts = auth_db.list_accounts()
+    try:
+        auth_db = get_auth_db(db_path=db.expanduser()) if db is not None else get_auth_db()
+        accounts = auth_db.list_accounts()
+    except (AuthDBError, OSError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2)
     if as_json:
         typer.echo(json.dumps({"accounts": accounts}, indent=2))
         return
@@ -418,16 +461,23 @@ def _accounts_command(
 
 def _disable_account_command(
     account_id: Annotated[str, typer.Argument(help="Account ID to disable in auth.db.")],
+    db: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--db",
+            help="Explicit auth.db path (defaults to auth.db_path or <catalog_dir>/auth.db).",
+        ),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """Disable an account and cascade-revoke every active token belonging to it."""
-    auth_db = get_auth_db()
     try:
+        auth_db = get_auth_db(db_path=db.expanduser()) if db is not None else get_auth_db()
         if auth_db.get_account(account_id) is None:
             typer.echo(f"error: account {account_id!r} not found in auth.db", err=True)
             raise typer.Exit(1)
         revoked_ids = auth_db.disable_account(account_id)
-    except AuthDBError as exc:
+    except (AuthDBError, OSError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2)
 
@@ -445,20 +495,31 @@ def _disable_account_command(
 
 
 def _policy_command(
+    db: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--db",
+            help="Explicit auth.db path (defaults to auth.db_path or <catalog_dir>/auth.db).",
+        ),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """Display the active authentication policy and configured token metadata."""
+    auth_db_path = db.expanduser() if db is not None else _resolve_auth_db_path()
     try:
-        policy = load_policy()
-    except ScopeSyntaxError as exc:
+        explicit_db = get_auth_db(db_path=auth_db_path) if db is not None else None
+        policy = load_policy(auth_db=explicit_db)
+        db_specs = policy.auth_db.list_active(
+            include_all=True, named_sets=policy.named_sets,
+        )
+    except (AuthDBError, ScopeSyntaxError, OSError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2)
 
-    auth_db_path = _resolve_auth_db_path()
     tokens_path = _resolve_tokens_file_path()
     all_specs = list(policy.tokens)
     seen_ids = {s.token_id for s in all_specs}
-    for spec in policy.auth_db.list_active(include_all=True, named_sets=policy.named_sets):
+    for spec in db_specs:
         if spec.token_id not in seen_ids:
             seen_ids.add(spec.token_id)
             all_specs.append(spec)

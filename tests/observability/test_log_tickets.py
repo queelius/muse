@@ -186,3 +186,89 @@ def test_concurrent_mint_and_validate_does_not_raise():
 def test_sub_second_ttl_reports_a_nonzero_expires_in():
     _, expires_in = LogTicketStore(0.5).mint(_principal())
     assert expires_in == 1
+
+
+def test_resolve_revalidates_static_tokens_and_anonymous_scope(tmp_path):
+    from muse.core.auth import TokenSpec, classify_endpoint, hash_token
+
+    auth_db = AuthDB(tmp_path / "auth.db")
+    try:
+        store = LogTicketStore(60.0)
+        log_ep = classify_endpoint("GET", "/v1/telemetry/logs/kokoro")
+
+        # 1. Static token: removal, scope narrowing, and account disable invalidate/narrow ticket
+        static_spec = TokenSpec(
+            token_id="tok_static_1",
+            name="ops-yaml",
+            scope=parse_scope("telemetry"),
+            secret_sha256=hash_token("secret-1"),
+            source="file",
+            account_id="acct_ops",
+        )
+        policy_full = AuthPolicy(
+            anonymous_scope=parse_scope("telemetry"),
+            tokens=(static_spec,),
+            auth_db=auth_db,
+        )
+        p_static = Principal(
+            id=static_spec.token_id,
+            name=static_spec.name,
+            kind="token",
+            scope=static_spec.scope,
+            account_id=static_spec.account_id,
+            source="file",
+        )
+        t_static, _ = store.mint(p_static)
+        assert store.resolve(t_static, policy=policy_full) == p_static
+
+        # Narrowed scope in reloaded tokens.yaml -> resolved principal has narrowed scope
+        narrowed_spec = TokenSpec(
+            token_id="tok_static_1",
+            name="ops-yaml",
+            scope=parse_scope("discovery"),
+            secret_sha256=hash_token("secret-1"),
+            source="file",
+            account_id="acct_ops",
+        )
+        policy_narrow = AuthPolicy(
+            anonymous_scope=parse_scope("none"),
+            tokens=(narrowed_spec,),
+            auth_db=auth_db,
+        )
+        resolved_narrow = store.resolve(t_static, policy=policy_narrow)
+        assert resolved_narrow is not None
+        assert resolved_narrow.allows(log_ep) is False
+
+        # Removed static token -> returns None
+        policy_removed = AuthPolicy(
+            anonymous_scope=parse_scope("none"),
+            tokens=(),
+            auth_db=auth_db,
+        )
+        assert store.resolve(t_static, policy=policy_removed) is None
+
+        # Disabled account in auth.db -> returns None
+        auth_db.ensure_account("acct_ops")
+        auth_db.disable_account("acct_ops")
+        assert store.resolve(t_static, policy=policy_full) is None
+
+        # 2. Anonymous ticket: tightened anonymous_scope narrows or invalidates ticket
+        p_anon = Principal(
+            id="anonymous",
+            name="anonymous",
+            kind="anonymous",
+            scope=parse_scope("telemetry"),
+            account_id="anonymous",
+        )
+        t_anon, _ = store.mint(p_anon)
+        assert store.resolve(t_anon, policy=policy_full) == p_anon
+        policy_anon_disc = AuthPolicy(
+            anonymous_scope=parse_scope("discovery"),
+            auth_db=auth_db,
+        )
+        resolved_anon = store.resolve(t_anon, policy=policy_anon_disc)
+        assert resolved_anon is not None
+        assert resolved_anon.allows(log_ep) is False
+        assert store.resolve(t_anon, policy=policy_removed) is None
+    finally:
+        auth_db.close()

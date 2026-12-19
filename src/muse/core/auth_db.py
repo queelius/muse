@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
+import logging
 import math
 import os
 from pathlib import Path
@@ -31,10 +32,13 @@ import threading
 import time
 from typing import Any
 
+from muse.core import securefs
 from muse.core.auth import (
+    EMPTY,
     Endpoint,
     Principal,
     ScopeExpr,
+    ScopeSyntaxError,
     TokenSpec,
     _normalize_sha256,
     _presented_digest,
@@ -42,6 +46,8 @@ from muse.core.auth import (
     hash_token,
     parse_scope,
 )
+
+logger = logging.getLogger("muse.auth_db")
 
 AUTH_SCHEMA_VERSION = 1
 ROOT_ACCOUNT_ID = "root"
@@ -95,15 +101,30 @@ class AccountDisabledError(AuthDBError):
     """Raised when issuing or deriving a token for a disabled account."""
 
 
+class ParentTokenInactiveError(AuthDBError):
+    """Raised when deriving from a revoked, expired, or invalid parent token."""
+
+
 class TokenConflictError(AuthDBError):
     """Raised when attempting to create a token with an existing ``token_id`` or digest."""
 
 
-def _chmod_private(path: Path) -> None:
+def _tighten_private_file(path: Path, *, label: str) -> None:
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        fd = securefs.open_regular_file(
+            path,
+            os.O_RDONLY,
+            error=AuthDBError,
+            label=label,
+            require_single_link=True,
+        )
+    except FileNotFoundError:
+        return
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, securefs.PRIVATE_FILE_MODE)
+    finally:
+        os.close(fd)
 
 
 def _hydrate_token(
@@ -111,7 +132,22 @@ def _hydrate_token(
     *,
     named_sets: Mapping[str, Any] | None = None,
 ) -> TokenSpec:
-    scope = parse_scope(str(row["scope"]), named_sets=named_sets)
+    raw_scope = str(row["scope"])
+    try:
+        scope = parse_scope(
+            raw_scope,
+            named_sets=named_sets,
+            allow_unknown_routes=True,
+        )
+    except ScopeSyntaxError as exc:
+        logger.warning(
+            "auth.db token %s has unparseable persisted scope %r (%s); "
+            "treating as empty scope",
+            row["token_id"],
+            raw_scope,
+            exc,
+        )
+        scope = EMPTY
     return TokenSpec(
         token_id=str(row["token_id"]),
         name=str(row["name"]),
@@ -133,28 +169,45 @@ class AuthDB:
         self._lock = threading.RLock()
         self._tx_depth = 0
         self._conn: sqlite3.Connection | None = None
-        if create or self.db_path.exists():
-            self._open_locked(create=True)
+        if create or self.db_path.exists() or self.db_path.is_symlink():
+            self._open_locked(create=create)
 
     def _ensure_private_modes(self) -> None:
-        if self.db_path.exists():
-            _chmod_private(self.db_path)
+        _tighten_private_file(self.db_path, label="auth.db")
         for suffix in ("-wal", "-shm"):
             sidecar = Path(f"{self.db_path}{suffix}")
-            if sidecar.exists():
-                _chmod_private(sidecar)
+            _tighten_private_file(sidecar, label=f"auth.db{suffix}")
 
     def _open_locked(self, *, create: bool) -> sqlite3.Connection | None:
         if self._conn is not None:
             return self._conn
-        if not create and not self.db_path.exists():
-            return None
 
-        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not self.db_path.exists():
-            fd = os.open(str(self.db_path), os.O_CREAT | os.O_RDWR, 0o600)
+        if create:
+            securefs.ensure_directory(
+                self.db_path.parent,
+                error=AuthDBError,
+                label="auth.db directory",
+                private=True,
+            )
+
+        try:
+            fd = securefs.open_regular_file(
+                self.db_path,
+                os.O_CREAT | os.O_RDWR if create else os.O_RDWR,
+                error=AuthDBError,
+                label="auth.db",
+                mode=securefs.PRIVATE_FILE_MODE if create else None,
+                require_single_link=True,
+            )
+        except FileNotFoundError:
+            if not create:
+                return None
+            raise
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, securefs.PRIVATE_FILE_MODE)
+        finally:
             os.close(fd)
-        _chmod_private(self.db_path)
 
         conn = sqlite3.connect(
             str(self.db_path),
@@ -282,6 +335,21 @@ class AuthDB:
             "created_at": float(row["created_at"]),
             "disabled_at": float(row["disabled_at"]) if row["disabled_at"] is not None else None,
         }
+
+    def is_account_disabled(self, account_id: str) -> bool:
+        """Return ``True`` iff ``account_id`` exists in ``auth.db`` and is disabled."""
+        aid = account_id.strip()
+        if not aid:
+            return False
+        with self._lock:
+            conn = self._open_locked(create=False)
+            if conn is None:
+                return False
+            row = conn.execute(
+                "SELECT 1 FROM accounts WHERE id = ? AND disabled_at IS NOT NULL LIMIT 1",
+                (aid,),
+            ).fetchone()
+        return row is not None
 
     def list_accounts(self, *, now: float | None = None) -> list[dict[str, Any]]:
         """List accounts alongside active (non-revoked, non-expired) token counts."""
@@ -468,7 +536,7 @@ class AuthDB:
         - Returns ``(raw_token, spec)``; the raw token is never persisted.
         """
         if parent.kind == "invalid":
-            raise ValueError("cannot derive from an invalid principal")
+            raise ParentTokenInactiveError("cannot derive from an invalid principal")
         if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive and finite")
         if not math.isfinite(max_ttl_seconds) or max_ttl_seconds <= 0:
@@ -476,7 +544,7 @@ class AuthDB:
 
         current = time.time() if now is None else float(now)
         if parent.expires_at is not None and current >= parent.expires_at:
-            raise ValueError("parent token is expired")
+            raise ParentTokenInactiveError("parent token is expired")
 
         effective_scope = parent.scope & requested_scope
         if effective_scope.is_empty(universe):
@@ -504,16 +572,15 @@ class AuthDB:
                     """,
                     (parent.id,),
                 ).fetchone()
+                if parent_row is None or parent_row["revoked_at"] is not None:
+                    raise ParentTokenInactiveError("parent token is revoked or expired")
+                if parent_row["disabled_at"] is not None:
+                    raise AccountDisabledError(f"Account {account_id!r} is disabled")
                 if (
-                    parent_row is None
-                    or parent_row["revoked_at"] is not None
-                    or parent_row["disabled_at"] is not None
-                    or (
-                        parent_row["expires_at"] is not None
-                        and current >= float(parent_row["expires_at"])
-                    )
+                    parent_row["expires_at"] is not None
+                    and current >= float(parent_row["expires_at"])
                 ):
-                    raise ValueError("parent token is revoked or expired")
+                    raise ParentTokenInactiveError("parent token is revoked or expired")
 
             self._ensure_account_locked(conn, account_id, name=parent.name, now=current)
             conn.execute(
@@ -650,6 +717,43 @@ class AuthDB:
                 LIMIT 1
                 """,
                 (token_id, current),
+            ).fetchone()
+        return row is not None
+
+    def owns_token(
+        self,
+        owner_id: str,
+        token_id: str,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Return ``True`` iff active ``token_id`` is ``owner_id`` or a descendant of it.
+
+        Operates purely on IDs and active state without parsing stored scopes.
+        """
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            conn = self._open_locked(create=False)
+            if conn is None:
+                return False
+            row = conn.execute(
+                """
+                WITH RECURSIVE tree(id) AS (
+                    SELECT token_id FROM tokens WHERE token_id = ? OR parent_id = ?
+                    UNION ALL
+                    SELECT t.token_id FROM tokens t JOIN tree tr ON t.parent_id = tr.id
+                )
+                SELECT 1
+                FROM tokens t
+                JOIN accounts a ON a.id = t.account_id
+                WHERE t.token_id = ?
+                  AND t.token_id IN (SELECT id FROM tree)
+                  AND t.revoked_at IS NULL
+                  AND a.disabled_at IS NULL
+                  AND (t.expires_at IS NULL OR t.expires_at > ?)
+                LIMIT 1
+                """,
+                (owner_id, owner_id, token_id, current),
             ).fetchone()
         return row is not None
 

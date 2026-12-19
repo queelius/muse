@@ -30,6 +30,7 @@ from muse.core.auth import (
     load_policy,
     parse_scope,
 )
+from muse.core.auth_db import AccountDisabledError, ParentTokenInactiveError
 from muse.core.auth_middleware import require_admitted_principal
 from muse.core.errors import error_response
 
@@ -130,7 +131,7 @@ def build_auth_router(
         )
 
     @router.post("/derive", status_code=201)
-    async def auth_derive(
+    def auth_derive(
         request: Request,
         body: DeriveTokenRequest,
     ) -> JSONResponse:
@@ -163,6 +164,10 @@ def build_auth_router(
                 ttl_seconds=body.ttl_seconds,
                 universe=universe,
             )
+        except AccountDisabledError as exc:
+            return error_response(403, "account_disabled", str(exc))
+        except ParentTokenInactiveError as exc:
+            return error_response(403, "token_revoked", str(exc))
         except ValueError as exc:
             return error_response(400, "empty_scope", str(exc))
 
@@ -183,7 +188,7 @@ def build_auth_router(
         )
 
     @router.get("/tokens")
-    async def auth_list_tokens(request: Request) -> JSONResponse:
+    def auth_list_tokens(request: Request) -> JSONResponse:
         policy = get_policy()
         principal = _caller_principal(request)
         rejected = _require_authenticated(principal)
@@ -230,7 +235,7 @@ def build_auth_router(
         )
 
     @router.delete("/tokens/{token_id}")
-    async def auth_revoke_token(
+    def auth_revoke_token(
         token_id: str,
         request: Request,
     ) -> JSONResponse:
@@ -247,8 +252,7 @@ def build_auth_router(
                 f"Static token {token_id!r} cannot be revoked via HTTP; edit tokens.yaml or environment configuration",
             )
 
-        target = policy.auth_db.get_token(token_id, named_sets=policy.named_sets)
-        if target is None:
+        if not policy.auth_db.is_active(token_id):
             return error_response(
                 404,
                 "token_not_found",
@@ -257,13 +261,7 @@ def build_auth_router(
 
         universe = endpoint_universe()
         if not principal.is_universal(universe):
-            owned_ids = {
-                spec.token_id
-                for spec in policy.auth_db.list_active(
-                    owner_id=principal.id, named_sets=policy.named_sets,
-                )
-            }
-            if token_id not in owned_ids:
+            if not policy.auth_db.owns_token(principal.id, token_id):
                 return error_response(
                     403,
                     "insufficient_scope",

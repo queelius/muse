@@ -137,11 +137,23 @@ def make_admission_check(
 
         # When anonymous is explicitly granted discovery, allow scoped tokens
         # to read discovery too (receiving a filtered view). Similarly, when
-        # anonymous is explicitly granted an endpoint, accept unrecognized
-        # dummy Bearer headers (e.g. OpenAI SDK placeholders).
+        # anonymous is explicitly granted an endpoint (other than
+        # /v1/auth/whoami), accept unrecognized dummy Bearer headers (e.g.
+        # OpenAI SDK placeholders) as the anonymous principal so downstream
+        # handlers receive anonymous_scope rather than Principal(kind="invalid").
+        is_whoami = ep.method == "GET" and ep.path == "/v1/auth/whoami"
         if policy.anonymous_scope.matches(ep) and (
-            ep.group == "discovery" or decision.principal.kind == "invalid"
+            ep.group == "discovery"
+            or (decision.principal.kind == "invalid" and not is_whoami)
         ):
+            if decision.principal.kind == "invalid":
+                scope["state"]["auth_principal"] = Principal(
+                    id="anonymous",
+                    name="anonymous",
+                    kind="anonymous",
+                    scope=policy.anonymous_scope,
+                    account_id="anonymous",
+                )
             return None
 
         # Any authenticated (or non-invalid when anonymous is allowed discovery)

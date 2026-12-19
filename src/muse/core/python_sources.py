@@ -459,6 +459,106 @@ def _validate_git_checkout(
             )
 
 
+def _prune_untracked_pycache_in_repo(
+    repo_root: Path,
+    *,
+    skip_rel_dirs: frozenset[PurePosixPath] = frozenset(),
+    deadline: float,
+) -> None:
+    """Remove untracked, non-symlink ``__pycache__/*.pyc`` from an existing checkout.
+
+    Leaves committed bytecode, symlinks, subdirectories, or non-bytecode files
+    untouched so ``_validate_git_checkout`` still rejects them.
+    """
+    try:
+        ls_result = _run_source_git(
+            repo_root, ("ls-files", "-z"), deadline=deadline,
+        )
+    except (subprocess.CalledProcessError, OSError):
+        return
+    tracked = {
+        entry for entry in (ls_result.stdout or "").split("\x00") if entry
+    }
+
+    for dirpath, dirnames, _filenames in os.walk(repo_root, followlinks=False):
+        current = Path(dirpath)
+        rel_dir = PurePosixPath(current.relative_to(repo_root).as_posix())
+        if rel_dir == PurePosixPath(".") and ".git" in dirnames:
+            dirnames.remove(".git")
+
+        kept: list[str] = []
+        for name in dirnames:
+            rel = PurePosixPath(name) if rel_dir == PurePosixPath(".") else rel_dir / name
+            if rel in skip_rel_dirs:
+                continue
+            if name != "__pycache__":
+                kept.append(name)
+                continue
+            cache_dir = current / name
+            try:
+                info = cache_dir.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                continue
+            try:
+                entries = list(os.scandir(cache_dir))
+            except OSError:
+                continue
+            removable: list[Path] = []
+            safe = True
+            for child in entries:
+                try:
+                    c_info = child.stat(follow_symlinks=False)
+                except OSError:
+                    safe = False
+                    break
+                if (
+                    stat.S_ISLNK(c_info.st_mode)
+                    or not stat.S_ISREG(c_info.st_mode)
+                    or not child.name.endswith(_BYTECODE_SUFFIXES)
+                ):
+                    safe = False
+                    break
+                child_rel = (rel / child.name).as_posix()
+                if child_rel in tracked:
+                    safe = False
+                    break
+                removable.append(Path(child.path))
+            if not safe:
+                continue
+            try:
+                for path in removable:
+                    path.unlink()
+                cache_dir.rmdir()
+            except OSError:
+                pass
+        dirnames[:] = kept
+
+
+def _prune_existing_checkout_pycache(
+    checkout: Path,
+    spec: _GitPythonSourceSpec,
+    *,
+    deadline: float,
+) -> None:
+    """Clean untracked ``__pycache__`` in an existing checkout and its submodules."""
+    submodule_dirs = frozenset(PurePosixPath(sub.path) for sub in spec.submodules)
+    _prune_untracked_pycache_in_repo(
+        checkout, skip_rel_dirs=submodule_dirs, deadline=deadline,
+    )
+    for submodule in spec.submodules:
+        sub_root = checkout.joinpath(*PurePosixPath(submodule.path).parts)
+        try:
+            _require_path_inside(
+                sub_root, checkout, label=f"submodule {submodule.path!r}",
+            )
+        except RuntimeError:
+            continue
+        if sub_root.is_dir() and not sub_root.is_symlink():
+            _prune_untracked_pycache_in_repo(sub_root, deadline=deadline)
+
+
 def _materialize_git_source(
     source_root: Path,
     spec: _GitPythonSourceSpec,
@@ -475,6 +575,7 @@ def _materialize_git_source(
     if target.exists():
         if not target.is_dir() or target.is_symlink():
             raise RuntimeError("existing Python source target is not a regular directory")
+        _prune_existing_checkout_pycache(target, spec, deadline=deadline)
         _validate_git_checkout(target, spec, deadline=deadline)
         return target
 
@@ -535,6 +636,7 @@ def _materialize_git_source(
                 raise
             # A concurrent refresh may have won promotion. Validate its exact
             # identity before discarding our private, still-owned temporary.
+            _prune_existing_checkout_pycache(target, spec, deadline=deadline)
             _validate_git_checkout(target, spec, deadline=deadline)
         return target
     finally:

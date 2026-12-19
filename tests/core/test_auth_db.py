@@ -379,3 +379,172 @@ def test_cli_mint_list_accounts_revoke_and_disable_account(tmp_path: Path):
         ["mint", "--name", "svc-c", "--account", "acct_team", "--scope", "discovery", "--write"],
     )
     assert r_fail.exit_code == 2
+
+
+def test_removed_package_route_in_auth_db_hydrates_tolerantly_and_revokes_over_http(
+    tmp_path: Path,
+):
+    from fastapi import FastAPI
+    from muse.cli_impl.auth_routes import build_auth_router
+    from muse.core.auth import TokenSpec, hash_token
+    from muse.core.auth_middleware import AuthAdmissionMiddleware
+
+    db_path = tmp_path / "auth.db"
+    db = AuthDB(db_path)
+    try:
+        owner_raw, owner_spec = db.issue_token(
+            name="owner",
+            scope="discovery | auth",
+            account_id="acct_owner",
+        )
+        stale_raw, stale_spec = db.issue_token(
+            name="stale-only",
+            scope="discovery",
+            account_id="acct_owner",
+            parent_id=owner_spec.token_id,
+        )
+        mixed_raw, mixed_spec = db.issue_token(
+            name="stale-mixed",
+            scope="discovery",
+            account_id="acct_owner",
+            parent_id=owner_spec.token_id,
+        )
+        broken_raw, broken_spec = db.issue_token(
+            name="corrupted-row",
+            scope="discovery",
+            account_id="acct_owner",
+            parent_id=owner_spec.token_id,
+        )
+        # Simulate a previously installed github:// package route that was removed
+        # from endpoint_universe(), plus an unparseable row.
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE tokens SET scope = ? WHERE token_id = ?",
+                ("POST /v1/removed_pkg/shout", stale_spec.token_id),
+            )
+            conn.execute(
+                "UPDATE tokens SET scope = ? WHERE token_id = ?",
+                ("POST /v1/removed_pkg/shout | discovery", mixed_spec.token_id),
+            )
+            conn.execute(
+                "UPDATE tokens SET scope = ? WHERE token_id = ?",
+                ("((broken syntax", broken_spec.token_id),
+            )
+
+        admin_raw = "muse_admin_secret_blocker3"
+        policy = AuthPolicy(
+            anonymous_scope=parse_scope("none"),
+            tokens=(
+                TokenSpec(
+                    token_id="tok_root_admin",
+                    name="admin",
+                    scope=parse_scope("*"),
+                    secret_sha256=hash_token(admin_raw),
+                    source="env",
+                    account_id="root",
+                ),
+            ),
+            auth_db=db,
+        )
+
+        # Hydrating all rows and checking admission never crashes with ScopeSyntaxError.
+        active = {s.token_id: s for s in db.list_active(include_all=True)}
+        assert active[stale_spec.token_id].scope.is_empty()
+        assert active[mixed_spec.token_id].scope.matches(classify_endpoint("GET", "/v1/models"))
+        assert active[broken_spec.token_id].scope.is_empty()
+        assert policy.any_token_allows(classify_endpoint("GET", "/v1/models")) is True
+
+        # Stale-only token authenticates with an empty scope (grants nothing).
+        stale_p = policy.authenticate(f"Bearer {stale_raw}")
+        assert stale_p.kind == "token"
+        assert stale_p.scope.is_empty()
+        assert policy.authenticate(f"Bearer {mixed_raw}").allows(
+            classify_endpoint("GET", "/v1/models")
+        )
+        assert policy.authenticate(f"Bearer {broken_raw}").scope.is_empty()
+
+        # HTTP DELETE /v1/auth/tokens/{id} checks ownership without scope parsing.
+        app = FastAPI()
+        app.add_middleware(AuthAdmissionMiddleware, policy_fn=lambda: policy)
+        app.include_router(build_auth_router(policy_fn=lambda: policy))
+        with TestClient(app) as client:
+            r_list = client.get(
+                "/v1/auth/tokens",
+                headers={"Authorization": f"Bearer {admin_raw}"},
+            )
+            assert r_list.status_code == 200
+            r_del_owner = client.delete(
+                f"/v1/auth/tokens/{stale_spec.token_id}",
+                headers={"Authorization": f"Bearer {owner_raw}"},
+            )
+            assert r_del_owner.status_code == 200
+            assert stale_spec.token_id in r_del_owner.json()["revoked_ids"]
+            r_del_broken = client.delete(
+                f"/v1/auth/tokens/{broken_spec.token_id}",
+                headers={"Authorization": f"Bearer {owner_raw}"},
+            )
+            assert r_del_broken.status_code == 200
+    finally:
+        db.close()
+
+
+def test_disable_account_blocks_static_tokens_yaml_entries_too(tmp_path: Path):
+    from muse.core.auth import TokenSpec, hash_token
+
+    db = AuthDB(tmp_path / "auth.db")
+    try:
+        db.ensure_account("acct_yaml")
+        raw = "muse_static_yaml_token_secret"
+        policy = AuthPolicy(
+            anonymous_scope=parse_scope("none"),
+            tokens=(
+                TokenSpec(
+                    token_id="tok_yaml_1",
+                    name="yaml-svc",
+                    scope=parse_scope("discovery"),
+                    secret_sha256=hash_token(raw),
+                    source="file",
+                    account_id="acct_yaml",
+                ),
+            ),
+            auth_db=db,
+        )
+        ep = classify_endpoint("GET", "/v1/models")
+        assert policy.authenticate(f"Bearer {raw}").kind == "token"
+        assert policy.any_token_allows(ep) is True
+
+        db.disable_account("acct_yaml")
+        assert policy.authenticate(f"Bearer {raw}").kind == "invalid"
+        assert policy.any_token_allows(ep) is False
+    finally:
+        db.close()
+
+
+def test_auth_db_refuses_symlinks_and_tightens_parent_dir(tmp_path: Path):
+    target_file = tmp_path / "target.txt"
+    target_file.write_text("do-not-chmod", encoding="utf-8")
+    os.chmod(target_file, 0o644)
+
+    live_link = tmp_path / "auth_link.db"
+    live_link.symlink_to(target_file)
+    with pytest.raises(AuthDBError):
+        AuthDB(live_link, create=True)
+    with pytest.raises(AuthDBError):
+        AuthDB(live_link, create=False)
+    # Symlink target must not have been chmodded.
+    assert stat.S_IMODE(os.stat(target_file).st_mode) == 0o644
+
+    dangling = tmp_path / "dangling.db"
+    dangling.symlink_to(tmp_path / "nonexistent")
+    with pytest.raises(AuthDBError):
+        AuthDB(dangling, create=False)
+
+    loose_dir = tmp_path / "loose_dir"
+    loose_dir.mkdir(mode=0o755)
+    os.chmod(loose_dir, 0o755)
+    db = AuthDB(loose_dir / "auth.db", create=True)
+    try:
+        assert stat.S_IMODE(os.stat(loose_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(loose_dir / "auth.db").st_mode) == 0o600
+    finally:
+        db.close()

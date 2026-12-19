@@ -128,3 +128,40 @@ def test_default_dirs_includes_bundled():
     dirs = modality_dirs()
     assert dirs[0].name == "modalities"
     assert dirs[0].is_dir()
+
+
+def test_deduplicates_modality_tags_first_found_wins_and_writes_no_bytecode(
+    tmp_path, caplog, monkeypatch,
+):
+    import logging
+    import sys
+
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    _write_plugin(dir_a / "audio_speech", '''
+HF_PLUGIN = {
+    "modality": "audio/speech", "runtime_path": "first:Runtime",
+    "pip_extras": (), "system_packages": (),
+    "priority": 100,
+    "sniff": lambda info: False,
+    "resolve": lambda *a, **kw: None,
+    "search": lambda *a, **kw: iter(()),
+}
+''')
+    _write_plugin(dir_b / "audio_speech", '''
+HF_PLUGIN = {
+    "modality": "audio/speech", "runtime_path": "second:Runtime",
+    "pip_extras": (), "system_packages": (),
+    "priority": 50,
+    "sniff": lambda info: False,
+    "resolve": lambda *a, **kw: None,
+    "search": lambda *a, **kw: iter(()),
+}
+''')
+    with caplog.at_level(logging.WARNING):
+        plugins = discover_hf_plugins([dir_a, dir_b])
+    assert len(plugins) == 1
+    assert plugins[0]["runtime_path"] == "first:Runtime"
+    assert "already discovered" in caplog.text
+    assert list(tmp_path.rglob("__pycache__")) == []

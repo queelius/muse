@@ -17,7 +17,7 @@ import-light so it can be constructed without pulling in fastapi.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 import math
 import secrets
 import threading
@@ -99,20 +99,64 @@ class LogTicketStore:
             return None
 
         principal = entry.principal
+        kind = getattr(principal, "kind", None)
+        if kind == "invalid":
+            return None
+
         wall_now = time.time() if now is None else float(now)
         expires_at = getattr(principal, "expires_at", None)
         if expires_at is not None and wall_now >= float(expires_at):
             return None
 
-        if policy is not None and (
-            getattr(principal, "kind", None) == "derived"
-            or getattr(principal, "source", None) in ("db", "derived")
-        ):
+        if policy is not None:
+            source = getattr(principal, "source", None)
             auth_db = getattr(policy, "auth_db", None)
-            if auth_db is not None and not auth_db.is_active(
-                principal.id, now=wall_now
-            ):
-                return None
+            if kind == "derived" or source in ("db", "derived"):
+                if auth_db is not None and not auth_db.is_active(
+                    principal.id, now=wall_now
+                ):
+                    return None
+            elif kind == "anonymous":
+                anon_scope = getattr(policy, "anonymous_scope", None)
+                if anon_scope is not None:
+                    if anon_scope.is_empty():
+                        return None
+                    if anon_scope != getattr(principal, "scope", None) and is_dataclass(principal):
+                        return replace(principal, scope=anon_scope)
+            elif kind == "token" and source in ("env", "config", "file"):
+                tokens = getattr(policy, "tokens", ())
+                matched = next(
+                    (
+                        spec
+                        for spec in tokens
+                        if getattr(spec, "token_id", None) == principal.id
+                    ),
+                    None,
+                )
+                if matched is None:
+                    return None
+                if matched.is_expired(now=wall_now):
+                    return None
+                acct = getattr(matched, "account_id", None)
+                if (
+                    auth_db is not None
+                    and acct
+                    and callable(getattr(auth_db, "is_account_disabled", None))
+                    and auth_db.is_account_disabled(acct)
+                ):
+                    return None
+                if (
+                    (
+                        matched.scope != getattr(principal, "scope", None)
+                        or matched.expires_at != getattr(principal, "expires_at", None)
+                    )
+                    and is_dataclass(principal)
+                ):
+                    return replace(
+                        principal,
+                        scope=matched.scope,
+                        expires_at=matched.expires_at,
+                    )
 
         return principal
 

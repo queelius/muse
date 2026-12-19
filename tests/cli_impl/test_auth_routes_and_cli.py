@@ -968,3 +968,247 @@ def test_auth_cmd_lazy_import_hygiene() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# Security & edge-case regressions (Blocker 4, #98 W2, W1, W5)
+# ---------------------------------------------------------------------------
+
+
+class TestAuthSecurityRegressions:
+    @pytest.mark.parametrize(
+        "pathological_scope",
+        [
+            "(" * 2000 + "*" + ")" * 2000,
+            "~" * 2000 + "discovery",
+            " | ".join(["GET"] * 1200),
+            " - ".join(["GET"] * 600),
+        ],
+    )
+    def test_deep_and_wide_scopes_raise_syntax_error_not_recursion_error(
+        self,
+        isolated_policy,
+        pathological_scope: str,
+    ) -> None:
+        from muse.core.auth import ScopeSyntaxError
+
+        with pytest.raises(ScopeSyntaxError):
+            parse_scope(pathological_scope)
+
+        client = isolated_policy["client"]
+        resp = client.post(
+            "/v1/auth/derive",
+            headers=_bearer(isolated_policy["admin_raw"]),
+            json={"scope": pathological_scope},
+        )
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "invalid_scope"
+
+    def test_derive_maps_disabled_account_and_revoked_parent_to_403(
+        self, isolated_policy,
+    ) -> None:
+        policy = isolated_policy["policy"]
+        store = isolated_policy["store"]
+
+        # 1. Disabled account -> 403 account_disabled
+        store.ensure_account("acct_disabled")
+        store.disable_account("acct_disabled")
+        disabled_principal = Principal(
+            id="tok_disabled_parent",
+            name="disabled-parent",
+            kind="token",
+            scope=parse_scope("discovery | auth"),
+            account_id="acct_disabled",
+            source="file",
+        )
+        c_disabled = _make_test_app(policy, preset_principal=disabled_principal)
+        r_dis = c_disabled.post("/v1/auth/derive", json={"scope": "discovery"})
+        assert r_dis.status_code == 403
+        assert r_dis.json()["error"]["code"] == "account_disabled"
+
+        # 2. Revoked DB parent token -> 403 token_revoked
+        _, db_spec = store.issue_token(
+            name="will-revoke", scope="discovery | auth", account_id="acct_live",
+        )
+        revoked_principal = Principal(
+            id=db_spec.token_id,
+            name=db_spec.name,
+            kind="token",
+            scope=db_spec.scope,
+            account_id=db_spec.account_id,
+            source="db",
+        )
+        store.revoke(db_spec.token_id)
+        c_rev = _make_test_app(policy, preset_principal=revoked_principal)
+        r_rev = c_rev.post("/v1/auth/derive", json={"scope": "discovery"})
+        assert r_rev.status_code == 403
+        assert r_rev.json()["error"]["code"] == "token_revoked"
+
+    def test_anonymous_dummy_bearer_attaches_anonymous_principal_except_whoami(
+        self, tmp_path: Path,
+    ) -> None:
+        from muse.cli_impl.batches import BatchRunner, DispatchResult, build_batches_router
+        from muse.core.auth_middleware import AuthAdmissionMiddleware
+
+        store = AuthDB(tmp_path / "auth.db")
+        try:
+            policy = AuthPolicy(
+                anonymous_scope=parse_scope("*"),
+                auth_db=store,
+            )
+
+            async def _dispatch(_req):
+                return DispatchResult(200, "application/json", b'{"ok": true}')
+
+            runner = BatchRunner(dispatch_fn=_dispatch)
+            app = FastAPI()
+            app.add_middleware(AuthAdmissionMiddleware, policy_fn=lambda: policy)
+            app.include_router(build_auth_router(policy_fn=lambda: policy))
+            app.include_router(build_batches_router(runner))
+
+            dummy = {"Authorization": "Bearer sk-openai-placeholder"}
+            with TestClient(app) as client:
+                # /v1/batches accepts dummy Bearer as anonymous principal (not invalid)
+                r_post = client.post(
+                    "/v1/batches",
+                    headers=dummy,
+                    json={"steps": [{"id": "v", "method": "GET", "path": "/v1/audio/speech/voices"}]},
+                )
+                assert r_post.status_code == 202, r_post.text
+                bid = r_post.json()["batch_id"]
+                assert client.get(f"/v1/batches/{bid}").status_code == 200
+                assert client.get(f"/v1/batches/{bid}", headers=dummy).status_code == 200
+
+                # /v1/auth/whoami STILL rejects invalid dummy Bearer with 403
+                r_who = client.get("/v1/auth/whoami", headers=dummy)
+                assert r_who.status_code == 403
+                assert r_who.json()["error"]["code"] == "invalid_token"
+        finally:
+            store.close()
+
+    def test_mint_write_tokens_yaml_persists_ttl_and_account_and_dry_run_notices(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+        config.reset_config()
+        reset_policy_cache()
+
+        runner = CliRunner()
+        app = build_auth_app()
+
+        # 1. Mint without --write prints a clear non-persisted notice
+        r_dry = runner.invoke(
+            app, ["mint", "--name", "ephemeral", "--scope", "discovery"],
+        )
+        assert r_dry.exit_code == 0, r_dry.output
+        assert "NOT persisted" in r_dry.stdout
+
+        # 2. Mint with --write --file persists account_id and expires_at
+        tokens_yaml = tmp_path / "tokens.yaml"
+        before = time.time()
+        r_yaml = runner.invoke(
+            app,
+            [
+                "mint",
+                "--name",
+                "tmp-yaml",
+                "--scope",
+                "discovery",
+                "--ttl",
+                "3600",
+                "--account",
+                "alice",
+                "--write",
+                "--file",
+                str(tokens_yaml),
+                "--json",
+            ],
+        )
+        assert r_yaml.exit_code == 0, r_yaml.output
+        minted = json.loads(r_yaml.stdout)
+        assert minted["account_id"] == "alice"
+        assert minted["expires_at"] is not None
+
+        raw_yaml = yaml.safe_load(tokens_yaml.read_text(encoding="utf-8"))
+        entry = raw_yaml["tokens"][0]
+        assert entry["account_id"] == "alice"
+        assert "expires_at" in entry
+
+        monkeypatch.setenv("MUSE_AUTH_TOKENS_FILE", str(tokens_yaml))
+        config.reset_config()
+        reset_policy_cache()
+        policy = load_policy()
+        p_valid = policy.authenticate(f"Bearer {minted['token']}", now=before + 10)
+        assert p_valid.kind == "token"
+        assert p_valid.account_id == "alice"
+        assert p_valid.expires_at is not None
+        p_expired = policy.authenticate(f"Bearer {minted['token']}", now=before + 4000)
+        assert p_expired.kind == "invalid"
+
+    def test_auth_cli_db_flag_consistent_and_catches_auth_db_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path / "default_cat"))
+        config.reset_config()
+        reset_policy_cache()
+
+        custom_db = tmp_path / "custom" / "auth.db"
+        runner = CliRunner()
+        app = build_auth_app()
+
+        r_mint = runner.invoke(
+            app,
+            [
+                "mint",
+                "--name",
+                "custom-tok",
+                "--account",
+                "acct_custom",
+                "--scope",
+                "discovery",
+                "--write",
+                "--db",
+                str(custom_db),
+                "--json",
+            ],
+        )
+        assert r_mint.exit_code == 0, r_mint.output
+        tid = json.loads(r_mint.stdout)["token_id"]
+
+        r_list = runner.invoke(app, ["list", "--db", str(custom_db), "--json"])
+        assert r_list.exit_code == 0, r_list.output
+        assert [t["token_id"] for t in json.loads(r_list.stdout)["tokens"]] == [tid]
+
+        r_accts = runner.invoke(app, ["accounts", "--db", str(custom_db), "--json"])
+        assert r_accts.exit_code == 0, r_accts.output
+        assert "acct_custom" in {a["id"] for a in json.loads(r_accts.stdout)["accounts"]}
+
+        r_pol = runner.invoke(app, ["policy", "--db", str(custom_db), "--json"])
+        assert r_pol.exit_code == 0, r_pol.output
+        pol = json.loads(r_pol.stdout)
+        assert pol["auth_db"] == str(custom_db)
+        assert tid in {t["token_id"] for t in pol["tokens"]}
+
+        r_rev = runner.invoke(app, ["revoke", tid, "--db", str(custom_db), "--json"])
+        assert r_rev.exit_code == 0, r_rev.output
+        assert json.loads(r_rev.stdout)["revoked"] is True
+
+        r_dis = runner.invoke(
+            app, ["disable-account", "acct_custom", "--db", str(custom_db), "--json"],
+        )
+        assert r_dis.exit_code == 0, r_dis.output
+        assert json.loads(r_dis.stdout)["disabled"] is True
+
+        # AuthDBError on symlinked --db is caught cleanly (exit 2, no traceback).
+        bad_link = tmp_path / "bad_link.db"
+        bad_link.symlink_to(tmp_path / "nowhere")
+        for args in (
+            ["list", "--db", str(bad_link)],
+            ["revoke", "tok_x", "--db", str(bad_link)],
+            ["accounts", "--db", str(bad_link)],
+            ["disable-account", "acct_x", "--db", str(bad_link)],
+            ["policy", "--db", str(bad_link)],
+        ):
+            res = runner.invoke(app, args)
+            assert res.exit_code == 2, (args, res.output)
+            assert res.exception is None or isinstance(res.exception, SystemExit)

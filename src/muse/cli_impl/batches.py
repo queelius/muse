@@ -27,6 +27,7 @@ import mimetypes
 import re
 import time
 from typing import Any, Awaitable, Callable
+from urllib.parse import unquote
 import uuid
 
 from fastapi import APIRouter, Request
@@ -34,6 +35,7 @@ from fastapi.responses import JSONResponse, Response
 import httpx
 
 from muse.cli_impl.queueing import BATCH_STEP_SCOPE_KEY
+from muse.core.auth_middleware import require_admitted_principal
 from muse.core.errors import error_response
 
 logger = logging.getLogger(__name__)
@@ -88,6 +90,28 @@ class BatchError(Exception):
         return error_response(
             self.status, self.code, self.message, headers=self.headers,
         )
+
+
+class _StepOutputTooLargeError(Exception):
+    """Raised from the ASGI `send` wrapper as soon as a step's output exceeds the cap."""
+
+    def __init__(
+        self,
+        *,
+        observed_bytes: int,
+        limit_bytes: int,
+        status_code: int | None = None,
+        content_type: str = "",
+    ) -> None:
+        msg = (
+            f"step output ({observed_bytes} bytes) exceeds per-step limit "
+            f"of {limit_bytes} bytes"
+        )
+        super().__init__(msg)
+        self.observed_bytes = observed_bytes
+        self.limit_bytes = limit_bytes
+        self.status_code = status_code
+        self.content_type = content_type
 
 
 @dataclass(frozen=True)
@@ -323,23 +347,116 @@ def _stringify_form_fields(body: dict[str, Any] | None) -> dict[str, str]:
             out[str(key)] = str(value)
     return out
 
+def _is_clean_step_path(raw_path: Any) -> bool:
+    """Return True iff `raw_path` is a canonical, non-encoded absolute URL path."""
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path.startswith("/")
+        or "//" in raw_path
+        or "?" in raw_path
+        or "#" in raw_path
+        or "%" in raw_path
+        or "\\" in raw_path
+        or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in raw_path)
+    ):
+        return False
+    if any(seg in (".", "..") for seg in raw_path.split("/")):
+        return False
+    if unquote(raw_path) != raw_path:
+        return False
+    try:
+        if httpx.URL(raw_path).path != raw_path:
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
 def make_asgi_dispatcher(
     app: Any,
+    *,
+    max_step_output_bytes: int = DEFAULT_MAX_STEP_OUTPUT_BYTES,
 ) -> Callable[[DispatchRequest], Awaitable[DispatchResult]]:
     """Send steps in-process to `app`, marking each scope as a batch step.
 
     httpx's ASGITransport runs the app inside the calling task and enforces
     no timeout, so a step can wait in the shared queue as long as it must,
     and cancelling the step's task cancels its request.
+
+    Enforces `scope["path"] == req.path` and caps response bytes streaming
+    through `send` so oversized or streaming responses abort immediately
+    without buffering unbounded memory in the gateway.
     """
 
-    async def marked_app(scope: dict, receive: Any, send: Any) -> None:
-        scope[BATCH_STEP_SCOPE_KEY] = True
-        await app(scope, receive, send)
-
-    transport = httpx.ASGITransport(app=marked_app)
-
     async def _dispatch(req: DispatchRequest) -> DispatchResult:
+        expected_path = req.path
+
+        async def marked_app(scope: dict, receive: Any, send: Any) -> None:
+            if scope.get("type") == "http":
+                actual_path = scope.get("path")
+                if actual_path != expected_path:
+                    raise AssertionError(
+                        f"batch step path mismatch: expected {expected_path!r}, "
+                        f"got {actual_path!r}"
+                    )
+                scope[BATCH_STEP_SCOPE_KEY] = True
+
+            tripped: _StepOutputTooLargeError | None = None
+            status_code: int | None = None
+            content_type = ""
+            received_bytes = 0
+
+            async def bounded_send(message: dict[str, Any]) -> None:
+                nonlocal tripped, status_code, content_type, received_bytes
+                if tripped is not None:
+                    raise tripped
+                msg_type = message.get("type")
+                if msg_type == "http.response.start":
+                    status_code = int(message.get("status", 0))
+                    declared_len: int | None = None
+                    for raw_k, raw_v in message.get("headers") or ():
+                        k = raw_k.decode("latin-1").lower()
+                        if k == "content-type":
+                            content_type = raw_v.decode("latin-1")
+                        elif k == "content-length":
+                            try:
+                                declared_len = int(raw_v.decode("latin-1").strip())
+                            except ValueError:
+                                declared_len = None
+                    if (
+                        declared_len is not None
+                        and declared_len > max_step_output_bytes
+                    ):
+                        tripped = _StepOutputTooLargeError(
+                            observed_bytes=declared_len,
+                            limit_bytes=max_step_output_bytes,
+                            status_code=status_code,
+                            content_type=content_type,
+                        )
+                        raise tripped
+                elif msg_type == "http.response.body":
+                    chunk = message.get("body") or b""
+                    received_bytes += len(chunk)
+                    if received_bytes > max_step_output_bytes:
+                        tripped = _StepOutputTooLargeError(
+                            observed_bytes=received_bytes,
+                            limit_bytes=max_step_output_bytes,
+                            status_code=status_code,
+                            content_type=content_type,
+                        )
+                        raise tripped
+                await send(message)
+
+            try:
+                await app(scope, receive, bounded_send)
+            except BaseException:
+                if tripped is not None:
+                    raise tripped from None
+                raise
+            if tripped is not None:
+                raise tripped
+
+        transport = httpx.ASGITransport(app=marked_app)
         params = {k: v for k, v in req.query.items() if v is not None} or None
         headers = dict(req.headers or {})
         async with httpx.AsyncClient(
@@ -474,20 +591,11 @@ def _parse_and_validate_steps(
             )
 
         raw_path = raw.get("path")
-        if (
-            not isinstance(raw_path, str)
-            or not raw_path.startswith("/")
-            or raw_path.startswith("//")
-            or "?" in raw_path
-            or "#" in raw_path
-            or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in raw_path)
-            or "/../" in raw_path
-            or raw_path.endswith("/..")
-        ):
+        if not _is_clean_step_path(raw_path):
             raise BatchError(
                 400,
                 "invalid_path",
-                f"step {step_id!r}: `path` must be a clean absolute path starting with '/' (put query params in `query`)",
+                f"step {step_id!r}: `path` must be a clean, canonical absolute path starting with '/' (no percent-encoding, '..' or query string; put query params in `query`)",
             )
 
         raw_body = raw.get("body")
@@ -965,6 +1073,11 @@ class BatchRunner:
             for field_name, spec in step.files.items():
                 upstream = batch.steps_by_id[spec.from_step]
                 if upstream.output_data is None:
+                    if upstream.output_evicted:
+                        raise RuntimeError(
+                            f"upstream step {spec.from_step!r} output was evicted "
+                            "due to artifact memory limits"
+                        )
                     raise RuntimeError(
                         f"upstream step {spec.from_step!r} output is unavailable"
                     )
@@ -988,51 +1101,85 @@ class BatchRunner:
             step_id=step.id,
         )
 
+    @staticmethod
+    def _record_step_output_too_large(
+        step: StepRecord,
+        *,
+        observed_bytes: int,
+        limit_bytes: int,
+        status_code: int | None,
+        content_type: str | None,
+    ) -> None:
+        msg = (
+            f"step output ({observed_bytes} bytes) exceeds per-step limit "
+            f"of {limit_bytes} bytes"
+        )
+        step.status_code = status_code
+        step.content_type = content_type or None
+        step.state = "failed"
+        step.output_bytes = observed_bytes
+        step.error = f"step_output_too_large: {msg}"
+        step.error_detail = {
+            "code": "step_output_too_large",
+            "message": msg,
+            "type": "server_error",
+            "retryable": False,
+        }
+
     async def _run_step(self, batch: BatchRecord, step: StepRecord) -> None:
         try:
             res = await self._dispatch_fn(self._build_request(batch, step))
-            step.status_code = res.status_code
-            step.content_type = res.content_type or None
-            if 200 <= res.status_code < 300:
-                if len(res.body) > self.max_step_output_bytes:
-                    msg = (
-                        f"step output ({len(res.body)} bytes) exceeds per-step limit "
-                        f"of {self.max_step_output_bytes} bytes"
-                    )
-                    step.state = "failed"
-                    step.output_bytes = len(res.body)
-                    step.error = f"step_output_too_large: {msg}"
-                    step.error_detail = {
-                        "code": "step_output_too_large",
-                        "message": msg,
-                        "type": "server_error",
-                        "retryable": False,
-                    }
-                else:
-                    step.state = "done"
-                    step.output_bytes = len(res.body)
-                    step.output_sha256 = hashlib.sha256(res.body).hexdigest()
-                    step.output_data = res.body
-                    self._total_artifact_bytes += len(res.body)
-                    if (
-                        _is_json_content_type(res.content_type)
-                        and len(res.body) <= INLINE_JSON_MAX_BYTES
-                    ):
-                        try:
-                            step.inline_result = json.loads(res.body)
-                        except ValueError:
-                            step.inline_result = None
+            if step.state == "cancelled":
+                return
+            if len(res.body) > self.max_step_output_bytes:
+                self._record_step_output_too_large(
+                    step,
+                    observed_bytes=len(res.body),
+                    limit_bytes=self.max_step_output_bytes,
+                    status_code=res.status_code,
+                    content_type=res.content_type,
+                )
+            elif 200 <= res.status_code < 300:
+                step.status_code = res.status_code
+                step.content_type = res.content_type or None
+                step.state = "done"
+                step.output_bytes = len(res.body)
+                step.output_sha256 = hashlib.sha256(res.body).hexdigest()
+                step.output_data = res.body
+                self._total_artifact_bytes += len(res.body)
+                if (
+                    _is_json_content_type(res.content_type)
+                    and len(res.body) <= INLINE_JSON_MAX_BYTES
+                ):
+                    try:
+                        step.inline_result = json.loads(res.body)
+                    except ValueError:
+                        step.inline_result = None
             else:
+                step.status_code = res.status_code
+                step.content_type = res.content_type or None
                 step.state = "failed"
                 step.error = _extract_http_error(
                     res.status_code, res.body, res.content_type,
                 )
                 step.error_detail = _error_object(res.body, res.content_type)
+        except _StepOutputTooLargeError as exc:
+            if step.state == "cancelled":
+                return
+            self._record_step_output_too_large(
+                step,
+                observed_bytes=exc.observed_bytes,
+                limit_bytes=exc.limit_bytes,
+                status_code=exc.status_code,
+                content_type=exc.content_type,
+            )
         except asyncio.CancelledError:
             step.state = "cancelled"
             step.error = step.error or "cancelled"
             raise
         except Exception as exc:  # noqa: BLE001
+            if step.state == "cancelled":
+                return
             logger.warning(
                 "batch step %s/%s failed unexpectedly: %s",
                 step.batch_id, step.id, exc, exc_info=True,
@@ -1139,13 +1286,50 @@ class BatchRunner:
             step.output_data = None
             step.output_evicted = True
 
+        if self._total_artifact_bytes <= self.max_artifact_bytes:
+            return
+
+        # 3. Hard ceiling: even `files`-referenced upstream blobs cannot pin
+        # unbounded RAM past `max_artifact_bytes`. Evict from the batches
+        # holding the most pinned bytes first so an oversized batch cannot
+        # starve smaller concurrent batches.
+        batch_pinned: dict[str, int] = {}
+        protected_steps: list[StepRecord] = []
+        for batch in self._batches.values():
+            if batch.is_terminal:
+                continue
+            pinned = 0
+            for step in batch.steps:
+                if step.output_data is not None:
+                    pinned += len(step.output_data)
+                    protected_steps.append(step)
+            if pinned:
+                batch_pinned[batch.batch_id] = pinned
+        protected_steps.sort(
+            key=lambda s: (
+                -batch_pinned.get(s.batch_id, 0),
+                s.finished_mono if s.finished_mono is not None else s.created_mono,
+                s.seq,
+            )
+        )
+        for step in protected_steps:
+            if self._total_artifact_bytes <= self.max_artifact_bytes:
+                return
+            if step.output_data is None:
+                continue
+            self._total_artifact_bytes = max(
+                0, self._total_artifact_bytes - len(step.output_data),
+            )
+            step.output_data = None
+            step.output_evicted = True
+
 
 def build_batches_router(runner: BatchRunner) -> APIRouter:
     """Build the FastAPI router exposing `/v1/batches` endpoints."""
     router = APIRouter()
 
     def _principal(request: Request) -> Any:
-        return getattr(request.state, "auth_principal", None)
+        return require_admitted_principal(request)
 
     @router.post("/v1/batches")
     async def create_batch(request: Request) -> JSONResponse:

@@ -27,6 +27,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
+from urllib.parse import urlsplit
 
 HEADER_FILE = "muse.yaml"
 
@@ -177,8 +178,14 @@ def _requirements(value: Any, where: str) -> tuple[str, ...]:
                 where,
                 f"{item!r} is not a valid PEP 508 requirement: {exc}",
             ) from None
-        if parsed.url is not None and parsed.url.strip().lower().startswith("file:"):
-            raise _fail(where, f"{item!r} must not use a local file:// URL")
+        if parsed.url is not None:
+            scheme = urlsplit(parsed.url.strip()).scheme.lower()
+            if scheme == "file" or scheme.endswith("+file"):
+                raise _fail(where, f"{item!r} must not use a local file URL")
+            raise _fail(
+                where,
+                f"{item!r} must not use a direct URL requirement",
+            )
     return items
 
 

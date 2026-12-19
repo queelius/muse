@@ -19,12 +19,16 @@ from __future__ import annotations
 
 import copy
 import ast
+from collections.abc import Sequence
 import functools
 import hashlib
+import importlib.abc
+import importlib.machinery
 import importlib.util
 import logging
 import re
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
@@ -711,6 +715,7 @@ def discover_hf_plugins(dirs: list[Path]) -> list[dict]:
     across machines.
     """
     found: list[dict] = []
+    tag_sources: dict[str, Path] = {}
     for d in dirs:
         if not d or not d.is_dir():
             continue
@@ -740,11 +745,83 @@ def discover_hf_plugins(dirs: list[Path]) -> list[dict]:
                     hf_py, missing,
                 )
                 continue
+            tag = plugin.get("modality")
+            if not isinstance(tag, str) or not tag:
+                logger.warning(
+                    "skipping HF plugin %s: invalid modality %r", hf_py, tag,
+                )
+                continue
+            if tag in tag_sources:
+                logger.warning(
+                    "HF plugin modality %r already discovered at %s; keeping that one, "
+                    "skipping duplicate at %s",
+                    tag, tag_sources[tag], hf_py,
+                )
+                continue
+            tag_sources[tag] = hf_py
             found.append(plugin)
     return sorted(found, key=lambda p: (p["priority"], p["modality"]))
 
 
 _NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
+
+
+class _NoBytecodeSourceFileLoader(importlib.machinery.SourceFileLoader):
+    """SourceFileLoader that never writes ``__pycache__/*.pyc`` files."""
+
+    def set_data(self, path: str, data: bytes, *, _mode: int = 0o666) -> None:
+        return None
+
+
+class _ExternalPackageNoBytecodeFinder(importlib.abc.MetaPathFinder):
+    """Load submodules of external Muse packages without writing bytecode."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._roots: dict[str, Path] = {}
+
+    def register(self, mod_name: str, pkg_dir: Path) -> None:
+        with self._lock:
+            self._roots[mod_name] = pkg_dir
+            if self not in sys.meta_path:
+                sys.meta_path.insert(0, self)
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: Any = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        root_name = fullname.partition(".")[0]
+        with self._lock:
+            if root_name not in self._roots:
+                return None
+        if not path:
+            return None
+        tail = fullname.rpartition(".")[2]
+        for entry in path:
+            base = Path(entry)
+            pkg_init = base / tail / "__init__.py"
+            if pkg_init.is_file():
+                loader = _NoBytecodeSourceFileLoader(fullname, str(pkg_init))
+                return importlib.util.spec_from_file_location(
+                    fullname,
+                    pkg_init,
+                    loader=loader,
+                    submodule_search_locations=[str(base / tail)],
+                )
+            mod_file = base / f"{tail}.py"
+            if mod_file.is_file():
+                loader = _NoBytecodeSourceFileLoader(fullname, str(mod_file))
+                return importlib.util.spec_from_file_location(
+                    fullname,
+                    mod_file,
+                    loader=loader,
+                )
+        return None
+
+
+_EXTERNAL_NO_BYTECODE_FINDER = _ExternalPackageNoBytecodeFinder()
 
 
 def _mangled_module_name(prefix: str, *parts: str, path: Path) -> str:
@@ -762,10 +839,16 @@ def _load_hf_plugin_script(path: Path) -> Any:
     """Import hf.py as a single-file module. Bypasses package __init__.py.
 
     The mangled module name avoids sys.modules collisions when multiple
-    modalities each ship a hf.py.
+    modalities each ship a hf.py. External plugins use a no-bytecode loader so
+    importing never pollutes immutable package checkouts with ``__pycache__``.
     """
     mod_name = _mangled_module_name("_muse_hf_plugin", path.parent.name, path=path)
-    spec = importlib.util.spec_from_file_location(mod_name, path)
+    loader = (
+        _NoBytecodeSourceFileLoader(mod_name, str(path))
+        if _canonical_module_name(path) is None
+        else None
+    )
+    spec = importlib.util.spec_from_file_location(mod_name, path, loader=loader)
     if spec is None or spec.loader is None:
         raise ImportError(f"could not load spec for {path}")
     module = importlib.util.module_from_spec(spec)
@@ -804,13 +887,13 @@ def _load_script(path: Path) -> Any:
         return importlib.import_module(canonical)
 
     # Non-canonical (external user/env dir): fall back to the
-    # spec_from_file_location approach with a mangled name. These
-    # scripts by design DON'T have a canonical parent chain; the
-    # mangled name avoids sys.modules collisions with real modules.
+    # spec_from_file_location approach with a mangled name and no-bytecode
+    # loader so external checkouts are never mutated with __pycache__.
     mod_name = _mangled_module_name(
         "_muse_discover", path.parent.name, path.stem, path=path,
     )
-    spec = importlib.util.spec_from_file_location(mod_name, path)
+    loader = _NoBytecodeSourceFileLoader(mod_name, str(path))
+    spec = importlib.util.spec_from_file_location(mod_name, path, loader=loader)
     if spec is None or spec.loader is None:
         raise ImportError(f"could not load spec for {path}")
     module = importlib.util.module_from_spec(spec)
@@ -849,23 +932,24 @@ def _load_package(pkg_dir: Path) -> Any:
         "_muse_discover_mod", pkg_dir.parent.name, pkg_dir.name, path=pkg_dir,
     )
     init_py = pkg_dir / "__init__.py"
+    external = _canonical_module_name(pkg_dir) is None
+    loader = (
+        _NoBytecodeSourceFileLoader(mod_name, str(init_py))
+        if external
+        else None
+    )
+    if external:
+        _EXTERNAL_NO_BYTECODE_FINDER.register(mod_name, pkg_dir)
     spec = importlib.util.spec_from_file_location(
         mod_name,
         init_py,
+        loader=loader,
         submodule_search_locations=[str(pkg_dir)],
     )
     if spec is None or spec.loader is None:
         raise ImportError(f"could not load spec for {pkg_dir}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
-    external = _canonical_module_name(pkg_dir) is None
-    prev_dont_write = sys.dont_write_bytecode
-    if external:
-        sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        if external:
-            sys.dont_write_bytecode = prev_dont_write
+    spec.loader.exec_module(module)
     return module
 

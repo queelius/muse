@@ -59,7 +59,10 @@ async def _wait_until(predicate, *, timeout: float = 3.0) -> None:
 
 
 def _make_app(runner: BatchRunner) -> FastAPI:
+    from muse.core.auth_middleware import AuthAdmissionMiddleware
+
     app = FastAPI()
+    app.add_middleware(AuthAdmissionMiddleware)
     app.include_router(build_batches_router(runner))
     return app
 
@@ -698,7 +701,15 @@ class TestGatewaySharedQueue:
 
 @pytest.fixture(autouse=True)
 def _open_for_batch_tests(monkeypatch):
+    from muse.core import config
+    from muse.core.auth import reset_policy_cache
+
     monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
+    config.reset_config()
+    reset_policy_cache()
+    yield
+    config.reset_config()
+    reset_policy_cache()
 
 
 class TestGatewaySubmitWiring:
@@ -812,4 +823,219 @@ class TestBatchStepHardening:
             assert "authorization" not in {k.lower() for k in seen_headers[0]}
         finally:
             await runner.shutdown()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            "/v1/audio/speech/voices/narrator%2Faudio",
+            "/v1/audio/speech/voices/narrator%2faudio",
+            "/v1/audio/speech/voices/%2e%2e/speech",
+            "/v1//audio/speech",
+            "/v1/audio/./speech",
+            "/v1/audio\\speech",
+            "/v1/audio/speech\x00",
+        ],
+    )
+    async def test_percent_encoded_and_non_canonical_paths_rejected_before_auth(
+        self, bad_path: str,
+    ):
+        from muse.core.auth import Principal, parse_scope
+
+        dispatched: list[DispatchRequest] = []
+
+        async def dispatch(req: DispatchRequest) -> DispatchResult:
+            dispatched.append(req)
+            return _ok()
+
+        runner = BatchRunner(dispatch_fn=dispatch)
+        limited_principal = Principal(
+            id="tok_voice_meta",
+            name="voice-meta",
+            kind="token",
+            scope=parse_scope("batches | GET /v1/audio/speech/voices/{name}"),
+        )
+        try:
+            with pytest.raises(Exception) as exc:
+                await runner.submit(
+                    {"steps": [{"id": "s1", "method": "GET", "path": bad_path}]},
+                    principal=limited_principal,
+                )
+            assert getattr(exc.value, "status", None) == 400
+            assert getattr(exc.value, "code", None) == "invalid_path"
+            assert dispatched == []
+        finally:
+            await runner.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_asgi_dispatcher_asserts_scope_path_matches_request_path(self):
+        downstream = FastAPI()
+
+        @downstream.get("/v1/audio/speech/voices/{name}/audio")
+        async def voice_audio(name: str):
+            return {"voice": name}
+
+        dispatch = make_asgi_dispatcher(downstream)
+        with pytest.raises(AssertionError, match="path mismatch"):
+            await dispatch(
+                DispatchRequest(
+                    method="GET",
+                    path="/v1/audio/speech/voices/narrator%2Faudio",
+                )
+            )
+
+    @pytest.mark.asyncio
+    async def test_streaming_step_output_cap_aborts_early_and_unwinds_cleanup(self):
+        from starlette.responses import StreamingResponse
+
+        downstream = FastAPI()
+        chunks_yielded = 0
+        cleanup_ran = False
+
+        class _TrackedStreamingResponse(StreamingResponse):
+            async def __call__(self, scope, receive, send):
+                nonlocal cleanup_ran
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    cleanup_ran = True
+
+        @downstream.post("/v1/chat/completions")
+        async def stream_large():
+            async def gen():
+                nonlocal chunks_yielded
+                for _ in range(100):
+                    chunks_yielded += 1
+                    yield b"x" * 100
+            return _TrackedStreamingResponse(gen(), media_type="text/event-stream")
+
+        @downstream.post("/v1/audio/speech")
+        async def declared_large():
+            return Response(content=b"a" * 512, status_code=200, media_type="audio/wav")
+
+        @downstream.post("/v1/images/generations")
+        async def huge_error():
+            async def gen():
+                for _ in range(20):
+                    yield b"E" * 100
+            return StreamingResponse(gen(), status_code=500, media_type="text/plain")
+
+        runner = BatchRunner(
+            dispatch_fn=make_asgi_dispatcher(downstream, max_step_output_bytes=256),
+            check_route=_any_route,
+            max_step_output_bytes=256,
+        )
+        try:
+            batch = await runner.submit({
+                "steps": [
+                    {"id": "stream", "path": "/v1/chat/completions", "body": {}},
+                    {"id": "declared", "path": "/v1/audio/speech", "body": {}},
+                    {"id": "err500", "path": "/v1/images/generations", "body": {}},
+                ],
+            })
+            await _wait_until(lambda: batch.is_terminal)
+            assert cleanup_ran is True
+            # Generator aborted as soon as cumulative bytes exceeded 256 (3 chunks of 100),
+            # never buffering all 100 chunks.
+            assert chunks_yielded <= 4
+            for sid in ("stream", "declared", "err500"):
+                step = batch.steps_by_id[sid]
+                assert step.state == "failed"
+                assert step.output_data is None
+                assert step.error_detail is not None
+                assert step.error_detail["code"] == "step_output_too_large"
+            assert runner._total_artifact_bytes == 0
+        finally:
+            await runner.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_pinned_files_artifacts_cannot_exceed_max_artifact_bytes(self):
+        allow_gate = asyncio.Event()
+
+        async def dispatch(req: DispatchRequest) -> DispatchResult:
+            if req.step_id == "gate":
+                await allow_gate.wait()
+                return _ok(b"{}")
+            return DispatchResult(200, "application/octet-stream", b"B" * 60)
+
+        runner = _runner(dispatch, max_artifact_bytes=100)
+        try:
+            batch = await runner.submit({
+                "steps": [
+                    {"id": "u1", "path": "/v1/audio/speech"},
+                    {"id": "u2", "path": "/v1/audio/speech"},
+                    {"id": "u3", "path": "/v1/audio/speech"},
+                    {"id": "gate", "path": "/v1/audio/speech"},
+                    {
+                        "id": "sink",
+                        "path": "/v1/audio/transcriptions",
+                        "depends_on": ["gate"],
+                        "files": {
+                            "f1": {"from_step": "u1"},
+                            "f2": {"from_step": "u2"},
+                            "f3": {"from_step": "u3"},
+                        },
+                    },
+                ],
+            })
+            await _wait_until(
+                lambda: all(
+                    batch.steps_by_id[s].state == "done" for s in ("u1", "u2", "u3")
+                )
+            )
+            assert runner._total_artifact_bytes <= 100
+            evicted = [
+                s for s in ("u1", "u2", "u3") if batch.steps_by_id[s].output_evicted
+            ]
+            assert len(evicted) >= 2
+
+            allow_gate.set()
+            await _wait_until(lambda: batch.is_terminal)
+            assert batch.steps_by_id["sink"].state == "failed"
+            assert "evicted" in (batch.steps_by_id["sink"].error or "")
+        finally:
+            await runner.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_cancel_vs_completion_race_keeps_step_cancelled(self):
+        dispatched = asyncio.Event()
+        release = asyncio.Event()
+
+        async def dispatch(req: DispatchRequest) -> DispatchResult:
+            dispatched.set()
+            await release.wait()
+            return DispatchResult(200, "application/json", b'{"ok": true}')
+
+        runner = _runner(dispatch)
+        try:
+            batch = await runner.submit({
+                "steps": [{"id": "race", "path": "/v1/audio/speech"}],
+            })
+            await dispatched.wait()
+            # Resume dispatch so _run_step is scheduled to resume with a result,
+            # then immediately mark cancelled before _run_step gets its next turn.
+            release.set()
+            runner.cancel_batch(batch.batch_id)
+            await _wait_until(lambda: runner._step_tasks == {})
+            assert batch.steps_by_id["race"].state == "cancelled"
+            assert batch.steps_by_id["race"].output_data is None
+            assert batch.state == "cancelled"
+            assert runner._total_artifact_bytes == 0
+        finally:
+            await runner.shutdown()
+
+    def test_build_batches_router_fails_closed_without_admission_middleware(self):
+        from fastapi.testclient import TestClient
+
+        runner = _runner(lambda _r: asyncio.sleep(0))
+        bare = FastAPI()
+        bare.include_router(build_batches_router(runner))
+        with TestClient(bare) as client:
+            r_get = client.get("/v1/batches")
+            assert r_get.status_code == 403
+            r_post = client.post(
+                "/v1/batches",
+                json={"steps": [{"path": "/v1/audio/speech"}]},
+            )
+            assert r_post.status_code == 403
 

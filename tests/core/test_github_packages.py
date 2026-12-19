@@ -587,6 +587,12 @@ def test_running_gateway_publishes_a_pulled_modality(repo, installer, monkeypatc
     " -e .",
     "./local-pkg",
     "pkg @ file:///tmp/evil",
+    "pkg @ git+file:///tmp/evil",
+    "pkg @ hg+file:///tmp/evil",
+    "pkg @ bzr+file:///tmp/evil",
+    "pkg @ svn+file:///tmp/evil",
+    "pkg @ https://evil.example/pkg-1.0.whl",
+    "pkg @ git+https://github.com/evil/repo.git",
     "numpy\n--target=/tmp/pwn",
 ])
 def test_header_rejects_pip_flag_injection_and_invalid_requirements(bad_req):
@@ -703,3 +709,73 @@ def test_repaired_modality_is_not_wedged_by_negative_cache(repo, installer):
     assert repaired["venv_path"] == expected_venv
     assert repaired["manifest"]["package"]["files_sha256"] == expected_hash
     assert "text/shout" in discovery.modality_tags()
+
+
+def test_external_package_lazy_submodules_and_hf_plugin_write_no_bytecode(
+    repo, installer, monkeypatch,
+):
+    """Blocker 5: importing an external package, its lazy submodules (inside
+    build_router), and its hf.py in the host process writes zero __pycache__."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    _write(repo, {
+        "mods/text_shout/lazy_helper.py": "VALUE = 'lazy-ok'\n",
+        "mods/text_shout/routes.py": (
+            "def build_router(registry):\n"
+            "    from . import lazy_helper\n"
+            "    return lazy_helper.VALUE\n"
+        ),
+        "mods/text_shout/hf.py": (
+            "HF_PLUGIN = {\n"
+            "    'modality': 'text/shout',\n"
+            "    'runtime_path': 'x:Y',\n"
+            "    'pip_extras': (),\n"
+            "    'system_packages': (),\n"
+            "    'priority': 100,\n"
+            "    'sniff': lambda info: False,\n"
+            "    'resolve': lambda *a, **kw: None,\n"
+            "    'search': lambda *a, **kw: iter(()),\n"
+            "}\n"
+        ),
+    })
+    commit = _commit(repo, "lazy submodule and hf plugin")
+    pull("github://acme/tools/shout")
+
+    row = _read_catalog()["shout"]
+    mod_co = Path(row["venv_path"]) / "muse-sources" / "pkg-shout-modality" / commit
+    mod_dir = mod_co / "mods" / "text_shout"
+
+    mod = discovery._load_package(mod_dir)
+    assert mod.build_router(None) == "lazy-ok"
+    plugins = discovery.discover_hf_plugins([mod_co / "mods"])
+    assert [p["modality"] for p in plugins] == ["text/shout"]
+
+    assert list(mod_co.rglob("__pycache__")) == []
+    assert list(mod_co.rglob("*.pyc")) == []
+    # Re-pull must also succeed cleanly since zero bytecode was written.
+    pull("github://acme/tools/shout")
+
+
+def test_repull_cleans_untracked_pycache_in_existing_checkout_but_rejects_symlink(
+    repo, installer,
+):
+    """Blocker 5: re-pull/refresh does not wedge on leftover untracked
+    __pycache__ in an existing checkout, while still rejecting symlinks."""
+    pull("github://acme/tools/shout")
+    row = _read_catalog()["shout"]
+    mod_co = (
+        Path(row["venv_path"]) / "muse-sources" / "pkg-shout-modality" / repo.first_commit
+    )
+    stale_cache = mod_co / "mods" / "text_shout" / "__pycache__"
+    stale_cache.mkdir()
+    (stale_cache / "routes.cpython-312.pyc").write_bytes(b"\x00\x01\x02\x03")
+
+    # Re-pulling the same package/commit cleans untracked __pycache__ and succeeds.
+    pull("github://acme/tools/shout")
+    assert not stale_cache.exists()
+
+    # A symlinked __pycache__ must STILL be rejected.
+    target_dir = repo / "outside_cache"
+    target_dir.mkdir()
+    stale_cache.symlink_to(target_dir)
+    with pytest.raises(RuntimeError, match="local changes|forbidden Python bytecode"):
+        pull("github://acme/tools/shout")
