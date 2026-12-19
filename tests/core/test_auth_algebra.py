@@ -105,8 +105,12 @@ class TestEndpointUniverse:
             ("GET", "/llms.txt"),
             ("GET", "/v1/capabilities"),
             ("GET", "/openapi.json"),
+            ("GET", "/docs"),
+            ("GET", "/redoc"),
             ("GET", "/v1/models"),
             ("GET", "/dashboard"),
+            ("GET", "/dashboard/{asset}"),
+            ("GET", "/dashboard/themes/{theme}"),
             ("GET", "/favicon.ico"),
         ):
             assert expected in disc
@@ -185,33 +189,41 @@ class TestEndpointUniverse:
 
     def test_classify_endpoint_static_template_and_live_paths(self):
         assert classify_endpoint("get", "/health") == Endpoint("GET", "/health", "discovery")
+        assert classify_endpoint("GET", "/docs") == Endpoint("GET", "/docs", "discovery")
+        assert classify_endpoint("GET", "/redoc") == Endpoint("GET", "/redoc", "discovery")
+        assert classify_endpoint("GET", "/dashboard/base.css") == Endpoint(
+            "GET", "/dashboard/{asset}", "discovery"
+        )
+        assert classify_endpoint("GET", "/dashboard/themes/dark.css") == Endpoint(
+            "GET", "/dashboard/themes/{theme}", "discovery"
+        )
         assert classify_endpoint("POST", "/v1/audio/speech/") == Endpoint(
             "POST", "/v1/audio/speech", "inference", "audio/speech"
         )
         assert classify_endpoint("GET", "/v1/audio/speech/voices/narrator") == Endpoint(
-            "GET", "/v1/audio/speech/voices/narrator", "inference", "audio/speech"
+            "GET", "/v1/audio/speech/voices/{name}", "inference", "audio/speech"
         )
         assert classify_endpoint(
             "GET", "/v1/audio/speech/voices/narrator/audio"
         ) == Endpoint(
-            "GET", "/v1/audio/speech/voices/narrator/audio", "inference", "audio/speech"
+            "GET", "/v1/audio/speech/voices/{name}/audio", "inference", "audio/speech"
         )
         assert classify_endpoint("DELETE", "/v1/audio/speech/voices/narrator") == Endpoint(
-            "DELETE", "/v1/audio/speech/voices/narrator", "inference", "audio/speech"
+            "DELETE", "/v1/audio/speech/voices/{name}", "inference", "audio/speech"
         )
         assert classify_endpoint(
             "GET", "/v1/batches/batch-42/steps/step-1/output?raw=1"
         ) == Endpoint(
-            "GET", "/v1/batches/batch-42/steps/step-1/output", "batches"
+            "GET", "/v1/batches/{batch_id}/steps/{step_id}/output", "batches"
         )
         assert classify_endpoint("GET", "/v1/telemetry/logs/kokoro-82m") == Endpoint(
-            "GET", "/v1/telemetry/logs/kokoro-82m", "telemetry"
+            "GET", "/v1/telemetry/logs/{model}", "telemetry"
         )
         assert classify_endpoint("POST", "/v1/admin/models/kokoro-82m/enable") == Endpoint(
-            "POST", "/v1/admin/models/kokoro-82m/enable", "admin"
+            "POST", "/v1/admin/models/{model_id}/enable", "admin"
         )
         assert classify_endpoint("DELETE", "/v1/auth/tokens/tok_deadbeef1234") == Endpoint(
-            "DELETE", "/v1/auth/tokens/tok_deadbeef1234", "auth"
+            "DELETE", "/v1/auth/tokens/{token_id}", "auth"
         )
         # Unlisted prefix fallbacks
         assert classify_endpoint("GET", "/v1/admin/memory").group == "admin"
@@ -321,7 +333,7 @@ class TestScopeAlgebra:
             "* - (admin - telemetry)",
             "~(admin | telemetry) & ~DELETE",
             "inference - (modality:image/* | modality:video/*)",
-            "POST /v1/audio/speech | GET /v1/audio/speech/voices*",
+            "POST /v1/audio/speech | GET /v1/audio/speech/voices/{name}",
             "~POST /v1/3d/from-image",
         ]
         for raw in expressions:
@@ -350,39 +362,39 @@ class TestScopeAlgebra:
         assert speech_only.matches(classify_endpoint("GET", "/v1/audio/speech/voices/alice"))
         assert not speech_only.matches(classify_endpoint("POST", "/v1/audio/transcriptions"))
 
-    def test_route_patterns_concrete_template_and_globs(self):
+    def test_exact_route_templates_and_rejection_of_wildcards_and_unknowns(self):
         # Method-prefixed exact route
         tts = parse_scope("POST /v1/audio/speech")
         assert tts.matches(classify_endpoint("POST", "/v1/audio/speech"))
         assert not tts.matches(classify_endpoint("GET", "/v1/audio/speech"))
         assert not tts.matches(classify_endpoint("POST", "/v1/audio/transcriptions"))
 
-        # Method-prefixed glob route
-        voices_get = parse_scope("GET /v1/audio/speech/voices*")
-        assert voices_get.matches(classify_endpoint("GET", "/v1/audio/speech/voices"))
-        assert voices_get.matches(classify_endpoint("GET", "/v1/audio/speech/voices/narrator"))
-        assert voices_get.matches(classify_endpoint("GET", "/v1/audio/speech/voices/{name}"))
-        assert not voices_get.matches(classify_endpoint("DELETE", "/v1/audio/speech/voices/narrator"))
-
-        # Bare path glob matches all methods
-        audio_all = parse_scope("/v1/audio/*")
-        assert audio_all.matches(classify_endpoint("POST", "/v1/audio/speech"))
-        assert audio_all.matches(classify_endpoint("DELETE", "/v1/audio/speech/voices/narrator"))
-        assert not audio_all.matches(classify_endpoint("POST", "/v1/images/generations"))
-
-        # Template pattern matches concrete live paths (single segment only)
+        # Exact template route matches concrete live paths mapped by classify_endpoint
         tpl = parse_scope("GET /v1/audio/speech/voices/{name}")
         assert tpl.matches(classify_endpoint("GET", "/v1/audio/speech/voices/narrator"))
         assert tpl.matches(classify_endpoint("GET", "/v1/audio/speech/voices/alice"))
         assert not tpl.matches(classify_endpoint("GET", "/v1/audio/speech/voices/narrator/audio"))
+        assert not tpl.matches(classify_endpoint("DELETE", "/v1/audio/speech/voices/narrator"))
 
-        # Concrete pattern narrows live traffic AND stays non-empty against U's template
-        concrete = parse_scope("GET /v1/audio/speech/voices/narrator")
-        assert concrete.matches(classify_endpoint("GET", "/v1/audio/speech/voices/narrator"))
-        assert not concrete.matches(classify_endpoint("GET", "/v1/audio/speech/voices/alice"))
-        assert not concrete.is_empty()  # matches /v1/audio/speech/voices/{name} in U
+        # Bare exact route matches all methods defined for that route template
+        voices_all = parse_scope("/v1/audio/speech/voices/{name}")
+        assert voices_all.matches(classify_endpoint("GET", "/v1/audio/speech/voices/narrator"))
+        assert voices_all.matches(classify_endpoint("DELETE", "/v1/audio/speech/voices/narrator"))
 
-        # Hyphenated paths parse without breaking on '-'
+        # Wildcard route patterns and concrete sub-paths inside {param} are rejected
+        for bad in (
+            "GET /v1/audio/speech/voices*",
+            "/v1/audio/*",
+            "GET /v1/audio/speech/voices/???",
+            "GET /v1/audio/speech/voices/[a-z]*",
+            "GET /v1/audio/speech/voices/narrator",
+            "POST /v1/does/not/exist",
+            "DELETE /v1/audio/speech",
+        ):
+            with pytest.raises(ScopeSyntaxError):
+                parse_scope(bad)
+
+        # Hyphenated exact paths parse without breaking on '-'
         hyphen = parse_scope("POST /v1/3d/from-image | POST /v1/telemetry/logs-ticket | GET /llms.txt")
         assert hyphen.matches(classify_endpoint("POST", "/v1/3d/from-image"))
         assert hyphen.matches(classify_endpoint("POST", "/v1/telemetry/logs-ticket"))

@@ -288,8 +288,7 @@ def _filter_capabilities_for_principal(doc: dict, principal: Any) -> dict:
     Universal, anonymous, and invalid callers keep the public view (with
     private options already omitted when inference is not granted). Valid
     non-universal scoped tokens see only modalities, routes, models, and links
-    they may use. A templated route is kept when the scope reaches any path
-    under it (``principal.may_use``), since the caller can call some of it.
+    they are allowed to call.
     """
     if principal is None or getattr(principal, "kind", None) not in ("token", "derived"):
         return doc
@@ -301,7 +300,7 @@ def _filter_capabilities_for_principal(doc: dict, principal: Any) -> dict:
         tag = mod.get("modality")
         routes = [
             r for r in (mod.get("routes") or ())
-            if principal.may_use(
+            if principal.allows(
                 classify_endpoint(
                     str(r.get("method") or "POST"),
                     str(r.get("path") or "/"),
@@ -329,7 +328,7 @@ def _filter_capabilities_for_principal(doc: dict, principal: Any) -> dict:
             path = url.split("?", 1)[0]
             method = "POST" if key in ("batches", "auth_derive") else "GET"
             ep = classify_endpoint(method, path)
-            if ep.group == "discovery" or principal.may_use(ep):
+            if ep.group == "discovery" or principal.allows(ep):
                 kept_links[key] = url
         doc["server"]["links"] = kept_links
     return doc

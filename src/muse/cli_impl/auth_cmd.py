@@ -29,17 +29,13 @@ from muse.core.auth import (
 )
 
 
-def _endpoint_dict(ep: Endpoint, *, partial: bool = False) -> dict[str, Any]:
-    out: dict[str, Any] = {
+def _endpoint_dict(ep: Endpoint) -> dict[str, Any]:
+    return {
         "method": ep.method,
         "path": ep.path,
         "group": ep.group,
         "modality": ep.modality,
     }
-    if partial:
-        # The scope names only some paths of this templated route.
-        out["partial"] = True
-    return out
 
 
 def _fmt_timestamp(ts: float | None) -> str | None:
@@ -85,7 +81,6 @@ def _explain_command(
 
     universe = endpoint_universe()
     reachable = scope.evaluate(universe)
-    partial = scope.partial(universe)
     matched = [ep for ep in universe if ep in reachable]
     groups = sorted({ep.group for ep in matched})
     modalities = sorted({ep.modality for ep in matched if ep.modality is not None})
@@ -100,7 +95,7 @@ def _explain_command(
         "count": len(matched),
         "groups": groups,
         "modalities": modalities,
-        "endpoints": [_endpoint_dict(ep, partial=ep in partial) for ep in matched],
+        "endpoints": [_endpoint_dict(ep) for ep in matched],
     }
 
     if as_json:
@@ -115,10 +110,6 @@ def _explain_command(
     typer.echo(f"Expression: {expr}")
     typer.echo(f"Canonical:  {scope.raw}")
     typer.echo(f"Endpoints:  {len(matched)} / {len(universe)}{qualifier}")
-    if partial:
-        typer.echo(
-            f"Partial:    {len(partial)} (marked ~: only some paths of the route)"
-        )
     if groups:
         typer.echo(f"Groups:     {', '.join(groups)}")
     if modalities:
@@ -137,8 +128,7 @@ def _explain_command(
         typer.echo(f"[{group}] ({len(eps)})")
         for ep in eps:
             mod_suffix = f"  [{ep.modality}]" if ep.modality else ""
-            mark = "~" if ep in partial else " "
-            typer.echo(f" {mark}{ep.method:<6} {ep.path}{mod_suffix}")
+            typer.echo(f"  {ep.method:<6} {ep.path}{mod_suffix}")
 
 
 def _check_command(

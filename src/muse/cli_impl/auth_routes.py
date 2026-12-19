@@ -58,17 +58,13 @@ def _caller_principal(request: Request, policy: AuthPolicy) -> Principal:
     )
 
 
-def _endpoint_dict(ep: Endpoint, *, partial: bool = False) -> dict[str, Any]:
-    out: dict[str, Any] = {
+def _endpoint_dict(ep: Endpoint) -> dict[str, Any]:
+    return {
         "method": ep.method,
         "path": ep.path,
         "group": ep.group,
         "modality": ep.modality,
     }
-    if partial:
-        # The scope names only some paths of this templated route.
-        out["partial"] = True
-    return out
 
 
 def _principal_dict(principal: Principal) -> dict[str, Any]:
@@ -122,7 +118,6 @@ def build_auth_router(
 
         universe = endpoint_universe()
         reachable = principal.scope.evaluate(universe)
-        partial = principal.scope.partial(universe)
         matched = [ep for ep in universe if ep in reachable]
         modalities = sorted({ep.modality for ep in matched if ep.modality is not None})
         groups = sorted({ep.group for ep in matched})
@@ -135,9 +130,7 @@ def build_auth_router(
                 "universal": principal.is_universal(universe),
                 "modalities": modalities,
                 "groups": groups,
-                "endpoints": [
-                    _endpoint_dict(ep, partial=ep in partial) for ep in matched
-                ],
+                "endpoints": [_endpoint_dict(ep) for ep in matched],
             },
         )
 
