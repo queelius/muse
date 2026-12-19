@@ -24,6 +24,7 @@ from muse.core import config
 from muse.core.disconnect import ClientDisconnected, unless_disconnected
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.core.server import is_cuda_oom
 from muse.modalities.decision_evaluation import validation
 from muse.modalities.decision_evaluation.codec import (
     encode_batch_response,
@@ -184,6 +185,8 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 "the decision backend produced an invalid result",
             )
         except Exception as exc:  # noqa: BLE001
+            if is_cuda_oom(exc):
+                raise
             # Type only: native messages can carry paths or user text.
             logger.error(
                 "decision backend %s raised %s", backend.model_id, type(exc).__name__,
@@ -238,6 +241,8 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 "the decision backend produced an invalid result",
             )
         except Exception as exc:  # noqa: BLE001
+            if is_cuda_oom(exc):
+                raise
             # Type only: native messages can carry paths or user text.
             logger.error(
                 "decision backend %s raised %s", backend.model_id, type(exc).__name__,

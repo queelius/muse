@@ -37,13 +37,13 @@ def _fake_backend(supported=None):
     return backend
 
 
-def _make_client(backend, manifest=None):
+def _make_client(backend, manifest=None, *, raise_server_exceptions: bool = True):
     reg = ModalityRegistry()
     if manifest is None:
         manifest = {"model_id": "m2m100-418m"}
     reg.register(MODALITY, backend, manifest=manifest)
     app = create_app(registry=reg, routers={MODALITY: build_router(reg)})
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 class TestScalarListSymmetry:
@@ -181,22 +181,32 @@ class TestErrors:
     def test_backend_exception_returns_generic_500_without_leaking_details(self):
         backend = _fake_backend()
         backend.translate.side_effect = RuntimeError(
-            "CUDA out of memory at /internal/path/model.py:123"
+            "secret failure at /internal/path/model.py:123"
         )
-        client = _make_client(backend)
+        client = _make_client(backend, raise_server_exceptions=False)
         r = client.post(
             "/v1/translate", json={"q": "hi", "source": "en", "target": "es"},
         )
         assert r.status_code == 500
         body = r.json()
         assert body["error"]["code"] == "internal_error"
-        # The raw exception text (which can carry CUDA/filesystem detail)
-        # must never reach the client; only a generic message does.
-        assert "CUDA out of memory" not in r.text
+        assert "secret failure" not in r.text
         assert "/internal/path/model.py" not in r.text
-        assert body["error"]["message"] == (
-            "translation backend failed; see server logs"
+
+    def test_cuda_oom_propagates_as_503_without_leaking_details(self):
+        backend = _fake_backend()
+        backend.translate.side_effect = RuntimeError(
+            "CUDA out of memory at /internal/path/model.py:123"
         )
+        client = _make_client(backend, raise_server_exceptions=False)
+        r = client.post(
+            "/v1/translate", json={"q": "hi", "source": "en", "target": "es"},
+        )
+        assert r.status_code == 503
+        body = r.json()
+        assert body["error"]["code"] == "cuda_oom"
+        assert body["error"]["retryable"] is True
+        assert "/internal/path/model.py" not in r.text
 
     def test_unknown_model_returns_404(self):
         client = _make_client(_fake_backend())

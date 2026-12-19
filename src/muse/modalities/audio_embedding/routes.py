@@ -25,7 +25,6 @@ ModelNotFoundError; 400/413/415 use error_response() so the bare
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 
 from fastapi import APIRouter, File, Form, UploadFile
@@ -34,6 +33,8 @@ from fastapi.responses import JSONResponse
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.core.server import is_cuda_oom
+from muse.modalities._common.inference import offload_call
 from muse.modalities._common.uploads import (
     looks_like_audio_decode_error,
     read_upload,
@@ -114,13 +115,14 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         # backend.embed is sync (transformers forward + librosa decode);
         # offload so a slow inference doesn't block sibling /health,
         # /v1/models, or other in-flight requests on the same worker.
-        def _call():
-            with backend._inference_lock:
-                return backend.embed(audio_bytes_list)
-
         try:
-            result = await asyncio.to_thread(_call)
+            result = await offload_call(
+                lambda: backend.embed(audio_bytes_list),
+                lock=backend._inference_lock,
+            )
         except Exception as e:  # noqa: BLE001
+            if is_cuda_oom(e):
+                raise
             # librosa decode failures map to 415 (same heuristic as
             # audio_transcription); the raw exception text stays in the
             # server log, not the client body.

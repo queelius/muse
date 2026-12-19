@@ -189,9 +189,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             )
         except ValueError as e:
             return error_response(400, "invalid_parameter", str(e))
-        except Exception:  # noqa: BLE001
-            logger.exception("pixelize failed")
-            return error_response(500, "internal_error", "pixelize failed; see server logs")
 
         if response_format == "png":
             return Response(content=out, media_type="image/png")
@@ -293,9 +290,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             out = await _run(backend, _call, list(images.values()))
         except ValueError as e:
             return error_response(400, "invalid_parameter", str(e))
-        except Exception:  # noqa: BLE001
-            logger.exception("autotile failed")
-            return error_response(500, "internal_error", "autotile failed; see server logs")
 
         if response_format == "zip":
             return Response(
@@ -465,10 +459,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             )
         except ValueError as e:
             return error_response(400, "invalid_parameter", str(e))
-        except Exception:  # noqa: BLE001
-            logger.exception("spritesheet failed")
-            return error_response(500, "internal_error",
-                                  "spritesheet failed; see server logs")
 
         if response_format == "png":
             return Response(content=out, media_type="image/png")

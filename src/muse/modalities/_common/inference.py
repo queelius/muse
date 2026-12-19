@@ -1,16 +1,14 @@
 """Route helpers that run synchronous model work off the event loop.
 
-- `run_locked`: run a synchronous backend call off the event loop under the
-  backend's `_inference_lock`; a failure is logged and becomes the opaque
-  500 envelope (backend text can carry paths or driver detail).
 - `check_text_batch` / `cap`: the shared batch-size and per-item length
   caps, read live with `config.get_positive` (0 or a bad value falls back
   to the setting's default instead of rejecting every request).
-- `offload_call`: the one shape every image/video/3D route uses: the
-  backend call AND its output encoding run in a worker thread (through
-  `run_native_offload`), optionally under the backend's inference lock,
-  and the request-owned input images are closed exactly once, after the
-  native work has settled, even when the client disconnects mid-call.
+- `offload_call`: runs a synchronous backend call (and optional output
+  encoding) in a worker thread via `run_native_offload`, optionally under
+  the backend's `_inference_lock`, closing request-owned inputs once
+  native work settles. Backend exceptions (including CUDA OOM) propagate
+  to `muse.core.server.create_app`'s global handler (503 `cuda_oom` or
+  sanitized 500 `internal_error`).
 - `produce_each`: the n-results loop that runs inside such a call: each
   result is produced under the lock, encoded outside it, and its images
   are closed as soon as they are encoded, so a failure part-way through
@@ -19,7 +17,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import threading
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, TypeVar
@@ -32,38 +29,8 @@ from muse.modalities._common.images import close_decoded_images
 from muse.modalities._native_offload import run_native_offload
 
 
-logger = logging.getLogger(__name__)
-
 T = TypeVar("T")
 E = TypeVar("E")
-
-
-async def run_locked(
-    backend: Any,
-    call: Callable[[], Any],
-    *,
-    label: str,
-    message: str,
-    passthrough: tuple[type[BaseException], ...] = (),
-) -> Any:
-    """Return `call()` run off-loop under `backend._inference_lock`.
-
-    On failure, logs `label` with the traceback and returns a 500
-    `internal_error` response carrying `message`; callers return any
-    `JSONResponse` result as-is. Exceptions in `passthrough` (typed errors
-    the route maps itself) are re-raised.
-    """
-    def _locked() -> Any:
-        with backend._inference_lock:
-            return call()
-
-    try:
-        return await asyncio.to_thread(_locked)
-    except passthrough:
-        raise
-    except Exception:  # noqa: BLE001
-        logger.exception("%s failed", label)
-        return error_response(500, "internal_error", message)
 
 
 def cap(key: str) -> Any:

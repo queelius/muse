@@ -506,7 +506,7 @@ def test_moderations_runtime_exception_returns_500():
     reg = ModalityRegistry()
     reg.register(MODALITY, backend, manifest={"model_id": "boom"})
     app = create_app(registry=reg, routers={MODALITY: build_router(reg)})
-    client = TestClient(app)
+    client = TestClient(app, raise_server_exceptions=False)
     r = client.post("/v1/moderations", json={"input": "hello", "model": "boom"})
     assert r.status_code == 500
     body = r.json()

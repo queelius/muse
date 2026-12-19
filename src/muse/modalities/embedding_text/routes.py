@@ -26,11 +26,10 @@ import logging
 from typing import Union
 
 from fastapi import APIRouter
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from muse.core.registry import ModalityRegistry
-from muse.modalities._common.inference import check_dimensions, check_text_batch, run_locked
+from muse.modalities._common.inference import check_dimensions, check_text_batch, offload_call
 from muse.modalities.embedding_text.codec import encode_embedding_list
 
 logger = logging.getLogger(__name__)
@@ -83,12 +82,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         model = registry.get_or_404(MODALITY, req.model)
         if (too_many := check_dimensions(model, req.dimensions)) is not None:
             return too_many
-        result = await run_locked(
-            model, lambda: model.embed(req.input, dimensions=req.dimensions),
-            label="embed", message="embedding backend failed; see server logs",
+        result = await offload_call(
+            lambda: model.embed(req.input, dimensions=req.dimensions),
+            lock=model._inference_lock,
         )
-        if isinstance(result, JSONResponse):
-            return result
 
         return encode_embedding_list(
             result.embeddings, model_id=result.model_id,

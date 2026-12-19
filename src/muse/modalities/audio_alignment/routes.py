@@ -95,13 +95,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             )
         except (UnsupportedAlignmentLanguageError, UnalignableTextError) as exc:
             return error_response(400, "invalid_parameter", str(exc))
-        except Exception:  # noqa: BLE001
-            logger.exception("audio alignment failed")
-            return error_response(
-                500,
-                "internal_error",
-                "audio alignment backend failed; see server logs",
-            )
 
         return JSONResponse(content=encode_audio_alignment(
             result, model_id=backend.model_id,

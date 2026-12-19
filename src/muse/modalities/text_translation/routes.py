@@ -23,7 +23,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
-from muse.modalities._common.inference import cap, run_locked
+from muse.modalities._common.inference import cap, offload_call
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
 from muse.modalities.text_translation.codec import (
@@ -120,12 +120,9 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 )
 
         try:
-            result = await run_locked(
-                backend,
+            result = await offload_call(
                 lambda: backend.translate(texts, source=req.source, target=req.target),
-                label="translate",
-                message="translation backend failed; see server logs",
-                passthrough=(UnsupportedLanguageError,),
+                lock=backend._inference_lock,
             )
         except UnsupportedLanguageError as e:
             # Belt and suspenders: the pre-dispatch check above catches
@@ -137,8 +134,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 400, "invalid_language",
                 _invalid_language_message(e.code, valid),
             )
-        if isinstance(result, JSONResponse):
-            return result
 
         body = shape_response(result.texts, scalar=scalar)
         return JSONResponse(content=body)

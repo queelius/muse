@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
-from muse.modalities._common.inference import cap, check_text_batch, run_locked
+from muse.modalities._common.inference import cap, check_text_batch, offload_call
 from muse.modalities.text_rerank.codec import encode_rerank_response
 
 
@@ -87,12 +87,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
 
         effective_id = backend.model_id
 
-        results = await run_locked(
-            backend, lambda: backend.rerank(req.query, req.documents, req.top_n),
-            label="rerank", message="rerank backend failed; see server logs",
+        results = await offload_call(
+            lambda: backend.rerank(req.query, req.documents, req.top_n),
+            lock=backend._inference_lock,
         )
-        if isinstance(results, JSONResponse):
-            return results
         body = encode_rerank_response(
             results,
             model_id=effective_id,

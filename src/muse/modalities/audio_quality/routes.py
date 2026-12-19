@@ -71,13 +71,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 "unsupported_media_type",
                 "audio decode failed; provide a supported audio file",
             )
-        except Exception:  # noqa: BLE001
-            logger.exception("audio quality assessment failed")
-            return error_response(
-                500,
-                "internal_error",
-                "audio quality backend failed; see server logs",
-            )
 
         return JSONResponse(content=encode_audio_quality(
             result, model_id=backend.model_id,

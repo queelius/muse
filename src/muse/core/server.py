@@ -63,7 +63,7 @@ def app_route_path(request: Request) -> str:
     return path[len(prefix):] if prefix and path.startswith(f"{prefix}/") else path
 
 
-def _is_cuda_oom(exc: BaseException) -> bool:
+def is_cuda_oom(exc: BaseException) -> bool:
     """Return True if ``exc`` is a CUDA/ROCm out-of-memory error.
 
     Import-light: inspects ``sys.modules["torch"]`` only if torch is already
@@ -85,6 +85,9 @@ def _is_cuda_oom(exc: BaseException) -> bool:
         ):
             return True
     return False
+
+
+_is_cuda_oom = is_cuda_oom
 
 
 def _reclaim_cuda_memory() -> None:
@@ -145,7 +148,7 @@ def create_app(
         # matches those specific handlers before an unhandled exception
         # ever reaches this generic one, so this handler only ever sees
         # genuinely unhandled backend/runtime failures.
-        if _is_cuda_oom(exc):
+        if is_cuda_oom(exc):
             _reclaim_cuda_memory()
             logger.warning(
                 "CUDA out of memory in %s %s; reclaimed cache and returning 503",

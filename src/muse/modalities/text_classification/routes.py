@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
-from muse.modalities._common.inference import cap, check_text_batch, run_locked
+from muse.modalities._common.inference import cap, check_text_batch, offload_call
 from muse.modalities.text_classification.codec import (
     encode_classifications, encode_moderations,
     _resolve_safe_labels, _resolve_threshold,
@@ -139,13 +139,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 f"use /v1/text/classifications with candidate_labels",
             )
 
-        results = await run_locked(
-            backend, lambda: backend.classify(req.input),
-            label="moderations classify",
-            message="moderation backend failed; see server logs",
+        results = await offload_call(
+            lambda: backend.classify(req.input),
+            lock=backend._inference_lock,
         )
-        if isinstance(results, JSONResponse):
-            return results
         body = encode_moderations(
             results, model_id=effective_id, threshold=threshold,
             safe_labels=safe_labels,
@@ -217,17 +214,13 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                     f"its runtime does not support classify_zero_shot",
                 )
 
-            results = await run_locked(
-                backend,
+            results = await offload_call(
                 lambda: backend.classify_zero_shot(
                     req.input,
                     candidate_labels=req.candidate_labels,
                     multi_label=req.multi_label,
                 ),
-                label="classify_zero_shot",
-                message=(
-                    "zero-shot classification backend failed; see server logs"
-                ),
+                lock=backend._inference_lock,
             )
         else:
             if not capabilities.get("supports_classification"):
@@ -238,13 +231,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                     f"or use a fine-tuned classifier",
                 )
 
-            results = await run_locked(
-                backend, lambda: backend.classify(req.input),
-                label="classify",
-                message="classification backend failed; see server logs",
+            results = await offload_call(
+                lambda: backend.classify(req.input),
+                lock=backend._inference_lock,
             )
-        if isinstance(results, JSONResponse):
-            return results
 
         body = encode_classifications(
             results, model_id=effective_id, top_k=req.top_k,

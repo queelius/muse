@@ -172,11 +172,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             return error_response(400, "invalid_parameter", str(exc))
         except ValueError as exc:
             return error_response(400, "invalid_parameter", str(exc))
-        except Exception:  # noqa: BLE001
-            logger.exception("audio/process failed")
-            return error_response(
-                500, "internal_error", "audio process backend failed; see server logs",
-            )
 
         if response_format == "audio":
             return Response(content=out, media_type=content_type_for(output_format))

@@ -190,11 +190,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 500, "internal_error",
                 "audio decoder unavailable; see server logs",
             )
-        except Exception:  # noqa: BLE001
-            logger.exception("saving voice failed")
-            return error_response(
-                500, "internal_error", "saving the voice failed; see server logs",
-            )
         return {
             "object": "audio.voice", "model": backend.model_id,
             "name": stored.name,

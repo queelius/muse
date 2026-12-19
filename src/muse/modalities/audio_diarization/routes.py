@@ -85,11 +85,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             return error_response(415, "unsupported_media_type", str(exc))
         except ValueError as exc:
             return error_response(400, "invalid_parameter", str(exc))
-        except Exception:  # noqa: BLE001
-            logger.exception("audio diarization failed")
-            return error_response(
-                500, "internal_error", "audio diarization failed; see server logs",
-            )
 
         return JSONResponse(content=out)
 

@@ -43,14 +43,14 @@ class _FakeAlignmentModel:
         )
 
 
-def _client(backend):
+def _client(backend, *, raise_server_exceptions: bool = True):
     registry = ModalityRegistry()
     registry.register(MODALITY, backend)
     app = create_app(
         registry=registry,
         routers={MODALITY: build_router(registry)},
     )
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def _post(client, *, audio=b"WAV", text="Hello", **data):
@@ -162,6 +162,6 @@ def test_decode_and_backend_errors_are_generic():
     backend.align.side_effect = RuntimeError(
         "decode_forced_alignment returned private backend detail"
     )
-    backend_response = _post(_client(backend))
+    backend_response = _post(_client(backend, raise_server_exceptions=False))
     assert backend_response.status_code == 500
     assert "private backend detail" not in backend_response.text

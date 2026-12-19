@@ -29,6 +29,7 @@ from fastapi.responses import JSONResponse, Response
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.core.server import is_cuda_oom
 from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.uploads import (
     looks_like_audio_decode_error,
@@ -138,6 +139,8 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 "audio decode failed; provide a supported audio file",
             )
         except Exception as e:  # noqa: BLE001
+            if is_cuda_oom(e):
+                raise
             # faster-whisper decodes with PyAV, which raises untyped
             # errors; the fallback heuristic maps those to 415. The raw
             # exception text stays in the server log, not the client body.

@@ -101,11 +101,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             )
         except ValueError as e:
             return error_response(400, "invalid_parameter", str(e))
-        except Exception:  # noqa: BLE001
-            logger.exception("matting failed")
-            return error_response(
-                500, "internal_error", "matting failed; see server logs"
-            )
 
         if fmt == "png":
             return Response(content=out, media_type="image/png")

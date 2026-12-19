@@ -115,11 +115,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             return error_response(415, "unsupported_media_type", str(exc))
         except ValueError as exc:
             return error_response(400, "invalid_parameter", str(exc))
-        except Exception:  # noqa: BLE001
-            logger.exception("audio separation failed")
-            return error_response(
-                500, "internal_error", "audio separation failed; see server logs",
-            )
 
         if resp_fmt == "audio":
             audio_bytes, mime = out

@@ -144,7 +144,7 @@ def test_runtime_exception_returns_500():
     reg = ModalityRegistry()
     reg.register(MODALITY, backend, manifest={"model_id": "broken"})
     app = create_app(registry=reg, routers={MODALITY: build_router(reg)})
-    c = TestClient(app)
+    c = TestClient(app, raise_server_exceptions=False)
     r = c.post(
         "/v1/audio/classifications",
         files={"file": ("a.wav", b"x", "audio/wav")},

@@ -43,7 +43,7 @@ def _fake_backend(*, model_id="stable-audio-open-1.0", samples=4410, sr=44100, c
     return backend
 
 
-def _make_client(backend, capabilities=None):
+def _make_client(backend, capabilities=None, *, raise_server_exceptions: bool = True):
     reg = ModalityRegistry()
     manifest = {
         "model_id": backend.model_id,
@@ -52,7 +52,7 @@ def _make_client(backend, capabilities=None):
     }
     reg.register(MODALITY, backend, manifest=manifest)
     app = create_app(registry=reg, routers={MODALITY: build_router(reg)})
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def test_music_returns_audio_bytes_with_wav_content_type():
@@ -312,8 +312,8 @@ def test_mp3_400_when_pydub_missing():
 def test_internal_error_returns_500_envelope():
     """Backend exception translates to a 500 with OpenAI envelope."""
     backend = _fake_backend()
-    backend.generate.side_effect = RuntimeError("CUDA OOM")
-    client = _make_client(backend)
+    backend.generate.side_effect = RuntimeError("internal model failure")
+    client = _make_client(backend, raise_server_exceptions=False)
     r = client.post("/v1/audio/music", json={"prompt": "x"})
     assert r.status_code == 500
     assert r.json()["error"]["code"] == "internal_error"

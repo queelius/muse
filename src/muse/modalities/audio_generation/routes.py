@@ -15,14 +15,13 @@ import asyncio
 import logging
 
 from fastapi import APIRouter, Response
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
 from muse.modalities._common.fields import MAX_SEED, FieldError, check_capability_range
 from muse.modalities._common.openapi import media_responses
-from muse.modalities._common.inference import run_locked
+from muse.modalities._common.inference import offload_call
 from muse.modalities.audio_generation.codec import (
     UnsupportedFormatError,
     content_type_for,
@@ -152,8 +151,7 @@ async def _handle(registry: ModalityRegistry, req: AudioGenerationRequest, *, ki
     if rejection is not None:
         return error_response(400, "invalid_parameter", rejection)
 
-    result = await run_locked(
-        model,
+    result = await offload_call(
         lambda: model.generate(
             req.prompt,
             duration=req.duration,
@@ -163,11 +161,8 @@ async def _handle(registry: ModalityRegistry, req: AudioGenerationRequest, *, ki
             negative_prompt=req.negative_prompt,
             lyrics=req.lyrics,
         ),
-        label=f"audio/generation {kind} call",
-        message="audio generation backend failed; see server logs",
+        lock=model._inference_lock,
     )
-    if isinstance(result, JSONResponse):
-        return result
 
     # Optional mastering + encoding (pydub/ffmpeg, soundfile FLAC) run off-loop
     # and outside the model lock: up to 240 s of stereo audio would otherwise

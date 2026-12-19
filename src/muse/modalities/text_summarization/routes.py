@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
-from muse.modalities._common.inference import cap, run_locked
+from muse.modalities._common.inference import cap, offload_call
 from muse.modalities.text_summarization.codec import (
     encode_summarization_response,
 )
@@ -79,13 +79,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
 
         backend = registry.get_or_404(MODALITY, req.model)
 
-        result = await run_locked(
-            backend, lambda: backend.summarize(req.text, req.length, req.format),
-            label="summarize",
-            message="summarization backend failed; see server logs",
+        result = await offload_call(
+            lambda: backend.summarize(req.text, req.length, req.format),
+            lock=backend._inference_lock,
         )
-        if isinstance(result, JSONResponse):
-            return result
         body = encode_summarization_response(result)
         return JSONResponse(content=body)
 

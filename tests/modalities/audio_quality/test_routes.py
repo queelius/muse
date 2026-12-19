@@ -36,14 +36,14 @@ class _FakeQualityModel:
         )
 
 
-def _client(backend):
+def _client(backend, *, raise_server_exceptions: bool = True):
     registry = ModalityRegistry()
     registry.register(MODALITY, backend)
     app = create_app(
         registry=registry,
         routers={MODALITY: build_router(registry)},
     )
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def test_returns_named_scaled_scores_and_cleans_temp_file():
@@ -163,7 +163,7 @@ def test_backend_exception_returns_generic_500():
     backend = MagicMock()
     backend.model_id = "broken"
     backend.assess.side_effect = RuntimeError("private backend detail")
-    response = _client(backend).post(
+    response = _client(backend, raise_server_exceptions=False).post(
         "/v1/audio/quality",
         files={"file": ("clip.wav", b"bad", "audio/wav")},
     )
@@ -181,7 +181,7 @@ def test_missing_decoder_dependency_is_a_500_not_a_415():
         "TorchCodec audio decoder is unavailable; run `muse pull` and "
         "ensure FFmpeg shared libraries are installed"
     )
-    response = _client(backend).post(
+    response = _client(backend, raise_server_exceptions=False).post(
         "/v1/audio/quality",
         files={"file": ("clip.wav", b"bad", "audio/wav")},
     )

@@ -66,22 +66,12 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             with backend._inference_lock:
                 return backend.classify(path)
 
-        try:
-            results = await run_on_file_upload(
-                file, _call, suffix=upload_suffix(file.filename),
-                max_bytes=cap, limit=f"MUSE_AUDIO_CLS_MAX_BYTES={cap}",
-            )
-            if isinstance(results, JSONResponse):
-                return results
-        except Exception:  # noqa: BLE001
-            # Log the real exception server-side but never leak it to the
-            # client: str(e) can carry internal filesystem paths, CUDA
-            # driver text, or other backend-implementation detail.
-            logger.exception("audio classify failed")
-            return error_response(
-                500, "internal_error",
-                "audio classification backend failed; see server logs",
-            )
+        results = await run_on_file_upload(
+            file, _call, suffix=upload_suffix(file.filename),
+            max_bytes=cap, limit=f"MUSE_AUDIO_CLS_MAX_BYTES={cap}",
+        )
+        if isinstance(results, JSONResponse):
+            return results
 
         body = encode_audio_classifications(
             results, model_id=backend.model_id, top_k=top_k,
