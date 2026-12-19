@@ -25,7 +25,7 @@ Concise architectural invariants and non-obvious contracts for agents working in
 ## Packaging & Surface Philosophy
 
 - **PyPI vs import identity:** Distributed as **`museq`** (`pyproject.toml`), while the Python package, CLI binary (`muse`), and repo stay **`muse`**. Package data (`src/muse/curated.yaml`, speech reference voices, dashboard web assets) ships inside the wheel via `importlib.resources`.
-- **Admin-only generated CLI:** Inference belongs on HTTP and MCP—never add per-modality CLI verbs (`muse speak`, etc.). Only `serve`, `mcp`, `auth` (local policy/`auth.db` tooling), and hidden `_worker` / `_probe_worker` are hand-written in `src/muse/cli.py`. Every other management command is projected 1-to-1 from `muse.admin.spec.ADMIN_OPS` and `muse.observability.spec.OBSERVABILITY_OPS` via `muse.cli_impl.http_projection` as an HTTP client of a running server (`MUSE_SERVER`, `MUSE_TOKEN`). To add a command, add an `OperationSpec` row and a handler in `src/muse/admin/manage.py`.
+- **Admin-only generated CLI:** Inference belongs on HTTP and MCP—never add per-modality CLI verbs (such as speech or image subcommands). Only `serve`, `mcp`, `auth` (local policy/`auth.db` tooling), and hidden `_worker` / `_probe_worker` are hand-written in `src/muse/cli.py`. Every other management command is projected 1-to-1 from `muse.admin.spec.ADMIN_OPS` and `muse.observability.spec.OBSERVABILITY_OPS` via `muse.cli_impl.http_projection` as an HTTP client of a running server (`MUSE_SERVER`, `MUSE_TOKEN`). To add a command, add an `OperationSpec` row and a handler in `src/muse/admin/manage.py`.
 
 ## Architectural Invariants
 
