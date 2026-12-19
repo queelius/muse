@@ -14,10 +14,10 @@ import shutil
 import stat
 import subprocess
 import time
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator
 
 from muse.core.catalog_locks import (
     _model_pull_lock,
@@ -450,55 +450,59 @@ def _filesystem_usage(path: Path) -> tuple[int, int]:
     return int(usage.total), int(usage.free)
 
 
-def inspect_storage(*, include_shared: bool = True) -> StorageReport:
-    """Inventory Muse-owned storage without creating or mutating anything."""
-    scanned_at = time.time()
-    catalog_dir = _catalog_dir()
-    venvs_root = catalog_dir / "venvs"
-    weights_root = catalog_dir / "weights"
-    warnings: list[str] = []
-    issues: list[StorageIssue] = []
-    try:
-        catalog = _read_catalog()
-    except CatalogError as exc:
-        raise StorageInspectionError(str(exc)) from exc
+@dataclass(frozen=True)
+class _ReferenceAudit:
+    venv_references_safe: bool
+    weights_references_safe: bool
+    shared_repo_refs: frozenset[Path]
+    shared_hf_models: tuple[str, ...]
 
-    filesystem_total, filesystem_free = _filesystem_usage(catalog_dir)
-    venv_items, venv_bytes = _direct_items(
-        venvs_root, kind="venv", warnings=warnings,
-    )
-    weight_items, weights_bytes = _direct_items(
-        weights_root, kind="weights", warnings=warnings,
-    )
 
-    muse_bytes = venv_bytes + weights_bytes
+@dataclass(frozen=True)
+class _RootClassification:
+    referenced: tuple[StorageItem, ...]
+    unreferenced: tuple[StorageItem, ...]
+    abandoned_staging: tuple[StorageItem, ...]
+    recovery_workspaces: tuple[StorageItem, ...]
+
+
+def _catalog_other_bytes(catalog_dir: Path, warnings: list[str]) -> int:
+    """Measure the catalog directory inode and non-venv/non-weights children."""
     try:
         catalog_info = catalog_dir.lstat()
     except FileNotFoundError:
-        catalog_info = None
+        return 0
     except OSError as exc:
         warnings.append(f"could not inspect {catalog_dir}: {exc}")
-        catalog_info = None
-    if catalog_info is not None:
-        muse_bytes += _allocated_bytes(catalog_info)
-        try:
-            with os.scandir(catalog_dir) as entries:
-                other_paths = sorted(
-                    (
-                        Path(entry.path) for entry in entries
-                        if entry.name not in {"venvs", "weights"}
-                    ),
-                    key=lambda path: path.name,
-                )
-        except OSError as exc:
-            warnings.append(f"could not list {catalog_dir}: {exc}")
-            other_paths = []
-        muse_bytes += sum(_du_sizes(other_paths, warnings).values())
+        return 0
+    total = _allocated_bytes(catalog_info)
+    try:
+        with os.scandir(catalog_dir) as entries:
+            other_paths = sorted(
+                (
+                    Path(entry.path) for entry in entries
+                    if entry.name not in {"venvs", "weights"}
+                ),
+                key=lambda path: path.name,
+            )
+    except OSError as exc:
+        warnings.append(f"could not list {catalog_dir}: {exc}")
+        return total
+    return total + sum(_du_sizes(other_paths, warnings).values())
 
-    venv_refs, weight_refs = _owned_references(catalog, venvs_root, weights_root)
+
+def _audit_catalog_references(
+    catalog: dict,
+    *,
+    catalog_dir: Path,
+    venvs_root: Path,
+    weights_root: Path,
+    hf_cache: Path | None,
+    issues: list[StorageIssue],
+) -> _ReferenceAudit:
+    """Validate every catalog entry's venv and weights references."""
     venv_references_safe = True
     weights_references_safe = True
-    hf_cache, pip_cache = _shared_cache_roots()
     shared_repo_refs: set[Path] = set()
     shared_hf_models: list[str] = []
 
@@ -568,166 +572,265 @@ def inspect_storage(*, include_shared: bool = True) -> StorageReport:
                 "catalog local_dir is missing",
             ))
 
-    referenced_venvs: list[StorageItem] = []
-    unreferenced_venvs: list[StorageItem] = []
+    return _ReferenceAudit(
+        venv_references_safe=venv_references_safe,
+        weights_references_safe=weights_references_safe,
+        shared_repo_refs=frozenset(shared_repo_refs),
+        shared_hf_models=tuple(shared_hf_models),
+    )
+
+
+def _classify_venv_staging(
+    item: StorageItem,
+    mode: int,
+    warnings: list[str],
+) -> tuple[bool, StorageItem | None]:
+    staging_match = _VENV_STAGING_RE.fullmatch(item.path.name)
+    if not (staging_match and stat.S_ISDIR(mode) and not stat.S_ISLNK(mode)):
+        return False, None
+    model_id = staging_match.group("model")
+    try:
+        _validate_model_id_for_fs(model_id)
+    except ValueError as exc:
+        warnings.append(f"unsafe venv staging name {item.path}: {exc}")
+        return True, None
+    refreshed = _with_newest_mtime(item, warnings)
+    if refreshed is None:
+        return True, None
+    transaction = staging_match.group("transaction") == "transaction"
+    # An executable Python cannot prove that a clone or pip update
+    # completed. Without a durable commit receipt, retain the backup.
+    safe = not transaction
+    return True, StorageItem(
+        kind="venv-staging",
+        status="safe-garbage" if safe else "recovery",
+        path=refreshed.path,
+        physical_bytes=refreshed.physical_bytes,
+        latest_mtime=refreshed.latest_mtime,
+        identity=refreshed.identity,
+        model_id=model_id,
+        reason=(
+            "abandoned venv staging workspace"
+            if safe else
+            "transaction has no proven commit; preserve for recovery"
+        ),
+    )
+
+
+def _classify_weights_staging(
+    item: StorageItem,
+    mode: int,
+    warnings: list[str],
+) -> tuple[bool, StorageItem | None]:
+    if not (
+        _WEIGHTS_STAGING_RE.fullmatch(item.path.name)
+        and stat.S_ISDIR(mode)
+        and not stat.S_ISLNK(mode)
+    ):
+        return False, None
+    refreshed = _with_newest_mtime(item, warnings)
+    if refreshed is None:
+        return True, None
+    return True, StorageItem(
+        kind="weights-staging",
+        status="safe-garbage",
+        path=refreshed.path,
+        physical_bytes=refreshed.physical_bytes,
+        latest_mtime=refreshed.latest_mtime,
+        identity=refreshed.identity,
+        reason="abandoned artifact download staging workspace",
+    )
+
+
+def _classify(
+    items: Iterable[StorageItem],
+    refs: set[str],
+    *,
+    root_label: str,
+    classify_staging: Callable[
+        [StorageItem, int, list[str]], tuple[bool, StorageItem | None],
+    ],
+    warnings: list[str],
+    issues: list[StorageIssue],
+    ignored_files: frozenset[str] = frozenset(),
+) -> _RootClassification:
+    """Classify direct entries of one Muse-owned root (venvs or weights)."""
+    referenced: list[StorageItem] = []
+    unreferenced: list[StorageItem] = []
     abandoned_staging: list[StorageItem] = []
     recovery_workspaces: list[StorageItem] = []
-    for item in venv_items:
+    for item in items:
         try:
             mode = item.path.lstat().st_mode
         except OSError:
             continue
-        if (
-            stat.S_ISDIR(mode)
-            and _path_key(item.path) in venv_refs
-        ):
-            referenced_venvs.append(_replace_item(
+        if stat.S_ISDIR(mode) and _path_key(item.path) in refs:
+            referenced.append(_replace_item(
                 item, status="referenced", reason="referenced by catalog",
             ))
             continue
-        staging_match = _VENV_STAGING_RE.fullmatch(item.path.name)
-        if staging_match and stat.S_ISDIR(mode) and not stat.S_ISLNK(mode):
-            model_id = staging_match.group("model")
-            try:
-                _validate_model_id_for_fs(model_id)
-            except ValueError as exc:
-                warnings.append(f"unsafe venv staging name {item.path}: {exc}")
-                continue
-            item = _with_newest_mtime(item, warnings)
-            if item is None:
-                continue
-            transaction = staging_match.group("transaction") == "transaction"
-            # An executable Python cannot prove that a clone or pip update
-            # completed. Without a durable commit receipt, retain the backup.
-            safe = not transaction
-            classified = StorageItem(
-                kind="venv-staging",
-                status="safe-garbage" if safe else "recovery",
-                path=item.path,
-                physical_bytes=item.physical_bytes,
-                latest_mtime=item.latest_mtime,
-                identity=item.identity,
-                model_id=model_id,
-                reason=(
-                    "abandoned venv staging workspace"
-                    if safe else
-                    "transaction has no proven commit; preserve for recovery"
-                ),
-            )
-            (abandoned_staging if safe else recovery_workspaces).append(classified)
-            continue
-        if (
-            item.path.name.startswith(".")
-            and _path_key(item.path) not in venv_refs
-        ):
-            continue
-        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-            issues.append(StorageIssue(
-                "unsafe-owned-path", None, item.path,
-                "unexpected non-directory or symlink in venv root",
-            ))
-            continue
-        item = _with_newest_mtime(item, warnings)
-        if item is None:
-            continue
-        unreferenced_venvs.append(_replace_item(
-            item,
-            status="unreferenced",
-            reason="not catalog-referenced; may be intentionally retained",
-        ))
-
-    referenced_weights: list[StorageItem] = []
-    unreferenced_weights: list[StorageItem] = []
-    for item in weight_items:
-        try:
-            mode = item.path.lstat().st_mode
-        except OSError:
-            continue
-        if (
-            stat.S_ISDIR(mode)
-            and _path_key(item.path) in weight_refs
-        ):
-            referenced_weights.append(_replace_item(
-                item, status="referenced", reason="referenced by catalog",
-            ))
-            continue
-        if (
-            _WEIGHTS_STAGING_RE.fullmatch(item.path.name)
-            and stat.S_ISDIR(mode)
-            and not stat.S_ISLNK(mode)
-        ):
-            item = _with_newest_mtime(item, warnings)
-            if item is None:
-                continue
-            abandoned_staging.append(StorageItem(
-                kind="weights-staging",
-                status="safe-garbage",
-                path=item.path,
-                physical_bytes=item.physical_bytes,
-                latest_mtime=item.latest_mtime,
-                identity=item.identity,
-                reason="abandoned artifact download staging workspace",
-            ))
+        is_staging, staged = classify_staging(item, mode, warnings)
+        if is_staging:
+            if staged is not None:
+                (
+                    abandoned_staging
+                    if staged.status == "safe-garbage"
+                    else recovery_workspaces
+                ).append(staged)
             continue
         if item.path.name.startswith("."):
             continue
-        if item.path.name == "CACHEDIR.TAG" and stat.S_ISREG(mode):
+        if item.path.name in ignored_files and stat.S_ISREG(mode):
             continue
         if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
             issues.append(StorageIssue(
                 "unsafe-owned-path", None, item.path,
-                "unexpected non-directory or symlink in weights root",
+                f"unexpected non-directory or symlink in {root_label} root",
             ))
             continue
-        item = _with_newest_mtime(item, warnings)
-        if item is None:
+        refreshed = _with_newest_mtime(item, warnings)
+        if refreshed is None:
             continue
-        unreferenced_weights.append(_replace_item(
-            item,
+        unreferenced.append(_replace_item(
+            refreshed,
             status="unreferenced",
             reason="not catalog-referenced; may be intentionally retained",
         ))
+    return _RootClassification(
+        referenced=tuple(referenced),
+        unreferenced=tuple(unreferenced),
+        abandoned_staging=tuple(abandoned_staging),
+        recovery_workspaces=tuple(recovery_workspaces),
+    )
 
-    incomplete_downloads = _find_incomplete_files(weights_root, warnings)
 
-    owned_hf_recognized_bytes = 0
-    owned_hf_warnings: list[str] = []
-    if weights_root.exists():
-        try:
-            from huggingface_hub import scan_cache_dir
-            cache_info = scan_cache_dir(weights_root)
-            owned_hf_recognized_bytes = int(cache_info.size_on_disk)
-            owned_hf_warnings.extend(str(warning) for warning in cache_info.warnings)
-        except Exception as exc:  # noqa: BLE001 - report, never guess
-            owned_hf_warnings.append(f"could not scan owned HF cache: {exc}")
+def _scan_owned_hf_cache(weights_root: Path) -> tuple[int, tuple[str, ...]]:
+    if not weights_root.exists():
+        return 0, ()
+    try:
+        from huggingface_hub import scan_cache_dir
+        cache_info = scan_cache_dir(weights_root)
+        return (
+            int(cache_info.size_on_disk),
+            tuple(str(warning) for warning in cache_info.warnings),
+        )
+    except Exception as exc:  # noqa: BLE001 - report, never guess
+        return 0, (f"could not scan owned HF cache: {exc}",)
 
+
+def _measure_shared_caches(
+    *,
+    hf_cache: Path | None,
+    pip_cache: Path | None,
+    weights_root: Path,
+    shared_repo_refs: frozenset[Path],
+    warnings: list[str],
+) -> tuple[int, int, int]:
     shared_hf_bytes = 0
     shared_hf_referenced_bytes = 0
     pip_cache_bytes = 0
-    if include_shared:
-        if (
-            hf_cache is not None
-            and hf_cache.exists()
-            and _path_key(hf_cache) != _path_key(weights_root)
-        ):
-            shared_hf_bytes = _du_sizes([hf_cache], warnings).get(
-                _path_key(hf_cache), 0,
-            )
-            existing_shared_refs = [
-                path for path in sorted(shared_repo_refs, key=str)
-                if path.exists()
-            ]
-            shared_hf_referenced_bytes = sum(
-                _du_sizes(existing_shared_refs, warnings).values()
-            )
-        if pip_cache is not None and pip_cache.exists():
-            pip_cache_bytes = _du_sizes([pip_cache], warnings).get(
-                _path_key(pip_cache), 0,
-            )
+    if (
+        hf_cache is not None
+        and hf_cache.exists()
+        and _path_key(hf_cache) != _path_key(weights_root)
+    ):
+        shared_hf_bytes = _du_sizes([hf_cache], warnings).get(
+            _path_key(hf_cache), 0,
+        )
+        existing_shared_refs = [
+            path for path in sorted(shared_repo_refs, key=str)
+            if path.exists()
+        ]
+        shared_hf_referenced_bytes = sum(
+            _du_sizes(existing_shared_refs, warnings).values()
+        )
+    if pip_cache is not None and pip_cache.exists():
+        pip_cache_bytes = _du_sizes([pip_cache], warnings).get(
+            _path_key(pip_cache), 0,
+        )
+    return shared_hf_bytes, shared_hf_referenced_bytes, pip_cache_bytes
+
+
+def inspect_storage(*, include_shared: bool = True) -> StorageReport:
+    """Inventory Muse-owned storage without creating or mutating anything."""
+    scanned_at = time.time()
+    catalog_dir = _catalog_dir()
+    venvs_root = catalog_dir / "venvs"
+    weights_root = catalog_dir / "weights"
+    warnings: list[str] = []
+    issues: list[StorageIssue] = []
+    try:
+        catalog = _read_catalog()
+    except CatalogError as exc:
+        raise StorageInspectionError(str(exc)) from exc
+
+    filesystem_total, filesystem_free = _filesystem_usage(catalog_dir)
+    venv_items, venv_bytes = _direct_items(
+        venvs_root, kind="venv", warnings=warnings,
+    )
+    weight_items, weights_bytes = _direct_items(
+        weights_root, kind="weights", warnings=warnings,
+    )
+    muse_bytes = venv_bytes + weights_bytes + _catalog_other_bytes(
+        catalog_dir, warnings,
+    )
+
+    venv_refs, weight_refs = _owned_references(catalog, venvs_root, weights_root)
+    hf_cache, pip_cache = _shared_cache_roots()
+    audit = _audit_catalog_references(
+        catalog,
+        catalog_dir=catalog_dir,
+        venvs_root=venvs_root,
+        weights_root=weights_root,
+        hf_cache=hf_cache,
+        issues=issues,
+    )
+
+    venvs = _classify(
+        venv_items,
+        venv_refs,
+        root_label="venv",
+        classify_staging=_classify_venv_staging,
+        warnings=warnings,
+        issues=issues,
+    )
+    weights = _classify(
+        weight_items,
+        weight_refs,
+        root_label="weights",
+        classify_staging=_classify_weights_staging,
+        warnings=warnings,
+        issues=issues,
+        ignored_files=frozenset({"CACHEDIR.TAG"}),
+    )
+
+    incomplete_downloads = _find_incomplete_files(weights_root, warnings)
+    owned_hf_recognized_bytes, owned_hf_warnings = _scan_owned_hf_cache(
+        weights_root,
+    )
+    shared_hf_bytes, shared_hf_referenced_bytes, pip_cache_bytes = (
+        _measure_shared_caches(
+            hf_cache=hf_cache,
+            pip_cache=pip_cache,
+            weights_root=weights_root,
+            shared_repo_refs=audit.shared_repo_refs,
+            warnings=warnings,
+        )
+        if include_shared
+        else (0, 0, 0)
+    )
 
     for warning in warnings:
         issues.append(StorageIssue("inspection-warning", None, None, warning))
 
+    abandoned_staging = sorted(
+        (*venvs.abandoned_staging, *weights.abandoned_staging),
+        key=lambda item: str(item.path),
+    )
+    recovery_workspaces = sorted(
+        (*venvs.recovery_workspaces, *weights.recovery_workspaces),
+        key=lambda item: str(item.path),
+    )
     return StorageReport(
         catalog_dir=catalog_dir,
         scanned_at=scanned_at,
@@ -736,24 +839,24 @@ def inspect_storage(*, include_shared: bool = True) -> StorageReport:
         muse_bytes=muse_bytes,
         venv_bytes=venv_bytes,
         weights_bytes=weights_bytes,
-        referenced_venvs=tuple(referenced_venvs),
-        unreferenced_venvs=tuple(unreferenced_venvs),
-        referenced_weights=tuple(referenced_weights),
-        unreferenced_weights=tuple(unreferenced_weights),
+        referenced_venvs=venvs.referenced,
+        unreferenced_venvs=venvs.unreferenced,
+        referenced_weights=weights.referenced,
+        unreferenced_weights=weights.unreferenced,
         incomplete_downloads=tuple(incomplete_downloads),
-        abandoned_staging=tuple(sorted(abandoned_staging, key=lambda item: str(item.path))),
-        recovery_workspaces=tuple(sorted(recovery_workspaces, key=lambda item: str(item.path))),
+        abandoned_staging=tuple(abandoned_staging),
+        recovery_workspaces=tuple(recovery_workspaces),
         issues=tuple(issues),
-        venv_references_safe=venv_references_safe,
-        weights_references_safe=weights_references_safe,
+        venv_references_safe=audit.venv_references_safe,
+        weights_references_safe=audit.weights_references_safe,
         owned_hf_recognized_bytes=owned_hf_recognized_bytes,
-        owned_hf_warnings=tuple(owned_hf_warnings),
+        owned_hf_warnings=owned_hf_warnings,
         shared_hf_cache=hf_cache,
         shared_hf_bytes=shared_hf_bytes,
         shared_hf_referenced_bytes=shared_hf_referenced_bytes,
         pip_cache=pip_cache,
         pip_cache_bytes=pip_cache_bytes,
-        shared_hf_models=tuple(shared_hf_models),
+        shared_hf_models=audit.shared_hf_models,
     )
 
 

@@ -631,3 +631,45 @@ def test_models_loading_from_the_shared_hf_cache_are_named(storage_root, tmp_pat
     with patch("muse.core.storage._shared_cache_roots", return_value=(shared, None)):
         report = inspect_storage()
     assert report.shared_hf_models == ("old",)
+    assert not report.weights_references_safe
+    assert any(
+        issue.kind == "unsafe-reference" and issue.model_id == "old"
+        for issue in report.issues
+    )
+
+
+def test_weightless_local_dir_is_validated_against_local_root(storage_root, tmp_path):
+    venv = storage_root / "venvs" / "tool"
+    local_dir = storage_root / "local" / "tool"
+    _complete_venv(venv)
+    local_dir.mkdir(parents=True)
+    _write_catalog({
+        "tool": {
+            "weights": "none",
+            "venv_path": str(venv),
+            "local_dir": str(local_dir),
+            "enabled": True,
+        },
+    })
+
+    report = inspect_storage(include_shared=False)
+    assert report.weights_references_safe
+    assert report.issues == ()
+    assert report.shared_hf_models == ()
+
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    _write_catalog({
+        "tool": {
+            "weights": "none",
+            "venv_path": str(venv),
+            "local_dir": str(foreign),
+            "enabled": True,
+        },
+    })
+    bad_report = inspect_storage(include_shared=False)
+    assert not bad_report.weights_references_safe
+    assert any(
+        issue.kind == "unsafe-reference" and issue.model_id == "tool"
+        for issue in bad_report.issues
+    )
