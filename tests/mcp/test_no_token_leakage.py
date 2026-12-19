@@ -1,6 +1,6 @@
 """Token-leakage tests.
 
-With MUSE_ADMIN_TOKEN=secret-test-token set, no captured response or
+With MUSE_TOKEN=secret-test-token set, no captured response or
 tool description string should contain the literal "secret-test-token".
 This protects against accidental token echoing in error messages,
 log lines, or response payloads.
@@ -22,7 +22,7 @@ SECRET = "secret-test-token-do-not-leak"
 
 @pytest.fixture
 def server(monkeypatch):
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", SECRET)
+    monkeypatch.setenv("MUSE_TOKEN", SECRET)
     monkeypatch.delenv("MUSE_SERVER", raising=False)
     client = MuseClient(server_url="http://test")
     # Mock AdminClient methods so handlers don't make real HTTP calls.

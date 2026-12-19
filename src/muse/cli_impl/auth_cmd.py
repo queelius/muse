@@ -267,7 +267,6 @@ def _policy_command(
     payload = {
         "tokens_file": str(tokens_path),
         "anonymous": policy.anonymous_scope.raw,
-        "trusted": policy.trusted_scope.raw,
         "named_sets": {k: v.raw for k, v in sorted(policy.named_sets.items())},
         "tokens": [
             {
@@ -288,7 +287,6 @@ def _policy_command(
 
     typer.echo(f"Tokens file: {payload['tokens_file']}")
     typer.echo(f"Anonymous:   {policy.anonymous_scope.raw}")
-    typer.echo(f"Trusted:     {policy.trusted_scope.raw}")
 
     if policy.named_sets:
         typer.echo("Named sets:")

@@ -31,7 +31,7 @@ async function read(path) {
   });
   if ([401,403].includes(response.status)) {
     el("auth").hidden = false;
-    throw Error("Check the admin token");
+    throw Error("Check the token");
   }
   if (!response.ok) throw Error("Telemetry unavailable (HTTP " + response.status + ")");
   return response.json();

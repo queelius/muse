@@ -14,7 +14,6 @@ from typing import Annotated, Awaitable, Callable
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
-from muse.admin.auth import is_trusted_lan_request
 from muse.core.capabilities import (
     LINKS, UnknownFilter, _format_route_line, render_llms_txt, route_requirement,
 )
@@ -90,22 +89,16 @@ def gateway_links(request: Request) -> dict[str, str]:
 def gateway_auth(request: Request) -> dict:
     """Effective access modes for this caller via ``muse.core.auth``.
 
-    Never publishes credentials, hashes, or CIDRs.
+    Never publishes credentials or hashes.
     """
     from muse.core.auth import classify_endpoint, load_policy
 
     policy = load_policy()
-    trusted = is_trusted_lan_request(request)
     principal = getattr(getattr(request, "state", None), "auth_principal", None)
     if principal is None:
-        principal = policy.authenticate(
-            request.headers.get("authorization"),
-            trusted_lan=trusted,
-        )
+        principal = policy.authenticate(request.headers.get("authorization"))
 
     def _mode(ep) -> str:
-        if trusted and policy.trusted_scope.matches(ep):
-            return "none"
         if policy.anonymous_scope.matches(ep):
             return "none"
         if policy.any_token_allows(ep):
@@ -166,7 +159,7 @@ def _describe_requests(sub: dict, declaration: dict) -> None:
         if not op:
             continue
         if not route.get("light"):
-            op.setdefault("security", [{"MuseInference": []}, {}])
+            op.setdefault("security", [{"MuseBearer": []}, {}])
         op["description"] = "\n\n".join(filter(None, (
             declaration["summary"], route_requirement(route),
         )))
@@ -222,24 +215,18 @@ def _modality_schema(tag: str, build_router, build_light_router=None) -> dict | 
 def _describe_access(schema: dict) -> None:
     """Keep the cached schema independent of the caller's access and credentials."""
     schemes = schema.setdefault("components", {}).setdefault("securitySchemes", {})
-    schemes["MuseInference"] = {
+    schemes["MuseBearer"] = {
         "type": "http", "scheme": "bearer",
-        "description": "Inference token for proxied requests when GET / reports auth.inference=bearer.",
-    }
-    schemes["MuseAdmin"] = {
-        "type": "http", "scheme": "bearer",
-        "description": "Admin token when GET / reports auth.admin=bearer or auth.telemetry=bearer.",
+        "description": "Bearer token (`MUSE_TOKEN` or scoped token) granting the target endpoint.",
     }
     for path, item in schema.get("paths", {}).items():
-        if path not in {"/status", "/snapshot.sqlite"} and not path.startswith(("/v1/admin/", "/v1/telemetry/")):
+        if path not in {"/status", "/snapshot.sqlite"} and not path.startswith(("/v1/admin/", "/v1/telemetry/", "/v1/batches", "/v1/auth/")):
             continue
         for method in _METHODS:
             op = item.get(method)
             if not op:
                 continue
-            # Trusted peers may need no token. OpenAPI clients send Authorization
-            # via a security scheme and ignore ordinary parameters with that name.
-            op["security"] = [{"MuseAdmin": []}, {}]
+            op["security"] = [{"MuseBearer": []}, {}]
             if "parameters" in op:
                 op["parameters"] = [
                     p for p in op["parameters"]

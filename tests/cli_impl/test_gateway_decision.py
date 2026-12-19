@@ -31,6 +31,11 @@ from muse.core.discovery import (
 
 
 DECISION = "decision-0.8b-q8"
+
+
+@pytest.fixture(autouse=True)
+def _open_anonymous(monkeypatch):
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
 BODY = {
     "model": DECISION,
     "state": "I was charged twice.",

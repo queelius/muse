@@ -31,7 +31,8 @@ def test_expected_settings_present():
         "server.gpu_headroom_gb",
         "server.max_request_body_mb",
         "server.video_cpu_offload",
-        "admin.token",
+        "auth.token",
+        "auth.anonymous_scope",
         "client.server_url",
         "paths.catalog_dir",
         "storage.auto_prune_before_pull",
@@ -178,7 +179,6 @@ def test_telemetry_settings_present():
     from muse.core import config as cfg
     for key, default in [
         ("telemetry.enabled", True),
-        ("telemetry.require_auth", True),
         ("telemetry.retention_days", 7),
         ("telemetry.log_buffer_kb", 64),
         ("telemetry.sample_interval_seconds", 10.0),

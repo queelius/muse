@@ -23,7 +23,7 @@ from muse.observability.store import TelemetryStore
 
 
 def _make_app(tmp_path, monkeypatch):
-    monkeypatch.setenv("MUSE_TELEMETRY_REQUIRE_AUTH", "0")
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "telemetry")
     config.reset_config()
     store = TelemetryStore(tmp_path / "telemetry.db")
     now = time.time()

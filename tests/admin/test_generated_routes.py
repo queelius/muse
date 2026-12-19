@@ -17,7 +17,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from muse.admin import manage
-from muse.admin.auth import ADMIN_TOKEN_ENV
+ADMIN_TOKEN_ENV = "MUSE_TOKEN"
 from muse.admin.jobs import reset_default_store
 from muse.admin.spec import ADMIN_OPS, ADMIN_OPS_BY_ID
 from muse.cli_impl.supervisor import (
@@ -127,8 +127,8 @@ def test_job_handlers_take_a_context_and_sync_handlers_do_not():
         assert names <= set(params), op.operation_id
 
 
-def test_openapi_lists_row_parameters():
-    schema = TestClient(_app()).get("/openapi.json").json()
+def test_openapi_lists_row_parameters(client):
+    schema = client.get("/openapi.json", headers=HEADERS).json()
     pull = schema["paths"]["/v1/admin/models/pull"]["post"]
     body = pull["requestBody"]["content"]["application/json"]["schema"]
     assert body["required"] == ["identifier"]
@@ -318,7 +318,7 @@ def test_config_errors(client):
 
 
 def test_sensitive_settings_are_redacted(client, monkeypatch):
-    got = client.get("/v1/admin/config/admin.token", headers=HEADERS).json()
+    got = client.get("/v1/admin/config/auth.token", headers=HEADERS).json()
     assert got["value"] == "set"
     assert TOKEN not in json.dumps(client.get("/v1/admin/config", headers=HEADERS).json())
 

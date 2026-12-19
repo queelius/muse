@@ -197,7 +197,7 @@ A snapshot of the defaults:
 
 | key | env | default |
 |---|---|---|
-| `server.host` | `MUSE_HOST` | `0.0.0.0` (`muse serve --host` overrides) |
+| `server.host` | `MUSE_HOST` | `127.0.0.1` (`muse serve --host` overrides) |
 | `server.port` | `MUSE_PORT` | 8000 (1–65535, `muse serve --port` overrides) |
 | `server.idle_sweep_interval_seconds` | `MUSE_IDLE_SWEEP_INTERVAL_SECONDS` | 30.0 |
 | `server.upload_budget_mb` | `MUSE_UPLOAD_BUDGET_MB` | 256 (MiB combined inbound body buffer) |
@@ -208,7 +208,6 @@ A snapshot of the defaults:
 | `server.auto_reload_on_idle` | `MUSE_AUTO_RELOAD_ON_IDLE` | false (watch for new Git commits in editable deployments) |
 | `server.auto_reload_interval_seconds` | `MUSE_AUTO_RELOAD_INTERVAL_SECONDS` | 30.0 (seconds between Git checks) |
 | `server.max_request_body_mb` | `MUSE_MAX_REQUEST_BODY_MB` | 64 (MiB for the entire HTTP body) |
-| `server.inference_token` | `MUSE_INFERENCE_TOKEN` | null (optional bearer for proxied inference) |
 | `server.shutdown_grace_seconds` | `MUSE_SHUTDOWN_GRACE_SECONDS` | null |
 | `server.default_max_concurrency` | `MUSE_DEFAULT_MAX_CONCURRENCY` | 0 (unlimited) |
 | `server.queue_timeout_seconds` | `MUSE_QUEUE_TIMEOUT_SECONDS` | 300.0 (5 min) |
@@ -250,34 +249,23 @@ operate independently. See the [workload comparison](benchmarks/2026-12-12-resid
 |---|---|---|
 | `auth.tokens_file` | `MUSE_AUTH_TOKENS_FILE` | null (-> catalog_dir/tokens.yaml; see [AUTH.md](AUTH.md)) |
 | `auth.token` | `MUSE_TOKEN` | null (set adds a universal `*` token; see [AUTH.md](AUTH.md)) |
+| `auth.anonymous_scope` | `MUSE_ANONYMOUS_SCOPE` | `none` (closed-by-default; set e.g. `discovery` for public docs) |
 
-### admin / client
+### client
 
 | key | env | default |
 |---|---|---|
-| `admin.token` | `MUSE_ADMIN_TOKEN` | null (unset keeps admin closed) |
-| `admin.trusted_cidrs` | `MUSE_ADMIN_TRUSTED_CIDRS` | "" (comma-separated direct client networks) |
 | `client.server_url` | `MUSE_SERVER` | http://localhost:8000 |
 
 #### Access to the gateway
 
-Read `auth` at `GET /` or `server.auth` at `GET /v1/capabilities` from
-the connection you plan to use. `none` means no token is required, `bearer`
-requires an `Authorization: Bearer <token>` header, and `disabled` means that
-interface is unavailable to this caller.
-
-- `server.inference_token` applies to proxied inference. Discovery and
-  gateway-mounted light routes, including saved-voice metadata operations,
-  are separate. Restrict access to the whole gateway if these are private.
-- `admin.token` controls `/v1/admin/*`, and so every management command
-  (`muse pull`, `muse models ...`, `muse config ...`): the CLI sends it as
-  the bearer. Dashboard data uses the same token
-  when `telemetry.require_auth` is true. Without a token those protected
-  APIs are closed by default.
-- `admin.trusted_cidrs` grants matching direct clients passwordless access
-  to administration, telemetry and proxied inference. Muse ignores this
-  exemption when it sees forwarding headers. Leave the list empty unless
-  every client on those networks should have operator access.
+Muse is closed-by-default: `server.host` defaults to `127.0.0.1` and
+`auth.anonymous_scope` defaults to `none` (only `/health` and the static
+`/dashboard` login shell are unauthenticated). Set `MUSE_TOKEN` (or
+`auth.token` in `config.yaml`) for a universal bearer token used by the
+CLI, `AdminClient`, `muse mcp`, and HTTP clients, or mint scoped tokens.
+Read `auth` at `GET /` or `server.auth` at `GET /v1/capabilities` to see
+the effective mode (`none`, `bearer`, or `disabled`) for each surface.
 
 ### Paths
 
@@ -383,7 +371,6 @@ limit. The worker also checks the route's own byte, pixel or duration caps.
 | key | env | default |
 |---|---|---|
 | `telemetry.enabled` | `MUSE_TELEMETRY_ENABLED` | true |
-| `telemetry.require_auth` | `MUSE_TELEMETRY_REQUIRE_AUTH` | true |
 | `telemetry.retention_days` | `MUSE_TELEMETRY_RETENTION_DAYS` | 7 |
 | `telemetry.log_buffer_kb` | `MUSE_TELEMETRY_LOG_BUFFER_KB` | 64 |
 | `telemetry.sample_interval_seconds` | `MUSE_TELEMETRY_SAMPLE_INTERVAL_SECONDS` | 10.0 |

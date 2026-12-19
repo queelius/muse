@@ -50,6 +50,7 @@ from muse.core.catalog import (
 def _isolate_catalog(tmp_path, monkeypatch):
     """Point catalog state at a tmp dir and reset caches around each test."""
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
     _reset_known_models_cache()
     _reset_read_catalog_cache()
     yield

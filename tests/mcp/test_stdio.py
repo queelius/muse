@@ -20,7 +20,7 @@ pytest.importorskip("anyio")
 @pytest.fixture
 def server(monkeypatch):
     monkeypatch.delenv("MUSE_SERVER", raising=False)
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
     client = MuseClient(server_url="http://test")
     # No discovery server: the listing is muse_describe + the admin tools.
     client.capabilities = lambda **_: (_ for _ in ()).throw(ConnectionError("down"))

@@ -751,7 +751,7 @@ class TestInstallIntoVenv:
         args = popen.call_args.args[0]
         assert "-q" not in args
         kwargs = dict(popen.call_args.kwargs)
-        assert "MUSE_ADMIN_TOKEN" not in kwargs.pop("env")
+        assert "MUSE_TOKEN" not in kwargs.pop("env")
         assert kwargs == {"start_new_session": True}
         process.wait.assert_called_once_with(timeout=pip_install_module._PIP_TIMEOUT)
 

@@ -84,6 +84,7 @@ def _catalog(tmp_path, monkeypatch):
     )
 
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
     _reset_known_models_cache()
     _reset_read_catalog_cache()
     gw._reset_capabilities_cache()

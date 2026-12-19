@@ -16,8 +16,8 @@ from muse.observability.traces import RequestTrace
 def _isolate_cfg(tmp_path, monkeypatch):
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
     monkeypatch.setenv("MUSE_CONFIG", str(tmp_path / "absent.yaml"))
-    monkeypatch.delenv("MUSE_INFERENCE_TOKEN", raising=False)
-    monkeypatch.delenv("MUSE_ADMIN_TRUSTED_CIDRS", raising=False)
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_ANONYMOUS_SCOPE", raising=False)
     config.reset_config()
     yield
     config.reset_config()
@@ -49,8 +49,8 @@ def test_attach_metering_headers_buffered_and_streaming() -> None:
     assert "X-Muse-Forward-Ms" not in stream.headers
 
 
-def test_inference_token_guards_proxy_when_set(monkeypatch) -> None:
-    monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "gw-secret-42")
+def test_muse_token_guards_proxy_when_set(monkeypatch) -> None:
+    monkeypatch.setenv("MUSE_TOKEN", "gw-secret-42")
     monkeypatch.setenv("MUSE_TELEMETRY_ENABLED", "false")
     config.reset_config()
 

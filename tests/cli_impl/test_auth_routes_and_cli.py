@@ -87,7 +87,6 @@ def isolated_policy(monkeypatch: pytest.MonkeyPatch):
     store = DerivedTokenStore()
     policy = AuthPolicy(
         anonymous_scope=parse_scope("discovery"),
-        trusted_scope=UNIVERSAL,
         tokens=(
             _make_static_spec(
                 admin_raw,
@@ -788,7 +787,7 @@ class TestAuthCli:
         self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         secret = "muse_super_secret_admin_token_xyz"
-        monkeypatch.setenv("MUSE_ADMIN_TOKEN", secret)
+        monkeypatch.setenv("MUSE_TOKEN", secret)
         config.reset_config()
 
         tokens_yaml = isolated_env / "tokens.yaml"
@@ -816,10 +815,9 @@ class TestAuthCli:
         assert res_json.exit_code == 0, res_json.output
         data = json.loads(res_json.stdout)
         assert data["anonymous"] == "discovery"
-        assert data["trusted"] == "*"
         assert data["named_sets"] == {"audio_all": "modality:audio/*"}
         names = [t["name"] for t in data["tokens"]]
-        assert "admin" in names
+        assert "token" in names
         assert "tts-bot" in names
         assert secret not in res_json.stdout
         assert file_secret not in res_json.stdout
@@ -829,7 +827,6 @@ class TestAuthCli:
         res_text = runner.invoke(app, ["policy"])
         assert res_text.exit_code == 0, res_text.output
         assert "Anonymous:" in res_text.stdout
-        assert "Trusted:" in res_text.stdout
         assert "audio_all" in res_text.stdout
         assert "tts-bot" in res_text.stdout
         assert secret not in res_text.stdout

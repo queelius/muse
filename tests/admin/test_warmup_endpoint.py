@@ -22,7 +22,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from muse.admin.auth import ADMIN_TOKEN_ENV
+ADMIN_TOKEN_ENV = "MUSE_TOKEN"
 from muse.admin.client import AdminClient, AdminClientError
 from muse.admin.operations import OperationError, warmup_model
 from muse.admin.routes import build_admin_router
@@ -341,7 +341,7 @@ class TestWarmupRoute:
 class TestAdminClientWarmup:
     @pytest.fixture
     def admin_client(self, monkeypatch):
-        monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
         monkeypatch.delenv("MUSE_SERVER", raising=False)
         return AdminClient(base_url="http://test.example.com", token="tok")
 
@@ -401,7 +401,7 @@ class TestAdminClientWarmup:
         # loads (SDXL ~30s, FLUX ~45s, video ~60s+). The per-call
         # timeout argument lets callers (the CLI verb, programmatic
         # users) raise it without touching the constructor.
-        monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
         monkeypatch.delenv("MUSE_SERVER", raising=False)
         client = AdminClient(
             base_url="http://test.example.com",
@@ -430,7 +430,7 @@ class TestAdminClientWarmup:
         # When the per-call `timeout` is omitted (None), the constructor's
         # value applies. This protects existing call sites that don't
         # know about the new parameter.
-        monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
         monkeypatch.delenv("MUSE_SERVER", raising=False)
         client = AdminClient(
             base_url="http://test.example.com",

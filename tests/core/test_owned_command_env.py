@@ -14,7 +14,7 @@ def _child_env_keys(**kwargs):
 
 
 def test_inherited_environment_is_stripped_of_secrets(monkeypatch):
-    assert "MUSE_ADMIN_TOKEN" in SENSITIVE_ENV
+    assert "MUSE_TOKEN" in SENSITIVE_ENV
     for name in SENSITIVE_ENV:
         monkeypatch.setenv(name, "secret-value")
     monkeypatch.setenv("MUSE_TEST_PLAIN", "kept")

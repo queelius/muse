@@ -406,13 +406,18 @@ def test_disabled_status_and_snapshot_never_trigger_a_model_load(monkeypatch):
     state.director.acquire.assert_not_called()
 
 
+@pytest.fixture(autouse=True)
+def _open_for_gateway_telemetry_tests(monkeypatch):
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
+
+
 def test_disabled_telemetry_routes_are_404_for_every_caller_and_method(monkeypatch):
     """With telemetry off, each telemetry route of the auth universe is simply
     absent: 404 whatever the method or credential, and never a model load."""
     from muse.core.auth import endpoint_universe
 
     monkeypatch.setenv("MUSE_TELEMETRY_ENABLED", "false")
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "admin-secret")
+    monkeypatch.setenv("MUSE_TOKEN", "admin-secret")
     config.reset_config()
     state = _make_state_with_director(acquire_port=9001)
     client = TestClient(build_gateway(state=state))
@@ -434,9 +439,9 @@ def test_disabled_telemetry_routes_are_404_for_every_caller_and_method(monkeypat
 
 def _closed_gateway(monkeypatch, tmp_path):
     """A gateway where an anonymous caller may do nothing at all."""
-    (tmp_path / "tokens.yaml").write_text("anonymous: none\ntrusted: none\n", encoding="utf-8")
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "none")
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "admin-secret")
+    monkeypatch.setenv("MUSE_TOKEN", "admin-secret")
     config.reset_config()
     reset_policy_cache()
     state = _make_state_with_director(acquire_port=9001)

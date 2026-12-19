@@ -546,7 +546,7 @@ def test_package_models_never_share_a_worker(repo, installer, monkeypatch):
 
 
 
-def test_running_gateway_publishes_a_pulled_modality(repo, installer):
+def test_running_gateway_publishes_a_pulled_modality(repo, installer, monkeypatch):
     """/openapi.json, /v1/capabilities and /llms.txt follow a pull without a restart."""
     import threading
 
@@ -554,6 +554,8 @@ def test_running_gateway_publishes_a_pulled_modality(repo, installer):
 
     from muse.cli_impl import gateway as gw
     from muse.cli_impl.supervisor import SupervisorState
+
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference")
 
     class Director:
         loaded: dict = {}

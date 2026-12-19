@@ -56,7 +56,7 @@ def _make_app(tmp_path):
 
 @pytest.fixture
 def client_no_token(tmp_path, monkeypatch):
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
     config.reset_config()
     app, state = _make_app(tmp_path)
     with TestClient(app) as client:
@@ -67,7 +67,7 @@ def client_no_token(tmp_path, monkeypatch):
 
 @pytest.fixture
 def client_with_token(tmp_path, monkeypatch):
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "t")
+    monkeypatch.setenv("MUSE_TOKEN", "t")
     config.reset_config()
     app, state = _make_app(tmp_path)
     with TestClient(app) as client:
@@ -420,8 +420,8 @@ def test_report_and_traces_reject_invalid_window(client_with_token, endpoint):
 
 
 def test_dashboard_data_can_be_opened_explicitly(tmp_path, monkeypatch):
-    monkeypatch.setenv("MUSE_TELEMETRY_REQUIRE_AUTH", "false")
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "telemetry")
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
     config.reset_config()
     app, state = _make_app(tmp_path)
     try:
@@ -489,7 +489,7 @@ def test_logs_endpoint_opens_stream_with_valid_ticket(tmp_path, monkeypatch):
     from muse.core.auth import Principal, UNIVERSAL
     from muse.core.auth_middleware import make_admission_check
 
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "t")
+    monkeypatch.setenv("MUSE_TOKEN", "t")
     config.reset_config()
     state = _make_state(tmp_path)
     router = build_dashboard_router(state)
@@ -541,7 +541,7 @@ def test_logs_endpoint_opens_stream_with_valid_ticket(tmp_path, monkeypatch):
 def test_logs_endpoint_returns_event_source_response_with_token(tmp_path, monkeypatch):
     from muse.core.auth import Principal, UNIVERSAL
 
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "t")
+    monkeypatch.setenv("MUSE_TOKEN", "t")
     config.reset_config()
     state = _make_state(tmp_path)
     router = build_dashboard_router(state)
@@ -587,7 +587,7 @@ def test_sse_log_ticket_cannot_escalate_beyond_minting_principal_scope(tmp_path,
     from muse.core.auth_middleware import AuthAdmissionMiddleware, make_admission_check
 
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
     (tmp_path / "tokens.yaml").write_text(
         yaml.safe_dump({
             "tokens": [
@@ -667,7 +667,7 @@ def test_sse_log_ticket_cannot_escalate_beyond_minting_principal_scope(tmp_path,
 
 def test_dashboard_router_fails_closed_without_admission_middleware(tmp_path, monkeypatch):
     """Design S3 regression: handlers fail closed when mounted without admission."""
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "t")
+    monkeypatch.setenv("MUSE_TOKEN", "t")
     config.reset_config()
     state = _make_state(tmp_path)
     app = FastAPI()

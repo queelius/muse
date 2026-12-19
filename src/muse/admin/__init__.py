@@ -1,6 +1,6 @@
 """Admin REST API for runtime model control.
 
-Mounted on the gateway under /v1/admin/*; gated by MUSE_ADMIN_TOKEN.
+Mounted on the gateway under /v1/admin/*; gated by MUSE_TOKEN (or scoped tokens).
 See docs/superpowers/specs/2026-04-28-admin-api-design.md for the full
 wire contract; this package provides:
 
@@ -13,7 +13,7 @@ wire contract; this package provides:
                 via the supervisor singleton
   - client: thin Python wrapper for programmatic admin access
 
-The admin surface is closed-by-default. Without MUSE_ADMIN_TOKEN set,
+The admin surface is closed-by-default. Without MUSE_TOKEN (or a token covering admin) set,
 all admin requests return 503 admin_disabled. With the env var set,
 the request must carry Authorization: Bearer <token>.
 """

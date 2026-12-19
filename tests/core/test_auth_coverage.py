@@ -28,11 +28,8 @@ from muse.core.auth import (
 
 AUTH_ENV_VARS = (
     "MUSE_TOKEN",
-    "MUSE_ADMIN_TOKEN",
-    "MUSE_INFERENCE_TOKEN",
-    "MUSE_ADMIN_TRUSTED_CIDRS",
+    "MUSE_ANONYMOUS_SCOPE",
     "MUSE_AUTH_TOKENS_FILE",
-    "MUSE_TELEMETRY_REQUIRE_AUTH",
 )
 
 
@@ -270,28 +267,27 @@ def test_policy_is_reused_until_an_input_changes(tmp_path, monkeypatch):
     assert edited.authenticate("Bearer secret-a").kind == "invalid"
     assert edited.authenticate("Bearer secret-b").name == "b"
 
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "admin-secret")
-    with_admin = load_policy()
-    assert with_admin is not edited
-    assert with_admin.authenticate("Bearer admin-secret").is_universal()
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN")
-    assert load_policy().authenticate("Bearer admin-secret").kind == "invalid"
+    monkeypatch.setenv("MUSE_TOKEN", "root-secret")
+    with_root = load_policy()
+    assert with_root is not edited
+    assert with_root.authenticate("Bearer root-secret").is_universal()
+    monkeypatch.delenv("MUSE_TOKEN")
+    assert load_policy().authenticate("Bearer root-secret").kind == "invalid"
 
     tokens_file.unlink()
     assert load_policy().tokens == ()
 
 
-def test_inference_token_and_telemetry_setting_reach_a_cached_policy(monkeypatch):
-    open_policy = load_policy()
-    assert open_policy.anonymous_scope.matches(classify_endpoint("POST", "/v1/audio/speech"))
-    assert not open_policy.anonymous_scope.matches(classify_endpoint("GET", "/status"))
-
-    monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "inf-secret")
+def test_anonymous_scope_setting_reaches_a_cached_policy(monkeypatch):
     closed = load_policy()
+    assert closed.anonymous_scope.is_empty()
     assert not closed.anonymous_scope.matches(classify_endpoint("POST", "/v1/audio/speech"))
+    assert not closed.anonymous_scope.matches(classify_endpoint("GET", "/status"))
 
-    monkeypatch.setenv("MUSE_TELEMETRY_REQUIRE_AUTH", "false")
-    assert load_policy().anonymous_scope.matches(classify_endpoint("GET", "/status"))
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | telemetry")
+    opened = load_policy()
+    assert opened.anonymous_scope.matches(classify_endpoint("GET", "/status"))
+    assert not opened.anonymous_scope.matches(classify_endpoint("POST", "/v1/audio/speech"))
 
 
 def test_a_policy_that_fails_to_build_is_not_cached(tmp_path):
@@ -328,7 +324,6 @@ def test_credential_is_hashed_once_and_compared_with_every_token(monkeypatch, be
     store = DerivedTokenStore()
     policy = AuthPolicy(
         anonymous_scope=parse_scope("discovery"),
-        trusted_scope=UNIVERSAL,
         tokens=[_static(f"t{i}", f"secret-{i}") for i in range(8)],
         derived_store=store,
     )
@@ -358,7 +353,6 @@ def test_credential_is_hashed_once_and_compared_with_every_token(monkeypatch, be
 def test_last_unexpired_token_wins_when_two_share_a_secret():
     policy = AuthPolicy(
         anonymous_scope=parse_scope("discovery"),
-        trusted_scope=UNIVERSAL,
         tokens=[
             _static("first", "shared", "discovery"),
             _static("second", "shared", "*"),
@@ -388,7 +382,7 @@ def test_derived_token_expiry_and_revocation_still_end_a_match():
 
 def test_universal_token_is_a_sensitive_setting_readable_from_env_or_file(tmp_path, monkeypatch):
     assert config.SETTINGS_BY_KEY["auth.token"].env == "MUSE_TOKEN"
-    assert {"MUSE_TOKEN", "MUSE_ADMIN_TOKEN", "MUSE_INFERENCE_TOKEN"} <= config.SENSITIVE_ENV
+    assert config.SENSITIVE_ENV == frozenset({"MUSE_TOKEN"})
 
     monkeypatch.setenv("MUSE_TOKEN", "env-root")
     assert load_policy().authenticate("Bearer env-root").is_universal()

@@ -19,6 +19,11 @@ from muse.admin.operations import OperationError
 from muse.cli_impl.queueing import ConcurrencyGate, CapacityNotifier
 
 
+@pytest.fixture(autouse=True)
+def _open_anonymous(monkeypatch):
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
+
+
 def _effective_cap_for(manifest: dict) -> int | None:
     from muse.cli_impl.gateway import _effective_max_concurrency
     return _effective_max_concurrency(manifest)

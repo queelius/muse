@@ -29,19 +29,18 @@ class MuseClient:
     def __init__(
         self,
         server_url: str | None = None,
-        admin_token: str | None = None,
+        token: str | None = None,
         timeout: float = 600.0,
         transport: httpx.BaseTransport | None = None,
-        *, inference_token: str | None = None,
     ) -> None:
         self.server_url = (server_url or config.get("client.server_url")).rstrip("/")
-        self.admin_token = admin_token or config.get("admin.token")
-        self.inference_token = inference_token if inference_token is not None else config.get("server.inference_token")
+        raw_token = token if token is not None else config.get("auth.token")
+        self.token = (raw_token or "").strip() or None
         self.timeout = timeout
         self.transport = transport
         self.admin = AdminClient(
             base_url=self.server_url,
-            token=self.admin_token,
+            token=self.token,
             timeout=30.0,
         )
 
@@ -52,7 +51,7 @@ class MuseClient:
         url = httpx.URL(f"{self.server_url}{path}")
         if (url.scheme, url.host, url.port) != (base.scheme, base.host, base.port):
             raise ValueError("Muse route changed server origin")
-        headers = {"Authorization": f"Bearer {self.inference_token}"} if self.inference_token else {}
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
         return str(url), headers
 
     def _get_json(self, path: str, params: dict | None = None) -> Any:

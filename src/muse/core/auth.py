@@ -1224,13 +1224,11 @@ class AuthPolicy:
         self,
         *,
         anonymous_scope: ScopeExpr,
-        trusted_scope: ScopeExpr,
         tokens: Sequence[TokenSpec] = (),
         named_sets: Mapping[str, ScopeExpr] | None = None,
         derived_store: DerivedTokenStore | None = None,
     ) -> None:
         self.anonymous_scope = anonymous_scope
-        self.trusted_scope = trusted_scope
         self.tokens: tuple[TokenSpec, ...] = tuple(tokens)
         self.named_sets: dict[str, ScopeExpr] = dict(named_sets or {})
         self.derived_store: DerivedTokenStore = (
@@ -1248,15 +1246,12 @@ class AuthPolicy:
         self,
         authorization: str | None,
         *,
-        trusted_lan: bool = False,
         now: float | None = None,
     ) -> Principal:
-        """Resolve an HTTP ``Authorization`` header + LAN trust flag to a :class:`Principal`.
+        """Resolve an HTTP ``Authorization`` header to a :class:`Principal`.
 
-        If a Bearer credential is supplied, it is always checked against static
-        and derived tokens (even on a trusted LAN, so localhost callers can test
-        and use scoped tokens). An invalid or expired Bearer credential resolves
-        to ``Principal(kind="invalid", scope=EMPTY)``.
+        An invalid or expired Bearer credential resolves to
+        ``Principal(kind="invalid", scope=EMPTY)``.
         """
         current = time.time() if now is None else float(now)
         presented = bearer_credential(authorization)
@@ -1297,14 +1292,6 @@ class AuthPolicy:
                 scope=EMPTY,
             )
 
-        if trusted_lan:
-            return Principal(
-                id="trusted-lan",
-                name="trusted-lan",
-                kind="trusted",
-                scope=self.trusted_scope,
-            )
-
         return Principal(
             id="anonymous",
             name="anonymous",
@@ -1333,15 +1320,10 @@ class AuthPolicy:
         endpoint: Endpoint,
         authorization: str | None,
         *,
-        trusted_lan: bool = False,
         now: float | None = None,
     ) -> AuthDecision:
         """Evaluate access for ``endpoint`` and return an :class:`AuthDecision`."""
-        principal = self.authenticate(
-            authorization,
-            trusted_lan=trusted_lan,
-            now=now,
-        )
+        principal = self.authenticate(authorization, now=now)
         if principal.allows(endpoint):
             return AuthDecision(
                 allowed=True,
@@ -1350,9 +1332,9 @@ class AuthPolicy:
                 code=None,
                 message=None,
             )
-        # Authenticated caller (valid static/derived token or trusted LAN with
-        # a restricted scope) whose set S(principal) excludes this endpoint.
-        if principal.kind in ("token", "derived", "trusted"):
+        # Authenticated caller (valid static or derived token) whose scope
+        # excludes this endpoint.
+        if principal.kind in ("token", "derived"):
             return AuthDecision(
                 allowed=False,
                 principal=principal,
@@ -1363,12 +1345,11 @@ class AuthPolicy:
                     f"{endpoint.method} {endpoint.path}"
                 ),
             )
-        # Closed-by-default: when neither anonymous, trusted LAN, nor any
-        # configured/derived token can unlock this endpoint, surface 503 even
-        # if an unauthenticated caller sent an unrecognized Bearer header.
+        # Closed-by-default: when neither anonymous nor any configured/derived
+        # token can unlock this endpoint, surface 503 even if an unauthenticated
+        # caller sent an unrecognized Bearer header.
         if (
             not self.anonymous_scope.matches(endpoint)
-            and not (trusted_lan and self.trusted_scope.matches(endpoint))
             and not self.any_token_allows(endpoint, now=now)
         ):
             if endpoint.group == "admin":
@@ -1378,8 +1359,8 @@ class AuthPolicy:
                     status=503,
                     code="admin_disabled",
                     message=(
-                        "Admin endpoints require an admin token "
-                        "(MUSE_ADMIN_TOKEN, admin.token, or tokens.yaml)"
+                        "Admin endpoints require a token "
+                        "(MUSE_TOKEN, auth.token, or tokens.yaml)"
                     ),
                 )
             if endpoint.group == "telemetry":
@@ -1390,7 +1371,7 @@ class AuthPolicy:
                     code="dashboard_closed",
                     message=(
                         "Telemetry endpoints require a token "
-                        "(MUSE_ADMIN_TOKEN, admin.token, or tokens.yaml)"
+                        "(MUSE_TOKEN, auth.token, or tokens.yaml)"
                     ),
                 )
             return AuthDecision(
@@ -1540,25 +1521,21 @@ def load_policy(*, derived_store: DerivedTokenStore | None = None) -> AuthPolicy
     """The active :class:`AuthPolicy` from env, config, and ``tokens.yaml``.
 
     Called on every request, so the built policy is reused until one of its
-    inputs changes: the tokens file's identity (an edit or atomic replace
-    takes effect on the next request), the three token settings, or
-    ``telemetry.require_auth``. Token settings are compared by digest. A
+    inputs changes: the tokens file's identity, ``auth.token``, or
+    ``auth.anonymous_scope``. Token settings are compared by digest. A
     policy that fails to build is never cached, so the error repeats until
     the file is fixed.
     """
     global _POLICY_CACHE
     tokens_path = _resolve_tokens_file_path()
     muse_token = (config.get("auth.token") or "").strip()
-    admin_token = (config.get("admin.token") or "").strip()
-    inference_token = (config.get("server.inference_token") or "").strip()
+    anonymous_raw = (config.get("auth.anonymous_scope") or "none").strip()
     store = derived_store if derived_store is not None else get_derived_store()
     inputs = (
         str(tokens_path),
         _tokens_file_identity(tokens_path),
         hash_token(muse_token) if muse_token else None,
-        hash_token(admin_token) if admin_token else None,
-        hash_token(inference_token) if inference_token else None,
-        bool(config.get("telemetry.require_auth")),
+        anonymous_raw,
         id(store),
     )
     cached = _POLICY_CACHE
@@ -1567,8 +1544,7 @@ def load_policy(*, derived_store: DerivedTokenStore | None = None) -> AuthPolicy
     policy = _build_policy(
         tokens_path,
         muse_token=muse_token,
-        admin_token=admin_token,
-        inference_token=inference_token,
+        anonymous_raw=anonymous_raw,
         derived_store=store,
     )
     _POLICY_CACHE = (inputs, policy)
@@ -1579,8 +1555,7 @@ def _build_policy(
     tokens_path: Path,
     *,
     muse_token: str,
-    admin_token: str,
-    inference_token: str,
+    anonymous_raw: str,
     derived_store: DerivedTokenStore,
 ) -> AuthPolicy:
     file_data = _load_tokens_yaml_cached(tokens_path)
@@ -1598,7 +1573,7 @@ def _build_policy(
 
     tokens: list[TokenSpec] = []
 
-    # 1. MUSE_TOKEN (env, optional universal * token)
+    # 1. MUSE_TOKEN / auth.token -> universal * token
     if muse_token:
         digest = hash_token(muse_token)
         tokens.append(
@@ -1607,37 +1582,11 @@ def _build_policy(
                 name="token",
                 scope=UNIVERSAL,
                 secret_sha256=digest,
-                source="env",
+                source=_config_source_label("auth.token"),
             )
         )
 
-    # 2. admin.token / MUSE_ADMIN_TOKEN -> universal * token
-    if admin_token:
-        digest = hash_token(admin_token)
-        tokens.append(
-            TokenSpec(
-                token_id=_stable_token_id(digest),
-                name="admin",
-                scope=UNIVERSAL,
-                secret_sha256=digest,
-                source=_config_source_label("admin.token"),
-            )
-        )
-
-    # 3. server.inference_token / MUSE_INFERENCE_TOKEN -> inference | batches
-    if inference_token:
-        digest = hash_token(inference_token)
-        tokens.append(
-            TokenSpec(
-                token_id=_stable_token_id(digest),
-                name="inference",
-                scope=parse_scope("inference | batches"),
-                secret_sha256=digest,
-                source=_config_source_label("server.inference_token"),
-            )
-        )
-
-    # 4. tokens.yaml entries
+    # 2. tokens.yaml entries
     raw_tokens = file_data.get("tokens")
     if raw_tokens is not None:
         if not isinstance(raw_tokens, list):
@@ -1688,25 +1637,14 @@ def _build_policy(
                 )
             )
 
-    # 5. anonymous_scope
+    # 3. anonymous_scope: closed-by-default ("none") unless explicitly granted
     if "anonymous" in file_data and file_data["anonymous"] is not None:
         anonymous_scope = parse_scope(file_data["anonymous"], named_sets=raw_sets)
     else:
-        anonymous_scope = parse_scope("discovery")
-        if not inference_token:
-            anonymous_scope = anonymous_scope | parse_scope("inference | batches")
-        if not config.get("telemetry.require_auth"):
-            anonymous_scope = anonymous_scope | parse_scope("telemetry")
-
-    # 6. trusted_scope
-    if "trusted" in file_data and file_data["trusted"] is not None:
-        trusted_scope = parse_scope(file_data["trusted"], named_sets=raw_sets)
-    else:
-        trusted_scope = UNIVERSAL
+        anonymous_scope = parse_scope(anonymous_raw or "none", named_sets=raw_sets)
 
     return AuthPolicy(
         anonymous_scope=anonymous_scope,
-        trusted_scope=trusted_scope,
         tokens=tokens,
         named_sets=named_sets,
         derived_store=derived_store,

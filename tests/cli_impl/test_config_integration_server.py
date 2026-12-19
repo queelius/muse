@@ -169,10 +169,10 @@ def test_serve_binding_follows_flags_env_file_defaults(monkeypatch):
         assert result.exit_code == 0, result.output
         return calls[-1]["host"], calls[-1]["port"]
 
-    assert binding() == ("0.0.0.0", 8000)
-    cfg.set_value("server.host", "127.0.0.1")
+    assert binding() == ("127.0.0.1", 8000)
+    cfg.set_value("server.host", "0.0.0.0")
     cfg.set_value("server.port", "9080")
-    assert binding() == ("127.0.0.1", 9080)
+    assert binding() == ("0.0.0.0", 9080)
     monkeypatch.setenv("MUSE_HOST", "localhost")
     monkeypatch.setenv("MUSE_PORT", "9081")
     assert binding() == ("localhost", 9081)

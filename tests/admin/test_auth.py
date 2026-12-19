@@ -5,7 +5,7 @@ import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
-from muse.admin.auth import ADMIN_TOKEN_ENV
+ADMIN_TOKEN_ENV = "MUSE_TOKEN"
 from muse.admin.errors import install_admin_error_handler
 from muse.core import config
 from muse.core.auth import classify_endpoint, load_policy, reset_policy_cache
@@ -123,7 +123,7 @@ class TestAdminAdmission:
     def test_admin_token_from_config_file_unlocks(self, client, tmp_path, monkeypatch):
         monkeypatch.delenv(ADMIN_TOKEN_ENV, raising=False)
         config_file = tmp_path / "config.yaml"
-        config_file.write_text("admin:\n  token: sekret\n")
+        config_file.write_text("auth:\n  token: sekret\n")
         monkeypatch.setenv("MUSE_CONFIG", str(config_file))
         config.reset_config()
 
@@ -131,7 +131,7 @@ class TestAdminAdmission:
         assert client.get("/v1/admin/jobs", headers={"Authorization": "Bearer wrong"}).status_code == 403
 
         blank_file = tmp_path / "blank.yaml"
-        blank_file.write_text("admin:\n  token:\n")
+        blank_file.write_text("auth:\n  token:\n")
         monkeypatch.setenv("MUSE_CONFIG", str(blank_file))
         config.reset_config()
         r = client.get("/v1/admin/jobs", headers={"Authorization": "Bearer anything"})

@@ -117,7 +117,7 @@ def media_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MUSE_MCP_OUTPUT_DIR", str(tmp_path / "out"))
     monkeypatch.delenv("MUSE_MCP_ALLOWED_PATH_PREFIXES", raising=False)
     monkeypatch.delenv("MUSE_SERVER", raising=False)
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
     return tmp_path
 
 
@@ -158,7 +158,7 @@ def fake_http(caps_doc, openapi_doc):
                 return httpx.Response(404, json={"error": {"code": "nope"}})
             return handler(request)
 
-        return MuseClient(server_url="http://muse.test", admin_token="t",
+        return MuseClient(server_url="http://muse.test", token="t",
                           transport=httpx.MockTransport(route))
 
     make.requests = []

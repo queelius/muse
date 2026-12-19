@@ -13,7 +13,7 @@ from muse.admin.client import AdminClient, AdminClientError
 
 @pytest.fixture
 def client(monkeypatch):
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
     monkeypatch.delenv("MUSE_SERVER", raising=False)
     return AdminClient(base_url="http://test.example.com", token="tok")
 
@@ -214,12 +214,12 @@ class TestWait:
 
 class TestTokenResolution:
     def test_constructor_token_overrides_env(self, monkeypatch):
-        monkeypatch.setenv("MUSE_ADMIN_TOKEN", "env-token")
+        monkeypatch.setenv("MUSE_TOKEN", "env-token")
         c = AdminClient(token="ctor-token")
         assert c.token == "ctor-token"
 
     def test_falls_back_to_env(self, monkeypatch):
-        monkeypatch.setenv("MUSE_ADMIN_TOKEN", "env-token")
+        monkeypatch.setenv("MUSE_TOKEN", "env-token")
         c = AdminClient()
         assert c.token == "env-token"
 
@@ -238,11 +238,11 @@ class TestTokenAndPathHygiene:
     def test_token_from_env_is_stripped(self, monkeypatch):
         """The server strips the configured token ($(cat tokenfile) leaves a
         newline); the client must too, or it sends `Bearer tok\\n`."""
-        monkeypatch.setenv("MUSE_ADMIN_TOKEN", "tok\n")
+        monkeypatch.setenv("MUSE_TOKEN", "tok\n")
         assert AdminClient(base_url="http://x").token == "tok"
 
     def test_whitespace_only_token_is_none(self, monkeypatch):
-        monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
         c = AdminClient(base_url="http://x", token="  \n")
         assert c.token is None
         assert c._headers() == {}

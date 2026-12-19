@@ -2743,11 +2743,6 @@ def _init_telemetry(state: SupervisorState) -> None:
         raise RuntimeError("telemetry is already initialized for this supervisor")
     if state.stop_event.is_set():
         raise RuntimeError("supervisor shutdown requested during telemetry startup")
-    if not config.get("telemetry.require_auth"):
-        logger.warning(
-            "telemetry authentication is disabled; dashboard data and worker "
-            "logs are available without an admin token"
-        )
 
     store_path = default_telemetry_db_path()
     store = TelemetryStore(store_path)

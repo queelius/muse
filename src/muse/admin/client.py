@@ -5,7 +5,7 @@ in-process usage (no HTTP), import the operations module directly.
 
 Token resolution:
   1. constructor `token=` arg
-  2. admin.token (MUSE_ADMIN_TOKEN env var or config.yaml)
+  2. auth.token (MUSE_TOKEN env var or config.yaml)
   3. None (every call will 503 since the server requires a token)
 The token is stripped, as the server strips its own copy, and an empty
 result counts as None.
@@ -86,7 +86,7 @@ class AdminClient:
         timeout: float = 30.0,
     ):
         self.base_url = (base_url or config.get("client.server_url")).rstrip("/")
-        raw_token = token or config.get("admin.token")
+        raw_token = token or config.get("auth.token")
         self.token = (raw_token or "").strip() or None
         self._timeout = timeout
 

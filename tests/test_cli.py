@@ -5,7 +5,7 @@ The CLI surface is deliberately modality-agnostic:
 
 Management commands are clients of a running server; tests that run one
 take the `admin_server` fixture (tests/admin_server.py), which the
-subprocess reaches through the inherited MUSE_SERVER and MUSE_ADMIN_TOKEN.
+subprocess reaches through the inherited MUSE_SERVER and MUSE_TOKEN.
 
 No per-modality subcommands — those would be hardcoded modality→verb
 mappings (the anti-pattern this CLI design rejects).
@@ -27,7 +27,7 @@ def _isolated_muse_state(tmp_path, monkeypatch):
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path / "catalog"))
     monkeypatch.setenv("MUSE_CONFIG", str(tmp_path / "config.yaml"))
     monkeypatch.delenv("MUSE_MODELS_DIR", raising=False)
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
 
 
 def _run(*args, timeout=30):
@@ -423,7 +423,7 @@ def test_models_warmup_without_a_server_emits_clear_error(tmp_path):
     import os
     env = os.environ.copy()
     # Strip the admin token to exercise the error path.
-    env.pop("MUSE_ADMIN_TOKEN", None)
+    env.pop("MUSE_TOKEN", None)
     env["MUSE_CATALOG_DIR"] = str(tmp_path)
     env["MUSE_SERVER"] = "http://127.0.0.1:9"
     r = subprocess.run(

@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from muse.admin import manage
-from muse.admin.auth import ADMIN_TOKEN_ENV
+ADMIN_TOKEN_ENV = "MUSE_TOKEN"
 from muse.admin.jobs import reset_default_store
 from muse.cli import main
 from muse.cli_impl import http_projection

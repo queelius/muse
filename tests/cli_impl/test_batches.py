@@ -695,6 +695,11 @@ class TestGatewaySharedQueue:
             await runner.shutdown()
 
 
+@pytest.fixture(autouse=True)
+def _open_for_batch_tests(monkeypatch):
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
+
+
 class TestGatewaySubmitWiring:
     def test_gateway_exposes_submit_in_discovery_openapi_status_and_enforces_auth(
         self, monkeypatch, tmp_path,
@@ -705,7 +710,7 @@ class TestGatewaySubmitWiring:
         from muse.observability.store import TelemetryStore
         from tests.cli_impl.test_gateway_lazy import _make_state_with_director
 
-        monkeypatch.setenv("MUSE_TELEMETRY_REQUIRE_AUTH", "false")
+        monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "*")
         config.reset_config()
         store = TelemetryStore(tmp_path / "telemetry.db")
         try:
@@ -731,7 +736,8 @@ class TestGatewaySubmitWiring:
                     "active_batches": 0, "queued_steps": 0, "running_steps": 0,
                 }
 
-                monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "secret-token")
+                monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "none")
+                monkeypatch.setenv("MUSE_TOKEN", "secret-token")
                 config.reset_config()
                 assert client.get("/v1/batches").status_code == 401
                 r_auth = client.get(

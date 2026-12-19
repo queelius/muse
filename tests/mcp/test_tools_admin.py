@@ -19,8 +19,8 @@ from muse.mcp.server import MCPServer
 @pytest.fixture
 def server(monkeypatch):
     monkeypatch.delenv("MUSE_SERVER", raising=False)
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
-    client = MuseClient(server_url="http://test", admin_token="t")
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
+    client = MuseClient(server_url="http://test", token="t")
     # Replace the AdminClient with a fully-mocked object so handlers
     # exercise dispatch + output shaping but never make HTTP calls.
     client.admin = MagicMock()

@@ -70,7 +70,7 @@ def test_set_value_creates_private_directory_and_file_despite_umask(tmp_path):
     p = tmp_path / "private" / "config.yaml"
     previous_umask = os.umask(0)
     try:
-        cfg.set_value("admin.token", "secret", path=p)
+        cfg.set_value("auth.token", "secret", path=p)
     finally:
         os.umask(previous_umask)
 
@@ -98,7 +98,7 @@ def test_set_value_refuses_symlink_config_without_touching_target(tmp_path):
     p.symlink_to(external)
 
     with pytest.raises(cfg.ConfigError, match="safely read|symlink"):
-        cfg.set_value("admin.token", "replacement", path=p)
+        cfg.set_value("auth.token", "replacement", path=p)
 
     assert external.read_text() == "admin:\n  token: original\n"
     assert p.is_symlink()
@@ -110,7 +110,7 @@ def test_set_value_refuses_symlink_transaction_lock(tmp_path):
     (tmp_path / ".config.yaml.lock").symlink_to(external)
 
     with pytest.raises(cfg.ConfigError, match="config lock"):
-        cfg.set_value("admin.token", "secret", path=tmp_path / "config.yaml")
+        cfg.set_value("auth.token", "secret", path=tmp_path / "config.yaml")
 
     assert external.read_text() == "do not touch"
 
@@ -123,7 +123,7 @@ def test_set_value_refuses_symlink_parent_without_touching_target(tmp_path):
 
     with pytest.raises(cfg.ConfigError, match="config parent"):
         cfg.set_value(
-            "admin.token", "secret", path=linked_parent / "config.yaml",
+            "auth.token", "secret", path=linked_parent / "config.yaml",
         )
 
     assert list(external.iterdir()) == []
@@ -136,7 +136,7 @@ def test_set_value_refuses_group_writable_existing_parent(tmp_path):
     parent.chmod(0o770)
 
     with pytest.raises(cfg.ConfigError, match="group/other writable"):
-        cfg.set_value("admin.token", "secret", path=parent / "config.yaml")
+        cfg.set_value("auth.token", "secret", path=parent / "config.yaml")
 
     assert list(parent.iterdir()) == []
 
@@ -151,7 +151,7 @@ def test_set_value_refuses_existing_parent_owned_by_another_user(
     monkeypatch.setattr(os, "geteuid", lambda: real + 1)
 
     with pytest.raises(cfg.ConfigError, match="config parent has an untrusted owner"):
-        cfg.set_value("admin.token", "secret", path=parent / "config.yaml")
+        cfg.set_value("auth.token", "secret", path=parent / "config.yaml")
 
     assert list(parent.iterdir()) == []
 
@@ -162,7 +162,7 @@ def test_set_value_refuses_group_writable_transaction_lock(tmp_path):
     lock.chmod(0o660)
 
     with pytest.raises(cfg.ConfigError, match="config lock is group/other writable"):
-        cfg.set_value("admin.token", "secret", path=tmp_path / "config.yaml")
+        cfg.set_value("auth.token", "secret", path=tmp_path / "config.yaml")
 
     assert not (tmp_path / "config.yaml").exists()
 
@@ -174,7 +174,7 @@ def test_set_value_refuses_hardlinked_config(tmp_path):
     os.link(source, target)
 
     with pytest.raises(cfg.ConfigError, match="multiple links"):
-        cfg.set_value("admin.token", "replacement", path=target)
+        cfg.set_value("auth.token", "replacement", path=target)
 
     assert source.read_text() == "admin:\n  token: original\n"
 

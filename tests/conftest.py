@@ -140,7 +140,7 @@ def admin_server(monkeypatch):
     from tests.admin_server import TOKEN, serve_admin
 
     monkeypatch.setattr(http_projection, "_JOB_POLL_SECONDS", 0.02)
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", TOKEN)
+    monkeypatch.setenv("MUSE_TOKEN", TOKEN)
     reset_default_store()
     with serve_admin() as url:
         monkeypatch.setenv("MUSE_SERVER", url)

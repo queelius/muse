@@ -406,7 +406,7 @@ class MCPServer:
     def build_http_app(
         self,
         *,
-        admin_token: str | None = None,
+        token: str | None = None,
         host: str = "127.0.0.1",
         allowed_hosts: list[str] | None = None,
         allowed_origins: list[str] | None = None,
@@ -418,23 +418,22 @@ class MCPServer:
         lifespan-bound background task; tests that exercise the full
         wire path can drive the app via httpx.AsyncClient.
 
-        Auth: requires a non-empty token via ``admin_token`` or
-        ``MUSE_ADMIN_TOKEN``; refuses to start when none is configured.
-        Every request to ``/mcp`` must carry
-        ``Authorization: Bearer <token>``. DNS-rebinding protection is
-        enabled on the Streamable HTTP session manager with a loopback
-        plus configured-host allowlist.
+        Auth: requires a non-empty token via ``token`` or ``MUSE_TOKEN``;
+        refuses to start when none is configured. Every request to ``/mcp``
+        must carry ``Authorization: Bearer <token>``. DNS-rebinding
+        protection is enabled on the Streamable HTTP session manager with a
+        loopback plus configured-host allowlist.
         """
         import contextlib
         import json as _json
 
         from muse.core import config
 
-        token = (admin_token or config.get("admin.token") or "").strip()
-        if not token:
+        resolved_token = (token or config.get("auth.token") or "").strip()
+        if not resolved_token:
             raise RuntimeError(
-                "MCP HTTP transport requires an admin token. "
-                "Set MUSE_ADMIN_TOKEN (or pass --admin-token) before "
+                "MCP HTTP transport requires a bearer token. "
+                "Set MUSE_TOKEN (or pass --token) before "
                 "starting `muse mcp --http`."
             )
 
@@ -477,7 +476,7 @@ class MCPServer:
             try:
                 admin_auth.check_bearer(
                     header or None,
-                    expected=token,
+                    expected=resolved_token,
                     closed_code="mcp_auth_closed",
                     closed_message="MCP token not configured",
                     invalid_message="Bad MCP token",
@@ -509,7 +508,7 @@ class MCPServer:
         host: str = "127.0.0.1",
         port: int = 8088,
         *,
-        admin_token: str | None = None,
+        token: str | None = None,
         allowed_hosts: list[str] | None = None,
         allowed_origins: list[str] | None = None,
     ) -> None:
@@ -519,7 +518,7 @@ class MCPServer:
         from muse.cli_impl.serve_util import shutdown_grace_seconds
 
         app = self.build_http_app(
-            admin_token=admin_token,
+            token=token,
             host=host,
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,

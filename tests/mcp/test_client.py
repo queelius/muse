@@ -15,8 +15,8 @@ from muse.mcp.client import MuseClient
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.delenv("MUSE_SERVER", raising=False)
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
-    return MuseClient(server_url="http://test.example.com", admin_token="tok")
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
+    return MuseClient(server_url="http://test.example.com", token="tok")
 
 
 @pytest.fixture
@@ -133,9 +133,10 @@ class TestServerUrlResolution:
         c = MuseClient()
         assert c.server_url == "http://localhost:8000"
 
-    def test_admin_token_passes_through(self, monkeypatch):
-        monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
-        c = MuseClient(server_url="http://x", admin_token="t")
+    def test_token_passes_through_to_admin_and_inference(self, monkeypatch):
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
+        c = MuseClient(server_url="http://x", token="t")
+        assert c.token == "t"
         assert c.admin.token == "t"
 
 
@@ -183,7 +184,7 @@ class TestSearchModels:
         assert "b" not in uris  # filtered out by size cap
 
 
-def test_inference_bearer_scoped_to_configured_server():
+def test_bearer_scoped_to_configured_server():
     import httpx
 
     seen = []
@@ -191,11 +192,14 @@ def test_inference_bearer_scoped_to_configured_server():
         seen.append((request.url.host, request.headers.get("authorization")))
         return httpx.Response(200, json={})
 
-    client = MuseClient(server_url="https://muse.test", admin_token="operator",
-                        inference_token="inference", transport=httpx.MockTransport(upstream))
+    client = MuseClient(
+        server_url="https://muse.test",
+        token="muse-tok",
+        transport=httpx.MockTransport(upstream),
+    )
     client.call({"method": "POST", "path": "/v1/embeddings"}, json={})
     client.capabilities()
     for path in ("https://other.test/foo", "//other.test/foo"):
         with pytest.raises(ValueError):
             client.call({"method": "GET", "path": path})
-    assert seen == [("muse.test", "Bearer inference")] * 2
+    assert seen == [("muse.test", "Bearer muse-tok")] * 2

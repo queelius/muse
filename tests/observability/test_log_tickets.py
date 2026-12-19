@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from muse.core.auth import AuthPolicy, DerivedTokenStore, Principal, UNIVERSAL, parse_scope
+from muse.core.auth import AuthPolicy, DerivedTokenStore, Principal, parse_scope
 from muse.observability.log_tickets import LogTicketStore
 
 
@@ -118,7 +118,6 @@ def test_expired_principal_and_revoked_derived_token_invalidate_ticket():
     derived_store = DerivedTokenStore()
     policy = AuthPolicy(
         anonymous_scope=parse_scope("discovery"),
-        trusted_scope=UNIVERSAL,
         derived_store=derived_store,
     )
     root = _principal(pid="tok_root", name="root", scope_expr="*")

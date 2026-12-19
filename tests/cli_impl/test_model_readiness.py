@@ -55,7 +55,8 @@ def entry(tmp_path, monkeypatch):
     }
     catalog._write_catalog({MODEL: data})
     monkeypatch.setattr(supervisor, "_MemoryProbeAdapter", CpuProbe)
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "readiness-test-token")
+    monkeypatch.setenv("MUSE_TOKEN", "readiness-test-token")
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference")
     supervisor.clear_supervisor_state()
     yield data
     supervisor.clear_supervisor_state()

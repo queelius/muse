@@ -22,7 +22,7 @@ def run_mcp_server(
     http: bool,
     port: int,
     server_url: str,
-    admin_token: str | None,
+    token: str | None,
     filter_kind: str,
 ) -> int:
     """Synchronous entry used by the argparse handler.
@@ -43,7 +43,7 @@ def run_mcp_server(
     # Probe muse server reachability. Failure is a warning, not fatal:
     # muse may come up later, and the MCP client should not refuse to
     # register tools just because the gateway isn't listening yet.
-    client = MuseClient(server_url=server_url, admin_token=admin_token)
+    client = MuseClient(server_url=server_url, token=token)
     try:
         client.health()
     except Exception as e:  # noqa: BLE001
@@ -53,10 +53,10 @@ def run_mcp_server(
         )
 
     if filter_kind == "admin" and not (
-        admin_token or config.get("admin.token")
+        token or config.get("auth.token")
     ):
         print(
-            "warning: --filter admin without MUSE_ADMIN_TOKEN; "
+            "warning: --filter admin without MUSE_TOKEN; "
             "admin tools will return admin_disabled per call",
             file=sys.stderr,
         )
@@ -75,7 +75,7 @@ def run_mcp_server(
                 file=sys.stderr,
             )
             asyncio.run(
-                server.run_http(host="127.0.0.1", port=port, admin_token=admin_token)
+                server.run_http(host="127.0.0.1", port=port, token=token)
             )
         else:
             # Stdio mode: avoid printing to stdout (it's the wire).

@@ -63,11 +63,11 @@ class TestTyperBindings:
         result, kw = self._invoke([
             "mcp",
             "--server", "http://other:8000",
-            "--admin-token", "abc",
+            "--token", "abc",
         ])
         assert result.exit_code == 0, result.output
         assert kw["server_url"] == "http://other:8000"
-        assert kw["admin_token"] == "abc"
+        assert kw["token"] == "abc"
 
 
 class TestRunMcpServer:
@@ -89,7 +89,7 @@ class TestRunMcpServer:
                 http=False,
                 port=8088,
                 server_url="http://test",
-                admin_token=None,
+                token=None,
                 filter_kind="all",
             )
         assert rc == 0
@@ -111,7 +111,7 @@ class TestRunMcpServer:
                 http=True,
                 port=8088,
                 server_url="http://test",
-                admin_token="t",
+                token="t",
                 filter_kind="all",
             )
         assert rc == 0
@@ -133,7 +133,7 @@ class TestRunMcpServer:
             rc = run_mcp_server(
                 http=False, port=8088,
                 server_url="http://test",
-                admin_token=None,
+                token=None,
                 filter_kind="all",
             )
         captured = capsys.readouterr()
@@ -148,7 +148,7 @@ class TestRunMcpServer:
             return None
 
         monkeypatch.setattr("muse.cli_impl.mcp_server.asyncio.run", fake_asyncio_run)
-        monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
         with (
             patch("muse.mcp.client.MuseClient.health", return_value={"status": "ok"}),
             patch("muse.cli_impl.mcp_server.config.get", return_value=None),
@@ -156,11 +156,11 @@ class TestRunMcpServer:
             rc = run_mcp_server(
                 http=False, port=8088,
                 server_url="http://test",
-                admin_token=None,
+                token=None,
                 filter_kind="admin",
             )
         captured = capsys.readouterr()
-        assert "warning: --filter admin without MUSE_ADMIN_TOKEN" in captured.err
+        assert "warning: --filter admin without MUSE_TOKEN" in captured.err
         assert rc == 0
 
     def test_invalid_filter_returns_2(self, monkeypatch, capsys):
@@ -171,7 +171,7 @@ class TestRunMcpServer:
             rc = run_mcp_server(
                 http=False, port=8088,
                 server_url="http://test",
-                admin_token=None,
+                token=None,
                 filter_kind="bogus",
             )
         captured = capsys.readouterr()
@@ -179,12 +179,12 @@ class TestRunMcpServer:
         assert "error" in captured.err
 
     def test_http_admin_token_arms_auth(self, monkeypatch):
-        """CLI-supplied --admin-token must actually arm the /mcp auth gate.
+        """CLI-supplied --token must actually arm the /mcp auth gate.
 
         Regression coverage for a bug where run_mcp_server passed
         admin_token to MuseClient (outbound) but never to run_http, so
-        starting `muse mcp --http --admin-token SECRET` without also
-        exporting MUSE_ADMIN_TOKEN left the HTTP+SSE endpoint open.
+        starting `muse mcp --http --token SECRET` without also
+        exporting MUSE_TOKEN left the HTTP+SSE endpoint open.
 
         We intercept the coroutine asyncio.run() would have executed,
         pull the bound `self` (the MCPServer instance) and `admin_token`
@@ -205,31 +205,31 @@ class TestRunMcpServer:
             frame = coro.cr_frame
             assert frame is not None, "coroutine already started/closed"
             captured["self"] = frame.f_locals.get("self")
-            captured["admin_token"] = frame.f_locals.get("admin_token")
+            captured["token"] = frame.f_locals.get("token")
             coro.close()
             return None
 
         monkeypatch.setattr("muse.cli_impl.mcp_server.asyncio.run", fake_asyncio_run)
-        monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
         with patch("muse.mcp.client.MuseClient.health", return_value={"status": "ok"}):
             rc = run_mcp_server(
                 http=True,
                 port=8088,
                 server_url="http://test",
-                admin_token="t",
+                token="t",
                 filter_kind="all",
             )
         assert rc == 0
-        assert captured["admin_token"] == "t", (
-            "run_http did not receive the CLI --admin-token"
+        assert captured["token"] == "t", (
+            "run_http did not receive the CLI --token"
         )
         server = captured["self"]
-        app = server.build_http_app(admin_token=captured["admin_token"])
+        app = server.build_http_app(token=captured["token"])
         with TestClient(app, raise_server_exceptions=False) as client:
             resp = client.get("/mcp")
         assert resp.status_code == 401, (
             "unauthenticated /mcp request was not rejected: "
-            "CLI --admin-token failed to arm the auth gate"
+            "CLI --token failed to arm the auth gate"
         )
 
     def test_keyboard_interrupt_exits_zero(self, monkeypatch):
@@ -244,7 +244,7 @@ class TestRunMcpServer:
             rc = run_mcp_server(
                 http=False, port=8088,
                 server_url="http://test",
-                admin_token=None,
+                token=None,
                 filter_kind="all",
             )
         assert rc == 0

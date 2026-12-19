@@ -26,19 +26,19 @@ pytest.importorskip("starlette")
 @pytest.fixture
 def server(monkeypatch):
     monkeypatch.delenv("MUSE_SERVER", raising=False)
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
-    client = MuseClient(server_url="http://test.example.com", admin_token="t")
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
+    client = MuseClient(server_url="http://test.example.com", token="t")
     return MCPServer(client=client)
 
 
 class TestBuildHttpApp:
     def test_build_returns_starlette_app(self, server):
-        app = server.build_http_app(admin_token="test-token")
+        app = server.build_http_app(token="test-token")
         from starlette.applications import Starlette
         assert isinstance(app, Starlette)
 
     def test_route_mount_at_mcp(self, server):
-        app = server.build_http_app(admin_token="test-token")
+        app = server.build_http_app(token="test-token")
         # Starlette routes are reachable via app.routes
         paths = [getattr(r, "path", None) for r in app.routes]
         assert "/mcp" in paths
@@ -46,7 +46,7 @@ class TestBuildHttpApp:
     def test_filter_admin_propagates_to_app(self, server):  # noqa: ARG002
         client = MuseClient(server_url="http://x")
         srv = MCPServer(client=client, filter_kind="admin")
-        app = srv.build_http_app(admin_token="test-token")
+        app = srv.build_http_app(token="test-token")
         from starlette.applications import Starlette
         assert isinstance(app, Starlette)
 
@@ -79,7 +79,7 @@ class TestRunHttpGracefulShutdown:
         monkeypatch.setattr(uvicorn, "Server", _FakeServer)
 
         asyncio.run(
-            server.run_http(host="127.0.0.1", port=8099, admin_token="test-token")
+            server.run_http(host="127.0.0.1", port=8099, token="test-token")
         )
 
         assert captured.get("timeout_graceful_shutdown") == shutdown_grace_seconds()
@@ -91,22 +91,22 @@ class TestHttpAuth:
 
     @pytest.fixture
     def mcp_server(self, monkeypatch):
-        monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
         client = MuseClient(server_url="http://unused.example.com")
         return MCPServer(client=client)
 
     @pytest.mark.parametrize("token", [None, "", "   \n"])
     def test_no_token_configured_refuses_startup(self, mcp_server, monkeypatch, token):
         """HTTP mode refuses to start without a configured token."""
-        monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
-        with pytest.raises(RuntimeError, match="requires an admin token"):
-            mcp_server.build_http_app(admin_token=token)
-        with pytest.raises(RuntimeError, match="requires an admin token"):
-            asyncio.run(mcp_server.run_http(host="127.0.0.1", port=8099, admin_token=token))
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
+        with pytest.raises(RuntimeError, match="requires a bearer token"):
+            mcp_server.build_http_app(token=token)
+        with pytest.raises(RuntimeError, match="requires a bearer token"):
+            asyncio.run(mcp_server.run_http(host="127.0.0.1", port=8099, token=token))
 
     def test_missing_token_header_returns_401(self, mcp_server):
         """When a token is configured, missing Authorization header -> 401."""
-        app = mcp_server.build_http_app(admin_token="super-secret")
+        app = mcp_server.build_http_app(token="super-secret")
         with TestClient(app, base_url="http://127.0.0.1:8088", raise_server_exceptions=False) as client:
             resp = client.get("/mcp")
         assert resp.status_code == 401
@@ -115,7 +115,7 @@ class TestHttpAuth:
 
     def test_wrong_token_returns_403(self, mcp_server):
         """Wrong bearer token -> 403."""
-        app = mcp_server.build_http_app(admin_token="correct-token")
+        app = mcp_server.build_http_app(token="correct-token")
         with TestClient(app, base_url="http://127.0.0.1:8088", raise_server_exceptions=False) as client:
             resp = client.get("/mcp", headers={"Authorization": "Bearer wrong-token"})
         assert resp.status_code == 403
@@ -123,7 +123,7 @@ class TestHttpAuth:
         assert body["error"]["code"] == "invalid_token"
 
     def test_non_ascii_bearer_returns_403_not_500(self, mcp_server):
-        app = mcp_server.build_http_app(admin_token="correct-token")
+        app = mcp_server.build_http_app(token="correct-token")
         with TestClient(app, base_url="http://127.0.0.1:8088", raise_server_exceptions=False) as client:
             resp = client.get("/mcp", headers={b"authorization": b"Bearer caf\xe9"})
         assert resp.status_code == 403
@@ -132,7 +132,7 @@ class TestHttpAuth:
     def test_bearer_scheme_is_case_insensitive(self, mcp_server):
         """The shared muse.admin.auth.check_bearer matches the scheme
         case-insensitively (RFC 7235), like the admin API."""
-        app = mcp_server.build_http_app(admin_token="correct-token")
+        app = mcp_server.build_http_app(token="correct-token")
         with TestClient(app, base_url="http://127.0.0.1:8088", raise_server_exceptions=False) as client:
             resp = client.get("/mcp", headers={"Authorization": "bearer correct-token"})
         assert resp.status_code not in (401, 403, 421)
@@ -148,13 +148,13 @@ class TestHttpAuth:
             return real(*a, **kw)
 
         monkeypatch.setattr(admin_auth, "check_bearer", spy)
-        app = mcp_server.build_http_app(admin_token="correct-token")
+        app = mcp_server.build_http_app(token="correct-token")
         with TestClient(app, base_url="http://127.0.0.1:8088", raise_server_exceptions=False) as client:
             client.get("/mcp", headers={"Authorization": "Bearer wrong"})
         assert calls == ["correct-token"]
 
     def test_configured_token_is_trimmed_like_admin_auth(self, mcp_server):
-        app = mcp_server.build_http_app(admin_token=" correct-token\n")
+        app = mcp_server.build_http_app(token=" correct-token\n")
         with TestClient(app, base_url="http://127.0.0.1:8088", raise_server_exceptions=False) as client:
             resp = client.get("/mcp", headers={"Authorization": "Bearer correct-token"})
         assert resp.status_code not in (401, 403, 421, 500)
@@ -162,7 +162,7 @@ class TestHttpAuth:
     def test_correct_token_passes_through(self, mcp_server):
         """Correct bearer token passes the middleware (MCP layer responds)."""
         token = "my-valid-token"
-        app = mcp_server.build_http_app(admin_token=token)
+        app = mcp_server.build_http_app(token=token)
         with TestClient(app, base_url="http://127.0.0.1:8088", raise_server_exceptions=False) as client:
             resp = client.get(
                 "/mcp", headers={"Authorization": f"Bearer {token}"},
@@ -172,8 +172,8 @@ class TestHttpAuth:
         assert resp.status_code not in (401, 403, 421)
 
     def test_token_from_env_var(self, mcp_server, monkeypatch):
-        """MUSE_ADMIN_TOKEN env var is honored when no explicit token is passed."""
-        monkeypatch.setenv("MUSE_ADMIN_TOKEN", "env-token")
+        """MUSE_TOKEN env var is honored when no explicit token is passed."""
+        monkeypatch.setenv("MUSE_TOKEN", "env-token")
         app = mcp_server.build_http_app()  # no explicit token
         with TestClient(app, base_url="http://127.0.0.1:8088", raise_server_exceptions=False) as client:
             # No header -> 401
@@ -183,7 +183,7 @@ class TestHttpAuth:
     def test_token_never_echoed_in_error_body(self, mcp_server):
         """The configured token must never appear in any error response body."""
         secret_token = "very-secret-abc123"
-        app = mcp_server.build_http_app(admin_token=secret_token)
+        app = mcp_server.build_http_app(token=secret_token)
         with TestClient(app, base_url="http://127.0.0.1:8088", raise_server_exceptions=False) as client:
             resp1 = client.get("/mcp")  # missing header -> 401
             resp2 = client.get(
@@ -200,13 +200,13 @@ class TestHttpTransportSecurity:
 
     @pytest.fixture
     def mcp_server(self, monkeypatch):
-        monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
         client = MuseClient(server_url="http://unused.example.com")
         return MCPServer(client=client)
 
     def test_rejects_untrusted_host_and_origin(self, mcp_server):
         token = "sec-token"
-        app = mcp_server.build_http_app(admin_token=token)
+        app = mcp_server.build_http_app(token=token)
         headers = {"Authorization": f"Bearer {token}"}
         with TestClient(app, base_url="http://127.0.0.1:8088", raise_server_exceptions=False) as client:
             bad_host = client.get("/mcp/", headers={**headers, "Host": "evil.example"})
@@ -226,14 +226,14 @@ class TestHttpTransportSecurity:
         token = "sec-token"
         headers = {"Authorization": f"Bearer {token}"}
 
-        custom_app = mcp_server.build_http_app(admin_token=token, host="muse.internal")
+        custom_app = mcp_server.build_http_app(token=token, host="muse.internal")
         with TestClient(custom_app, base_url="http://muse.internal:8088", raise_server_exceptions=False) as client:
             allowed = client.get("/mcp/", headers=headers)
             rejected = client.get("/mcp/", headers={**headers, "Host": "evil.example:8088"})
         assert allowed.status_code not in (401, 403, 421)
         assert rejected.status_code == 421
 
-        wildcard_app = mcp_server.build_http_app(admin_token=token, host="0.0.0.0")
+        wildcard_app = mcp_server.build_http_app(token=token, host="0.0.0.0")
         with TestClient(wildcard_app, base_url="http://0.0.0.0:8088", raise_server_exceptions=False) as client:
             wildcard_host = client.get("/mcp/", headers=headers)
         assert wildcard_host.status_code == 421

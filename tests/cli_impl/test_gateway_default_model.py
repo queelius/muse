@@ -34,6 +34,7 @@ def build_gateway(routes):
 
 @pytest.fixture(autouse=True)
 def _any_manifest(monkeypatch):
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
     monkeypatch.setattr(
         "muse.cli_impl.gateway.get_manifest",
         lambda model_id: {"model_id": model_id, "capabilities": {}},

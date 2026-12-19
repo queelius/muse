@@ -183,8 +183,8 @@ def coerce(setting: Setting, raw: Any) -> Any:
 
 SETTINGS: list[Setting] = [
     # --- server ---
-    Setting("server.host", "MUSE_HOST", "str", "0.0.0.0", "server",
-            "Gateway bind address. Use 127.0.0.1 for local access only."),
+    Setting("server.host", "MUSE_HOST", "str", "127.0.0.1", "server",
+            "Gateway bind address. Use 0.0.0.0 to listen on all interfaces."),
     Setting("server.port", "MUSE_PORT", "int", 8000, "server",
             "Gateway TCP port.", minimum=1, maximum=65535),
     Setting("server.idle_sweep_interval_seconds", "MUSE_IDLE_SWEEP_INTERVAL_SECONDS",
@@ -275,9 +275,6 @@ SETTINGS: list[Setting] = [
     Setting("telemetry.enabled", "MUSE_TELEMETRY_ENABLED",
             "bool", True, "telemetry",
             "Record telemetry events + serve the /dashboard observability UI."),
-    Setting("telemetry.require_auth", "MUSE_TELEMETRY_REQUIRE_AUTH",
-            "bool", True, "telemetry",
-            "Require admin-token authentication for dashboard telemetry APIs."),
     Setting("telemetry.retention_days", "MUSE_TELEMETRY_RETENTION_DAYS",
             "int", 7, "telemetry", "Rolling retention window for telemetry events.",
             minimum=0),
@@ -295,26 +292,18 @@ SETTINGS: list[Setting] = [
             "float", 60.0, "telemetry",
             "Seconds a dashboard SSE log-stream ticket stays valid.",
             minimum=0, minimum_exclusive=True),
-    # --- auth / admin ---
+    # --- auth ---
     Setting("auth.tokens_file", "MUSE_AUTH_TOKENS_FILE",
             "opt_str", None, "auth",
             "Optional YAML policy file defining named endpoint sets and scoped Bearer tokens "
             "(defaults to <catalog_dir>/tokens.yaml when present)."),
     Setting("auth.token", "MUSE_TOKEN",
             "opt_str", None, "auth",
-            "Bearer token that grants every endpoint (scope *); unset adds none.", sensitive=True),
-    Setting("admin.token", "MUSE_ADMIN_TOKEN",
-            "opt_str", None, "admin",
-            "Bearer token that unlocks /v1/admin/*; unset keeps admin closed.", sensitive=True),
-    Setting("admin.trusted_cidrs", "MUSE_ADMIN_TRUSTED_CIDRS",
-            "str", "", "admin",
-            "Comma-separated CIDR ranges (e.g. '127.0.0.0/8,::1/128,192.168.0.0/16') allowed "
-            "direct passwordless dashboard and admin access when no proxy forwarding headers "
-            "are present. Empty disables CIDR trust."),
-    Setting("server.inference_token", "MUSE_INFERENCE_TOKEN",
-            "opt_str", None, "server",
-            "Optional shared Bearer token required on proxied inference endpoints when set "
-            "(bypassed for direct peers matching admin.trusted_cidrs). Unset keeps inference open.", sensitive=True),
+            "Bearer token that grants every endpoint (scope *); unset keeps protected routes closed.",
+            sensitive=True),
+    Setting("auth.anonymous_scope", "MUSE_ANONYMOUS_SCOPE",
+            "str", "none", "auth",
+            "Scope expression granted to unauthenticated callers (default: none — closed-by-default)."),
     # --- client ---
     Setting("client.server_url", "MUSE_SERVER",
             "str", "http://localhost:8000", "client",

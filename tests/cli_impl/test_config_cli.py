@@ -127,7 +127,7 @@ def test_config_set_unknown_key_exits_2(monkeypatch, tmp_path):
 def test_config_redacts_inference_token(monkeypatch, tmp_path):
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
     cfg.reset_config()
-    key = "server.inference_token"
+    key = "auth.token"
     for args in (["set", key, "local-inference-value"], ["get", key], ["show"], ["show", "--json"]):
         result = runner.invoke(app, ["config", *args])
         assert result.exit_code == 0
@@ -137,7 +137,7 @@ def test_config_redacts_inference_token(monkeypatch, tmp_path):
 
 def test_config_show_redacts_admin_token(monkeypatch, tmp_path):
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "super-secret-value")
+    monkeypatch.setenv("MUSE_TOKEN", "super-secret-value")
     cfg.reset_config()
     r = runner.invoke(app, ["config", "show", "--json"])
     assert "super-secret-value" not in r.stdout
@@ -146,7 +146,7 @@ def test_config_show_redacts_admin_token(monkeypatch, tmp_path):
 def test_config_show_redacts_admin_token_table(monkeypatch, tmp_path):
     """Redaction must also apply to the non-JSON (plain/table) render path."""
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "super-secret-value")
+    monkeypatch.setenv("MUSE_TOKEN", "super-secret-value")
     cfg.reset_config()
     r = runner.invoke(app, ["config", "show"])
     assert r.exit_code == 0
@@ -155,53 +155,53 @@ def test_config_show_redacts_admin_token_table(monkeypatch, tmp_path):
 
 def test_config_show_admin_token_set_unset(monkeypatch, tmp_path):
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "abc123")
+    monkeypatch.setenv("MUSE_TOKEN", "abc123")
     cfg.reset_config()
     r2 = runner.invoke(app, ["config", "show", "--json"])
     rows2 = _settings(r2.stdout)
-    row2 = next(x for x in rows2 if x["key"] == "admin.token")
+    row2 = next(x for x in rows2 if x["key"] == "auth.token")
     assert row2["value"] == "set"
 
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
     cfg.reset_config()
     from muse.admin.manage import config_show
 
-    row = next(x for x in config_show()["settings"] if x["key"] == "admin.token")
+    row = next(x for x in config_show()["settings"] if x["key"] == "auth.token")
     assert row["value"] == "unset"
 
 
 def test_config_get_admin_token_redacted(monkeypatch, tmp_path):
-    """`config get admin.token` must never echo the real token value."""
+    """`config get auth.token` must never echo the real token value."""
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "super-secret-abc")
+    monkeypatch.setenv("MUSE_TOKEN", "super-secret-abc")
     cfg.reset_config()
-    r = runner.invoke(app, ["config", "get", "admin.token"])
+    r = runner.invoke(app, ["config", "get", "auth.token"])
     assert r.exit_code == 0
     assert "super-secret-abc" not in r.stdout
     assert r.stdout.strip() == "set"
 
-    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_TOKEN", raising=False)
     cfg.reset_config()
-    assert _get_directly("admin.token") == "unset"
+    assert _get_directly("auth.token") == "unset"
 
 
 def test_config_show_and_get_agree_on_token_redaction(monkeypatch, tmp_path):
     """`config show --json` and `config get` must render identical
-    redaction for admin.token, proving the two surfaces share one
+    redaction for auth.token, proving the two surfaces share one
     redaction source instead of two copies that could drift."""
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "another-secret-xyz")
+    monkeypatch.setenv("MUSE_TOKEN", "another-secret-xyz")
     cfg.reset_config()
 
     r_show = runner.invoke(app, ["config", "show", "--json"])
     assert r_show.exit_code == 0
     rows = _settings(r_show.stdout)
-    row = next(x for x in rows if x["key"] == "admin.token")
+    row = next(x for x in rows if x["key"] == "auth.token")
     assert row["value"] == "set"
     assert "another-secret-xyz" not in r_show.stdout
 
     cfg.reset_config()
-    r_get = runner.invoke(app, ["config", "get", "admin.token"])
+    r_get = runner.invoke(app, ["config", "get", "auth.token"])
     assert r_get.exit_code == 0
     assert r_get.stdout.strip() == "set"
     assert "another-secret-xyz" not in r_get.stdout
@@ -228,8 +228,8 @@ def test_config_unset_unknown_key_nonzero(monkeypatch, tmp_path):
 
 def test_config_never_prints_inference_bearer(monkeypatch, tmp_path):
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
-    for args in (["set", "server.inference_token", "test-private-token"],
-                 ["get", "server.inference_token"], ["show"], ["show", "--json"]):
+    for args in (["set", "auth.token", "test-private-token"],
+                 ["get", "auth.token"], ["show"], ["show", "--json"]):
         result = runner.invoke(app, ["config", *args])
         assert result.exit_code == 0
         assert "test-private-token" not in result.output

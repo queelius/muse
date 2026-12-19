@@ -120,7 +120,6 @@ from muse.cli_impl.supervisor import (
 # trap director.acquire() failures; importing inside a hot-path function
 # pays a re-import cost on every request even though Python caches the
 # module object.
-from muse.admin.auth import is_trusted_lan_request
 from muse.core.auth import classify_endpoint, load_policy
 from muse.admin.operations import OperationError
 
@@ -665,7 +664,7 @@ def build_gateway(
       - aggregated /v1/models, /health (registered first so the catch-all
         proxy below doesn't shadow them)
       - admin /v1/admin/* (registered before the proxy so admin paths win;
-        each admin route requires Authorization: Bearer <MUSE_ADMIN_TOKEN>)
+        each admin route requires Authorization: Bearer <MUSE_TOKEN>)
       - catch-all /{full_path:path} that forwards by `model` field to the
         worker hosting that model.
     """
@@ -916,7 +915,6 @@ def build_gateway(
         if principal is None:
             principal = load_policy().authenticate(
                 request.headers.get("authorization"),
-                trusted_lan=is_trusted_lan_request(request),
             )
         can_read_voices = principal.allows(
             classify_endpoint("GET", "/v1/audio/speech/voices", modality="audio/speech")

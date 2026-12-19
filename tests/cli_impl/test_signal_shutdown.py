@@ -205,7 +205,7 @@ def test_supervisor_signal_releases_worker_ports_and_registry(tmp_path, shutdown
     }))
     env = dict(
         os.environ, MUSE_CATALOG_DIR=str(catalog_dir), MUSE_MODELS_DIR=str(models_dir),
-        MUSE_ADMIN_TOKEN="signal-test-token", MUSE_TELEMETRY_ENABLED="0",
+        MUSE_TOKEN="signal-test-token", MUSE_TELEMETRY_ENABLED="0",
         MUSE_SHUTDOWN_GRACE_SECONDS="1", CUDA_VISIBLE_DEVICES="",
     )
     port = _free_port()
@@ -214,7 +214,12 @@ def test_supervisor_signal_releases_worker_ports_and_registry(tmp_path, shutdown
     with _child(tmp_path, command, env) as (proc, log):
         try:
             _wait_ready(proc, f"http://127.0.0.1:{port}/health", log)
-            with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=20, trust_env=False) as client:
+            with httpx.Client(
+                base_url=f"http://127.0.0.1:{port}",
+                headers={"Authorization": "Bearer signal-test-token"},
+                timeout=20,
+                trust_env=False,
+            ) as client:
                 response = client.post("/v1/embeddings", json={"model": "signal-test-model", "input": "hello"})
                 assert response.status_code == 200, f"{response.text}\n{log.read_text()}"
                 assert response.json()["data"][0]["embedding"] == [0.25, 0.75]

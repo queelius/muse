@@ -5,7 +5,7 @@ bridge), `auth` (local token tools) and the hidden `_worker` /
 `_probe_worker` subprocess entry points. Every other command is generated
 from the operation table (`muse.cli_impl.http_projection`) and is a client
 of a running `muse serve`: it sends one HTTP request to `MUSE_SERVER`
-(default http://localhost:8000) with `MUSE_ADMIN_TOKEN` as the bearer.
+(default http://localhost:8000) with `MUSE_TOKEN` as the bearer.
 
 Generation endpoints are plain HTTP (curl, the OpenAI SDK, or `muse mcp`).
 Heavy imports (torch, diffusers) are kept out of this module so
@@ -201,11 +201,11 @@ def mcp(
         Optional[str],
         typer.Option(help="muse server URL (default: $MUSE_SERVER or http://localhost:8000)"),
     ] = None,
-    admin_token: Annotated[
+    token: Annotated[
         Optional[str],
         typer.Option(
-            "--admin-token",
-            help="admin bearer token for /v1/admin/* tools (default: $MUSE_ADMIN_TOKEN)",
+            "--token",
+            help="bearer token for muse server and MCP HTTP transport (default: $MUSE_TOKEN)",
         ),
     ] = None,
     filter_kind: Annotated[
@@ -220,10 +220,10 @@ def mcp(
     from muse.cli_impl.mcp_server import run_mcp_server
     from muse.core import config
     server_url = server or config.get("client.server_url")
-    admin_token = admin_token or config.get("admin.token")
+    token = token or config.get("auth.token")
     raise typer.Exit(run_mcp_server(
         http=http, port=port, server_url=server_url,
-        admin_token=admin_token, filter_kind=filter_kind.value,
+        token=token, filter_kind=filter_kind.value,
     ) or 0)
 
 

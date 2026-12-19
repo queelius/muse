@@ -327,15 +327,21 @@ def test_extract_model_reads_json_body_on_patch_and_post(method, headers, body):
     assert asyncio.run(extract_model_from_request(Request(scope, receive))) == "m1"
 
 
+@pytest.fixture(autouse=True)
+def _open_for_light_route_tests(monkeypatch):
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference")
+
+
 @pytest.mark.parametrize(("method", "suffix"), [
     ("GET", ""), ("GET", "/private-voice"), ("GET", "/private-voice/audio"),
     ("PATCH", "/private-voice"), ("DELETE", "/private-voice"),
 ])
-def test_inference_token_guards_voice_operations_and_discovery(
+def test_muse_token_guards_voice_operations_and_discovery(
     client, _env, monkeypatch, method, suffix,
 ):
     _voice(_env, "private-voice", category="private-category")
-    monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "voice-reader")
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery")
+    monkeypatch.setenv("MUSE_TOKEN", "voice-reader")
     config.reset_config()
     path = "/v1/audio/speech/voices" + suffix
     kwargs = {"params": {"model": "fake-clone"}}

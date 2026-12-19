@@ -19,6 +19,12 @@ from muse.cli_impl.supervisor import SupervisorState, WorkerSpec
 from muse.cli_impl.worker_identity import ACCESS_HEADER, access_token
 
 
+@pytest.fixture(autouse=True)
+def _open_inference_for_proxy_tests(monkeypatch):
+    """Non-auth proxy tests exercise routing/forwarding; auth tests override."""
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
+
+
 # Models served by the most recent `_gateway`; the autouse fixture below
 # resolves their manifests.
 _ROUTED: dict[str, int] = {}
@@ -1101,10 +1107,9 @@ class TestAdminMount:
     """Verify /v1/admin/* lands on the admin router with auth enforced."""
 
     def test_admin_path_without_token_returns_503(self, tmp_path, monkeypatch):
-        from muse.admin.auth import ADMIN_TOKEN_ENV
         from muse.core import config
 
-        monkeypatch.delenv(ADMIN_TOKEN_ENV, raising=False)
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
         monkeypatch.setenv("MUSE_CONFIG", str(tmp_path / "absent-config.yaml"))
         config.reset_config()
         try:
@@ -1121,13 +1126,12 @@ class TestAdminMount:
             config.reset_config()
 
     def test_admin_path_with_token_passes_auth(self, monkeypatch):
-        from muse.admin.auth import ADMIN_TOKEN_ENV
         from muse.cli_impl.supervisor import (
             SupervisorState,
             clear_supervisor_state,
             set_supervisor_state,
         )
-        monkeypatch.setenv(ADMIN_TOKEN_ENV, "tok")
+        monkeypatch.setenv("MUSE_TOKEN", "tok")
         clear_supervisor_state()
         set_supervisor_state(SupervisorState(workers=[], device="cpu"))
         try:
@@ -1143,8 +1147,7 @@ class TestAdminMount:
             clear_supervisor_state()
 
     def test_admin_path_with_wrong_token_returns_403(self, monkeypatch):
-        from muse.admin.auth import ADMIN_TOKEN_ENV
-        monkeypatch.setenv(ADMIN_TOKEN_ENV, "tok")
+        monkeypatch.setenv("MUSE_TOKEN", "tok")
         app = _gateway([])
         client = TestClient(app, raise_server_exceptions=False)
         r = client.get(
@@ -1497,7 +1500,8 @@ async def test_upload_reservations_release_on_capacity_timeout_and_cancellation(
 async def test_auth_rejection_precedes_first_body_read(monkeypatch):
     from muse.core import config
 
-    monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "fixture")
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "none")
+    monkeypatch.setenv("MUSE_TOKEN", "fixture")
     config.reset_config()
     app = _gateway([])
     scope = {"type": "http", "asgi": {"version": "3.0"}, "method": "PATCH",

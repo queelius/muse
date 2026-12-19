@@ -4,7 +4,7 @@ The management CLI is a client of a running `muse serve`. Tests that drive
 `muse.cli.main` (in-process) or `python -m muse.cli` (a subprocess) use the
 `admin_server` fixture: it serves the generated admin router from a thread in
 the test process, so handlers see the test's environment (its temporary
-catalog and config), and points MUSE_SERVER and MUSE_ADMIN_TOKEN at it.
+catalog and config), and points MUSE_SERVER and MUSE_TOKEN at it.
 """
 from __future__ import annotations
 

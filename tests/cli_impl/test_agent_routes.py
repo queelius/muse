@@ -17,6 +17,11 @@ from tests.cli_impl.test_gateway_capabilities import (  # noqa: F401
 )
 
 
+@pytest.fixture(autouse=True)
+def _open_discovery_for_agent_route_tests(monkeypatch):
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
+
+
 def test_openapi_lists_every_declared_route(gateway_client):
     from muse import __version__
 
@@ -62,26 +67,24 @@ def test_openapi_describes_the_discovery_entry_points(gateway_client):
         assert set(op["responses"]["200"]["content"]) == {media}
 
 
-def test_openapi_separates_inference_and_admin_credentials(gateway_client, monkeypatch):
-    monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "private-inference-secret")
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "private-admin-secret")
+def test_openapi_declares_single_bearer_security_scheme(gateway_client, monkeypatch):
+    monkeypatch.setenv("MUSE_TOKEN", "private-muse-secret")
     response = gateway_client.get("/openapi.json")
-    assert "private-inference-secret" not in response.text
-    assert "private-admin-secret" not in response.text
+    assert "private-muse-secret" not in response.text
     api = response.json()
     schemes = api["components"]["securitySchemes"]
-    for name in ("MuseInference", "MuseAdmin"):
-        assert schemes[name]["type"] == "http" and schemes[name]["scheme"] == "bearer"
+    assert set(schemes) == {"MuseBearer"}
+    assert schemes["MuseBearer"]["type"] == "http" and schemes["MuseBearer"]["scheme"] == "bearer"
     paths = api["paths"]
     assert not any(path.endswith(("/pin", "/unpin")) for path in paths)
     assert "/v1/telemetry/summary" not in paths
     for path in ("/llms.txt", "/v1/capabilities", "/v1/models", "/v1/audio/speech/voices"):
         assert not paths[path]["get"].get("security")
     for path in ("/v1/audio/speech", "/v1/audio/speech/voices", "/completion"):
-        assert paths[path]["post"]["security"] == [{"MuseInference": []}, {}]
+        assert paths[path]["post"]["security"] == [{"MuseBearer": []}, {}]
     for path in ("/v1/admin/jobs", "/status", "/snapshot.sqlite"):
         op = paths[path]["get"]
-        assert op["security"] == [{"MuseAdmin": []}, {}]
+        assert op["security"] == [{"MuseBearer": []}, {}]
         assert all(p["name"].lower() != "authorization" for p in op.get("parameters", []))
     assert "/v1/admin/memory" not in paths
     assert "/v1/admin/workers" not in paths
@@ -259,24 +262,20 @@ def test_llms_txt_is_markdown_and_llms_full_txt_is_removed(gateway_client):
 
 
 def test_discovery_reports_actual_access_for_this_request(gateway_client, monkeypatch):
-    monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "inference-example-value")
-    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "admin-example-value")
-    monkeypatch.setenv("MUSE_ADMIN_TRUSTED_CIDRS", "127.0.0.0/8")
-    client = TestClient(gateway_client.app, client=("127.0.0.1", 1234))
-    for headers, mode in [({}, "none"), ({"Forwarded": "for=192.0.2.1"}, "bearer")]:
-        root = client.get("/", headers=headers)
-        caps = client.get("/v1/capabilities", headers=headers)
+    monkeypatch.setenv("MUSE_TOKEN", "muse-example-value")
+    for anon_scope, expected_inf in [("*", "none"), ("discovery", "bearer")]:
+        monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", anon_scope)
+        root = gateway_client.get("/")
+        caps = gateway_client.get("/v1/capabilities")
         access = root.json()["auth"]
         assert caps.json()["server"]["auth"] == access
-        assert access["inference"] == access["admin"] == access["telemetry"] == mode
-        for path in ("/llms.txt",):
-            guide = client.get(path, headers=headers)
-            assert ("MUSE_INFERENCE_TOKEN" in guide.text) == (mode == "bearer")
-            assert ("MCP client does not send" in guide.text) == (mode == "bearer")
-            for r in (root, caps, guide):
-                assert "example-value" not in r.text
-                assert "127.0.0.0/8" not in r.text
-                assert "no-store" in r.headers["cache-control"]
+        assert access["inference"] == expected_inf
+        assert access["admin"] == access["telemetry"] == expected_inf
+        guide = gateway_client.get("/llms.txt")
+        assert ("MUSE_TOKEN" in guide.text) == (expected_inf == "bearer")
+        for r in (root, caps, guide):
+            assert "example-value" not in r.text
+            assert "no-store" in r.headers["cache-control"]
 
 
 def test_root_uses_capabilities_memory_sample(gateway_client, monkeypatch, director_spy):

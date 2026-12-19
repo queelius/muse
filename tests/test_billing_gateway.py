@@ -477,8 +477,7 @@ async def test_scoped_tenant_uses_real_muse_discovery_and_voice_router(tmp_path,
     from muse.core.catalog import _write_catalog
 
     monkeypatch.setenv("MUSE_HOME", str(tmp_path / "muse"))
-    monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "fixture-shared-token")
-    monkeypatch.setenv("MUSE_ADMIN_TRUSTED_CIDRS", "")
+    monkeypatch.setenv("MUSE_TOKEN", "fixture-shared-token")
     config.reset_config()
     model_id = "fixture-speech"
     _write_catalog(
@@ -511,7 +510,7 @@ async def test_scoped_tenant_uses_real_muse_discovery_and_voice_router(tmp_path,
     ) as internal:
         gateway = create_gateway_app(
             upstream_url="http://fixture",
-            upstream_inference_token="fixture-shared-token",
+            upstream_token="fixture-shared-token",
             http_client=internal,
             db_path=tmp_path / "tenant.db",
         )

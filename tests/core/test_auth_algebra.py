@@ -654,15 +654,15 @@ class TestDerivedTokenStore:
 class TestAuthPolicy:
     def test_closed_by_default_503_codes(self):
         policy = load_policy()
-        # No tokens configured; telemetry.require_auth defaults True; inference open
+        # Closed-by-default: anonymous is `none` and no tokens configured.
         d_health = policy.authorize(classify_endpoint("GET", "/health"), None)
-        assert d_health.allowed and d_health.status == 200 and d_health.principal.kind == "anonymous"
+        assert not d_health.allowed and d_health.status == 503 and d_health.code == "endpoint_disabled"
 
         d_inf = policy.authorize(classify_endpoint("POST", "/v1/audio/speech"), None)
-        assert d_inf.allowed and d_inf.status == 200
+        assert not d_inf.allowed and d_inf.status == 503 and d_inf.code == "endpoint_disabled"
 
         d_sub = policy.authorize(classify_endpoint("POST", "/v1/batches"), None)
-        assert d_sub.allowed and d_sub.status == 200
+        assert not d_sub.allowed and d_sub.status == 503 and d_sub.code == "endpoint_disabled"
 
         d_adm = policy.authorize(classify_endpoint("GET", "/v1/admin/jobs"), None)
         assert not d_adm.allowed and d_adm.status == 503 and d_adm.code == "admin_disabled"
@@ -673,18 +673,30 @@ class TestAuthPolicy:
         d_auth = policy.authorize(classify_endpoint("GET", "/v1/auth/whoami"), None)
         assert not d_auth.allowed and d_auth.status == 503 and d_auth.code == "endpoint_disabled"
 
-    def test_missing_invalid_and_insufficient_scope_decisions(self, monkeypatch):
-        admin_secret = generate_token()
+    def test_missing_invalid_and_insufficient_scope_decisions(self, monkeypatch, tmp_path):
+        root_secret = generate_token()
         inf_secret = generate_token()
-        monkeypatch.setenv("MUSE_ADMIN_TOKEN", admin_secret)
-        monkeypatch.setenv("MUSE_INFERENCE_TOKEN", inf_secret)
+        monkeypatch.setenv("MUSE_TOKEN", root_secret)
+        monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery")
+        (tmp_path / "tokens.yaml").write_text(
+            yaml.safe_dump({
+                "tokens": [
+                    {
+                        "name": "inference",
+                        "sha256": hash_token(inf_secret),
+                        "scope": "inference | batches",
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
 
         policy = load_policy()
         ep_admin = classify_endpoint("POST", "/v1/admin/models/kokoro-82m/enable")
         ep_speech = classify_endpoint("POST", "/v1/audio/speech")
         ep_health = classify_endpoint("GET", "/health")
 
-        # Anonymous can still hit discovery, gets 401 missing_token on inference & admin
+        # Anonymous allowed on discovery when opted in, gets 401 missing_token on inference & admin
         assert policy.authorize(ep_health, None).allowed
         d1 = policy.authorize(ep_speech, None)
         assert not d1.allowed and d1.status == 401 and d1.code == "missing_token"
@@ -696,7 +708,7 @@ class TestAuthPolicy:
         d_basic = policy.authorize(ep_admin, "Basic dXNlcjpwYXNz")
         assert not d_basic.allowed and d_basic.status == 401 and d_basic.code == "missing_token"
 
-        # Invalid bearer -> 403 invalid_token (even on discovery!)
+        # Invalid bearer -> 403 invalid_token
         d_bad = policy.authorize(ep_health, "Bearer wrong_secret")
         assert not d_bad.allowed and d_bad.status == 403 and d_bad.code == "invalid_token"
         assert d_bad.principal.kind == "invalid"
@@ -709,43 +721,19 @@ class TestAuthPolicy:
         d_insuff = policy.authorize(ep_admin, f"Bearer {inf_secret}")
         assert not d_insuff.allowed and d_insuff.status == 403 and d_insuff.code == "insufficient_scope"
         assert inf_secret not in (d_insuff.message or "")
-        assert admin_secret not in (d_insuff.message or "")
+        assert root_secret not in (d_insuff.message or "")
 
-        # Admin token allowed everywhere
-        assert policy.authorize(ep_admin, f"BEARER {admin_secret}").allowed
-        assert policy.authorize(ep_speech, f"Bearer {admin_secret}").allowed
-
-    def test_trusted_lan_and_scoped_token_precedence(self, monkeypatch):
-        inf_secret = generate_token()
-        monkeypatch.setenv("MUSE_INFERENCE_TOKEN", inf_secret)
-
-        policy = load_policy()
-        ep_admin = classify_endpoint("GET", "/v1/admin/jobs")
-        ep_speech = classify_endpoint("POST", "/v1/audio/speech")
-
-        # Trusted LAN without Bearer header gets trusted_scope ('*')
-        d_lan = policy.authorize(ep_admin, None, trusted_lan=True)
-        assert d_lan.allowed and d_lan.principal.kind == "trusted" and d_lan.principal.id == "trusted-lan"
-
-        # Trusted LAN WITH an explicit scoped Bearer token honors the scoped token!
-        d_scoped = policy.authorize(ep_admin, f"Bearer {inf_secret}", trusted_lan=True)
-        assert not d_scoped.allowed and d_scoped.status == 403 and d_scoped.code == "insufficient_scope"
-        assert d_scoped.principal.kind == "token"
-
-        d_scoped_ok = policy.authorize(ep_speech, f"Bearer {inf_secret}", trusted_lan=True)
-        assert d_scoped_ok.allowed and d_scoped_ok.principal.kind == "token"
-
-        # Trusted LAN WITH an invalid Bearer token rejects with 403 invalid_token
-        d_bad_lan = policy.authorize(ep_admin, "Bearer nope", trusted_lan=True)
-        assert not d_bad_lan.allowed and d_bad_lan.status == 403 and d_bad_lan.code == "invalid_token"
+        # Root MUSE_TOKEN allowed everywhere
+        assert policy.authorize(ep_admin, f"BEARER {root_secret}").allowed
+        assert policy.authorize(ep_speech, f"Bearer {root_secret}").allowed
 
     def test_derived_token_authorizes_via_policy(self, monkeypatch):
-        admin_secret = generate_token()
-        monkeypatch.setenv("MUSE_ADMIN_TOKEN", admin_secret)
+        root_secret = generate_token()
+        monkeypatch.setenv("MUSE_TOKEN", root_secret)
         store = DerivedTokenStore()
         policy = load_policy(derived_store=store)
 
-        parent = policy.authenticate(f"Bearer {admin_secret}")
+        parent = policy.authenticate(f"Bearer {root_secret}")
         raw_child, spec = store.derive(
             parent,
             parse_scope("modality:audio/speech - DELETE"),
@@ -776,13 +764,13 @@ class TestAuthPolicy:
 
 
 class TestPolicyPersistence:
-    def test_load_policy_reads_muse_token_and_telemetry_require_auth(self, monkeypatch):
+    def test_load_policy_reads_muse_token_and_anonymous_scope(self, monkeypatch):
         tok = generate_token()
         monkeypatch.setenv("MUSE_TOKEN", tok)
-        monkeypatch.setenv("MUSE_TELEMETRY_REQUIRE_AUTH", "false")
+        monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "telemetry")
 
         policy = load_policy()
-        # Telemetry open to anonymous when telemetry.require_auth=false
+        # Telemetry open to anonymous when auth.anonymous_scope grants it
         assert policy.authorize(classify_endpoint("GET", "/v1/telemetry/traces"), None).allowed
         # MUSE_TOKEN grants universal access
         assert policy.authorize(classify_endpoint("GET", "/v1/admin/jobs"), f"Bearer {tok}").allowed
@@ -797,7 +785,6 @@ class TestPolicyPersistence:
             yaml.safe_dump(
                 {
                     "anonymous": "discovery",
-                    "trusted": "* - admin",
                     "sets": {
                         "voice": "modality:audio/speech | modality:audio/transcription | modality:audio/alignment",
                     },
@@ -834,11 +821,6 @@ class TestPolicyPersistence:
         assert policy.authorize(classify_endpoint("GET", "/health"), None).allowed
         d_anon_speech = policy.authorize(classify_endpoint("POST", "/v1/audio/speech"), None)
         assert not d_anon_speech.allowed and d_anon_speech.status == 401
-
-        # Trusted override honored (`* - admin`)
-        assert policy.authorize(classify_endpoint("POST", "/v1/audio/speech"), None, trusted_lan=True).allowed
-        d_lan_admin = policy.authorize(classify_endpoint("GET", "/v1/admin/jobs"), None, trusted_lan=True)
-        assert not d_lan_admin.allowed and d_lan_admin.status == 403 and d_lan_admin.code == "insufficient_scope"
 
         # voice-agent scope: voice | (batches - DELETE)
         assert policy.authorize(classify_endpoint("POST", "/v1/audio/speech"), f"Bearer {voice_secret}").allowed

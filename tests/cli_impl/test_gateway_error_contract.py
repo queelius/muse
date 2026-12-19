@@ -28,6 +28,7 @@ def _manifest() -> dict:
 
 def _client(acquire, monkeypatch, *, queue_timeout: str = "0") -> TestClient:
     monkeypatch.setenv("MUSE_QUEUE_TIMEOUT_SECONDS", queue_timeout)
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
     state = SupervisorState(workers=[], device="cpu")
     state.director = MagicMock()
     state.director.acquire.side_effect = acquire

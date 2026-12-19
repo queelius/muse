@@ -123,7 +123,7 @@ def _is_trusted_peer(request: Request, trusted_cidrs: str) -> bool:
 def create_gateway_app(
     *,
     upstream_url: str | None = None,
-    upstream_inference_token: str | None = None,
+    upstream_token: str | None = None,
     admin_token: str | None = None,
     trusted_cidrs: str | None = None,
     db_path: str | Path | None = None,
@@ -138,10 +138,10 @@ def create_gateway_app(
         or os.environ.get("MUSE_UPSTREAM_URL")
         or "http://127.0.0.1:8000"
     ).rstrip("/")
-    upstream_token = (
-        upstream_inference_token
-        if upstream_inference_token is not None
-        else os.environ.get("MUSE_UPSTREAM_INFERENCE_TOKEN", "")
+    resolved_upstream_token = (
+        upstream_token
+        if upstream_token is not None
+        else os.environ.get("MUSE_UPSTREAM_TOKEN", "")
     ).strip()
     gw_admin_token = (
         admin_token
@@ -168,7 +168,7 @@ def create_gateway_app(
         raise ValueError("gateway body and concurrency limits must be positive integers")
     if any(not math.isfinite(n) or n <= 0 for n in (upload_seconds, max_request_seconds)):
         raise ValueError("gateway time limits must be positive finite seconds")
-    auth_headers = {"Authorization": f"Bearer {upstream_token}"} if upstream_token else {}
+    auth_headers = {"Authorization": f"Bearer {resolved_upstream_token}"} if resolved_upstream_token else {}
 
     def destination(path: str, query: bytes = b"") -> httpx.URL:
         return origin.copy_with(path=origin.path.rstrip("/") + path, query=query or None)

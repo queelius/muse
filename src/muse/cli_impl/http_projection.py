@@ -7,7 +7,7 @@ is a deterministic projection of one `OperationSpec` row
 parameters become options (or arguments when the row says `positional`),
 and running the command sends exactly one HTTP request to the server at
 `client.server_url` (`MUSE_SERVER`) with the admin bearer from
-`admin.token` (`MUSE_ADMIN_TOKEN`) when set. A job row's command follows
+`auth.token` (`MUSE_TOKEN`) when set. A job row's command follows
 the job's log until it ends. One renderer, driven by the row, prints the
 result; `--json` prints the response body unchanged.
 
@@ -61,7 +61,7 @@ def _resolve_server_and_token(server: str | None, token: str | None) -> tuple[st
     from muse.core import config
 
     base = (server or config.get("client.server_url")).rstrip("/")
-    raw_token = token if token is not None else config.get("admin.token")
+    raw_token = token if token is not None else config.get("auth.token")
     return base, (raw_token or "").strip() or None
 
 
@@ -633,7 +633,7 @@ def _signature(op: OperationSpec) -> inspect.Signature:
         _option("cli_server", None, Annotated[Optional[str], typer.Option(
             "--server", help="Muse server base URL (default: MUSE_SERVER / config).")]),
         _option("cli_token", None, Annotated[Optional[str], typer.Option(
-            "--token", help="Bearer token (default: MUSE_ADMIN_TOKEN / config).")]),
+            "--token", help="Bearer token (default: MUSE_TOKEN / config).")]),
         _option("cli_timeout", op.timeout, Annotated[float, typer.Option(
             "--timeout", min=0.1,
             help="Seconds to wait for the server (for a job: for the job to finish).")]),

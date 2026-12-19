@@ -614,9 +614,9 @@ def _access_lines(auth: Mapping[str, Any], *, dashboard: bool) -> list[str]:
     """Describe the effective policy without embedding a credential."""
     lines = ["### Access", ""]
     if auth.get("inference") == "bearer":
-        lines.append("- Proxied inference requires `Authorization: Bearer <MUSE_INFERENCE_TOKEN>`.")
+        lines.append("- Inference requires `Authorization: Bearer <MUSE_TOKEN>` (or a scoped token).")
     elif auth.get("inference") == "none":
-        lines.append("- Proxied inference needs no token for this caller.")
+        lines.append("- Inference needs no token for this caller.")
     for key, name in (("admin", "Admin API"), ("telemetry", "Dashboard data")):
         if key == "telemetry" and not dashboard:
             continue
@@ -626,7 +626,7 @@ def _access_lines(auth: Mapping[str, Any], *, dashboard: bool) -> list[str]:
         elif mode == "none":
             lines.append(f"- {name} access needs no token for this caller.")
         elif mode == "bearer":
-            lines.append(f"- {name} calls require `Authorization: Bearer <MUSE_ADMIN_TOKEN>`.")
+            lines.append(f"- {name} calls require `Authorization: Bearer <MUSE_TOKEN>` (or a scoped token).")
     return [*lines, ""] if len(lines) > 2 else []
 
 
@@ -746,9 +746,6 @@ def render_llms_txt(
         "",
         "Use `muse_describe` to choose a tool. Media results are saved to local files.",
     ]
-    if auth.get("inference") == "bearer":
-        lines.append("The built-in MCP client does not send an inference token. "
-                     "Use HTTP with the Authorization header above for protected calls.")
     lines += [
         "",
         f"`claude mcp add muse -e MUSE_SERVER={shlex.quote(base)} -- {install}`",

@@ -18,7 +18,7 @@ hint at polling via muse_get_jobs. An ``AdminClientError`` is reported
 by ``MCPServer.call_handler`` as an ``admin_api_error`` block.
 
 Auth: each handler that calls AdminClient methods inherits the token
-the MuseClient was constructed with (from MUSE_ADMIN_TOKEN by default).
+the MuseClient was constructed with (from MUSE_TOKEN by default).
 ``muse_list_models`` works without a token because /v1/models is
 unauthenticated; it falls through to MuseClient.list_models().
 """
