@@ -92,6 +92,18 @@ class BatchError(Exception):
         )
 
 
+class _AbortBoundedResponse(BaseException):
+    """Internal BaseException raised inside `bounded_send` to unwind ASGI cleanly.
+
+    Inherits from ``BaseException`` (not ``Exception``) so Starlette's
+    ``ServerErrorMiddleware`` and FastAPI exception handlers do not intercept it
+    or log a spurious 500 traceback when tripping on ``http.response.start``
+    (before ``response_started`` becomes True), while ``finally:`` cleanup blocks
+    (such as ``_OwnedStreamingResponse._cleanup``) still run normally.
+    ``marked_app`` translates it back into :class:`_StepOutputTooLargeError`.
+    """
+
+
 class _StepOutputTooLargeError(Exception):
     """Raised from the ASGI `send` wrapper as soon as a step's output exceeds the cap."""
 
@@ -192,6 +204,7 @@ class StepRecord:
     output_bytes: int | None = None
     output_sha256: str | None = None
     output_evicted: bool = False
+    _inputs_consumed: bool = False
 
     @property
     def elapsed_ms(self) -> float | None:
@@ -287,10 +300,14 @@ class BatchRecord:
         return all(self.steps_by_id[d].state == "done" for d in step.depends_on)
 
     def referenced_upstream_steps(self) -> set[str]:
-        """Upstream step IDs still needed by a non-terminal step's `files`."""
+        """Upstream step IDs still needed by a step whose inputs have not been built."""
         refs: set[str] = set()
         for step in self.steps:
-            if step.state in ("queued", "running") and step.files:
+            if (
+                step.state in ("queued", "running")
+                and not step._inputs_consumed
+                and step.files
+            ):
                 for spec in step.files.values():
                     refs.add(spec.from_step)
         return refs
@@ -409,7 +426,7 @@ def make_asgi_dispatcher(
             async def bounded_send(message: dict[str, Any]) -> None:
                 nonlocal tripped, status_code, content_type, received_bytes
                 if tripped is not None:
-                    raise tripped
+                    raise _AbortBoundedResponse()
                 msg_type = message.get("type")
                 if msg_type == "http.response.start":
                     status_code = int(message.get("status", 0))
@@ -433,7 +450,7 @@ def make_asgi_dispatcher(
                             status_code=status_code,
                             content_type=content_type,
                         )
-                        raise tripped
+                        raise _AbortBoundedResponse()
                 elif msg_type == "http.response.body":
                     chunk = message.get("body") or b""
                     received_bytes += len(chunk)
@@ -444,7 +461,7 @@ def make_asgi_dispatcher(
                             status_code=status_code,
                             content_type=content_type,
                         )
-                        raise tripped
+                        raise _AbortBoundedResponse()
                 await send(message)
 
             try:
@@ -1049,9 +1066,22 @@ class BatchRunner:
                 if step.state == "queued" and batch.deps_satisfied(step):
                     step.state = "running"
                     step.started_mono = now
+                    # Snapshot upstream `files` synchronously before returning so
+                    # synchronous `_enforce_artifact_cap()` right after `_advance()`
+                    # can neither evict an upstream blob before this step's first
+                    # tick nor keep already-consumed upstream blobs pinned.
+                    req: DispatchRequest | None = None
+                    build_error: Exception | None = None
+                    try:
+                        req = self._build_request(batch, step)
+                    except Exception as exc:  # noqa: BLE001
+                        build_error = exc
+                    step._inputs_consumed = True
                     key = (batch.batch_id, step.id)
                     task = asyncio.create_task(
-                        self._run_step(batch, step),
+                        self._run_step(
+                            batch, step, req=req, build_error=build_error,
+                        ),
                         name=f"muse-batch-{batch.batch_id}-{step.id}",
                     )
                     self._step_tasks[key] = task
@@ -1126,9 +1156,21 @@ class BatchRunner:
             "retryable": False,
         }
 
-    async def _run_step(self, batch: BatchRecord, step: StepRecord) -> None:
+    async def _run_step(
+        self,
+        batch: BatchRecord,
+        step: StepRecord,
+        *,
+        req: DispatchRequest | None = None,
+        build_error: Exception | None = None,
+    ) -> None:
         try:
-            res = await self._dispatch_fn(self._build_request(batch, step))
+            if build_error is not None:
+                raise build_error
+            if req is None:
+                req = self._build_request(batch, step)
+                step._inputs_consumed = True
+            res = await self._dispatch_fn(req)
             if step.state == "cancelled":
                 return
             if len(res.body) > self.max_step_output_bytes:

@@ -779,3 +779,24 @@ def test_repull_cleans_untracked_pycache_in_existing_checkout_but_rejects_symlin
     stale_cache.symlink_to(target_dir)
     with pytest.raises(RuntimeError, match="local changes|forbidden Python bytecode"):
         pull("github://acme/tools/shout")
+
+
+def test_installed_modality_roots_re_verifies_on_catalog_modality_path_change(
+    repo, installer,
+):
+    import json
+
+    from muse.core import catalog_store
+
+    pull("github://acme/tools/shout")
+    assert len(packages.installed_modality_roots()) == 1
+
+    # Mutate catalog.json modality_path while keeping venv_path and files_sha256 unchanged.
+    cat_path = catalog_store._catalog_path()
+    data = json.loads(cat_path.read_text(encoding="utf-8"))
+    data["shout"]["manifest"]["package"]["modality_path"] = "mods/other_path"
+    cat_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    # Without resetting _verified, the expanded cache key must force re-verification
+    # and reject the mismatched modality_path.
+    assert packages.installed_modality_roots() == ()

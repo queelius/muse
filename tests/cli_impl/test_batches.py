@@ -1039,3 +1039,99 @@ class TestBatchStepHardening:
             )
             assert r_post.status_code == 403
 
+    @pytest.mark.asyncio
+    async def test_consumed_running_step_unpins_upstream_and_scheduled_step_keeps_inputs(self):
+        s1_started = asyncio.Event()
+        s1_release = asyncio.Event()
+        u2_release = asyncio.Event()
+        received_files: dict[str, bytes] = {}
+
+        async def dispatch(req: DispatchRequest) -> DispatchResult:
+            if req.step_id == "u1":
+                return DispatchResult(200, "application/octet-stream", b"A" * 60)
+            if req.step_id == "s1":
+                received_files["s1"] = req.files["f"][1]
+                s1_started.set()
+                await s1_release.wait()
+                return _ok(b'{"step": "s1"}')
+            if req.step_id == "u2":
+                await u2_release.wait()
+                return DispatchResult(200, "application/octet-stream", b"B" * 60)
+            if req.step_id == "s2":
+                received_files["s2"] = req.files["f"][1]
+                return _ok(b'{"step": "s2"}')
+            raise AssertionError(f"unexpected step {req.step_id}")
+
+        runner = _runner(dispatch, max_artifact_bytes=100)
+        try:
+            batch = await runner.submit({
+                "steps": [
+                    {"id": "u1", "path": "/v1/audio/speech"},
+                    {
+                        "id": "s1",
+                        "path": "/v1/audio/transcriptions",
+                        "files": {"f": {"from_step": "u1"}},
+                    },
+                    {"id": "u2", "path": "/v1/audio/speech"},
+                    {
+                        "id": "s2",
+                        "path": "/v1/audio/transcriptions",
+                        "files": {"f": {"from_step": "u2"}},
+                    },
+                ],
+            })
+            # Wait until s1 is running (has already consumed u1).
+            await s1_started.wait()
+            assert "u1" not in batch.referenced_upstream_steps()
+
+            # Let u2 finish (60 + 60 = 120 > 100 cap): Tier 2 evicts already-consumed u1,
+            # while s2 (just scheduled by _advance before _enforce_artifact_cap) still
+            # receives u2's intact bytes!
+            u2_release.set()
+            await _wait_until(lambda: batch.steps_by_id["s2"].state == "done")
+            assert batch.steps_by_id["u1"].output_evicted is True
+            assert received_files["s2"] == b"B" * 60
+            assert runner._total_artifact_bytes <= 100
+
+            s1_release.set()
+            await _wait_until(lambda: batch.is_terminal)
+            assert batch.state == "done"
+            assert received_files["s1"] == b"A" * 60
+        finally:
+            await runner.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_bounded_send_content_length_trip_skips_server_error_handler(self):
+        from fastapi.responses import Response
+
+        downstream = FastAPI()
+        exception_handler_calls = 0
+
+        @downstream.exception_handler(Exception)
+        async def _on_unhandled(_request, _exc):
+            nonlocal exception_handler_calls
+            exception_handler_calls += 1
+            return Response(content=b"500", status_code=500)
+
+        @downstream.post("/v1/audio/speech")
+        async def declared_large():
+            return Response(content=b"z" * 512, status_code=200, media_type="audio/wav")
+
+        runner = BatchRunner(
+            dispatch_fn=make_asgi_dispatcher(downstream, max_step_output_bytes=256),
+            check_route=_any_route,
+            max_step_output_bytes=256,
+        )
+        try:
+            batch = await runner.submit({
+                "steps": [{"id": "big", "path": "/v1/audio/speech", "body": {}}],
+            })
+            await _wait_until(lambda: batch.is_terminal)
+            step = batch.steps_by_id["big"]
+            assert step.state == "failed"
+            assert step.error_detail is not None
+            assert step.error_detail["code"] == "step_output_too_large"
+            assert exception_handler_calls == 0
+        finally:
+            await runner.shutdown()
+

@@ -12,7 +12,6 @@ ASGI receive channel, whose next message is then `http.disconnect`.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from collections.abc import Awaitable
 from typing import Any, TypeVar
@@ -33,9 +32,26 @@ async def _disconnected(request: Any) -> None:
             return
 
 
-async def _settle(task: asyncio.Future) -> None:
+async def _await_settled(fut: asyncio.Future[Any]) -> None:
+    """Wait until `fut` finishes without swallowing an outer CancelledError.
+
+    If the calling task is cancelled while waiting for `fut` to settle, keep
+    waiting until `fut` is done and then re-raise the outer CancelledError so
+    Python 3.11+ TaskGroup / asyncio.timeout cancel-count invariants remain intact.
+    """
+    outer_cancel: asyncio.CancelledError | None = None
+    while not fut.done():
+        try:
+            await asyncio.wait({fut})
+        except asyncio.CancelledError as exc:
+            outer_cancel = exc
+    if outer_cancel is not None:
+        raise outer_cancel
+
+
+async def _settle(task: asyncio.Future[Any]) -> None:
     task.cancel()
-    await asyncio.wait({task})
+    await _await_settled(task)
     if not task.cancelled() and task.exception() is not None:
         logger.debug("abandoned work raised %s", type(task.exception()).__name__)
 
@@ -58,11 +74,15 @@ async def unless_disconnected(request: Any, work: Awaitable[T]) -> T:
         raise
     finally:
         watcher.cancel()
-        if not watcher.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait({watcher})
-        if watcher.done() and not watcher.cancelled():
-            watcher.exception()  # retrieved, so asyncio does not warn
+        try:
+            await _await_settled(watcher)
+        except BaseException:
+            if task.done() and not task.cancelled():
+                task.exception()  # retrieved if outer cancellation abandons task
+            raise
+        finally:
+            if watcher.done() and not watcher.cancelled():
+                watcher.exception()  # retrieved, so asyncio does not warn
     if task.done():
         return task.result()
     await _settle(task)

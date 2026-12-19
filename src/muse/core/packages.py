@@ -210,11 +210,12 @@ def installed_packages() -> list[tuple[str, dict, dict]]:
 
 _ROOTS_LOCK = threading.Lock()
 _roots_cache: tuple[Any, tuple[Path, ...]] | None = None
-# Positive-only verification cache, strictly guarded by _ROOTS_LOCK. Failures
-# are never cached here so repairing a corrupted checkout via `muse pull <id>`
-# (same venv_path + files_sha256, updated catalog key) immediately re-verifies
-# instead of staying wedged until server restart.
-_verified: set[tuple[str, str]] = set()
+# Positive-only verification cache, strictly guarded by _ROOTS_LOCK. Keyed by
+# (id, commit, venv_path, modality_path, files_sha256) so any catalog change to
+# package identity, commit, or modality_path re-verifies. Failures are never
+# cached here so repairing a corrupted checkout via `muse pull <id>` immediately
+# re-verifies instead of staying wedged until server restart.
+_verified: set[tuple[str, str, str, str, str]] = set()
 
 
 def installed_modality_roots() -> tuple[Path, ...]:
@@ -241,14 +242,20 @@ def installed_modality_roots() -> tuple[Path, ...]:
             if _roots_cache is not None and _roots_cache[0] == key:
                 return _roots_cache[1]
             roots: list[Path] = []
-            active_checks: set[tuple[str, str]] = set()
+            active_checks: set[tuple[str, str, str, str, str]] = set()
             for model_id, entry, manifest in installed_packages():
                 package = manifest["package"]
                 venv_path = entry.get("venv_path")
                 root = modality_root(Path(venv_path), package) if isinstance(venv_path, str) else None
                 if root is None or root in roots:
                     continue
-                check = (venv_path, str(package.get("files_sha256")))
+                check = (
+                    str(package.get("id", "")),
+                    str(package.get("commit", "")),
+                    venv_path,
+                    str(package.get("modality_path", "")),
+                    str(package.get("files_sha256", "")),
+                )
                 active_checks.add(check)
                 if check not in _verified:
                     try:

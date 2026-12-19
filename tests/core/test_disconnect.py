@@ -102,3 +102,40 @@ async def test_a_failing_receive_channel_is_not_a_disconnect():
         return "done"
 
     assert await unless_disconnected(Broken(), work()) == "done"
+
+
+async def test_outer_cancellation_during_watcher_teardown_is_preserved():
+    teardown_started = asyncio.Event()
+    allow_teardown = asyncio.Event()
+    teardown_finished = asyncio.Event()
+
+    class SlowTeardownRequest:
+        async def receive(self):
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                teardown_started.set()
+                await allow_teardown.wait()
+                teardown_finished.set()
+                raise
+
+    async def work():
+        return "result-must-not-return"
+
+    async def runner():
+        async with asyncio.timeout(None) as cm:
+            async def trigger_cancel():
+                await teardown_started.wait()
+                cm.reschedule(asyncio.get_running_loop().time())
+                await asyncio.sleep(0)
+                allow_teardown.set()
+
+            helper = asyncio.create_task(trigger_cancel())
+            try:
+                return await unless_disconnected(SlowTeardownRequest(), work())
+            finally:
+                await helper
+
+    with pytest.raises(TimeoutError):
+        await runner()
+    assert teardown_finished.is_set()
