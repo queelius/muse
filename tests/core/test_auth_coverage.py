@@ -36,7 +36,7 @@ from muse.core.auth import (
 )
 
 VOICE = "/v1/audio/speech/voices/{name}"
-STEP_OUTPUT = "/v1/submit/{batch_id}/steps/{step_id}/output"
+STEP_OUTPUT = "/v1/batches/{batch_id}/steps/{step_id}/output"
 
 
 @pytest.fixture(autouse=True)
@@ -85,19 +85,19 @@ def _route(method: str, path: str) -> Endpoint:
         ("/v1/audio/speech/voices/*", VOICE, COVER_FULL),
         ("/v1/audio/speech/voices/?*", VOICE, COVER_FULL),
         ("/v1/*", VOICE, COVER_FULL),
-        ("/v1/submit/{batch_id}/*", STEP_OUTPUT, COVER_FULL),
-        ("/v1/submit/*/steps/*/output", STEP_OUTPUT, COVER_FULL),
+        ("/v1/batches/{batch_id}/*", STEP_OUTPUT, COVER_FULL),
+        ("/v1/batches/*/steps/*/output", STEP_OUTPUT, COVER_FULL),
         # One name, a name prefix, a fixed length: some paths, not all.
         ("/v1/audio/speech/voices/narrator", VOICE, COVER_PARTIAL),
         ("/v1/audio/speech/voices/n*", VOICE, COVER_PARTIAL),
         ("/v1/audio/speech/voices/???", VOICE, COVER_PARTIAL),
         ("/v1/audio/*/narrator", VOICE, COVER_PARTIAL),
-        ("/v1/submit/abc/steps/{step_id}/output", STEP_OUTPUT, COVER_PARTIAL),
+        ("/v1/batches/abc/steps/{step_id}/output", STEP_OUTPUT, COVER_PARTIAL),
         # No path in common.
         ("/v1/audio/speech/voices", VOICE, COVER_NONE),
         ("/v1/audio/speech/voices/a/b", VOICE, COVER_NONE),
         ("/v1/audio/speech/voices/*/extra", VOICE, COVER_NONE),
-        ("/v1/submit/{batch_id}/*", "/v1/submit/{batch_id}", COVER_NONE),
+        ("/v1/batches/{batch_id}/*", "/v1/batches/{batch_id}", COVER_NONE),
         ("/v1/images/*", VOICE, COVER_NONE),
         # A bracket class is not analysed: it can only be partial, unless the
         # literal prefixes already rule out any shared path.
@@ -188,7 +188,7 @@ _SCOPES = [
     "GET /v1/audio/speech/voices/narrator | ~(GET /v1/audio/speech/voices/{name})",
     "inference - /v1/audio/speech/voices/n*",
     "(discovery | modality:audio/*) & ~(/v1/audio/*/narrator)",
-    "/v1/submit/{batch_id}/* - GET /v1/submit/abc/steps/{step_id}/output",
+    "/v1/batches/{batch_id}/* - GET /v1/batches/abc/steps/{step_id}/output",
     "modality:audio/speech & GET",
     "* - admin - auth",
 ]
@@ -270,7 +270,7 @@ def test_a_scope_that_denies_a_request_is_never_universal():
     assert not parse_scope("~(/v1/audio/*/narrator)").is_universal()
 
     assert UNIVERSAL.is_universal()
-    assert parse_scope("discovery | inference | submit | telemetry | admin | auth").is_universal()
+    assert parse_scope("discovery | inference | batches | telemetry | admin | auth").is_universal()
     assert parse_scope("GET | POST | PUT | PATCH | DELETE").is_universal()
 
 
@@ -648,30 +648,30 @@ def test_a_routed_path_is_taken_character_for_character():
     ("pattern", "path", "expected"),
     [
         # A class beside a `{param}` piece.
-        ("/v1/submit/{batch_id}/steps/[0-9]*/output", "/v1/submit/b1/steps/7/output", True),
-        ("/v1/submit/{batch_id}/steps/[0-9]*/output", "/v1/submit/b1/steps/x/output", False),
-        ("/v1/submit/{batch_id}/steps/[!0-9]*/output", "/v1/submit/b1/steps/x/output", True),
-        ("/v1/submit/{batch_id}/steps/[!0-9]*/output", "/v1/submit/b1/steps/7/output", False),
-        ("/v1/submit/{batch_id}/[]x]", "/v1/submit/b1/]", True),
+        ("/v1/batches/{batch_id}/steps/[0-9]*/output", "/v1/batches/b1/steps/7/output", True),
+        ("/v1/batches/{batch_id}/steps/[0-9]*/output", "/v1/batches/b1/steps/x/output", False),
+        ("/v1/batches/{batch_id}/steps/[!0-9]*/output", "/v1/batches/b1/steps/x/output", True),
+        ("/v1/batches/{batch_id}/steps/[!0-9]*/output", "/v1/batches/b1/steps/7/output", False),
+        ("/v1/batches/{batch_id}/[]x]", "/v1/batches/b1/]", True),
         # A `{param}` piece is one non-empty segment.
-        ("/v1/submit/{batch_id}/steps/[0-9]*/output", "/v1/submit/a/b/steps/7/output", False),
-        ("/v1/submit/{batch_id}/steps/[0-9]*/output", "/v1/submit//steps/7/output", False),
+        ("/v1/batches/{batch_id}/steps/[0-9]*/output", "/v1/batches/a/b/steps/7/output", False),
+        ("/v1/batches/{batch_id}/steps/[0-9]*/output", "/v1/batches//steps/7/output", False),
         # An unclosed bracket is a literal character.
-        ("/v1/submit/{batch_id}/[abc", "/v1/submit/b1/[abc", True),
-        ("/v1/submit/{batch_id}/[abc", "/v1/submit/b1/a", False),
+        ("/v1/batches/{batch_id}/[abc", "/v1/batches/b1/[abc", True),
+        ("/v1/batches/{batch_id}/[abc", "/v1/batches/b1/a", False),
         # A class that is not a valid range leaves the pattern matching only
         # its own spelling, never more.
-        ("/v1/submit/{batch_id}/[z-a]", "/v1/submit/{batch_id}/[z-a]", True),
-        ("/v1/submit/{batch_id}/[z-a]", "/v1/submit/b1/z", False),
-        ("/v1/submit/{batch_id}/[z-a]", "/v1/submit/b1/[z-a]", False),
+        ("/v1/batches/{batch_id}/[z-a]", "/v1/batches/{batch_id}/[z-a]", True),
+        ("/v1/batches/{batch_id}/[z-a]", "/v1/batches/b1/z", False),
+        ("/v1/batches/{batch_id}/[z-a]", "/v1/batches/b1/[z-a]", False),
         # Without a `{param}` the pattern is an fnmatch glob.
         ("/v1/audio/speech/voices/[a-m]*", "/v1/audio/speech/voices/kai", True),
         ("/v1/audio/speech/voices/[a-m]*", "/v1/audio/speech/voices/zed", False),
         # A pattern matches the whole path, every character of it, and a
         # segment may hold any character but `/`.
-        ("/v1/submit/{batch_id}", "/v1/submit/b\n1", True),
-        ("/v1/submit/{batch_id}", "/v1/submit/b1/extra", False),
-        ("/v1/submit/{batch_id}/*", "/v1/submit/b1/x\ny", True),
+        ("/v1/batches/{batch_id}", "/v1/batches/b\n1", True),
+        ("/v1/batches/{batch_id}", "/v1/batches/b1/extra", False),
+        ("/v1/batches/{batch_id}/*", "/v1/batches/b1/x\ny", True),
         ("/v1/audio/speech", "/v1/audio/speech\nx", False),
         ("/v1/audio/speech", "/v1/audio/speech\n", False),
         ("/v1/audio/speech", "/v1/audio/speech ", False),
@@ -743,7 +743,7 @@ def test_pattern_analysis_is_linear_in_the_route_not_the_pattern():
         calls += 1
         return real(pattern, states, ch)
 
-    route = "/v1/submit/{batch_id}/steps/{step_id}/output"
+    route = "/v1/batches/{batch_id}/steps/{step_id}/output"
     literal_chars = sum(1 for kind, _ch in auth._template_items(route)[0] if kind == auth._LIT)
     hostile = "/" + "*a?" * 84 + "***"
     assert len(hostile) == auth._MAX_ANALYSED_PATTERN

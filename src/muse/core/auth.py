@@ -48,7 +48,7 @@ VALID_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "PATCH", "DELET
 VALID_GROUPS: frozenset[str] = frozenset({
     "discovery",
     "inference",
-    "submit",
+    "batches",
     "telemetry",
     "admin",
     "auth",
@@ -107,7 +107,6 @@ _STATIC_ENDPOINTS: tuple[Endpoint, ...] = (
     Endpoint("GET", "/.well-known/muse.json", "discovery"),
     Endpoint("GET", "/health", "discovery"),
     Endpoint("GET", "/llms.txt", "discovery"),
-    Endpoint("GET", "/llms-full.txt", "discovery"),
     Endpoint("GET", "/v1/capabilities", "discovery"),
     Endpoint("GET", "/openapi.json", "discovery"),
     Endpoint("GET", "/v1/models", "discovery"),
@@ -124,12 +123,12 @@ _STATIC_ENDPOINTS: tuple[Endpoint, ...] = (
     Endpoint("GET", "/v1/telemetry/traces", "telemetry"),
     Endpoint("POST", "/v1/telemetry/logs-ticket", "telemetry"),
     Endpoint("GET", "/v1/telemetry/logs/{model}", "telemetry"),
-    # submit
-    Endpoint("POST", "/v1/submit", "submit"),
-    Endpoint("GET", "/v1/submit", "submit"),
-    Endpoint("GET", "/v1/submit/{batch_id}", "submit"),
-    Endpoint("GET", "/v1/submit/{batch_id}/steps/{step_id}/output", "submit"),
-    Endpoint("DELETE", "/v1/submit/{batch_id}", "submit"),
+    # batches
+    Endpoint("POST", "/v1/batches", "batches"),
+    Endpoint("GET", "/v1/batches", "batches"),
+    Endpoint("GET", "/v1/batches/{batch_id}", "batches"),
+    Endpoint("GET", "/v1/batches/{batch_id}/steps/{step_id}/output", "batches"),
+    Endpoint("DELETE", "/v1/batches/{batch_id}", "batches"),
     # auth
     Endpoint("GET", "/v1/auth/whoami", "auth"),
     Endpoint("POST", "/v1/auth/derive", "auth"),
@@ -312,7 +311,7 @@ _GROUP_PREFIX_FALLBACKS: tuple[tuple[str, str], ...] = (
     ("/v1/admin", "admin"),
     ("/v1/auth", "auth"),
     ("/v1/telemetry", "telemetry"),
-    ("/v1/submit", "submit"),
+    ("/v1/batches", "batches"),
     ("/v1/models", "discovery"),
 )
 
@@ -2031,14 +2030,14 @@ def _build_policy(
             )
         )
 
-    # 3. server.inference_token / MUSE_INFERENCE_TOKEN -> inference | submit
+    # 3. server.inference_token / MUSE_INFERENCE_TOKEN -> inference | batches
     if inference_token:
         digest = hash_token(inference_token)
         tokens.append(
             TokenSpec(
                 token_id=_stable_token_id(digest),
                 name="inference",
-                scope=parse_scope("inference | submit"),
+                scope=parse_scope("inference | batches"),
                 secret_sha256=digest,
                 source=_config_source_label("server.inference_token"),
             )
@@ -2101,7 +2100,7 @@ def _build_policy(
     else:
         anonymous_scope = parse_scope("discovery")
         if not inference_token:
-            anonymous_scope = anonymous_scope | parse_scope("inference | submit")
+            anonymous_scope = anonymous_scope | parse_scope("inference | batches")
         if not config.get("telemetry.require_auth"):
             anonymous_scope = anonymous_scope | parse_scope("telemetry")
 

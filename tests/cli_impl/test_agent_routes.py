@@ -50,7 +50,8 @@ def test_openapi_describes_the_discovery_entry_points(gateway_client):
     root = paths["/"]["get"]["responses"]
     assert {"application/json", "text/markdown", "text/plain"} <= set(root["200"]["content"])
     assert "307" in root
-    for path in ("/llms.txt", "/llms-full.txt", "/v1/capabilities"):
+    assert "/llms-full.txt" not in paths
+    for path in ("/llms.txt", "/v1/capabilities"):
         op = paths[path]["get"]
         expected = {"modality", "model", "q", "loaded"}
         if path == "/llms.txt":
@@ -222,7 +223,8 @@ def test_root_and_well_known_point_at_capabilities(gateway_client):
     for k, v in well_known.items():
         assert root[k] == v
     assert root["dashboard"] == "/dashboard"
-    assert root["llms_full_txt"] == "/llms-full.txt"
+    assert "llms_full_txt" not in root
+    assert root["batches"] == "/v1/batches"
     assert "modalities" in root
     assert "summary" in root
     assert "auth" in root
@@ -242,16 +244,18 @@ def test_root_content_negotiation(gateway_client):
     assert md_resp.text.startswith("# muse")
 
 
-def test_llms_txt_and_full_are_markdown(gateway_client):
+def test_llms_txt_is_markdown_and_llms_full_txt_is_removed(gateway_client):
     r = gateway_client.get("/llms.txt")
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/markdown")
     assert r.text.startswith("#")
 
-    r_full = gateway_client.get("/llms-full.txt")
+    r_full = gateway_client.get("/llms.txt", params={"full": "true"})
     assert r_full.status_code == 200
     assert r_full.headers["content-type"].startswith("text/markdown")
     assert len(r_full.text) >= len(r.text)
+
+    assert gateway_client.get("/llms-full.txt").status_code == 404
 
 
 def test_discovery_reports_actual_access_for_this_request(gateway_client, monkeypatch):
@@ -265,7 +269,7 @@ def test_discovery_reports_actual_access_for_this_request(gateway_client, monkey
         access = root.json()["auth"]
         assert caps.json()["server"]["auth"] == access
         assert access["inference"] == access["admin"] == access["telemetry"] == mode
-        for path in ("/llms.txt", "/llms-full.txt"):
+        for path in ("/llms.txt",):
             guide = client.get(path, headers=headers)
             assert ("MUSE_INFERENCE_TOKEN" in guide.text) == (mode == "bearer")
             assert ("MCP client does not send" in guide.text) == (mode == "bearer")
@@ -309,7 +313,7 @@ def test_discovery_without_dashboard(state, manifest_calls, revalidate_calls, mo
     assert root["auth"]["telemetry"] == "disabled"
     wk = client.get("/.well-known/muse.json").json()
     assert wk == {**agent_routes.POINTER, "auth": root["auth"]}
-    for path in ("/llms.txt", "/llms-full.txt", "/.well-known/muse.json", "/v1/capabilities"):
+    for path in ("/llms.txt", "/.well-known/muse.json", "/v1/capabilities"):
         assert "/dashboard" not in client.get(path).text
 
 
@@ -356,7 +360,7 @@ def test_mounted_gateway_discovery_and_default_model_routing(gateway_client, mon
     assert response.json()["error"]["code"] == "no_default_model"
 
 
-@pytest.mark.parametrize("path", ["/llms.txt", "/llms-full.txt"])
+@pytest.mark.parametrize("path", ["/llms.txt"])
 def test_markdown_filters_and_examples(path, gateway_client, director_spy):
     for params in ({"modality": "audio/speech"}, {"model": "fake-tts"}):
         r = gateway_client.get(path, params=params)
@@ -413,7 +417,7 @@ def test_llms_txt_and_capabilities_support_search_and_loaded_filter(gateway_clie
 def test_filter_on_supported_but_inactive_modality(gateway_client, director_spy):
     params = {"modality": "image/vectorization"}
     assert gateway_client.get("/v1/capabilities", params=params).json()["models"] == []
-    for path in ("/llms.txt", "/llms-full.txt"):
+    for path in ("/llms.txt",):
         response = gateway_client.get(path, params=params)
         assert response.status_code == 200
         assert "No model is enabled" in response.text
@@ -429,7 +433,7 @@ def test_unknown_model_skips_live_state_and_option_hooks(gateway_client, monkeyp
 
     monkeypatch.setattr("muse.cli_impl.gateway._build_server_logistics", unexpected)
     monkeypatch.setattr("muse.cli_impl.gateway._model_options", unexpected)
-    for path in ("/llms.txt", "/llms-full.txt", "/v1/capabilities"):
+    for path in ("/llms.txt", "/v1/capabilities"):
         assert gateway_client.get(path, params={"model": "missing"}).status_code == 404
 
 
@@ -441,7 +445,7 @@ def test_guides_skip_unused_voice_catalog_and_model_checks(
                         lambda facts: calls.extend(f.id for f in facts) or {})
     gateway_client.get("/llms.txt?model=fake-tts").raise_for_status()
     assert manifest_calls == revalidate_calls == ["fake-tts"]
-    for path in ("/", "/llms-full.txt", "/llms.txt"):
+    for path in ("/", "/llms.txt"):
         gateway_client.get(path).raise_for_status()
     assert calls == []
     revalidate_calls.clear()

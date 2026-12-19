@@ -1,7 +1,8 @@
-"""Batch/DAG submission (`/v1/submit`).
+"""Batch/DAG execution (`/v1/batches`).
 
-Submit holds a batch's dependency graph, hands one step's binary output to
-the next, stores results for polling and cancels. It does not schedule:
+Batches hold a dependency graph, hand one step's binary output to the
+next, store results for polling, and cancel on request. It does not
+schedule:
 
   1. A step is ready when every step it depends on has succeeded. If a
      dependency fails, is skipped or is cancelled, the step is skipped.
@@ -42,6 +43,7 @@ INLINE_JSON_MAX_BYTES = 256 * 1024
 DEFAULT_MAX_BATCHES = 100
 DEFAULT_RETENTION_SECONDS = 1800.0
 DEFAULT_MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
+DEFAULT_MAX_STEP_OUTPUT_BYTES = 64 * 1024 * 1024
 
 _STEP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
@@ -65,7 +67,7 @@ _EXT_BY_CONTENT_TYPE = {
 }
 
 
-class SubmitError(Exception):
+class BatchError(Exception):
     """Structured HTTP error emitted as an OpenAI-style error envelope."""
 
     def __init__(
@@ -191,7 +193,7 @@ class StepRecord:
             "output_bytes": self.output_bytes,
             "output_sha256": self.output_sha256,
             "output_url": (
-                f"/v1/submit/{self.batch_id}/steps/{self.id}/output"
+                f"/v1/batches/{self.batch_id}/steps/{self.id}/output"
                 if has_output
                 else None
             ),
@@ -216,7 +218,6 @@ class BatchRecord:
     finished_mono: float | None = None
     owner_id: str | None = None
     owner_name: str | None = None
-    _auth_header: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self.steps_by_id: dict[str, StepRecord] = {s.id: s for s in self.steps}
@@ -373,7 +374,7 @@ def make_asgi_dispatcher(
 def _check_route(step: StepInput) -> None:
     """Reject a step whose method and path match no inference route.
 
-    Uses the gateway's own route table, so control-plane paths (`/v1/submit`,
+    Uses the gateway's own route table, so control-plane paths (`/v1/batches`,
     `/v1/admin/*`, `/v1/telemetry/*`, `/health`, ...) are refused too. Model
     checks (unknown, disabled, wrong modality) are left to the gateway and
     surface as that step's failure.
@@ -387,13 +388,13 @@ def _check_route(step: StepInput) -> None:
         return
     if allowed_methods:
         allow = ", ".join(sorted(allowed_methods))
-        raise SubmitError(
+        raise BatchError(
             405,
             "method_not_allowed",
             f"step {step.id!r}: Method {step.method} is not allowed on {step.path}; use {allow}.",
             headers={"Allow": allow},
         )
-    raise SubmitError(
+    raise BatchError(
         404,
         "not_found",
         f"step {step.id!r}: {gateway._unknown_route_message(step.method, step.path)}",
@@ -415,18 +416,18 @@ def _parse_and_validate_steps(
 ) -> list[StepInput]:
     """Validate batch JSON structure, step IDs, files refs, and DAG acyclicity."""
     if not isinstance(payload, dict):
-        raise SubmitError(
+        raise BatchError(
             400, "invalid_request", "request body must be a JSON object",
         )
     raw_steps = payload.get("steps")
     if not isinstance(raw_steps, list) or not raw_steps:
-        raise SubmitError(
+        raise BatchError(
             400,
             "invalid_request",
             "`steps` must be a non-empty list of step objects",
         )
     if len(raw_steps) > max_steps:
-        raise SubmitError(
+        raise BatchError(
             400,
             "too_many_steps",
             f"batch contains {len(raw_steps)} steps; maximum is {max_steps}",
@@ -437,7 +438,7 @@ def _parse_and_validate_steps(
 
     for idx, raw in enumerate(raw_steps, start=1):
         if not isinstance(raw, dict):
-            raise SubmitError(
+            raise BatchError(
                 400, "invalid_request", f"steps[{idx - 1}] must be an object",
             )
         raw_id = raw.get("id")
@@ -446,13 +447,13 @@ def _parse_and_validate_steps(
         elif isinstance(raw_id, str) and _STEP_ID_RE.match(raw_id):
             step_id = raw_id
         else:
-            raise SubmitError(
+            raise BatchError(
                 400,
                 "invalid_step_id",
                 f"steps[{idx - 1}].id {raw_id!r} must match [A-Za-z0-9][A-Za-z0-9_.-]{{0,63}}",
             )
         if step_id in seen_ids:
-            raise SubmitError(
+            raise BatchError(
                 400,
                 "duplicate_step_id",
                 f"duplicate step id {step_id!r} in batch",
@@ -461,12 +462,12 @@ def _parse_and_validate_steps(
 
         raw_method = raw.get("method", "POST")
         if not isinstance(raw_method, str) or not raw_method.strip():
-            raise SubmitError(
+            raise BatchError(
                 400, "invalid_method", f"step {step_id!r}: `method` must be a string",
             )
         method = raw_method.strip().upper()
         if method not in _ALLOWED_METHODS:
-            raise SubmitError(
+            raise BatchError(
                 400,
                 "invalid_method",
                 f"step {step_id!r}: unsupported HTTP method {method!r}",
@@ -483,7 +484,7 @@ def _parse_and_validate_steps(
             or "/../" in raw_path
             or raw_path.endswith("/..")
         ):
-            raise SubmitError(
+            raise BatchError(
                 400,
                 "invalid_path",
                 f"step {step_id!r}: `path` must be a clean absolute path starting with '/' (put query params in `query`)",
@@ -491,7 +492,7 @@ def _parse_and_validate_steps(
 
         raw_body = raw.get("body")
         if raw_body is not None and not isinstance(raw_body, dict):
-            raise SubmitError(
+            raise BatchError(
                 400,
                 "invalid_request",
                 f"step {step_id!r}: `body` must be a JSON object when provided",
@@ -503,7 +504,7 @@ def _parse_and_validate_steps(
         elif isinstance(raw_query, dict):
             query = dict(raw_query)
         else:
-            raise SubmitError(
+            raise BatchError(
                 400,
                 "invalid_request",
                 f"step {step_id!r}: `query` must be a JSON object when provided",
@@ -511,7 +512,7 @@ def _parse_and_validate_steps(
 
         raw_priority = raw.get("priority", 0)
         if isinstance(raw_priority, bool) or not isinstance(raw_priority, int):
-            raise SubmitError(
+            raise BatchError(
                 400,
                 "invalid_request",
                 f"step {step_id!r}: `priority` must be an integer",
@@ -521,14 +522,14 @@ def _parse_and_validate_steps(
         deps: list[str] = []
         if raw_deps is not None:
             if not isinstance(raw_deps, list):
-                raise SubmitError(
+                raise BatchError(
                     400,
                     "invalid_dependency",
                     f"step {step_id!r}: `depends_on` must be a list of step ids",
                 )
             for dep in raw_deps:
                 if not isinstance(dep, str) or not dep:
-                    raise SubmitError(
+                    raise BatchError(
                         400,
                         "invalid_dependency",
                         f"step {step_id!r}: each entry in `depends_on` must be a non-empty string",
@@ -540,27 +541,27 @@ def _parse_and_validate_steps(
         files: dict[str, FileRefSpec] = {}
         if raw_files is not None:
             if not isinstance(raw_files, dict):
-                raise SubmitError(
+                raise BatchError(
                     400,
                     "invalid_files",
                     f"step {step_id!r}: `files` must be an object mapping field names to file specs",
                 )
             for field_name, spec in raw_files.items():
                 if not isinstance(field_name, str) or not field_name.strip():
-                    raise SubmitError(
+                    raise BatchError(
                         400,
                         "invalid_files",
                         f"step {step_id!r}: file field name must be a non-empty string",
                     )
                 if not isinstance(spec, dict):
-                    raise SubmitError(
+                    raise BatchError(
                         400,
                         "invalid_files",
                         f"step {step_id!r}: files[{field_name!r}] must be an object with `from_step`",
                     )
                 from_step = spec.get("from_step")
                 if not isinstance(from_step, str) or not from_step:
-                    raise SubmitError(
+                    raise BatchError(
                         400,
                         "invalid_files",
                         f"step {step_id!r}: files[{field_name!r}].from_step must be a non-empty step id",
@@ -573,7 +574,7 @@ def _parse_and_validate_steps(
                     or "\\" in filename
                     or any(ord(c) < 32 or ord(c) == 127 for c in filename)
                 ):
-                    raise SubmitError(
+                    raise BatchError(
                         400,
                         "invalid_files",
                         f"step {step_id!r}: files[{field_name!r}].filename is invalid",
@@ -582,7 +583,7 @@ def _parse_and_validate_steps(
                 if content_type is not None and (
                     not isinstance(content_type, str) or not content_type.strip()
                 ):
-                    raise SubmitError(
+                    raise BatchError(
                         400,
                         "invalid_files",
                         f"step {step_id!r}: files[{field_name!r}].content_type must be a non-empty string",
@@ -614,13 +615,13 @@ def _parse_and_validate_steps(
     for s in parsed:
         for dep in s.depends_on:
             if dep == s.id:
-                raise SubmitError(
+                raise BatchError(
                     400,
                     "invalid_dependency",
                     f"step {s.id!r} cannot depend on itself",
                 )
             if dep not in seen_ids:
-                raise SubmitError(
+                raise BatchError(
                     400,
                     "invalid_dependency",
                     f"step {s.id!r} depends on unknown step {dep!r}",
@@ -640,7 +641,7 @@ def _parse_and_validate_steps(
 
     if visited != len(parsed):
         cycle_nodes = sorted(sid for sid, deg in in_degree.items() if deg > 0)
-        raise SubmitError(
+        raise BatchError(
             400,
             "invalid_dependency",
             f"dependency cycle detected involving steps: {', '.join(cycle_nodes)}",
@@ -681,7 +682,7 @@ def _extract_http_error(status_code: int, body: bytes, content_type: str) -> str
     return f"HTTP {status_code}: {snippet}" if snippet else f"HTTP {status_code}"
 
 
-class SubmitRunner:
+class BatchRunner:
     """Holds batches, sends each step when its dependencies have succeeded."""
 
     def __init__(
@@ -693,6 +694,7 @@ class SubmitRunner:
         max_batches: int = DEFAULT_MAX_BATCHES,
         retention_seconds: float = DEFAULT_RETENTION_SECONDS,
         max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
+        max_step_output_bytes: int = DEFAULT_MAX_STEP_OUTPUT_BYTES,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._dispatch_fn = dispatch_fn
@@ -701,6 +703,7 @@ class SubmitRunner:
         self.max_batches = max_batches
         self.retention_seconds = retention_seconds
         self.max_artifact_bytes = max_artifact_bytes
+        self.max_step_output_bytes = max_step_output_bytes
         self._clock = clock
 
         self._batches: dict[str, BatchRecord] = {}
@@ -731,20 +734,19 @@ class SubmitRunner:
         self,
         payload: Any,
         *,
-        auth_header: str | None = None,
         principal: Any = None,
     ) -> BatchRecord:
         """Validate a whole batch, accept it, and send its ready steps."""
         if self._closed:
-            raise SubmitError(
-                503, "server_shutting_down", "submit is shutting down",
+            raise BatchError(
+                503, "server_shutting_down", "batches runner is shutting down",
             )
 
         self._reap_batches()
         if len(self._batches) >= self.max_batches:
             self._evict_oldest_terminal_batches(target=self.max_batches - 1)
         if len(self._batches) >= self.max_batches:
-            raise SubmitError(
+            raise BatchError(
                 503,
                 "too_many_batches",
                 f"maximum of {self.max_batches} active batches reached; wait or cancel existing batches",
@@ -762,7 +764,7 @@ class SubmitRunner:
             for s_in in step_inputs:
                 ep = classify_endpoint(s_in.method, s_in.path)
                 if not principal.allows(ep):
-                    raise SubmitError(
+                    raise BatchError(
                         403,
                         "insufficient_scope",
                         f"step {s_in.id!r}: token {principal.name!r} does not grant "
@@ -770,7 +772,7 @@ class SubmitRunner:
                     )
 
         now_mono = self._clock()
-        batch_id = f"sub_{uuid.uuid4().hex[:12]}"
+        batch_id = f"bat_{uuid.uuid4().hex[:12]}"
         steps: list[StepRecord] = []
         for s_in in step_inputs:
             self._seq += 1
@@ -800,7 +802,6 @@ class SubmitRunner:
             created_seq=self._batch_seq,
             owner_id=getattr(principal, "id", None) if principal is not None else None,
             owner_name=getattr(principal, "name", None) if principal is not None else None,
-            _auth_header=auth_header,
         )
         self._batches[batch_id] = batch
         self._advance(batch)
@@ -840,7 +841,7 @@ class SubmitRunner:
     def get_batch(self, batch_id: str, *, principal: Any = None) -> BatchRecord:
         batch = self._batches.get(batch_id)
         if batch is None or not self._principal_can_access(batch, principal):
-            raise SubmitError(
+            raise BatchError(
                 404, "batch_not_found", f"batch {batch_id!r} not found",
             )
         return batch
@@ -851,19 +852,19 @@ class SubmitRunner:
         batch = self.get_batch(batch_id, principal=principal)
         step = batch.steps_by_id.get(step_id)
         if step is None:
-            raise SubmitError(
+            raise BatchError(
                 404,
                 "step_not_found",
                 f"step {step_id!r} not found in batch {batch_id!r}",
             )
         if step.state != "done":
-            raise SubmitError(
+            raise BatchError(
                 409,
                 "step_not_ready",
                 f"step {step_id!r} is in state {step.state!r}; output is only available when 'done'",
             )
         if step.output_evicted or step.output_data is None:
-            raise SubmitError(
+            raise BatchError(
                 410,
                 "output_evicted",
                 f"output for step {step_id!r} in batch {batch_id!r} was evicted due to artifact memory limits",
@@ -937,7 +938,7 @@ class SubmitRunner:
                     key = (batch.batch_id, step.id)
                     task = asyncio.create_task(
                         self._run_step(batch, step),
-                        name=f"muse-submit-{batch.batch_id}-{step.id}",
+                        name=f"muse-batch-{batch.batch_id}-{step.id}",
                     )
                     self._step_tasks[key] = task
                     # A done callback, not the task's own finally: a task
@@ -969,8 +970,6 @@ class SubmitRunner:
                 filename = spec.filename or _default_filename(spec.from_step, ct)
                 files[field_name] = (filename, upstream.output_data, ct)
         headers = {"X-Muse-Priority": str(step.priority)}
-        if batch._auth_header:
-            headers["authorization"] = batch._auth_header
         return DispatchRequest(
             method=step.method,
             path=step.path,
@@ -989,19 +988,34 @@ class SubmitRunner:
             step.status_code = res.status_code
             step.content_type = res.content_type or None
             if 200 <= res.status_code < 300:
-                step.state = "done"
-                step.output_bytes = len(res.body)
-                step.output_sha256 = hashlib.sha256(res.body).hexdigest()
-                step.output_data = res.body
-                self._total_artifact_bytes += len(res.body)
-                if (
-                    _is_json_content_type(res.content_type)
-                    and len(res.body) <= INLINE_JSON_MAX_BYTES
-                ):
-                    try:
-                        step.inline_result = json.loads(res.body)
-                    except ValueError:
-                        step.inline_result = None
+                if len(res.body) > self.max_step_output_bytes:
+                    msg = (
+                        f"step output ({len(res.body)} bytes) exceeds per-step limit "
+                        f"of {self.max_step_output_bytes} bytes"
+                    )
+                    step.state = "failed"
+                    step.output_bytes = len(res.body)
+                    step.error = f"step_output_too_large: {msg}"
+                    step.error_detail = {
+                        "code": "step_output_too_large",
+                        "message": msg,
+                        "type": "server_error",
+                        "retryable": False,
+                    }
+                else:
+                    step.state = "done"
+                    step.output_bytes = len(res.body)
+                    step.output_sha256 = hashlib.sha256(res.body).hexdigest()
+                    step.output_data = res.body
+                    self._total_artifact_bytes += len(res.body)
+                    if (
+                        _is_json_content_type(res.content_type)
+                        and len(res.body) <= INLINE_JSON_MAX_BYTES
+                    ):
+                        try:
+                            step.inline_result = json.loads(res.body)
+                        except ValueError:
+                            step.inline_result = None
             else:
                 step.state = "failed"
                 step.error = _extract_http_error(
@@ -1014,7 +1028,7 @@ class SubmitRunner:
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "submit step %s/%s failed unexpectedly: %s",
+                "batch step %s/%s failed unexpectedly: %s",
                 step.batch_id, step.id, exc, exc_info=True,
             )
             step.state = "failed"
@@ -1120,15 +1134,15 @@ class SubmitRunner:
             step.output_evicted = True
 
 
-def build_submit_router(runner: SubmitRunner) -> APIRouter:
-    """Build the FastAPI router exposing `/v1/submit` endpoints."""
+def build_batches_router(runner: BatchRunner) -> APIRouter:
+    """Build the FastAPI router exposing `/v1/batches` endpoints."""
     router = APIRouter()
 
     def _principal(request: Request) -> Any:
         return getattr(request.state, "auth_principal", None)
 
-    @router.post("/v1/submit")
-    async def submit_batch(request: Request) -> JSONResponse:
+    @router.post("/v1/batches")
+    async def create_batch(request: Request) -> JSONResponse:
         try:
             raw = await request.body()
             payload = json.loads(raw)
@@ -1139,29 +1153,28 @@ def build_submit_router(runner: SubmitRunner) -> APIRouter:
         try:
             batch = await runner.submit(
                 payload,
-                auth_header=request.headers.get("authorization"),
                 principal=_principal(request),
             )
-        except SubmitError as exc:
+        except BatchError as exc:
             return exc.to_response()
         return JSONResponse(status_code=202, content=batch.to_dict())
 
-    @router.get("/v1/submit")
-    async def list_submissions(request: Request) -> JSONResponse:
+    @router.get("/v1/batches")
+    async def list_batches(request: Request) -> JSONResponse:
         return JSONResponse(
             status_code=200,
             content=runner.list_batches(principal=_principal(request)),
         )
 
-    @router.get("/v1/submit/{batch_id}")
-    async def get_submission(batch_id: str, request: Request) -> JSONResponse:
+    @router.get("/v1/batches/{batch_id}")
+    async def get_batch(batch_id: str, request: Request) -> JSONResponse:
         try:
             batch = runner.get_batch(batch_id, principal=_principal(request))
-        except SubmitError as exc:
+        except BatchError as exc:
             return exc.to_response()
         return JSONResponse(status_code=200, content=batch.to_dict())
 
-    @router.get("/v1/submit/{batch_id}/steps/{step_id}/output")
+    @router.get("/v1/batches/{batch_id}/steps/{step_id}/output")
     async def get_step_output(
         batch_id: str, step_id: str, request: Request,
     ) -> Response:
@@ -1169,15 +1182,15 @@ def build_submit_router(runner: SubmitRunner) -> APIRouter:
             data, content_type = runner.get_step_output(
                 batch_id, step_id, principal=_principal(request),
             )
-        except SubmitError as exc:
+        except BatchError as exc:
             return exc.to_response()
         return Response(content=data, status_code=200, media_type=content_type)
 
-    @router.delete("/v1/submit/{batch_id}")
-    async def cancel_submission(batch_id: str, request: Request) -> JSONResponse:
+    @router.delete("/v1/batches/{batch_id}")
+    async def cancel_batch(batch_id: str, request: Request) -> JSONResponse:
         try:
             batch = runner.cancel_batch(batch_id, principal=_principal(request))
-        except SubmitError as exc:
+        except BatchError as exc:
             return exc.to_response()
         return JSONResponse(status_code=200, content=batch.to_dict())
 

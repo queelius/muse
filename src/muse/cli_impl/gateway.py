@@ -327,7 +327,7 @@ def _filter_capabilities_for_principal(doc: dict, principal: Any) -> dict:
             if not isinstance(url, str):
                 continue
             path = url.split("?", 1)[0]
-            method = "POST" if key in ("submit", "auth_derive") else "GET"
+            method = "POST" if key in ("batches", "auth_derive") else "GET"
             ep = classify_endpoint(method, path)
             if ep.group == "discovery" or principal.may_use(ep):
                 kept_links[key] = url
@@ -696,12 +696,12 @@ def build_gateway(
                 logger.warning("load executor shutdown failed: %s", e)
             if state is not None and getattr(state, "load_executor", None) is load_executor:
                 state.load_executor = None
-            runner = getattr(_app.state, "submit_runner", None)
+            runner = getattr(_app.state, "batch_runner", None)
             if runner is not None:
                 try:
                     await runner.shutdown()
                 except Exception as e:  # noqa: BLE001
-                    logger.warning("submit runner shutdown failed: %s", e)
+                    logger.warning("batch runner shutdown failed: %s", e)
             try:
                 from muse.admin.jobs import get_default_store
                 get_default_store().shutdown(timeout=5.0)
@@ -977,10 +977,10 @@ def build_gateway(
     install_agent_routes(app, capabilities=capabilities_document)
 
     # Single unified admission check backed by muse.core.auth's finite-universe
-    # Boolean set algebra: every route (admin, telemetry, submit, auth,
+    # Boolean set algebra: every route (admin, telemetry, batches, auth,
     # inference, discovery) reduces to one `principal.allows(endpoint)` test.
     def admission(scope: dict) -> Response | None:
-        # A /v1/submit batch step was authorized against the submitting
+        # A /v1/batches step was authorized against the submitting
         # principal at submission. The mark is an ASGI scope key that only
         # the in-process dispatcher sets; no HTTP header can produce it.
         if scope.get(BATCH_STEP_SCOPE_KEY) is True:
@@ -1053,19 +1053,19 @@ def build_gateway(
             ShutdownCancellationMiddleware,
             stop_event=stop_event,
         )
-    # Batch/DAG submission (/v1/submit*). Steps are authorized against the
+    # Batch/DAG execution (/v1/batches*). Steps are authorized against the
     # submitting principal at submission; each ready step is then sent
     # in-process to this app as an ordinary request carrying the batch mark.
-    from muse.cli_impl.submit import (
-        SubmitRunner,
-        build_submit_router,
+    from muse.cli_impl.batches import (
+        BatchRunner,
+        build_batches_router,
         make_asgi_dispatcher,
     )
-    submit_runner = SubmitRunner(dispatch_fn=make_asgi_dispatcher(app))
-    app.state.submit_runner = submit_runner
+    batch_runner = BatchRunner(dispatch_fn=make_asgi_dispatcher(app))
+    app.state.batch_runner = batch_runner
     if state is not None:
-        state.submit_runner = submit_runner
-    app.include_router(build_submit_router(submit_runner))
+        state.batch_runner = batch_runner
+    app.include_router(build_batches_router(batch_runner))
 
     # Light routes (muse.core.light): model-free routes a modality exports
     # beside its router, answered here from disk ahead of the catch-all, so
@@ -1096,7 +1096,7 @@ def build_gateway(
         # A model ID on a stale diagnostic or admin URL is a filter, not
         # permission to start a worker. Explicit gateway routes matched above.
         route_path = "/" + full_path
-        if route_path.rstrip("/") in GATEWAY_PATHS or route_path.startswith(("/v1/admin/", "/v1/telemetry/", "/v1/auth/", "/v1/submit/")):
+        if route_path.rstrip("/") in GATEWAY_PATHS or route_path.startswith(("/v1/admin/", "/v1/telemetry/", "/v1/auth/", "/v1/batches/")):
             return gateway_error(404, "not_found", "Unknown gateway operation")
         # Validate against discovered modality routes BEFORE model extraction
         # and BEFORE director.acquire(): unknown paths must 404 (not 400
@@ -2125,7 +2125,7 @@ async def _route_via_director_inner(
         # cold-load span that follows. Each wait attributes its elapsed ms in a
         # finally block so timeouts and cancellations record real queue time too.
         #
-        # A /v1/submit batch step (BATCH_STEP_SCOPE_KEY, set in the ASGI scope by
+        # A /v1/batches step (BATCH_STEP_SCOPE_KEY, set in the ASGI scope by
         # the in-process dispatcher only) is admitted, bounded work: it waits
         # without a deadline, is never refused by the flood guard, and uses a cap
         # of 1 on a model that declares none, so a batch's steps wait here in

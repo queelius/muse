@@ -763,16 +763,17 @@ def render_llms_txt(
     if effective_full:
         lines.append(f"- [Short index]({llms_url}) lists available models by modality.")
     else:
-        lines.append(f"- [Full guide]({links.get('llms_full_txt', '/llms-full.txt')}{query}): "
+        full_query = f"{query}&full=true" if query else "?full=true"
+        lines.append(f"- [Full guide]({llms_url}{full_query}): "
                      "Unfiltered dump of all request examples, MCP tools and matching models.")
-    if links.get("submit"):
+    if links.get("batches"):
         lines.append(
-            f"- [Async batch / DAG submit]({links['submit']}): Submit 1-100 steps "
-            "(`POST /v1/submit`), each an ordinary call to a route. A step runs once its "
+            f"- [Async batches / DAG]({links['batches']}): Submit 1-100 steps "
+            "(`POST /v1/batches`), each an ordinary call to a route. A step runs once its "
             "`depends_on` steps succeed and then waits in the same queue as direct "
             "requests, without its time limit; `files.<field>.from_step` passes one "
-            "step's output to another on the server. Poll `GET /v1/submit/{batch_id}` or "
-            "cancel with `DELETE /v1/submit/{batch_id}`."
+            "step's output to another on the server. Poll `GET /v1/batches/{batch_id}` or "
+            "cancel with `DELETE /v1/batches/{batch_id}`."
         )
     if links.get("auth_whoami"):
         lines.append(

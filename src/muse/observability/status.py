@@ -160,10 +160,10 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
         if prof := profile_for_model(mid, row.get("pool"), all_profiles=all_profiles):
             row["profile"] = prof
         rows.append(row)
-    submit_runner = getattr(state, "submit_runner", None)
-    submit_queue = (
-        submit_runner.summary()
-        if submit_runner is not None and callable(getattr(submit_runner, "summary", None))
+    batch_runner = getattr(state, "batch_runner", None)
+    batches_summary = (
+        batch_runner.summary()
+        if batch_runner is not None and callable(getattr(batch_runner, "summary", None))
         else {"active_batches": 0, "queued_steps": 0, "running_steps": 0}
     )
     return {
@@ -177,7 +177,7 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
         "active": sum(m["active"] for m in loaded.values()),
         "waiting": sum(depths.values()),
         "loading": loading,
-        "submit_queue": submit_queue,
+        "batches": batches_summary,
         "pools": capacity,
         "workers": workers,
         "models": rows,

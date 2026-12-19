@@ -1,4 +1,4 @@
-"""Tests for `/v1/submit`: batch shape, dependencies, file hand-off, cancel,
+"""Tests for `/v1/batches`: batch shape, dependencies, file hand-off, cancel,
 and how batch steps enter the gateway's one shared queue."""
 from __future__ import annotations
 
@@ -16,12 +16,12 @@ import pytest
 
 from muse.admin.operations import OperationError
 from muse.cli_impl.queueing import BATCH_STEP_SCOPE_KEY
-from muse.cli_impl.submit import (
+from muse.cli_impl.batches import (
     INLINE_JSON_MAX_BYTES,
     DispatchRequest,
     DispatchResult,
-    SubmitRunner,
-    build_submit_router,
+    BatchRunner,
+    build_batches_router,
     make_asgi_dispatcher,
 )
 
@@ -46,8 +46,8 @@ def _any_route(_step) -> None:
     """Route check stand-in for runner-only tests."""
 
 
-def _runner(dispatch, **kwargs) -> SubmitRunner:
-    return SubmitRunner(dispatch_fn=dispatch, check_route=_any_route, **kwargs)
+def _runner(dispatch, **kwargs) -> BatchRunner:
+    return BatchRunner(dispatch_fn=dispatch, check_route=_any_route, **kwargs)
 
 
 async def _wait_until(predicate, *, timeout: float = 3.0) -> None:
@@ -58,9 +58,9 @@ async def _wait_until(predicate, *, timeout: float = 3.0) -> None:
         await asyncio.sleep(0.005)
 
 
-def _make_app(runner: SubmitRunner) -> FastAPI:
+def _make_app(runner: BatchRunner) -> FastAPI:
     app = FastAPI()
-    app.include_router(build_submit_router(runner))
+    app.include_router(build_batches_router(runner))
     return app
 
 
@@ -86,7 +86,7 @@ class TestSubmissionValidation:
         try:
             async with _client(app) as c:
                 async def code(steps) -> tuple[int, str]:
-                    r = await c.post("/v1/submit", json={"steps": steps})
+                    r = await c.post("/v1/batches", json={"steps": steps})
                     return r.status_code, r.json()["error"]["code"]
 
                 p = "/v1/audio/speech"
@@ -107,7 +107,7 @@ class TestSubmissionValidation:
                 assert await code([{"path": "v1/no-slash"}]) == (400, "invalid_path")
                 assert await code([{"path": p, "priority": "high"}]) == (400, "invalid_request")
 
-                r = await c.post("/v1/submit", content=b"not json")
+                r = await c.post("/v1/batches", content=b"not json")
                 assert r.status_code == 400
             assert runner.summary()["active_batches"] == 0
         finally:
@@ -120,33 +120,33 @@ class TestSubmissionValidation:
             dispatched.append(req)
             return _ok()
 
-        runner = SubmitRunner(dispatch_fn=dispatch)  # real gateway route check
+        runner = BatchRunner(dispatch_fn=dispatch)  # real gateway route check
         app = _make_app(runner)
         try:
             async with _client(app) as c:
-                r = await c.post("/v1/submit", json={
+                r = await c.post("/v1/batches", json={
                     "steps": [{"path": "/v1/audio/spech", "body": {"model": "kokoro-82m"}}],
                 })
                 assert r.status_code == 404
                 assert r.json()["error"]["code"] == "not_found"
                 assert "/v1/audio/speech" in r.json()["error"]["message"]
 
-                r = await c.post("/v1/submit", json={
+                r = await c.post("/v1/batches", json={
                     "steps": [{"method": "GET", "path": "/v1/audio/speech"}],
                 })
                 assert r.status_code == 405
                 assert "POST" in r.headers.get("allow", "")
 
                 # Control-plane paths are not inference routes.
-                for path in ("/v1/submit", "/v1/submit/abc", "/v1/admin/workers",
+                for path in ("/v1/batches", "/v1/batches/abc", "/v1/admin/workers",
                              "/v1/telemetry/report", "/health"):
-                    r = await c.post("/v1/submit", json={
+                    r = await c.post("/v1/batches", json={
                         "steps": [{"path": path, "body": {}}],
                     })
                     assert r.status_code == 404, path
 
                 # One bad step rejects the whole batch.
-                r = await c.post("/v1/submit", json={"steps": [
+                r = await c.post("/v1/batches", json={"steps": [
                     {"id": "ok", "path": "/v1/audio/speech", "body": {"model": "x"}},
                     {"id": "bad", "path": "/v1/nope"},
                 ]})
@@ -244,13 +244,13 @@ class TestDispatch:
             })
             return JSONResponse({"text": data.decode(), "lang": language})
 
-        runner = SubmitRunner(
+        runner = BatchRunner(
             dispatch_fn=make_asgi_dispatcher(downstream), check_route=_any_route,
         )
         app = _make_app(runner)
         try:
             async with _client(app) as c:
-                r = await c.post("/v1/submit", json={"steps": [
+                r = await c.post("/v1/batches", json={"steps": [
                     {"id": "tts", "path": "/v1/audio/speech", "priority": 3,
                      "body": {"model": "kokoro-82m", "input": "hello world"}},
                     {"id": "asr", "path": "/v1/audio/transcriptions",
@@ -264,7 +264,7 @@ class TestDispatch:
                 assert "queued_ms" not in r.json()["steps"][0]
 
                 await _wait_until(lambda: runner.get_batch(batch_id).is_terminal)
-                status = (await c.get(f"/v1/submit/{batch_id}")).json()
+                status = (await c.get(f"/v1/batches/{batch_id}")).json()
                 assert status["state"] == "done"
                 by_id = {s["id"]: s for s in status["steps"]}
                 wav = b"WAV:hello world"
@@ -296,7 +296,7 @@ class TestDispatch:
         app = _make_app(runner)
         try:
             async with _client(app) as c:
-                r = await c.post("/v1/submit", json={"steps": [
+                r = await c.post("/v1/batches", json={"steps": [
                     {"id": "root", "path": "/v1/audio/speech", "body": {"model": "m1"}},
                     {"id": "mid", "path": "/v1/audio/speech", "depends_on": ["root"]},
                     {"id": "leaf", "path": "/v1/audio/speech", "depends_on": ["mid"]},
@@ -304,7 +304,7 @@ class TestDispatch:
                 ]})
                 batch_id = r.json()["batch_id"]
                 await _wait_until(lambda: runner.get_batch(batch_id).is_terminal)
-                body = (await c.get(f"/v1/submit/{batch_id}")).json()
+                body = (await c.get(f"/v1/batches/{batch_id}")).json()
                 assert body["state"] == "partial"
                 assert body["counts"] == {
                     "total": 4, "queued": 0, "running": 0, "done": 1,
@@ -314,7 +314,7 @@ class TestDispatch:
                 assert "worker crashed" in by_id["root"]["error"]
                 assert "root" in by_id["mid"]["error"]
                 assert "mid" in by_id["leaf"]["error"]
-                r_out = await c.get(f"/v1/submit/{batch_id}/steps/root/output")
+                r_out = await c.get(f"/v1/batches/{batch_id}/steps/root/output")
                 assert r_out.status_code == 409
                 assert r_out.json()["error"]["code"] == "step_not_ready"
         finally:
@@ -343,13 +343,13 @@ class TestLifecycle:
         app = _make_app(runner)
         try:
             async with _client(app) as c:
-                r = await c.post("/v1/submit", json={"steps": [
+                r = await c.post("/v1/batches", json={"steps": [
                     {"id": "s1", "path": "/v1/audio/speech"},
                     {"id": "s2", "path": "/v1/audio/speech", "depends_on": ["s1"]},
                 ]})
                 batch_id = r.json()["batch_id"]
                 await asyncio.wait_for(started.wait(), 1.0)
-                r_del = await c.delete(f"/v1/submit/{batch_id}")
+                r_del = await c.delete(f"/v1/batches/{batch_id}")
                 assert r_del.status_code == 200
                 assert r_del.json()["state"] == "cancelled"
                 assert [s["state"] for s in r_del.json()["steps"]] == ["cancelled", "cancelled"]
@@ -369,17 +369,17 @@ class TestLifecycle:
         app = _make_app(runner)
         try:
             async with _client(app) as c:
-                b1 = (await c.post("/v1/submit", json={"steps": [{"id": "old", "path": "/v1/audio/speech"}]})).json()["batch_id"]
+                b1 = (await c.post("/v1/batches", json={"steps": [{"id": "old", "path": "/v1/audio/speech"}]})).json()["batch_id"]
                 await _wait_until(lambda: runner.get_batch(b1).is_terminal)
-                assert (await c.get(f"/v1/submit/{b1}/steps/old/output")).status_code == 200
+                assert (await c.get(f"/v1/batches/{b1}/steps/old/output")).status_code == 200
                 clock.advance(5.0)
-                b2 = (await c.post("/v1/submit", json={"steps": [{"id": "new", "path": "/v1/audio/speech"}]})).json()["batch_id"]
+                b2 = (await c.post("/v1/batches", json={"steps": [{"id": "new", "path": "/v1/audio/speech"}]})).json()["batch_id"]
                 await _wait_until(lambda: runner.get_batch(b2).is_terminal)
-                r_evicted = await c.get(f"/v1/submit/{b1}/steps/old/output")
+                r_evicted = await c.get(f"/v1/batches/{b1}/steps/old/output")
                 assert r_evicted.status_code == 410
-                meta = (await c.get(f"/v1/submit/{b1}")).json()["steps"][0]
+                meta = (await c.get(f"/v1/batches/{b1}")).json()["steps"][0]
                 assert meta["output_evicted"] is True and meta["output_url"] is None
-                assert len((await c.get(f"/v1/submit/{b2}/steps/new/output")).content) == 60
+                assert len((await c.get(f"/v1/batches/{b2}/steps/new/output")).content) == 60
         finally:
             await runner.shutdown()
 
@@ -428,21 +428,21 @@ class TestLifecycle:
         app = _make_app(runner)
         try:
             async with _client(app) as c:
-                b1 = (await c.post("/v1/submit", json={"steps": [{"id": "big", "path": "/v1/audio/speech"}]})).json()["batch_id"]
+                b1 = (await c.post("/v1/batches", json={"steps": [{"id": "big", "path": "/v1/audio/speech"}]})).json()["batch_id"]
                 await _wait_until(lambda: runner.get_batch(b1).is_terminal)
-                step = (await c.get(f"/v1/submit/{b1}")).json()["steps"][0]
+                step = (await c.get(f"/v1/batches/{b1}")).json()["steps"][0]
                 assert step["result"] is None and step["output_bytes"] == len(large)
                 clock.advance(1.0)
-                r2 = await c.post("/v1/submit", json={"steps": [{"path": "/v1/audio/speech"}]})
+                r2 = await c.post("/v1/batches", json={"steps": [{"path": "/v1/audio/speech"}]})
                 b2 = r2.json()["batch_id"]
                 assert r2.json()["steps"][0]["id"] == "step-1"
                 await _wait_until(lambda: runner.get_batch(b2).is_terminal)
-                listing = (await c.get("/v1/submit")).json()
+                listing = (await c.get("/v1/batches")).json()
                 assert [b["batch_id"] for b in listing["data"]] == [b2, b1]
                 assert listing["queued_steps"] == 0 and listing["running_steps"] == 0
                 clock.advance(65.0)
-                assert (await c.get("/v1/submit")).json()["data"] == []
-                assert (await c.get(f"/v1/submit/{b1}")).status_code == 404
+                assert (await c.get("/v1/batches")).json()["data"] == []
+                assert (await c.get(f"/v1/batches/{b1}")).status_code == 404
         finally:
             await runner.shutdown()
 
@@ -551,7 +551,7 @@ class TestGatewaySharedQueue:
         capacity = _Capacity()
         state = _gateway_state(capacity)
         app = build_gateway(state=state)
-        runner = app.state.submit_runner
+        runner = app.state.batch_runner
         try:
             batch = await runner.submit({"steps": [
                 {"path": "/v1/audio/speech", "body": {"model": "fake-model", "input": "x"}},
@@ -595,7 +595,7 @@ class TestGatewaySharedQueue:
             )
 
         app = build_gateway(state=_gateway_state(too_large))
-        runner = app.state.submit_runner
+        runner = app.state.batch_runner
         try:
             async with _client(app) as c:
                 direct = await c.post("/v1/audio/speech",
@@ -627,7 +627,7 @@ class TestGatewaySharedQueue:
             )
         assert r.status_code == 503
         assert r.json()["error"]["code"] == "queue_timeout"
-        await app.state.submit_runner.shutdown()
+        await app.state.batch_runner.shutdown()
 
     async def test_batch_step_and_direct_request_ordered_by_one_queue(
         self, gateway_env, monkeypatch,
@@ -639,7 +639,7 @@ class TestGatewaySharedQueue:
         capacity = _Capacity()
         state = _gateway_state(capacity)
         app = build_gateway(state=state)
-        runner = app.state.submit_runner
+        runner = app.state.batch_runner
         try:
             async with _client(app) as c:
                 # The direct request parks first (older), at priority 0.
@@ -673,10 +673,10 @@ class TestGatewaySharedQueue:
 
         state = _gateway_state(_Capacity())
         app = build_gateway(state=state)
-        runner = app.state.submit_runner
+        runner = app.state.batch_runner
         try:
             async with _client(app) as c:
-                r = await c.post("/v1/submit", json={"steps": [
+                r = await c.post("/v1/batches", json={"steps": [
                     {"id": "a", "path": "/v1/audio/speech",
                      "body": {"model": "fake-model", "input": "x"}},
                     {"id": "b", "path": "/v1/audio/speech",
@@ -685,7 +685,7 @@ class TestGatewaySharedQueue:
                 assert r.status_code == 202, r.text
                 batch_id = r.json()["batch_id"]
                 await _wait_until(lambda: _parked(state) == [("fake-model", 0)])
-                r_del = await c.delete(f"/v1/submit/{batch_id}")
+                r_del = await c.delete(f"/v1/batches/{batch_id}")
                 assert r_del.json()["state"] == "cancelled"
             await _wait_until(lambda: runner._step_tasks == {})
             await _wait_until(lambda: _parked(state) == [])
@@ -713,32 +713,96 @@ class TestGatewaySubmitWiring:
             state.telemetry_store = store
             app = build_gateway(state=state)
             with TestClient(app) as client:
-                assert client.get("/").json()["submit"] == "/v1/submit"
+                assert client.get("/").json()["batches"] == "/v1/batches"
                 caps = client.get("/v1/capabilities").json()
-                assert caps["server"]["links"]["submit"] == "/v1/submit"
-                assert "POST /v1/submit" in client.get("/llms.txt").text
+                assert caps["server"]["links"]["batches"] == "/v1/batches"
+                assert "POST /v1/batches" in client.get("/llms.txt").text
 
                 paths = client.get("/openapi.json").json()["paths"]
-                assert "post" in paths["/v1/submit"]
-                assert "get" in paths["/v1/submit"]
-                assert "get" in paths["/v1/submit/{batch_id}"]
-                assert "delete" in paths["/v1/submit/{batch_id}"]
-                assert "get" in paths["/v1/submit/{batch_id}/steps/{step_id}/output"]
+                assert "post" in paths["/v1/batches"]
+                assert "get" in paths["/v1/batches"]
+                assert "get" in paths["/v1/batches/{batch_id}"]
+                assert "delete" in paths["/v1/batches/{batch_id}"]
+                assert "get" in paths["/v1/batches/{batch_id}/steps/{step_id}/output"]
 
                 st_resp = client.get("/status")
                 assert st_resp.status_code == 200, st_resp.text
-                assert st_resp.json()["submit_queue"] == {
+                assert st_resp.json()["batches"] == {
                     "active_batches": 0, "queued_steps": 0, "running_steps": 0,
                 }
 
                 monkeypatch.setenv("MUSE_INFERENCE_TOKEN", "secret-token")
                 config.reset_config()
-                assert client.get("/v1/submit").status_code == 401
+                assert client.get("/v1/batches").status_code == 401
                 r_auth = client.get(
-                    "/v1/submit", headers={"Authorization": "Bearer secret-token"},
+                    "/v1/batches", headers={"Authorization": "Bearer secret-token"},
                 )
                 assert r_auth.status_code == 200
                 assert r_auth.json()["object"] == "list"
         finally:
             config.reset_config()
+
+
+class TestBatchStepHardening:
+    @pytest.mark.asyncio
+    async def test_step_output_exceeding_cap_fails_cleanly_and_skips_dependents(self):
+        async def dispatch(req: DispatchRequest) -> DispatchResult:
+            return DispatchResult(
+                status_code=200,
+                content_type="application/octet-stream",
+                body=b"x" * 1024,
+            )
+
+        runner = _runner(dispatch, max_step_output_bytes=256)
+        try:
+            batch = await runner.submit({
+                "steps": [
+                    {"id": "big", "path": "/v1/audio/speech", "body": {"input": "hi"}},
+                    {
+                        "id": "after",
+                        "path": "/v1/audio/transcriptions",
+                        "files": {"file": {"from_step": "big"}},
+                    },
+                ],
+            })
+            await _wait_until(lambda: batch.is_terminal)
+            big = batch.steps_by_id["big"]
+            after = batch.steps_by_id["after"]
+            assert big.state == "failed"
+            assert big.output_data is None
+            assert big.output_bytes == 1024
+            assert big.error_detail is not None
+            assert big.error_detail["code"] == "step_output_too_large"
+            assert runner._total_artifact_bytes == 0
+            assert after.state == "skipped"
+        finally:
+            await runner.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_batch_does_not_store_or_forward_caller_auth_header(self):
+        from fastapi.testclient import TestClient
+
+        seen_headers: list[dict[str, str]] = []
+
+        async def dispatch(req: DispatchRequest) -> DispatchResult:
+            seen_headers.append(dict(req.headers or {}))
+            return DispatchResult(status_code=200, content_type="application/json", body=b"{}")
+
+        runner = _runner(dispatch)
+        app = _make_app(runner)
+        try:
+            with TestClient(app) as client:
+                r = client.post(
+                    "/v1/batches",
+                    headers={"Authorization": "Bearer top-secret-token"},
+                    json={"steps": [{"id": "s1", "path": "/v1/audio/speech", "body": {}}]},
+                )
+                assert r.status_code == 202
+                batch = runner.get_batch(r.json()["batch_id"])
+                assert not hasattr(batch, "_auth_header")
+            await _wait_until(lambda: batch.is_terminal)
+            assert seen_headers
+            assert "authorization" not in {k.lower() for k in seen_headers[0]}
+        finally:
+            await runner.shutdown()
 

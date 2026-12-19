@@ -103,7 +103,6 @@ class TestEndpointUniverse:
             ("GET", "/.well-known/muse.json"),
             ("GET", "/health"),
             ("GET", "/llms.txt"),
-            ("GET", "/llms-full.txt"),
             ("GET", "/v1/capabilities"),
             ("GET", "/openapi.json"),
             ("GET", "/v1/models"),
@@ -126,14 +125,14 @@ class TestEndpointUniverse:
         ):
             assert expected in telem
 
-        # Submit
-        sub = {(ep.method, ep.path) for ep in by_group["submit"]}
+        # Batches
+        sub = {(ep.method, ep.path) for ep in by_group["batches"]}
         for expected in (
-            ("POST", "/v1/submit"),
-            ("GET", "/v1/submit"),
-            ("GET", "/v1/submit/{batch_id}"),
-            ("GET", "/v1/submit/{batch_id}/steps/{step_id}/output"),
-            ("DELETE", "/v1/submit/{batch_id}"),
+            ("POST", "/v1/batches"),
+            ("GET", "/v1/batches"),
+            ("GET", "/v1/batches/{batch_id}"),
+            ("GET", "/v1/batches/{batch_id}/steps/{step_id}/output"),
+            ("DELETE", "/v1/batches/{batch_id}"),
         ):
             assert expected in sub
 
@@ -201,9 +200,9 @@ class TestEndpointUniverse:
             "DELETE", "/v1/audio/speech/voices/narrator", "inference", "audio/speech"
         )
         assert classify_endpoint(
-            "GET", "/v1/submit/batch-42/steps/step-1/output?raw=1"
+            "GET", "/v1/batches/batch-42/steps/step-1/output?raw=1"
         ) == Endpoint(
-            "GET", "/v1/submit/batch-42/steps/step-1/output", "submit"
+            "GET", "/v1/batches/batch-42/steps/step-1/output", "batches"
         )
         assert classify_endpoint("GET", "/v1/telemetry/logs/kokoro-82m") == Endpoint(
             "GET", "/v1/telemetry/logs/kokoro-82m", "telemetry"
@@ -283,13 +282,13 @@ class TestScopeAlgebra:
 
         # Precedence: ~ > & > - > |
         # `a | b - c` == `a | (b - c)`
-        e1 = parse_scope("discovery | submit - DELETE")
-        e2 = parse_scope("discovery | (submit - DELETE)")
+        e1 = parse_scope("discovery | batches - DELETE")
+        e2 = parse_scope("discovery | (batches - DELETE)")
         assert e1.evaluate(u) == e2.evaluate(u)
-        # Note: DELETE /v1/submit/{batch_id} is excluded, GET /health is included
+        # Note: DELETE /v1/batches/{batch_id} is excluded, GET /health is included
         assert e1.matches(classify_endpoint("GET", "/health"))
-        assert not e1.matches(classify_endpoint("DELETE", "/v1/submit/b1"))
-        assert e1.matches(classify_endpoint("POST", "/v1/submit"))
+        assert not e1.matches(classify_endpoint("DELETE", "/v1/batches/b1"))
+        assert e1.matches(classify_endpoint("POST", "/v1/batches"))
 
         # `a & b - c` == `(a & b) - c` vs `a - b & c` == `a - (b & c)`
         e3 = parse_scope("inference - modality:audio/* & DELETE")
@@ -308,17 +307,17 @@ class TestScopeAlgebra:
         assert grouped_right.matches(classify_endpoint("GET", "/v1/telemetry/traces"))
 
         # Unary complement binds tighter than &
-        e5 = parse_scope("~DELETE & submit")
-        e6 = parse_scope("(~DELETE) & submit")
+        e5 = parse_scope("~DELETE & batches")
+        e6 = parse_scope("(~DELETE) & batches")
         assert e5.evaluate(u) == e6.evaluate(u)
-        assert not e5.matches(classify_endpoint("DELETE", "/v1/submit/b1"))
-        assert e5.matches(classify_endpoint("POST", "/v1/submit"))
+        assert not e5.matches(classify_endpoint("DELETE", "/v1/batches/b1"))
+        assert e5.matches(classify_endpoint("POST", "/v1/batches"))
 
     def test_canonical_raw_roundtrips_through_parse_scope(self):
         u = frozenset(endpoint_universe())
         expressions = [
-            "discovery | (submit - DELETE)",
-            "(discovery | submit) - DELETE",
+            "discovery | (batches - DELETE)",
+            "(discovery | batches) - DELETE",
             "* - (admin - telemetry)",
             "~(admin | telemetry) & ~DELETE",
             "inference - (modality:image/* | modality:video/*)",
@@ -384,10 +383,10 @@ class TestScopeAlgebra:
         assert not concrete.is_empty()  # matches /v1/audio/speech/voices/{name} in U
 
         # Hyphenated paths parse without breaking on '-'
-        hyphen = parse_scope("POST /v1/3d/from-image | POST /v1/telemetry/logs-ticket | GET /llms-full.txt")
+        hyphen = parse_scope("POST /v1/3d/from-image | POST /v1/telemetry/logs-ticket | GET /llms.txt")
         assert hyphen.matches(classify_endpoint("POST", "/v1/3d/from-image"))
         assert hyphen.matches(classify_endpoint("POST", "/v1/telemetry/logs-ticket"))
-        assert hyphen.matches(classify_endpoint("GET", "/llms-full.txt"))
+        assert hyphen.matches(classify_endpoint("GET", "/llms.txt"))
 
     def test_list_shorthand(self):
         u = frozenset(endpoint_universe())
@@ -397,9 +396,9 @@ class TestScopeAlgebra:
             "inference - DELETE"
         ).evaluate(u)
         assert parse_scope(
-            ["discovery", "submit", "-DELETE", "!POST /v1/submit"]
+            ["discovery", "batches", "-DELETE", "!POST /v1/batches"]
         ).evaluate(u) == parse_scope(
-            "(discovery | submit) - DELETE - POST /v1/submit"
+            "(discovery | batches) - DELETE - POST /v1/batches"
         ).evaluate(u)
         # Only negative entries -> subtract from empty union -> EMPTY
         assert parse_scope(["-admin"]).is_empty(u)
@@ -410,12 +409,12 @@ class TestScopeAlgebra:
             "voice-readonly": ["voice", "-DELETE", "-PATCH"],
             "agent": "voice-readonly | discovery",
         }
-        expr = parse_scope("agent | submit - DELETE", named_sets=sets)
+        expr = parse_scope("agent | batches - DELETE", named_sets=sets)
         assert expr.matches(classify_endpoint("POST", "/v1/audio/speech"))
         assert expr.matches(classify_endpoint("GET", "/health"))
         assert not expr.matches(classify_endpoint("DELETE", "/v1/audio/speech/voices/bob"))
-        assert not expr.matches(classify_endpoint("DELETE", "/v1/submit/b1"))
-        assert expr.matches(classify_endpoint("POST", "/v1/submit"))
+        assert not expr.matches(classify_endpoint("DELETE", "/v1/batches/b1"))
+        assert expr.matches(classify_endpoint("POST", "/v1/batches"))
 
         # Direct cycle
         with pytest.raises(ScopeSyntaxError, match="cyclic"):
@@ -443,8 +442,8 @@ class TestScopeAlgebra:
             "& inference",
             "-admin",
             "inference -",
-            "inference | | submit",
-            "inference submit",
+            "inference | | batches",
+            "inference batches",
             "modality:",
             "modality: | admin",
             "*foo",
@@ -585,7 +584,7 @@ class TestDerivedTokenStore:
         store = DerivedTokenStore()
         root = Principal(id="tok_root", name="root", kind="token", scope=UNIVERSAL)
 
-        raw_a, spec_a = store.derive(root, parse_scope("inference | submit"), name="a", now=100.0)
+        raw_a, spec_a = store.derive(root, parse_scope("inference | batches"), name="a", now=100.0)
         p_a = Principal(id=spec_a.token_id, name=spec_a.name, kind="derived", scope=spec_a.scope, parent_id=spec_a.parent_id)
 
         raw_b, spec_b = store.derive(p_a, parse_scope("inference"), name="b", now=100.0)
@@ -650,7 +649,7 @@ class TestAuthPolicy:
         d_inf = policy.authorize(classify_endpoint("POST", "/v1/audio/speech"), None)
         assert d_inf.allowed and d_inf.status == 200
 
-        d_sub = policy.authorize(classify_endpoint("POST", "/v1/submit"), None)
+        d_sub = policy.authorize(classify_endpoint("POST", "/v1/batches"), None)
         assert d_sub.allowed and d_sub.status == 200
 
         d_adm = policy.authorize(classify_endpoint("GET", "/v1/admin/jobs"), None)
@@ -794,7 +793,7 @@ class TestPolicyPersistence:
                         {
                             "name": "voice-agent",
                             "sha256": hash_token(voice_secret),
-                            "scope": "voice | submit - DELETE",
+                            "scope": "voice | batches - DELETE",
                             "expires_at": "2099-01-01T00:00:00Z",
                         },
                         {
@@ -829,10 +828,10 @@ class TestPolicyPersistence:
         d_lan_admin = policy.authorize(classify_endpoint("GET", "/v1/admin/jobs"), None, trusted_lan=True)
         assert not d_lan_admin.allowed and d_lan_admin.status == 403 and d_lan_admin.code == "insufficient_scope"
 
-        # voice-agent scope: voice | (submit - DELETE)
+        # voice-agent scope: voice | (batches - DELETE)
         assert policy.authorize(classify_endpoint("POST", "/v1/audio/speech"), f"Bearer {voice_secret}").allowed
-        assert policy.authorize(classify_endpoint("POST", "/v1/submit"), f"Bearer {voice_secret}").allowed
-        d_sub_del = policy.authorize(classify_endpoint("DELETE", "/v1/submit/b1"), f"Bearer {voice_secret}")
+        assert policy.authorize(classify_endpoint("POST", "/v1/batches"), f"Bearer {voice_secret}").allowed
+        d_sub_del = policy.authorize(classify_endpoint("DELETE", "/v1/batches/b1"), f"Bearer {voice_secret}")
         assert not d_sub_del.allowed and d_sub_del.code == "insufficient_scope"
 
         # plain-agent secret hashed in memory (never stored raw)

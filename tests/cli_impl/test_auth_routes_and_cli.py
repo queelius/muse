@@ -153,7 +153,7 @@ class TestAuthWhoami:
             "auth",
             "discovery",
             "inference",
-            "submit",
+            "batches",
             "telemetry",
         }
         assert "audio/speech" in body["modalities"]
@@ -831,7 +831,7 @@ class TestAuthCli:
 
 
 class TestGatewayAuthAlgebraIntegration:
-    def test_scoped_token_filters_discovery_guards_submit_and_isolates_batches(
+    def test_scoped_token_filters_discovery_guards_batches_and_isolates_batches(
         self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from muse.cli_impl.gateway import build_gateway
@@ -848,8 +848,8 @@ class TestGatewayAuthAlgebraIntegration:
                 "trusted": "*",
                 "tokens": [
                     {"name": "root", "sha256": hash_token(admin_tok), "scope": "*"},
-                    {"name": "voice-a", "sha256": hash_token(tok_a), "scope": "modality:audio/speech | submit"},
-                    {"name": "voice-b", "sha256": hash_token(tok_b), "scope": "modality:audio/speech | submit"},
+                    {"name": "voice-a", "sha256": hash_token(tok_a), "scope": "modality:audio/speech | batches"},
+                    {"name": "voice-b", "sha256": hash_token(tok_b), "scope": "modality:audio/speech | batches"},
                 ],
             }),
             encoding="utf-8",
@@ -868,7 +868,7 @@ class TestGatewayAuthAlgebraIntegration:
             assert [m["modality"] for m in caps_a["modalities"]] == ["audio/speech"]
             assert caps_a["server"]["auth"]["principal"] == "voice-a"
             assert "telemetry_report" not in caps_a["server"]["links"]
-            assert "submit" in caps_a["server"]["links"]
+            assert "batches" in caps_a["server"]["links"]
 
             # 2. Scoped /v1/auth/whoami works even without `auth` in token scope
             who = client.get("/v1/auth/whoami", headers=hdr_a)
@@ -876,27 +876,27 @@ class TestGatewayAuthAlgebraIntegration:
             assert who.json()["principal"]["name"] == "voice-a"
             assert who.json()["modalities"] == ["audio/speech"]
 
-            # 3. Scoped /v1/submit rejects steps outside S(voice-a) upfront (no privilege escalation)
+            # 3. Scoped /v1/batches rejects steps outside S(voice-a) upfront (no privilege escalation)
             denied = client.post(
-                "/v1/submit",
+                "/v1/batches",
                 headers=hdr_a,
                 json={"steps": [{"id": "s1", "path": "/v1/audio/transcriptions", "body": {"model": "whisper-base"}}]},
             )
             assert denied.status_code == 403
             assert denied.json()["error"]["code"] == "insufficient_scope"
 
-            # 4. Allowed /v1/submit creates a batch owned by voice-a; voice-b cannot see/cancel it; root can!
+            # 4. Allowed /v1/batches creates a batch owned by voice-a; voice-b cannot see/cancel it; root can!
             ok = client.post(
-                "/v1/submit",
+                "/v1/batches",
                 headers=hdr_a,
                 json={"steps": [{"id": "v1", "method": "GET", "path": "/v1/audio/speech/voices"}]},
             )
             assert ok.status_code == 202, ok.text
             batch_id = ok.json()["batch_id"]
-            assert client.get(f"/v1/submit/{batch_id}", headers=hdr_a).status_code == 200
-            assert client.get(f"/v1/submit/{batch_id}", headers=hdr_b).status_code == 404
-            assert client.delete(f"/v1/submit/{batch_id}", headers=hdr_b).status_code == 404
-            assert client.get(f"/v1/submit/{batch_id}", headers=hdr_root).status_code == 200
+            assert client.get(f"/v1/batches/{batch_id}", headers=hdr_a).status_code == 200
+            assert client.get(f"/v1/batches/{batch_id}", headers=hdr_b).status_code == 404
+            assert client.delete(f"/v1/batches/{batch_id}", headers=hdr_b).status_code == 404
+            assert client.get(f"/v1/batches/{batch_id}", headers=hdr_root).status_code == 200
 
             # 5. Attenuation via POST /v1/auth/derive + cascading revocation on gateway
             derived = client.post(

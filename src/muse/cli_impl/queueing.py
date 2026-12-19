@@ -17,7 +17,7 @@ import time
 
 from muse.core import config
 
-# ASGI scope key the in-process /v1/submit dispatcher sets on each batch step.
+# ASGI scope key the in-process /v1/batches dispatcher sets on each batch step.
 # It lives in the scope, never in a header, so no outside HTTP client can set
 # it. The gateway reads it to skip auth (the step was authorized at submit),
 # the queue wait limit and the flood guard, and to use a concurrency cap of 1

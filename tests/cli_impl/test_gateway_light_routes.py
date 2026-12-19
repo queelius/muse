@@ -346,7 +346,7 @@ def test_inference_token_guards_voice_operations_and_discovery(
         doc = client.get("/v1/capabilities?model=fake-clone", headers=headers)
         assert doc.status_code == 200
         assert "private-voice" not in doc.text
-        assert "private-category" not in client.get("/llms-full.txt", headers=headers).text
+        assert "private-category" not in client.get("/llms.txt", params={"full": "true"}, headers=headers).text
     headers = {"Authorization": "Bearer voice-reader"}
     doc = client.get("/v1/capabilities?model=fake-clone", headers=headers)
     assert "private-category" in doc.text

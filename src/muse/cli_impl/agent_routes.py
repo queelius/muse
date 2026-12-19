@@ -1,5 +1,5 @@
 """Discovery entry points on the gateway: `/`, `/.well-known/muse.json`,
-`/llms.txt`, `/llms-full.txt`, and a merged `/openapi.json`.
+`/llms.txt`, and a merged `/openapi.json`.
 
 Most inference routes live behind the gateway's catch-all proxy. Merge
 their schemas with the gateway's discovery, light, admin and telemetry
@@ -33,9 +33,8 @@ logger = logging.getLogger(__name__)
 POINTER = {
     "object": "muse.server",
     **LINKS,
-    "llms_full_txt": "/llms-full.txt",
     "health": "/health",
-    "submit": "/v1/submit",
+    "batches": "/v1/batches",
     "auth_whoami": "/v1/auth/whoami",
     "auth_derive": "/v1/auth/derive",
 }
@@ -493,18 +492,6 @@ def install_agent_routes(
     ):
         """List live capacity, access rules and modalities. Narrow queries expand full examples inline."""
         return await guide(request, modality, model, q, loaded, full=full)
-
-    @app.get("/llms-full.txt", tags=["Discovery"], responses=_FILTER_ERRORS,
-             response_class=_MarkdownResponse, summary="Read the full Markdown guide")
-    async def llms_full_txt(
-        request: Request,
-        modality: _Modality = None,
-        model: _Model = None,
-        q: _Search = None,
-        loaded: _Loaded = None,
-    ):
-        """Alias for /llms.txt?full=true (llmstxt.org convention)."""
-        return await guide(request, modality, model, q, loaded, full=True)
 
     gateway_openapi = app.openapi
     # The modality scan roots the cached schema was built from: a package
