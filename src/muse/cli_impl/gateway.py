@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import contextvars
 import difflib
 import functools
 import importlib
@@ -43,6 +45,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.formparsers import MultiPartParser
+from starlette.requests import ClientDisconnect as StarletteClientDisconnect
 
 if TYPE_CHECKING:
     from muse.cli_impl.load_director import PoolSnapshot
@@ -152,9 +155,18 @@ _HOP_BY_HOP_HEADERS = frozenset({
 })
 
 
-def _worker_client(timeout: float) -> httpx.AsyncClient:
+_DEFAULT_WORKER_TIMEOUT = httpx.Timeout(
+    connect=10.0, read=None, write=60.0, pool=None,
+)
+_LOAD_EXECUTOR_MAX_WORKERS = 8
+
+
+def _worker_client(timeout: float | httpx.Timeout | None) -> httpx.AsyncClient:
     """Connect directly to loopback with request-local HTTP state."""
-    return httpx.AsyncClient(timeout=timeout, trust_env=False, verify=worker_ssl_context())
+    effective = _DEFAULT_WORKER_TIMEOUT if timeout is None else timeout
+    return httpx.AsyncClient(
+        timeout=effective, trust_env=False, verify=worker_ssl_context(),
+    )
 
 
 class RequestBodyLimitMiddleware:
@@ -628,7 +640,7 @@ def _resolve_default_model(modality: str) -> str | None:
 
 
 def build_gateway(
-    timeout: float = 300.0,
+    timeout: float | httpx.Timeout | None = _DEFAULT_WORKER_TIMEOUT,
     *,
     state: "object",
     aggregation_timeout: float | None = None,
@@ -659,6 +671,11 @@ def build_gateway(
       - catch-all /{full_path:path} that forwards by `model` field to the
         worker hosting that model.
     """
+    load_executor = ThreadPoolExecutor(
+        max_workers=_LOAD_EXECUTOR_MAX_WORKERS,
+        thread_name_prefix="muse-load",
+    )
+
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI):
         # Lifecycle: when uvicorn shuts the gateway down, drain any
@@ -668,11 +685,17 @@ def build_gateway(
             yield
         finally:
             # Signal shutdown while Uvicorn's event loop is still alive.
-            # Cold loads run in asyncio's default executor; their readiness
-            # waits consume this event and unwind before asyncio joins that
-            # executor. Without this early signal, Ctrl+C can appear to finish
-            # Uvicorn while the supervisor stays hidden for a whole readiness wait.
+            # Cold loads run in the dedicated load executor; their readiness
+            # waits consume this event and unwind cleanly. Without this early
+            # signal, Ctrl+C can appear to finish Uvicorn while the supervisor
+            # stays hidden for a whole readiness wait.
             state.stop_event.set()
+            try:
+                load_executor.shutdown(wait=False, cancel_futures=True)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("load executor shutdown failed: %s", e)
+            if state is not None and getattr(state, "load_executor", None) is load_executor:
+                state.load_executor = None
             runner = getattr(_app.state, "submit_runner", None)
             if runner is not None:
                 try:
@@ -687,7 +710,10 @@ def build_gateway(
 
     app = FastAPI(title="Muse Gateway", version=__version__, lifespan=_lifespan)
     app.state.routes_state = state
-    app.state.timeout = timeout
+    app.state.load_executor = load_executor
+    if state is not None:
+        state.load_executor = load_executor
+    app.state.timeout = _DEFAULT_WORKER_TIMEOUT if timeout is None else timeout
     app.state.max_request_body_bytes = (
         max_request_body_bytes
         if max_request_body_bytes is not None
@@ -1048,7 +1074,7 @@ def build_gateway(
     # DISCOVERY descriptions.
     from muse.cli_impl.light_catalog import GatewayLightCatalog
     light_catalog = GatewayLightCatalog(
-        state, timeout, app.state.disconnect_cancellable_paths)
+        state, app.state.timeout, app.state.disconnect_cancellable_paths)
     for tag, hooks in light_hooks().items():
         if hooks.build_light_router is not None:
             app.include_router(
@@ -1676,8 +1702,19 @@ def _cold_model_needs_servability_check(director: Any, model_id: str) -> bool:
 
 _manifest_preparations: dict[tuple, asyncio.Task] = {}
 # model id -> (key, (manifest, revision headers)) for resident models; the
-# key carries the catalog file version, so any catalog write invalidates it.
+# key carries that model's serialized catalog row so a catalog write for an
+# unrelated model (such as another model's cold-load peak writeback) never
+# invalidates hot models.
 _hot_preparations: dict[str, tuple[tuple, tuple[dict, list]]] = {}
+
+
+def _catalog_row_key(catalog_entry: Any) -> str | None:
+    if not isinstance(catalog_entry, Mapping):
+        return None
+    try:
+        return json.dumps(catalog_entry, sort_keys=True, separators=(",", ":"))
+    except TypeError:
+        return None
 
 
 async def _prepare_director_manifest(
@@ -1746,12 +1783,36 @@ def _finish_vram_tracking(tracker: Any, request_id: str) -> float | None:
         return None
 
 
+def _snapshot_trace_pool_and_solo_gpu(
+    state: Any, model_id: str, pool: str | None,
+) -> tuple[str | None, bool]:
+    """Capture resolved pool and solo-GPU occupancy under ``director.lock``."""
+    director = getattr(state, "director", None)
+    if director is None:
+        return pool, False
+    solo_gpu = False
+    dlock = getattr(director, "lock", None)
+    with (dlock if dlock is not None else contextlib.nullcontext()):
+        loaded_map = getattr(director, "loaded", None)
+        if not isinstance(loaded_map, Mapping):
+            return pool, False
+        if not pool and model_id in loaded_map:
+            pool = getattr(loaded_map[model_id], "pool", None)
+        if str(pool or "").startswith("cuda"):  # alone on its card
+            loaded_cuda = [
+                mid for mid, ent in loaded_map.items()
+                if getattr(ent, "pool", None) == pool
+            ]
+            solo_gpu = loaded_cuda == [model_id]
+    return pool, solo_gpu
+
+
 async def _route_via_director(
     request: Request,
     full_path: str,
     model_id: str,
     state: Any,
-    timeout: float,
+    timeout: float | httpx.Timeout | None,
     *,
     cancellable_paths: frozenset[str] = frozenset(),
 ) -> Response:
@@ -1785,46 +1846,23 @@ async def _route_via_director(
             stream=is_stream,
             peak_vram_gb=peak_vram_gb,
         )
+        pool, solo_gpu = _snapshot_trace_pool_and_solo_gpu(
+            state, model_id, fields.get("pool"),
+        )
+        if pool and not fields.get("pool"):
+            fields["pool"] = pool
         logger.debug(
             "request=%(request_id)s model=%(model_id)s status=%(status)s cold=%(cold)s "
             "queue=%(queued_ms).1fms load=%(load_ms).1fms total=%(latency_ms).1fms",
             fields,
         )
+        # Durable model-profile updates run off the event loop via the
+        # telemetry recorder's background flush consumer (R6 / runtime-3),
+        # receiving `solo_gpu` as a transient event field.
         try:
-            record("request", **fields)
+            record("request", **fields, solo_gpu=solo_gpu)
         except Exception:  # noqa: BLE001
             logger.warning("telemetry record('request') failed", exc_info=True)
-        try:
-            from muse.observability.profiles import record_request_observation
-
-            director = getattr(state, "director", None)
-            solo_gpu = False
-            pool = fields.get("pool")
-            if director is not None:
-                dlock = getattr(director, "lock", None)
-                with (dlock if dlock is not None else contextlib.nullcontext()):
-                    loaded_map = getattr(director, "loaded", None) or {}
-                    if not pool and model_id in loaded_map:
-                        pool = getattr(loaded_map[model_id], "pool", None)
-                    if str(pool or "").startswith("cuda"):  # alone on its card
-                        loaded_cuda = [
-                            mid for mid, ent in loaded_map.items()
-                            if getattr(ent, "pool", None) == pool
-                        ]
-                        solo_gpu = loaded_cuda == [model_id]
-            record_request_observation(
-                model_id=model_id,
-                pool=pool,
-                status=int(fields.get("status") or 0),
-                cold=fields.get("cold"),
-                load_ms=fields.get("load_ms"),
-                forward_ms=fields.get("forward_ms"),
-                latency_ms=fields.get("latency_ms"),
-                peak_vram_gb=fields.get("peak_vram_gb"),
-                solo_gpu=solo_gpu,
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning("durable model profile update failed", exc_info=True)
 
     try:
         response = await _route_via_director_inner(
@@ -1855,7 +1893,7 @@ async def _route_via_director_inner(
     full_path: str,
     model_id: str,
     state: Any,
-    timeout: float,
+    timeout: float | httpx.Timeout | None,
     *,
     trace: Any,
     cancellable_paths: frozenset[str] = frozenset(),
@@ -1914,6 +1952,16 @@ async def _route_via_director_inner(
             f"model {model_id!r} is disabled; enable it before requesting it",
         )
 
+    # Ensure the request body has been consumed and cached on Starlette Request
+    # instances before `unless_disconnected` starts reading `request.receive()`.
+    # `proxy()` already reads the body; direct callers (such as light routes
+    # or unit tests) may not have yet.
+    if isinstance(request, Request) and not hasattr(request, "_body"):
+        try:
+            await request.body()
+        except StarletteClientDisconnect:
+            return gateway_error(499, "client_disconnected", "the client disconnected")
+
     # 1. Permanent-servability short-circuit (BEFORE acquire). The boot-time
     # validate_catalog_at_boot snapshot can go stale: a `muse models probe`
     # (or weights landing on disk) that arrives after boot makes a
@@ -1936,142 +1984,20 @@ async def _route_via_director_inner(
         unservable_reason is not None
         or _cold_model_needs_servability_check(state.director, model_id)
     )
-    # Hot fast path (a resident model with no stamp): the manifest the
-    # director would size from and the revision headers are cached per
-    # catalog version, so a hot request does no thread hops for them, and
-    # the refcount is taken on the loop by try_acquire_loaded below.
-    # Loose test doubles (no real `loaded` dict) always take the full path.
-    hot = (
-        not needs_servability_check
-        and isinstance(getattr(state.director, "loaded", None), dict)
-    )
-    hot_key = None
-    prepared = None
-    if hot:
-        hot_key = (
-            _catalog_file_key(), id(state), id(state.director), state.device,
-            tuple(sorted(_director_capacity_knobs(state.director).items())),
-        )
-        cached = _hot_preparations.get(model_id)
-        if cached is not None and cached[0] == hot_key:
-            prepared = cached[1]
-    if prepared is not None:
-        manifest, rev_headers = prepared
-    else:
-        # Native placement can require a bounded interpreter query. Keep
-        # both validation and backfill off-loop, with one task per
-        # model/configuration so concurrent HTTP waiters do not occupy one
-        # executor thread each.
-        try:
-            unservable_reason, manifest = await _prepare_director_manifest(
-                state, model_id, catalog_entry, check_servability=needs_servability_check,
-            )
-        except KeyError:
-            return gateway_error(
-                404, "model_not_found",
-                f"model {model_id!r} is not in the catalog",
-            )
-        except CatalogError as exc:
-            logger.error(
-                "manifest preparation for %r failed: catalog is unavailable: %s",
-                model_id, exc,
-            )
-            return gateway_error(
-                503,
-                "catalog_unavailable",
-                f"model catalog is unavailable: {exc}",
-            )
-        except RuntimeError as exc:
-            unservable_reason = str(exc)
-        if unservable_reason is not None:
-            return gateway_error(
-                503,
-                "model_unservable",
-                f"model {model_id!r} cannot be served: {unservable_reason}",
-            )
 
-        # Resolve the revision BEFORE taking a gate slot or director
-        # refcount: a cancel during this await must not leak either.
-        rev_headers = revision_headers(
-            await asyncio.to_thread(lookup_revision, model_id)
-        )
-        if hot and hot_key[0] is not None:
-            _hot_preparations[model_id] = (hot_key, (manifest, rev_headers))
-
-    # Reject route/model modality mismatches BEFORE taking a gate slot or
-    # acquiring/cold-loading a worker (which would otherwise evict warm GPU
-    # models just for the worker to return 404).
-    route_modality, _ = _match_modality_route(request.method, "/" + full_path)
-    model_modality = manifest.get("modality") if isinstance(manifest, dict) else None
-    if (
-        route_modality
-        and isinstance(model_modality, str)
-        and model_modality
-        and model_modality != route_modality
-    ):
-        return gateway_error(
-            400,
-            "modality_mismatch",
-            _modality_mismatch_message(
-                model_id, model_modality, route_modality, request.method, "/" + full_path,
-            ),
-        )
-
-    # 3. Queueing (spec 2026-07-08). ONE deadline covers the concurrency-gate
-    # wait + the capacity wait + all retries. queue_timeout_seconds == 0
-    # degrades to today's no-wait behavior: an occupied slot / capacity 503
-    # surfaces immediately. Per the spec, queued_ms measures ONLY time parked
-    # in gate/capacity/coalescing waits -- NOT the successful director.acquire
-    # cold-load span that follows. Each wait attributes its elapsed ms in a
-    # finally block so timeouts and cancellations record real queue time too.
-    #
-    # A /v1/submit batch step (BATCH_STEP_SCOPE_KEY, set in the ASGI scope by
-    # the in-process dispatcher only) is admitted, bounded work: it waits
-    # without a deadline, is never refused by the flood guard, and uses a cap
-    # of 1 on a model that declares none, so a batch's steps wait here in
-    # view of the queue rather than inside the worker's inference lock.
+    gate = state.concurrency_gate
     batch_step = request.scope.get(BATCH_STEP_SCOPE_KEY) is True
     queue_budget = config.get("server.queue_timeout_seconds") or 0.0
-    queue_t0 = time.monotonic()
-    deadline = None if batch_step else queue_t0 + max(0.0, float(queue_budget))
-    gate = state.concurrency_gate
-    cap = _effective_max_concurrency(manifest)
-    if batch_step and not cap:
-        cap = 1
     limits = not batch_step
 
-    # 3a. Concurrency gate: take one per-model slot (no-op when cap is
-    # None/<=0). QueueFull when the per-model queue is already at
-    # server.max_queue_depth; QueueTimeout when no slot frees within budget.
-    # gate_wait_seconds is measured tightly around this one await so it
-    # never picks up any of the cold-load time that follows (see the
-    # capacity-wait measurement below for the matching discipline).
-    gate_wait_t0 = time.monotonic()
-    try:
-        slot_taken = await gate.acquire_slot(
-            model_id, cap, deadline=deadline,
-            max_queue_depth=_effective_max_queue_depth(manifest), limits=limits,
-        )
-    except QueueTimeout:
-        # Report the ACTUAL elapsed wait, not the configured budget: an
-        # early fast-fail would otherwise claim "waited 300s".
-        return _queue_timeout_error(
-            model_id, time.monotonic() - queue_t0, gate.depth(model_id),
-            "a slot on", max_concurrency=cap,
-        )
-    except QueueFull as exc:
-        return _queue_full_error(
-            exc, f"queue for model {model_id!r} is full (depth {exc.depth})",
-        )
-    finally:
-        if trace is not None:
-            trace.add_queued_ms((time.monotonic() - gate_wait_t0) * 1000.0)
-
+    slot_taken = False
     slot_released = False
+    director_acquired = False
+    released = False
 
     def _release_slot() -> None:
-        # Exactly-once slot release, shared by the acquire-failure branches
-        # below and `_release` (the forward leg). release_slot is itself
+        # Exactly-once slot release, shared by pre-forward cancellation/error
+        # branches and `_release` (the forward leg). release_slot is itself
         # threadsafe (schedules on the gate's captured loop when off-loop) and
         # over-release-safe, so the flag is belt-and-suspenders. Release only
         # when acquire_slot actually took a slot (#332): re-deriving the cap
@@ -2082,71 +2008,6 @@ async def _route_via_director_inner(
         slot_released = True
         gate.release_slot(model_id)
 
-    # 3b. Acquire, OFF the event loop and COALESCED per model, wrapped in a
-    # bounded capacity wait. director.acquire may block for tens of seconds on
-    # a cold load; running it synchronously would freeze the single gateway
-    # event loop. _acquire_coalesced elects ONE loader per cold model
-    # (#319). _acquire_with_capacity_wait parks on a retryable capacity 503
-    # until a release/eviction fires capacity_notifier or the deadline lapses.
-    fast_port = state.director.try_acquire_loaded(model_id) if hot else None
-    raw_mem = (manifest.get("capabilities") or {}).get("memory_gb") if isinstance(manifest, dict) else None
-    required_gb = float(raw_mem) if isinstance(raw_mem, (int, float)) and not isinstance(raw_mem, bool) else None
-    priority = _parse_priority_header(request.headers.get("x-muse-priority"))
-    try:
-        if fast_port is not None:
-            worker_port = fast_port
-        else:
-            worker_port, _ = await _acquire_with_capacity_wait(
-                lambda: _acquire_coalesced(state, model_id, manifest, limits=limits),
-                state.capacity_notifier, deadline=deadline, model_id=model_id,
-                waiter=lambda: gate.capacity_waiter(
-                    model_id, _effective_max_queue_depth(manifest), limits=limits),
-                required_gb=required_gb,
-                priority=priority,
-            )
-    except QueueFull as exc:
-        _release_slot()
-        return _queue_full_error(exc, str(exc))
-    except QueueTimeout as exc:
-        _release_slot()
-        return _queue_timeout_error(
-            model_id, time.monotonic() - queue_t0, gate.depth(model_id),
-            "capacity for", cause=exc.cause,
-        )
-    except OperationError as exc:
-        _release_slot()
-        return operation_error_response(exc)
-    except Exception:  # noqa: BLE001
-        # A non-OperationError out of director.acquire (e.g. a pynvml
-        # hiccup inside _decide) must not surface as a raw 500 to the
-        # request that happened to elect the LOADER role, while same-model
-        # WAITERS on the identical failure get a mapped 503 via
-        # _acquire_coalesced's mapless-failure branch. Release the slot,
-        # log the real exception, and return the SAME status + code waiters
-        # see so loader and waiters degrade identically.
-        _release_slot()
-        logger.error(
-            "director.acquire(%r) raised an unexpected error",
-            model_id, exc_info=True,
-        )
-        return gateway_error(
-            503, "model_load_failed",
-            f"load of {model_id!r} failed",
-        )
-    except BaseException:
-        # Includes cancellation: the off-loop callback releases any refcount
-        # acquired after this coroutine is cancelled, and
-        # ShutdownCancellationMiddleware turns a shutdown-driven cancel into
-        # a clean 503.
-        _release_slot()
-        raise
-
-    # 4. Forward. `_release` returns the director refcount and the gate slot;
-    # `_forward` runs it exactly once from its cleanup: before a buffered
-    # response returns, when a streamed response ends, or on any failure
-    # (cancellation included) before a response exists.
-    released = False
-
     def _release() -> None:
         # Each step is guarded separately so a raising director.release can
         # never strand the gate slot (or vice versa).
@@ -2154,16 +2015,247 @@ async def _route_via_director_inner(
         if released:
             return
         released = True
-        try:
-            state.director.release(model_id)
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "director.release(%r) raised", model_id, exc_info=True,
-            )
+        if director_acquired:
+            try:
+                state.director.release(model_id)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "director.release(%r) raised", model_id, exc_info=True,
+                )
         try:
             _release_slot()
         except Exception:  # noqa: BLE001
             logger.warning("gate release failed", exc_info=True)
+
+    async def _prepare_and_acquire() -> (
+        Response | tuple[int, dict, list[tuple[bytes, bytes]], int | None, float | None]
+    ):
+        nonlocal slot_taken, director_acquired
+        # Hot fast path (a resident model with no stamp): the manifest the
+        # director would size from and the revision headers are cached per
+        # model catalog row, so a hot request does no thread hops for them
+        # even when another model's peak writeback rewrites catalog.json,
+        # and the refcount is taken on the loop by try_acquire_loaded below.
+        # Loose test doubles (no real `loaded` dict) always take the full path.
+        hot = (
+            not needs_servability_check
+            and isinstance(getattr(state.director, "loaded", None), dict)
+        )
+        hot_key = None
+        prepared = None
+        if hot:
+            hot_key = (
+                _catalog_row_key(catalog_entry), id(state), id(state.director),
+                state.device,
+                tuple(sorted(_director_capacity_knobs(state.director).items())),
+            )
+            cached = _hot_preparations.get(model_id)
+            if cached is not None and cached[0] == hot_key:
+                prepared = cached[1]
+        if prepared is not None:
+            manifest, rev_headers = prepared
+        else:
+            # Native placement can require a bounded interpreter query. Keep
+            # both validation and backfill off-loop, with one task per
+            # model/configuration so concurrent HTTP waiters do not occupy one
+            # executor thread each.
+            local_unservable = None
+            try:
+                local_unservable, manifest = await _prepare_director_manifest(
+                    state, model_id, catalog_entry,
+                    check_servability=needs_servability_check,
+                )
+            except KeyError:
+                return gateway_error(
+                    404, "model_not_found",
+                    f"model {model_id!r} is not in the catalog",
+                )
+            except CatalogError as exc:
+                logger.error(
+                    "manifest preparation for %r failed: catalog is unavailable: %s",
+                    model_id, exc,
+                )
+                return gateway_error(
+                    503,
+                    "catalog_unavailable",
+                    f"model catalog is unavailable: {exc}",
+                )
+            except RuntimeError as exc:
+                local_unservable = str(exc)
+            if local_unservable is not None:
+                return gateway_error(
+                    503,
+                    "model_unservable",
+                    f"model {model_id!r} cannot be served: {local_unservable}",
+                )
+
+            # Resolve the revision BEFORE taking a gate slot or director
+            # refcount: a cancel during this await must not leak either.
+            rev_headers = revision_headers(
+                await asyncio.to_thread(lookup_revision, model_id)
+            )
+            if hot and hot_key is not None and hot_key[0] is not None:
+                _hot_preparations[model_id] = (hot_key, (manifest, rev_headers))
+
+        # Reject route/model modality mismatches BEFORE taking a gate slot or
+        # acquiring/cold-loading a worker (which would otherwise evict warm GPU
+        # models just for the worker to return 404).
+        route_modality, _ = _match_modality_route(request.method, "/" + full_path)
+        model_modality = manifest.get("modality") if isinstance(manifest, dict) else None
+        if (
+            route_modality
+            and isinstance(model_modality, str)
+            and model_modality
+            and model_modality != route_modality
+        ):
+            return gateway_error(
+                400,
+                "modality_mismatch",
+                _modality_mismatch_message(
+                    model_id, model_modality, route_modality,
+                    request.method, "/" + full_path,
+                ),
+            )
+
+        # 3. Queueing (spec 2026-07-08). ONE deadline covers the concurrency-gate
+        # wait + the capacity wait + all retries. queue_timeout_seconds == 0
+        # degrades to today's no-wait behavior: an occupied slot / capacity 503
+        # surfaces immediately. Per the spec, queued_ms measures ONLY time parked
+        # in gate/capacity/coalescing waits -- NOT the successful director.acquire
+        # cold-load span that follows. Each wait attributes its elapsed ms in a
+        # finally block so timeouts and cancellations record real queue time too.
+        #
+        # A /v1/submit batch step (BATCH_STEP_SCOPE_KEY, set in the ASGI scope by
+        # the in-process dispatcher only) is admitted, bounded work: it waits
+        # without a deadline, is never refused by the flood guard, and uses a cap
+        # of 1 on a model that declares none, so a batch's steps wait here in
+        # view of the queue rather than inside the worker's inference lock.
+        queue_t0 = time.monotonic()
+        deadline = None if batch_step else queue_t0 + max(0.0, float(queue_budget))
+        cap = _effective_max_concurrency(manifest)
+        if batch_step and not cap:
+            cap = 1
+
+        # 3a. Concurrency gate: take one per-model slot (no-op when cap is
+        # None/<=0). QueueFull when the per-model queue is already at
+        # server.max_queue_depth; QueueTimeout when no slot frees within budget.
+        # gate_wait_seconds is measured tightly around this one await so it
+        # never picks up any of the cold-load time that follows (see the
+        # capacity-wait measurement below for the matching discipline).
+        gate_wait_t0 = time.monotonic()
+        try:
+            slot_taken = await gate.acquire_slot(
+                model_id, cap, deadline=deadline,
+                max_queue_depth=_effective_max_queue_depth(manifest), limits=limits,
+            )
+        except QueueTimeout:
+            # Report the ACTUAL elapsed wait, not the configured budget: an
+            # early fast-fail would otherwise claim "waited 300s".
+            return _queue_timeout_error(
+                model_id, time.monotonic() - queue_t0, gate.depth(model_id),
+                "a slot on", max_concurrency=cap,
+            )
+        except QueueFull as exc:
+            return _queue_full_error(
+                exc, f"queue for model {model_id!r} is full (depth {exc.depth})",
+            )
+        finally:
+            if trace is not None:
+                trace.add_queued_ms((time.monotonic() - gate_wait_t0) * 1000.0)
+
+        # 3b. Acquire, OFF the event loop and COALESCED per model, wrapped in a
+        # bounded capacity wait. director.acquire may block for tens of seconds on
+        # a cold load; running it synchronously would freeze the single gateway
+        # event loop. _acquire_coalesced elects ONE loader per cold model
+        # (#319). _acquire_with_capacity_wait parks on a retryable capacity 503
+        # until a release/eviction fires capacity_notifier or the deadline lapses.
+        fast_port = state.director.try_acquire_loaded(model_id) if hot else None
+        raw_mem = (
+            (manifest.get("capabilities") or {}).get("memory_gb")
+            if isinstance(manifest, dict) else None
+        )
+        required_gb = (
+            float(raw_mem)
+            if isinstance(raw_mem, (int, float)) and not isinstance(raw_mem, bool)
+            else None
+        )
+        priority = _parse_priority_header(request.headers.get("x-muse-priority"))
+        try:
+            if fast_port is not None:
+                worker_port = fast_port
+            else:
+                worker_port, _ = await _acquire_with_capacity_wait(
+                    lambda: _acquire_coalesced(state, model_id, manifest, limits=limits),
+                    state.capacity_notifier, deadline=deadline, model_id=model_id,
+                    waiter=lambda: gate.capacity_waiter(
+                        model_id, _effective_max_queue_depth(manifest), limits=limits),
+                    required_gb=required_gb,
+                    priority=priority,
+                )
+        except QueueFull as exc:
+            _release_slot()
+            return _queue_full_error(exc, str(exc))
+        except QueueTimeout as exc:
+            _release_slot()
+            return _queue_timeout_error(
+                model_id, time.monotonic() - queue_t0, gate.depth(model_id),
+                "capacity for", cause=exc.cause,
+            )
+        except OperationError as exc:
+            _release_slot()
+            return operation_error_response(exc)
+        except Exception:  # noqa: BLE001
+            # A non-OperationError out of director.acquire (e.g. a pynvml
+            # hiccup inside _decide) must not surface as a raw 500 to the
+            # request that happened to elect the LOADER role, while same-model
+            # WAITERS on the identical failure get a mapped 503 via
+            # _acquire_coalesced's mapless-failure branch. Release the slot,
+            # log the real exception, and return the SAME status + code waiters
+            # see so loader and waiters degrade identically.
+            _release_slot()
+            logger.error(
+                "director.acquire(%r) raised an unexpected error",
+                model_id, exc_info=True,
+            )
+            return gateway_error(
+                503, "model_load_failed",
+                f"load of {model_id!r} failed",
+            )
+        except BaseException:
+            # Includes cancellation: the off-loop callback releases any refcount
+            # acquired after this coroutine is cancelled, and
+            # ShutdownCancellationMiddleware turns a shutdown-driven cancel into
+            # a clean 503.
+            _release_slot()
+            raise
+
+        director_acquired = True
+        return worker_port, manifest, rev_headers, cap, deadline
+
+    # Cancel abandoned requests on client disconnect during pre-forward stages
+    # ONLY (prepare, concurrency gate, capacity wait, cold-load). Once this
+    # await finishes, its disconnect watcher is already cancelled before
+    # `_forward` begins, so `_forward` never nests a second watcher and
+    # non-cancellable GPU workers keep their refcount until completion.
+    try:
+        outcome = await unless_disconnected(request, _prepare_and_acquire())
+    except ClientDisconnected:
+        _release()
+        return gateway_error(499, "client_disconnected", "the client disconnected")
+    except BaseException:
+        _release()
+        raise
+
+    if isinstance(outcome, Response):
+        _release()
+        return outcome
+
+    worker_port, manifest, rev_headers, cap, deadline = outcome
+
+    # 4. Forward. `_release` returns the director refcount and the gate slot;
+    # `_forward` runs it exactly once from its cleanup: before a buffered
+    # response returns, when a streamed response ends, or on any failure
+    # (cancellation included) before a response exists.
 
     target_url = f"http://127.0.0.1:{worker_port}/{full_path}"
     cancel_on_disconnect = bool(cancellable_paths) and (
@@ -2606,9 +2698,11 @@ async def _acquire_off_loop(state, model_id, manifest, *, on_settle=None) -> int
     callback) alive, so waiters never hang.
     """
     director = state.director
-    acquire_future = asyncio.ensure_future(
-        asyncio.to_thread(director.acquire, model_id, manifest=manifest)
-    )
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    call = functools.partial(ctx.run, director.acquire, model_id, manifest=manifest)
+    executor = getattr(state, "load_executor", None)
+    acquire_future = asyncio.ensure_future(loop.run_in_executor(executor, call))
     if on_settle is not None:
         acquire_future.add_done_callback(on_settle)
     try:
@@ -2706,7 +2800,7 @@ async def _acquire_coalesced(state, model_id, manifest, *, limits: bool = True) 
 async def _forward(
     request: Request,
     target_url: str,
-    timeout: float,
+    timeout: float | httpx.Timeout | None,
     *,
     release: "Callable[[], None]",
     worker_access: str | None = None,

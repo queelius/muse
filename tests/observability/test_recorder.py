@@ -195,3 +195,46 @@ def test_failed_flush_rolls_back_and_counts_entire_batch(tmp_path):
     recorder.flush()
     assert store._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
     store.close()
+
+
+def test_on_flush_consumer_updates_profiles_with_transient_solo_gpu(tmp_path, monkeypatch):
+    from muse.core import config
+    from muse.observability.profiles import load_profiles, record_request_observations
+
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    config.reset_config()
+    store = TelemetryStore(tmp_path / "events.db")
+    try:
+        recorder = rec.TelemetryRecorder(store, on_flush=record_request_observations)
+        recorder.record(
+            "request",
+            model_id="solo-model",
+            pool="cuda",
+            status=200,
+            cold=False,
+            forward_ms=42.0,
+            latency_ms=45.0,
+            peak_vram_gb=3.5,
+            solo_gpu=True,
+        )
+        recorder.record("sample", free_vram_gb=12.0)
+        recorder.flush()
+
+        assert recorder.dropped == 0
+        assert store.summary_counts()["total"] == 2
+        prof = load_profiles(model="solo-model")["solo-model"]["cuda"]
+        assert prof["actual_vram_gb"] == 3.5
+        assert prof["peak_vram_gb"] == 3.5
+        assert prof["hot_p50_ms"] == 42.0
+
+        # A failing consumer must never drop SQLite rows or abort flush.
+        failing = rec.TelemetryRecorder(
+            store, on_flush=lambda _events: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        failing.record("request", model_id="solo-model", status=200)
+        failing.flush()
+        assert failing.dropped == 0
+        assert store.summary_counts()["total"] == 3
+    finally:
+        store.close()
+        config.reset_config()

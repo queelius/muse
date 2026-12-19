@@ -1506,3 +1506,27 @@ async def test_auth_rejection_precedes_first_body_read(monkeypatch):
     send = AsyncMock()
     await app(scope, AsyncMock(side_effect=AssertionError("body read before authentication")), send)
     assert send.await_args_list[0].args[0]["status"] == 401
+
+
+@pytest.mark.asyncio
+async def test_default_worker_timeout_has_unbounded_read_and_accepts_numeric_override():
+    from muse.cli_impl.gateway import _DEFAULT_WORKER_TIMEOUT, _worker_client
+
+    default_app = _gateway([])
+    assert default_app.state.timeout == _DEFAULT_WORKER_TIMEOUT
+    assert default_app.state.timeout.connect == 10.0
+    assert default_app.state.timeout.read is None
+    assert default_app.state.timeout.write == 60.0
+    assert default_app.state.timeout.pool is None
+
+    override_app = _gateway([], timeout=12.5)
+    assert override_app.state.timeout == 12.5
+
+    with patch("muse.cli_impl.gateway.httpx.AsyncClient", wraps=httpx.AsyncClient) as make:
+        async with _worker_client(default_app.state.timeout):
+            pass
+        async with _worker_client(override_app.state.timeout):
+            pass
+
+    assert make.call_args_list[0].kwargs["timeout"] == _DEFAULT_WORKER_TIMEOUT
+    assert make.call_args_list[1].kwargs["timeout"] == 12.5

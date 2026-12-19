@@ -11,6 +11,9 @@ EVENT_COLUMNS: tuple[str, ...] = (
     "evicted_models",
 )
 _FIELD_COLUMNS = frozenset(EVENT_COLUMNS) - {"ts", "type"}
+# Fields accepted by TelemetryRecorder.record() for in-process flush consumers
+# (such as durable model-profile updates) without adding SQLite columns.
+TRANSIENT_FIELDS: frozenset[str] = frozenset({"solo_gpu"})
 
 
 def event_to_row(type: str, ts: float, **fields: Any) -> dict[str, Any]:

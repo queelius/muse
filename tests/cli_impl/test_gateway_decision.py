@@ -417,3 +417,131 @@ async def test_route_disconnect_records_499_and_returns_refcount_and_slot():
     assert kind == "request"
     assert fields["status"] == 499 and fields["stream"] is False
     assert {"latency_ms", "queued_ms", "modality"} <= fields.keys()
+
+
+def _speech_disconnecting_request(gone: asyncio.Event):
+    from starlette.requests import Request
+
+    body = json.dumps({"model": "tts-model", "input": "hi"}).encode()
+    sent = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        if sent:
+            return sent.pop()
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http", "method": "POST", "path": "/v1/audio/speech",
+        "query_string": b"", "headers": [(b"content-type", b"application/json")],
+    }
+    return Request(scope, receive)
+
+
+async def test_pre_forward_disconnect_cancels_queued_slot_wait_for_non_cancellable_path(
+    monkeypatch,
+):
+    monkeypatch.setenv("MUSE_QUEUE_TIMEOUT_SECONDS", "10")
+    state = _state()
+    manifest = {
+        "model_id": "tts-model",
+        "modality": "audio/speech",
+        "capabilities": {"memory_gb": 1.0, "device": "cuda", "max_concurrency": 1},
+    }
+    # Occupy the single slot so the incoming request parks in the concurrency gate.
+    assert await state.concurrency_gate.acquire_slot("tts-model", 1, deadline=None)
+    gone = asyncio.Event()
+    request = _speech_disconnecting_request(gone)
+    events = []
+    try:
+        with patch("muse.cli_impl.gateway.get_manifest", return_value=manifest), \
+             patch("muse.cli_impl.gateway._read_catalog", return_value={"tts-model": {"enabled": True}}), \
+             patch("muse.cli_impl.gateway.record",
+                   side_effect=lambda kind, **fields: events.append((kind, fields))):
+            call = asyncio.ensure_future(_route_via_director(
+                request, "v1/audio/speech", "tts-model", state, 30.0,
+                cancellable_paths=frozenset({"/v1/systemone"}),
+            ))
+            await _until(lambda: state.concurrency_gate.depth("tts-model") == 1)
+            gone.set()
+            response = await asyncio.wait_for(call, 5)
+    finally:
+        state.concurrency_gate.release_slot("tts-model")
+
+    assert response.status_code == 499
+    assert json.loads(response.body)["error"]["code"] == "client_disconnected"
+    assert state.concurrency_gate.depth("tts-model") == 0
+    state.director.acquire.assert_not_called()
+    [(kind, fields)] = events
+    assert kind == "request" and fields["status"] == 499
+
+
+async def test_pre_forward_disconnect_during_cold_load_releases_slot_and_deferred_refcount():
+    state = _state()
+    manifest = {
+        "model_id": "tts-model",
+        "modality": "audio/speech",
+        "capabilities": {"memory_gb": 1.0, "device": "cuda", "max_concurrency": 1},
+    }
+    load_started = threading.Event()
+    finish_load = threading.Event()
+    released = threading.Event()
+
+    def slow_acquire(model_id, *, manifest):
+        load_started.set()
+        finish_load.wait(timeout=5)
+        return 9001
+
+    state.director.acquire.side_effect = slow_acquire
+    state.director.release.side_effect = lambda _m: released.set()
+    gone = asyncio.Event()
+    request = _speech_disconnecting_request(gone)
+    try:
+        with patch("muse.cli_impl.gateway.get_manifest", return_value=manifest), \
+             patch("muse.cli_impl.gateway._read_catalog", return_value={"tts-model": {"enabled": True}}):
+            call = asyncio.ensure_future(_route_via_director(
+                request, "v1/audio/speech", "tts-model", state, 30.0,
+                cancellable_paths=frozenset({"/v1/systemone"}),
+            ))
+            await asyncio.to_thread(load_started.wait, 5)
+            assert state.concurrency_gate._entered.get("tts-model") == 1
+            gone.set()
+            response = await asyncio.wait_for(call, 5)
+            assert response.status_code == 499
+            assert state.concurrency_gate._entered.get("tts-model", 0) == 0
+    finally:
+        finish_load.set()
+
+    assert await asyncio.to_thread(released.wait, 5)
+    state.director.release.assert_called_once_with("tts-model")
+
+
+async def test_non_cancellable_forward_keeps_refcount_on_client_disconnect():
+    state = _state()
+    manifest = {
+        "model_id": "tts-model",
+        "modality": "audio/speech",
+        "capabilities": {"memory_gb": 1.0, "device": "cuda", "max_concurrency": 1},
+    }
+    gone, opened, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    request = _speech_disconnecting_request(gone)
+    with patch("muse.cli_impl.gateway.get_manifest", return_value=manifest), \
+         patch("muse.cli_impl.gateway._read_catalog", return_value={"tts-model": {"enabled": True}}), \
+         patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_cls:
+        _hanging_client(mock_cls, opened, cancelled)
+        call = asyncio.ensure_future(_route_via_director(
+            request, "v1/audio/speech", "tts-model", state, 30.0,
+            cancellable_paths=frozenset({"/v1/systemone"}),
+        ))
+        await asyncio.wait_for(opened.wait(), 5)
+        gone.set()
+        await asyncio.sleep(0.05)
+        assert not call.done()
+        assert not cancelled.is_set()
+        state.director.release.assert_not_called()
+        assert state.concurrency_gate._entered.get("tts-model") == 1
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    state.director.release.assert_called_once_with("tts-model")
+    assert state.concurrency_gate._entered.get("tts-model", 0) == 0

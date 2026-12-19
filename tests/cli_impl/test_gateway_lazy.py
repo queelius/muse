@@ -1911,3 +1911,84 @@ async def test_cancel_during_oom_retry_releases_concurrency_slot():
         finally:
             finish_retry.set()
         assert await asyncio.to_thread(released.wait, 5)
+
+
+def test_hot_preparations_survive_unrelated_model_catalog_write():
+    import types
+    from muse.cli_impl import gateway
+    from muse.core.provenance import ModelRevision
+
+    state = _make_state_with_director(acquire_port=9001)
+    state.director.loaded = {"hot-model": types.SimpleNamespace(pool="cuda")}
+    state.director.try_acquire_loaded.return_value = 9001
+    catalog_data = {
+        "hot-model": {"enabled": True, "revision": "a" * 40},
+        "other-model": {"enabled": True, "revision": "b" * 40},
+    }
+    manifest = _manifest("hot-model")
+    gateway._hot_preparations.clear()
+
+    client = TestClient(build_gateway(state=state))
+    with patch("muse.cli_impl.gateway._read_catalog", side_effect=lambda: catalog_data), \
+         patch("muse.cli_impl.gateway.get_manifest", return_value=manifest) as get_manifest_mock, \
+         patch(
+             "muse.cli_impl.gateway.lookup_revision",
+             return_value=ModelRevision("hot-model", "a" * 40, (), None),
+         ) as lookup_mock, \
+         patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_cls:
+        _wire_async_client_json(mock_cls)
+        assert client.post(
+            "/v1/audio/speech", json={"model": "hot-model", "input": "one"},
+        ).status_code == 200
+        assert get_manifest_mock.call_count == 1
+        assert lookup_mock.call_count == 1
+
+        # Unrelated model peak writeback mutates catalog.json -> hot-model stays cached.
+        catalog_data["other-model"] = {
+            "enabled": True,
+            "revision": "b" * 40,
+            "measurements": {"cuda": {"peak_bytes": 4 * 1024 ** 3}},
+        }
+        assert client.post(
+            "/v1/audio/speech", json={"model": "hot-model", "input": "two"},
+        ).status_code == 200
+        assert get_manifest_mock.call_count == 1
+        assert lookup_mock.call_count == 1
+
+        # Mutating hot-model's own row invalidates its cache entry.
+        catalog_data["hot-model"] = {
+            "enabled": True,
+            "revision": "a" * 40,
+            "device_override": "cpu",
+        }
+        assert client.post(
+            "/v1/audio/speech", json={"model": "hot-model", "input": "three"},
+        ).status_code == 200
+        assert get_manifest_mock.call_count == 2
+        assert lookup_mock.call_count == 2
+
+
+def test_acquire_off_loop_uses_dedicated_load_executor_and_closes_on_lifespan_exit():
+    seen_threads: list[str] = []
+    state = _make_state_with_director(acquire_port=9001)
+
+    def acquire(_model_id, *, manifest):
+        seen_threads.append(threading.current_thread().name)
+        return 9001
+
+    state.director.acquire.side_effect = acquire
+    app = build_gateway(state=state)
+    executor = app.state.load_executor
+    assert state.load_executor is executor
+
+    with TestClient(app) as client:
+        with _patch_get_manifest(), patch("muse.cli_impl.gateway.httpx.AsyncClient") as mock_cls:
+            _wire_async_client_json(mock_cls)
+            r = client.post(
+                "/v1/audio/speech", json={"model": "fake-model", "input": "hi"},
+            )
+            assert r.status_code == 200
+
+    assert seen_threads and seen_threads[0].startswith("muse-load")
+    assert executor._shutdown is True
+    assert state.load_executor is None

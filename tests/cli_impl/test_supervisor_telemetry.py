@@ -134,12 +134,23 @@ class TestInitTelemetry:
             assert (tmp_path / "telemetry.db").exists()
 
             # The recorder is now the real (non-noop) recorder: recording
-            # and flushing an event must not raise, and dropped stays 0
-            # for a single event on a fresh queue.
+            # and flushing an event must not raise, dropped stays 0, and the
+            # background flush consumer updates model-profiles.json off-loop.
             recorder = get_recorder()
-            recorder.record("request", model_id="m", latency_ms=1.0)
+            recorder.record(
+                "request",
+                model_id="m",
+                pool="cuda",
+                status=200,
+                cold=False,
+                forward_ms=25.0,
+                latency_ms=26.0,
+                peak_vram_gb=2.5,
+                solo_gpu=True,
+            )
             recorder.flush()
             assert recorder.dropped == 0
+            assert (tmp_path / "model-profiles.json").exists()
 
             # The sampler shares state.stop_event (mirrors IdleSweeper): once
             # the shared event is set and the sampler is stopped, its thread

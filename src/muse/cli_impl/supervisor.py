@@ -19,6 +19,7 @@ state is registered by `run_supervisor` and cleared on its way out.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import contextlib
 import logging
 import math
 import os
@@ -312,6 +313,7 @@ class SupervisorState:
     worker_operations: dict[str, WorkerOperation] = field(default_factory=dict)
     worker_operation_generations: dict[str, int] = field(default_factory=dict)
     job_store: Any | None = None
+    load_executor: Any | None = None
 
 
 def claim_worker_operation(
@@ -2769,7 +2771,13 @@ def _init_telemetry(state: SupervisorState) -> None:
             ),
         )
         state.telemetry_sampler = sampler
-        state.telemetry_recorder = init_recorder(store, enabled=True)
+        from muse.observability.profiles import record_request_observations
+
+        state.telemetry_recorder = init_recorder(
+            store,
+            enabled=True,
+            on_flush=record_request_observations,
+        )
         try:
             sampler.sample_once()
         except Exception:
@@ -2857,251 +2865,38 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
     state = SupervisorState(workers=[], device=device)
     set_supervisor_state(state)
     stop_event = state.stop_event
-    monitor_thread: threading.Thread | None = None
-    sweeper_thread: threading.Thread | None = None
     supervisor_resource_id: str | None = None
-    job_store: Any | None = None
     cleanup_complete = True
 
-    try:
-        # Gateway lifespan permanently closes its JobStore. A same-interpreter
-        # supervisor re-entry gets a fresh store, and this exact instance is
-        # retained so every startup failure can close it in the outer finally.
-        reset_default_store()
-        job_store = state.job_store = get_default_store()
-
-        state.director = _build_load_director(state)
-        # A release-to-zero or completed eviction wakes queued capacity
-        # waiters (with live locality hints).
-        def _on_capacity_change() -> None:
-            loaded_models: list[str] | None = None
-            free_gb: float | None = None
-            director = state.director
-            if director is not None:
-                try:
-                    with director.lock:
-                        loaded_models = list(director.loaded.keys())
-                    probe = getattr(director, "memory_probe", None)
-                    if probe is not None:
-                        gpu_fn = getattr(probe, "gpu_free_gb", None)
-                        free_gb = None
-                        if callable(gpu_fn):
-                            # A queued model can use whichever card has room.
-                            pools = getattr(director, "gpu_pools", ["cuda"])
-                            readings = [
-                                gpu_fn() if p == "cuda" else gpu_fn(p) for p in pools
-                            ]
-                            readings = [r for r in readings if r is not None]
-                            free_gb = max(readings) if readings else None
-                        if free_gb is None:
-                            cpu_fn = getattr(probe, "cpu_free_gb", None)
-                            free_gb = cpu_fn() if callable(cpu_fn) else None
-                except Exception:  # noqa: BLE001
-                    pass
-            state.capacity_notifier.notify(
-                loaded_models=loaded_models,
-                free_gb=free_gb,
-            )
-
-        state.director.capacity_listener = _on_capacity_change
-
-        # Permanent servability validation belongs inside the transaction:
-        # malformed catalogs or capacity probes must not strand the singleton
-        # or any owners initialized before gateway startup.
-        validate_catalog_at_boot(state)
-        if state.unservable_reasons:
-            for mid, reason in sorted(state.unservable_reasons.items()):
-                logger.warning("unservable model %r: %s", mid, reason)
-
-        # Publish each owner handle before calling start(). If thread startup
-        # itself fails, the outer cleanup can distinguish an inert unstarted
-        # object from one that actually began running.
-        monitor_thread = threading.Thread(
-            target=_monitor_workers,
-            args=(state.workers, stop_event),
-            kwargs={"state": state},
-            daemon=True,
-            name="muse-monitor",
-        )
-        state.monitor_thread = monitor_thread
-        monitor_thread.start()
-        logger.info(
-            "auto-restart monitor running "
-            "(interval=%.1fs, threshold=%d, budget=%d)",
-            _MONITOR_INTERVAL,
-            _FAILURE_THRESHOLD,
-            _MAX_RESTARTS,
-        )
-
-        # The registry rejects 0/negative/non-finite intervals (which would
-        # busy-loop the sweeper) and falls back to the 30s default.
-        sweep_interval = config.get("server.idle_sweep_interval_seconds")
-        raw_default_idle = config.get("server.idle_timeout_seconds")
-        default_idle_timeout: float | None = (
-            raw_default_idle
-            if raw_default_idle is not None and raw_default_idle > 0
-            else None
-        )
-        sweeper = IdleSweeper(
-            director=state.director,
-            catalog_lookup=get_manifest,
-            interval_seconds=sweep_interval,
-            default_idle_timeout_seconds=default_idle_timeout,
-            stop_event=stop_event,
-        )
-        state.idle_sweeper = sweeper
-        sweeper_thread = sweeper.start()
-        state.idle_sweeper_thread = sweeper_thread
-        logger.info(
-            "idle sweeper running (interval=%.1fs, default_idle_timeout=%s)",
-            sweep_interval,
-            f"{default_idle_timeout:.0f}s" if default_idle_timeout else "off",
-        )
-
-        # Silence per-poll httpx INFO chatter ("GET http://127.0.0.1:9001/health")
-        # so systemd journals and logs stay focused on lifecycle and request events.
-        logging.getLogger("httpx").setLevel(logging.WARNING)
-        logging.getLogger("httpcore").setLevel(logging.WARNING)
-
-        # Telemetry is initialized before gateway construction so dashboard
-        # routes observe a complete state from their first request.
-        if config.get("telemetry.enabled"):
-            _init_telemetry(state)
-            logger.info(
-                "telemetry enabled (db=%s)",
-                Path(config.get("paths.catalog_dir")).expanduser()
-                / "telemetry.db",
-            )
-            try:
-                from muse.observability.profiles import sync_profiles_from_sources
-
-                sync_profiles_from_sources(
-                    catalog=_read_catalog(),
-                    telemetry_store=state.telemetry_store,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("durable model profile sync at boot failed: %s", exc)
-
+    def _cleanup_step(label: str, fn: Callable[[], bool | None]) -> None:
+        nonlocal cleanup_complete
         try:
-            pruned = prune_dead_resources()
-            if pruned:
-                logger.info("pruned %d dead resource registry record(s)", pruned)
-        except ResourceRegistryError as exc:
-            logger.warning("could not prune dead resource registry records: %s", exc)
-
-        parent_pid = os.getppid()
-        owner_pid = parent_pid if type(parent_pid) is int and parent_pid > 1 else None
-        try:
-            supervisor_resource_id = register_process(
-                kind="supervisor",
-                pid=os.getpid(),
-                owner_pid=owner_pid,
-                port=port,
-            )
-            state.supervisor_resource_id = supervisor_resource_id
-        except ResourceRegistryError as exc:
-            raise ResourceRegistryError(
-                "cannot start an untracked Muse supervisor: "
-                f"{exc}"
-            ) from exc
-        # Build gateway with a live SupervisorState reference. Routes
-        # are derived per-request from state.workers (running-only) so
-        # director-spawned workers join the routing table without an
-        # app rebuild.
-        app = build_gateway(state=state)
-
-        auto_reload_thread: threading.Thread | None = None
-        if config.get("server.auto_reload_on_idle"):
-            from muse.cli_impl.auto_reload import IdleAutoReloader  # noqa: PLC0415
-
-            reloader = IdleAutoReloader(
-                state=state,
-                stop_event=stop_event,
-                interval_seconds=float(config.get("server.auto_reload_interval_seconds")),
-            )
-            auto_reload_thread = threading.Thread(
-                target=reloader.run,
-                name="muse-auto-reload",
-                daemon=True,
-            )
-            state.auto_reload_thread = auto_reload_thread
-            auto_reload_thread.start()
-
-        logger.info(
-            "starting gateway on %s:%d (lazy load: %d unservable model(s))",
-            host, port, len(state.unservable_reasons),
-        )
-        # run_uvicorn sets a BOUNDED timeout_graceful_shutdown so the first
-        # Ctrl-C exits within a fixed window even when a connection lingers
-        # (SSE stream / long inference / idle keep-alive). uvicorn.run's
-        # default (None) waits forever, stranding port 8000 and forcing the
-        # operator to kill the process before restarting.
-        run_uvicorn(
-            app, host=host, port=port, shutdown_event=stop_event,
-        )
-    except KeyboardInterrupt:
-        logger.info("shutting down (SIGINT)")
-    finally:
-        # Every startup and runtime path converges here. Stop background
-        # producers before workers so none can restart/evict during teardown.
-        stop_event.set()
-        try:
-            monitor_stopped = _join_background_thread(
-                monitor_thread, name="worker monitor",
-            )
-            if monitor_stopped:
-                state.monitor_thread = None
-            else:
+            if fn() is False:
                 cleanup_complete = False
         except Exception as e:  # noqa: BLE001
             cleanup_complete = False
-            logger.warning("worker monitor cleanup failed: %s", e)
-        try:
-            sweeper_stopped = _join_background_thread(
-                sweeper_thread, name="idle sweeper",
-            )
-            if sweeper_stopped:
-                state.idle_sweeper_thread = None
-                state.idle_sweeper = None
-            else:
-                cleanup_complete = False
-        except Exception as e:  # noqa: BLE001
-            cleanup_complete = False
-            logger.warning("idle sweeper cleanup failed: %s", e)
-        try:
-            reloader_stopped = _join_background_thread(
-                state.auto_reload_thread, name="auto-reload watcher",
-            )
-            if reloader_stopped:
-                state.auto_reload_thread = None
-            else:
-                cleanup_complete = False
-        except Exception as e:  # noqa: BLE001
-            cleanup_complete = False
-            logger.warning("auto-reload watcher cleanup failed: %s", e)
-        try:
-            if _shutdown_telemetry(state) is False:
-                cleanup_complete = False
-        except Exception as e:  # noqa: BLE001
-            cleanup_complete = False
-            logger.warning("telemetry cleanup failed: %s", e)
-        try:
-            worker_result = _shutdown_workers(state.workers)
-            if (
-                isinstance(worker_result, WorkerShutdownResult)
-                and not worker_result.complete
-            ):
-                cleanup_complete = False
-        except Exception as e:  # noqa: BLE001
-            cleanup_complete = False
-            logger.warning("worker cleanup failed: %s", e)
-        if job_store is not None:
-            try:
-                if job_store.shutdown() is False:
-                    cleanup_complete = False
-            except Exception as e:  # noqa: BLE001
-                cleanup_complete = False
-                logger.warning("admin job-store shutdown failed: %s", e)
+            logger.warning("%s failed: %s", label, e)
+
+    def _teardown_workers() -> bool:
+        worker_result = _shutdown_workers(state.workers)
+        return not (
+            isinstance(worker_result, WorkerShutdownResult)
+            and not worker_result.complete
+        )
+
+    def _join_state_thread(
+        thread: threading.Thread, *, attr: str, name: str,
+        extra_clear: str | None = None,
+    ) -> bool:
+        stopped = _join_background_thread(thread, name=name)
+        if stopped:
+            setattr(state, attr, None)
+            if extra_clear is not None:
+                setattr(state, extra_clear, None)
+        return stopped
+
+    def _finalize_supervisor_state() -> None:
+        nonlocal cleanup_complete, supervisor_resource_id
         if cleanup_complete and supervisor_resource_id is not None:
             try:
                 unregister_process(supervisor_resource_id)
@@ -3118,6 +2913,231 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
                 "supervisor cleanup incomplete; retained ownership state "
                 "and resource records for retry/repair"
             )
+
+    with contextlib.ExitStack() as stack:
+        # Registered in reverse teardown order (ExitStack runs LIFO):
+        # 1. stop_event.set() (inner finally, before stack unwinds)
+        # 2. background threads (auto-reload, idle sweeper, worker monitor)
+        # 3. telemetry shutdown
+        # 4. worker shutdown
+        # 5. admin job-store shutdown
+        # 6. unregister supervisor resource + clear singleton state
+        stack.callback(_finalize_supervisor_state)
+
+        try:
+            # Gateway lifespan permanently closes its JobStore. A same-interpreter
+            # supervisor re-entry gets a fresh store, and this exact instance is
+            # retained so every startup failure can close it in teardown.
+            reset_default_store()
+            job_store = state.job_store = get_default_store()
+            stack.callback(
+                _cleanup_step, "admin job-store shutdown", job_store.shutdown,
+            )
+            stack.callback(_cleanup_step, "worker cleanup", _teardown_workers)
+            stack.callback(
+                _cleanup_step,
+                "telemetry cleanup",
+                lambda: _shutdown_telemetry(state),
+            )
+
+            state.director = _build_load_director(state)
+            # A release-to-zero or completed eviction wakes queued capacity
+            # waiters (with live locality hints).
+            def _on_capacity_change() -> None:
+                loaded_models: list[str] | None = None
+                free_gb: float | None = None
+                director = state.director
+                if director is not None:
+                    try:
+                        with director.lock:
+                            loaded_models = list(director.loaded.keys())
+                        probe = getattr(director, "memory_probe", None)
+                        if probe is not None:
+                            gpu_fn = getattr(probe, "gpu_free_gb", None)
+                            free_gb = None
+                            if callable(gpu_fn):
+                                # A queued model can use whichever card has room.
+                                pools = getattr(director, "gpu_pools", ["cuda"])
+                                readings = [
+                                    gpu_fn() if p == "cuda" else gpu_fn(p)
+                                    for p in pools
+                                ]
+                                readings = [r for r in readings if r is not None]
+                                free_gb = max(readings) if readings else None
+                            if free_gb is None:
+                                cpu_fn = getattr(probe, "cpu_free_gb", None)
+                                free_gb = cpu_fn() if callable(cpu_fn) else None
+                    except Exception:  # noqa: BLE001
+                        pass
+                state.capacity_notifier.notify(
+                    loaded_models=loaded_models,
+                    free_gb=free_gb,
+                )
+
+            state.director.capacity_listener = _on_capacity_change
+
+            # Permanent servability validation belongs inside the transaction:
+            # malformed catalogs or capacity probes must not strand the singleton
+            # or any owners initialized before gateway startup.
+            validate_catalog_at_boot(state)
+            if state.unservable_reasons:
+                for mid, reason in sorted(state.unservable_reasons.items()):
+                    logger.warning("unservable model %r: %s", mid, reason)
+
+            # Publish each owner handle before calling start(). If thread startup
+            # itself fails, the stack unwinds and distinguishes an inert unstarted
+            # object from one that actually began running.
+            monitor_thread = threading.Thread(
+                target=_monitor_workers,
+                args=(state.workers, stop_event),
+                kwargs={"state": state},
+                daemon=True,
+                name="muse-monitor",
+            )
+            state.monitor_thread = monitor_thread
+            stack.callback(
+                _cleanup_step,
+                "worker monitor cleanup",
+                lambda t=monitor_thread: _join_state_thread(
+                    t, attr="monitor_thread", name="worker monitor",
+                ),
+            )
+            monitor_thread.start()
+            logger.info(
+                "auto-restart monitor running "
+                "(interval=%.1fs, threshold=%d, budget=%d)",
+                _MONITOR_INTERVAL,
+                _FAILURE_THRESHOLD,
+                _MAX_RESTARTS,
+            )
+
+            # The registry rejects 0/negative/non-finite intervals (which would
+            # busy-loop the sweeper) and falls back to the 30s default.
+            sweep_interval = config.get("server.idle_sweep_interval_seconds")
+            raw_default_idle = config.get("server.idle_timeout_seconds")
+            default_idle_timeout: float | None = (
+                raw_default_idle
+                if raw_default_idle is not None and raw_default_idle > 0
+                else None
+            )
+            sweeper = IdleSweeper(
+                director=state.director,
+                catalog_lookup=get_manifest,
+                interval_seconds=sweep_interval,
+                default_idle_timeout_seconds=default_idle_timeout,
+                stop_event=stop_event,
+            )
+            state.idle_sweeper = sweeper
+            sweeper_thread = sweeper.start()
+            state.idle_sweeper_thread = sweeper_thread
+            stack.callback(
+                _cleanup_step,
+                "idle sweeper cleanup",
+                lambda t=sweeper_thread: _join_state_thread(
+                    t,
+                    attr="idle_sweeper_thread",
+                    name="idle sweeper",
+                    extra_clear="idle_sweeper",
+                ),
+            )
+            logger.info(
+                "idle sweeper running (interval=%.1fs, default_idle_timeout=%s)",
+                sweep_interval,
+                f"{default_idle_timeout:.0f}s" if default_idle_timeout else "off",
+            )
+
+            # Silence per-poll httpx INFO chatter ("GET http://127.0.0.1:9001/health")
+            # so systemd journals and logs stay focused on lifecycle and request events.
+            logging.getLogger("httpx").setLevel(logging.WARNING)
+            logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+            # Telemetry is initialized before gateway construction so dashboard
+            # routes observe a complete state from their first request.
+            if config.get("telemetry.enabled"):
+                _init_telemetry(state)
+                logger.info(
+                    "telemetry enabled (db=%s)",
+                    Path(config.get("paths.catalog_dir")).expanduser()
+                    / "telemetry.db",
+                )
+                try:
+                    from muse.observability.profiles import sync_profiles_from_sources
+
+                    sync_profiles_from_sources(
+                        catalog=_read_catalog(),
+                        telemetry_store=state.telemetry_store,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("durable model profile sync at boot failed: %s", exc)
+
+            try:
+                pruned = prune_dead_resources()
+                if pruned:
+                    logger.info("pruned %d dead resource registry record(s)", pruned)
+            except ResourceRegistryError as exc:
+                logger.warning("could not prune dead resource registry records: %s", exc)
+
+            parent_pid = os.getppid()
+            owner_pid = parent_pid if type(parent_pid) is int and parent_pid > 1 else None
+            try:
+                supervisor_resource_id = register_process(
+                    kind="supervisor",
+                    pid=os.getpid(),
+                    owner_pid=owner_pid,
+                    port=port,
+                )
+                state.supervisor_resource_id = supervisor_resource_id
+            except ResourceRegistryError as exc:
+                raise ResourceRegistryError(
+                    "cannot start an untracked Muse supervisor: "
+                    f"{exc}"
+                ) from exc
+            # Build gateway with a live SupervisorState reference. Routes
+            # are derived per-request from state.workers (running-only) so
+            # director-spawned workers join the routing table without an
+            # app rebuild.
+            app = build_gateway(state=state)
+
+            if config.get("server.auto_reload_on_idle"):
+                from muse.cli_impl.auto_reload import IdleAutoReloader  # noqa: PLC0415
+
+                reloader = IdleAutoReloader(
+                    state=state,
+                    stop_event=stop_event,
+                    interval_seconds=float(config.get("server.auto_reload_interval_seconds")),
+                )
+                auto_reload_thread = threading.Thread(
+                    target=reloader.run,
+                    name="muse-auto-reload",
+                    daemon=True,
+                )
+                state.auto_reload_thread = auto_reload_thread
+                stack.callback(
+                    _cleanup_step,
+                    "auto-reload watcher cleanup",
+                    lambda t=auto_reload_thread: _join_state_thread(
+                        t, attr="auto_reload_thread", name="auto-reload watcher",
+                    ),
+                )
+                auto_reload_thread.start()
+
+            logger.info(
+                "starting gateway on %s:%d (lazy load: %d unservable model(s))",
+                host, port, len(state.unservable_reasons),
+            )
+            # run_uvicorn sets a BOUNDED timeout_graceful_shutdown so the first
+            # Ctrl-C exits within a fixed window even when a connection lingers
+            # (SSE stream / long inference / idle keep-alive). uvicorn.run's
+            # default (None) waits forever, stranding port 8000 and forcing the
+            # operator to kill the process before restarting.
+            run_uvicorn(
+                app, host=host, port=port, shutdown_event=stop_event,
+            )
+        except KeyboardInterrupt:
+            logger.info("shutting down (SIGINT)")
+        finally:
+            # Signal every background producer before ExitStack joins them.
+            stop_event.set()
     if not cleanup_complete:
         return 1
     if state.reload_requested:

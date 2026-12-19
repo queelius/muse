@@ -9,6 +9,7 @@ the caller or losing more than the one event.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import logging
 import queue
 import threading
@@ -16,7 +17,7 @@ import time
 from typing import Any
 
 from muse.observability._lifecycle import finite_number, join_bounded, positive_int
-from muse.observability.events import event_to_row
+from muse.observability.events import TRANSIENT_FIELDS, event_to_row
 from muse.observability.store import TelemetryStore
 
 logger = logging.getLogger(__name__)
@@ -34,12 +35,16 @@ class TelemetryRecorder:
         max_queue: int = 10000,
         flush_interval: float = 0.5,
         stop_timeout: float = _DEFAULT_STOP_TIMEOUT,
+        on_flush: Callable[[list[dict[str, Any]]], Any] | None = None,
     ) -> None:
         positive_int(max_queue, "max_queue")
         self._store = store
         self._flush_interval = finite_number(flush_interval, "flush_interval")
         self._stop_timeout = finite_number(stop_timeout, "stop_timeout")
-        self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=max_queue)
+        self._on_flush = on_flush
+        self._queue: queue.Queue[tuple[dict[str, Any], dict[str, Any]]] = queue.Queue(
+            maxsize=max_queue,
+        )
         self.dropped = 0
         # Guards `dropped` increments: record() is called from arbitrary
         # request-handling threads across the process, so a bare `+= 1`
@@ -69,6 +74,11 @@ class TelemetryRecorder:
         # typo'd kwarg). record() must never raise -- treat a bad field
         # the same as a dropped event rather than letting it escape into
         # a hot request-handling path.
+        meta: dict[str, Any] = {}
+        if fields:
+            for key in TRANSIENT_FIELDS:
+                if key in fields:
+                    meta[key] = fields.pop(key)
         try:
             row = event_to_row(type, time.time(), **fields)
         except ValueError:
@@ -83,24 +93,37 @@ class TelemetryRecorder:
                 self._mark_dropped()
                 return
             try:
-                self._queue.put_nowait(row)
+                self._queue.put_nowait((row, meta))
             except queue.Full:
                 self._mark_dropped()
 
     def flush(self) -> None:
         with self._flush_lock:
-            rows: list[dict[str, Any]] = []
+            items: list[tuple[dict[str, Any], dict[str, Any]]] = []
             while True:
                 try:
-                    rows.append(self._queue.get_nowait())
+                    items.append(self._queue.get_nowait())
                 except queue.Empty:
                     break
-            if rows:
+            if items:
+                rows = [row for row, _meta in items]
                 try:
                     self._store.insert_many(rows)
                 except Exception:
                     self._mark_dropped(len(rows))
                     raise
+                if self._on_flush is not None:
+                    events = [
+                        {**row, **meta} if meta else row
+                        for row, meta in items
+                    ]
+                    try:
+                        self._on_flush(events)
+                    except Exception:
+                        logger.warning(
+                            "telemetry recorder: on_flush consumer failed",
+                            exc_info=True,
+                        )
 
     def start(self) -> bool:
         """Start the flush thread; return whether it is running."""
@@ -186,12 +209,19 @@ _RECORDER_LOCK = threading.Lock()
 
 
 def init_recorder(
-    store: TelemetryStore, *, enabled: bool = True,
+    store: TelemetryStore,
+    *,
+    enabled: bool = True,
+    on_flush: Callable[[list[dict[str, Any]]], Any] | None = None,
 ) -> TelemetryRecorder | _NoopRecorder:
     """Install a recorder, stopping the prior global instance first."""
     global _RECORDER
     candidate: TelemetryRecorder | _NoopRecorder
-    candidate = TelemetryRecorder(store) if enabled else _NoopRecorder()
+    candidate = (
+        TelemetryRecorder(store, on_flush=on_flush)
+        if enabled
+        else _NoopRecorder()
+    )
     candidate.start()
     with _RECORDER_LOCK:
         previous = _RECORDER

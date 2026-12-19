@@ -333,6 +333,49 @@ class TestRequestTelemetry:
         assert port == 9001
         assert snap["queued_ms"] >= 15.0
 
+    def test_request_path_defers_profile_writes_and_captures_solo_gpu(self, monkeypatch):
+        import types
+
+        captured = _capture_records(monkeypatch)
+        monkeypatch.setattr(
+            "muse.observability.profiles.record_request_observation",
+            lambda **_kw: pytest.fail("profile write must not run on request event loop"),
+        )
+        monkeypatch.setattr(
+            "muse.observability.profiles._atomic_write_cache",
+            lambda *_a, **_kw: pytest.fail("profile disk I/O must not run on request event loop"),
+        )
+
+        # Solo model on cuda -> solo_gpu=True
+        state = _make_state_with_director(acquire_port=9001)
+        state.director.loaded = {"fake-model": types.SimpleNamespace(pool="cuda")}
+        state.director.try_acquire_loaded.return_value = 9001
+        client = TestClient(build_gateway(state=state))
+        with _patch_get_manifest(manifest=_CHAT_MANIFEST), patch(
+            "muse.cli_impl.gateway.httpx.AsyncClient"
+        ) as mock_cls:
+            _wire_async_client_json(mock_cls, response_status=200)
+            r1 = client.post(
+                "/v1/chat/completions",
+                json={"model": "fake-model", "messages": []},
+            )
+        assert r1.status_code == 200
+        assert captured[-1][1]["pool"] == "cuda"
+        assert captured[-1][1]["solo_gpu"] is True
+
+        # Co-resident sibling on same cuda pool -> solo_gpu=False
+        state.director.loaded["sibling"] = types.SimpleNamespace(pool="cuda")
+        with _patch_get_manifest(manifest=_CHAT_MANIFEST), patch(
+            "muse.cli_impl.gateway.httpx.AsyncClient"
+        ) as mock_cls:
+            _wire_async_client_json(mock_cls, response_status=200)
+            r2 = client.post(
+                "/v1/chat/completions",
+                json={"model": "fake-model", "messages": []},
+            )
+        assert r2.status_code == 200
+        assert captured[-1][1]["solo_gpu"] is False
+
 
 class TestDashboardMount:
     def test_dashboard_mounted_when_telemetry_enabled_and_state_present(self):

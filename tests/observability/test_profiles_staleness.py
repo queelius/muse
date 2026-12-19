@@ -145,3 +145,49 @@ def test_llms_line_marks_stale():
     stale = _model_line({**base, "profile": {"hot_p50_ms": 1200.0, "stale": True}})
     assert "hot ~1.2s" in fresh and "(stale)" not in fresh
     assert "hot ~1.2s (stale)" in stale
+
+
+def test_profile_writes_are_atomic_without_fsync(env, monkeypatch):
+    import os
+
+    replaced: list[tuple[str, str]] = []
+    real_replace = os.replace
+
+    def spy_replace(src, dst):
+        replaced.append((str(src), str(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy_replace)
+    monkeypatch.setattr(
+        os, "fsync", lambda _fd: pytest.fail("profiles cache write must not call os.fsync"),
+    )
+
+    written = P.record_request_observations([
+        {"type": "sample", "free_vram_gb": 10.0},
+        {"type": "request", "model_id": MID, "pool": "cuda", "status": 500, "cold": False},
+        {
+            "type": "request",
+            "model_id": MID,
+            "pool": "cuda",
+            "status": 200,
+            "cold": False,
+            "forward_ms": 110.0,
+            "peak_vram_gb": 4.2,
+            "solo_gpu": True,
+        },
+        {
+            "type": "request",
+            "model_id": MID,
+            "pool": "cuda",
+            "status": 200,
+            "cold": False,
+            "forward_ms": 130.0,
+        },
+    ])
+    assert written == 2
+    assert len(replaced) == 1
+    assert replaced[0][1] == str(P.profiles_path())
+    prof = _cuda()
+    assert prof["hot_samples"] == 2
+    assert prof["hot_p50_ms"] == 120.0
+    assert prof["actual_vram_gb"] == 4.2

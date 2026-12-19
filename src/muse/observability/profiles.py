@@ -25,17 +25,20 @@ never mix measurement conditions. ``muse models probe <id>`` re-measures.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import json
 import logging
 import math
+import os
 import statistics
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from muse.core import config
-from muse.core.securefs import atomic_write_text
+from muse.core.securefs import PRIVATE_FILE_MODE, file_identity
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +47,31 @@ _MAX_HOT_WINDOW = 64  # rolling window of recent hot latencies per (model, pool)
 _FILE_NAME = "model-profiles.json"
 
 _LOCK = threading.RLock()
-_CACHE_KEY: tuple[str, int, int] | None = None
+_CACHE_KEY: tuple | None = None
 _CACHE_DATA: dict[str, dict[str, dict[str, Any]]] = {}
+_IS_POSIX = os.name == "posix"
+
+
+def _atomic_write_cache(path: Path, text: str) -> None:
+    """Atomically replace a rebuildable cache file without fsync overhead."""
+    descriptor, raw_tmp = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent,
+    )
+    tmp = Path(raw_tmp)
+    open_fd: int | None = descriptor
+    try:
+        if _IS_POSIX:
+            os.fchmod(descriptor, PRIVATE_FILE_MODE)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            open_fd = None
+            stream.write(text)
+            stream.flush()
+        os.replace(tmp, path)
+    except BaseException:
+        if open_fd is not None:
+            os.close(open_fd)
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def profiles_path() -> Path:
@@ -213,7 +239,7 @@ def _read_raw_locked(path: Path) -> dict[str, dict[str, dict[str, Any]]]:
         _CACHE_KEY = None
         _CACHE_DATA = {}
         return {}
-    key = (str(path), st.st_mtime_ns, st.st_size)
+    key = file_identity(path, st)
     if _CACHE_KEY == key:
         return _CACHE_DATA
     try:
@@ -242,10 +268,10 @@ def _write_raw_locked(path: Path, data: dict[str, dict[str, dict[str, Any]]]) ->
     global _CACHE_KEY, _CACHE_DATA
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(data, indent=2, sort_keys=True) + "\n"
-    atomic_write_text(path, text)
+    _atomic_write_cache(path, text)
     try:
         st = path.stat()
-        _CACHE_KEY = (str(path), st.st_mtime_ns, st.st_size)
+        _CACHE_KEY = file_identity(path, st)
     except OSError:
         _CACHE_KEY = None
     _CACHE_DATA = data
@@ -363,6 +389,106 @@ def record_probe_profile(
         return _public_profile(entry, stamp)
 
 
+def _apply_request_observation(
+    data: dict[str, dict[str, dict[str, Any]]],
+    *,
+    model_id: str,
+    pool: str,
+    cold: bool | None,
+    load_ms: float | None,
+    forward_ms: float | None,
+    latency_ms: float | None,
+    peak_vram_gb: float | None,
+    solo_gpu: bool,
+    stamp: dict[str, Any],
+    now_iso: str,
+) -> None:
+    entry = _restamp(data.setdefault(model_id, {}).setdefault(pool, {}), stamp)
+    entry["samples"] = int(entry.get("samples") or 0) + 1
+    if cold is True:
+        entry["cold_samples"] = int(entry.get("cold_samples") or 0) + 1
+        if (lm := _finite_pos(load_ms)) is not None:
+            entry["cold_load_ms"] = round(lm, 1)
+        if (lt := _finite_pos(latency_ms)) is not None:
+            entry["cold_total_ms"] = round(lt, 1)
+    elif cold is False:
+        entry["hot_samples"] = int(entry.get("hot_samples") or 0) + 1
+        sample_ms = _finite_pos(forward_ms) or _finite_pos(latency_ms)
+        if sample_ms is not None:
+            recent = list(entry.get("_recent_hot_ms") or [])
+            recent.append(sample_ms)
+            entry["_recent_hot_ms"] = recent[-_MAX_HOT_WINDOW:]
+            _recompute_hot_stats(entry)
+    if pool == "cuda" and (pv := _finite_pos(peak_vram_gb)) is not None:
+        if solo_gpu:
+            entry["actual_vram_gb"] = round(pv, 2)
+            entry["peak_vram_gb"] = round(pv, 2)
+        elif entry.get("peak_vram_gb") is None:
+            entry["peak_vram_gb"] = round(pv, 2)
+    entry["source"] = "live"
+    entry["updated_at"] = now_iso
+
+
+def record_request_observations(
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    path: Path | None = None,
+) -> int:
+    """Apply a batch of telemetry/request events to ``model-profiles.json`` in one write.
+
+    Non-request events and non-2xx requests are skipped without touching disk.
+    Designed to run on the telemetry recorder's background flush thread so
+    request handlers never perform profile file I/O on the event loop.
+    """
+    qualified: list[tuple[str, str, Mapping[str, Any]]] = []
+    for obs in observations:
+        event_type = obs.get("type")
+        if event_type is not None and event_type != "request":
+            continue
+        model_id = obs.get("model_id")
+        pool = _profile_pool(obs.get("pool"))
+        status = obs.get("status")
+        if not isinstance(model_id, str) or not model_id or not pool:
+            continue
+        if isinstance(status, bool) or not isinstance(status, int) or not (200 <= status < 300):
+            continue
+        qualified.append((model_id, pool, obs))
+    if not qualified:
+        return 0
+
+    target = path or profiles_path()
+    try:
+        from muse.core.catalog_store import read_catalog_snapshot
+        catalog: Mapping[str, Any] | None = read_catalog_snapshot()
+    except Exception:  # noqa: BLE001
+        catalog = None
+    stamps: dict[tuple[str, str], dict[str, Any]] = {}
+    for model_id, pool, _ in qualified:
+        pair = (model_id, pool)
+        if pair not in stamps:
+            stamps[pair] = measured_under(model_id, pool, catalog=catalog)
+    now_iso = _iso_now()
+
+    with _LOCK:
+        data = {m: {p: dict(v) for p, v in ps.items()} for m, ps in _read_raw_locked(target).items()}
+        for model_id, pool, obs in qualified:
+            _apply_request_observation(
+                data,
+                model_id=model_id,
+                pool=pool,
+                cold=obs.get("cold"),
+                load_ms=obs.get("load_ms"),
+                forward_ms=obs.get("forward_ms"),
+                latency_ms=obs.get("latency_ms"),
+                peak_vram_gb=obs.get("peak_vram_gb"),
+                solo_gpu=bool(obs.get("solo_gpu", False)),
+                stamp=stamps[(model_id, pool)],
+                now_iso=now_iso,
+            )
+        _write_raw_locked(target, data)
+    return len(qualified)
+
+
 def record_request_observation(
     *,
     model_id: str,
@@ -377,37 +503,20 @@ def record_request_observation(
     path: Path | None = None,
 ) -> None:
     """Update durable profile stats from one completed 2xx inference trace."""
-    if not model_id or not pool or not (200 <= int(status) < 300):
-        return
-    target = path or profiles_path()
-    stamp = measured_under(model_id, pool)
-    with _LOCK:
-        data = {m: {p: dict(v) for p, v in ps.items()} for m, ps in _read_raw_locked(target).items()}
-        entry = _restamp(data.setdefault(model_id, {}).setdefault(pool, {}), stamp)
-        entry["samples"] = int(entry.get("samples") or 0) + 1
-        if cold is True:
-            entry["cold_samples"] = int(entry.get("cold_samples") or 0) + 1
-            if (lm := _finite_pos(load_ms)) is not None:
-                entry["cold_load_ms"] = round(lm, 1)
-            if (lt := _finite_pos(latency_ms)) is not None:
-                entry["cold_total_ms"] = round(lt, 1)
-        elif cold is False:
-            entry["hot_samples"] = int(entry.get("hot_samples") or 0) + 1
-            sample_ms = _finite_pos(forward_ms) or _finite_pos(latency_ms)
-            if sample_ms is not None:
-                recent = list(entry.get("_recent_hot_ms") or [])
-                recent.append(sample_ms)
-                entry["_recent_hot_ms"] = recent[-_MAX_HOT_WINDOW:]
-                _recompute_hot_stats(entry)
-        if pool == "cuda" and (pv := _finite_pos(peak_vram_gb)) is not None:
-            if solo_gpu:
-                entry["actual_vram_gb"] = round(pv, 2)
-                entry["peak_vram_gb"] = round(pv, 2)
-            elif entry.get("peak_vram_gb") is None:
-                entry["peak_vram_gb"] = round(pv, 2)
-        entry["source"] = "live"
-        entry["updated_at"] = _iso_now()
-        _write_raw_locked(target, data)
+    record_request_observations(
+        [{
+            "model_id": model_id,
+            "pool": pool,
+            "status": int(status),
+            "cold": cold,
+            "load_ms": load_ms,
+            "forward_ms": forward_ms,
+            "latency_ms": latency_ms,
+            "peak_vram_gb": peak_vram_gb,
+            "solo_gpu": solo_gpu,
+        }],
+        path=path,
+    )
 
 
 def sync_profiles_from_sources(
