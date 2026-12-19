@@ -9,7 +9,8 @@ from contextlib import asynccontextmanager
 import pytest
 
 from muse.cli_impl.queueing import (
-    CapacityNotifier, ConcurrencyGate, QueueFull, QueueTimeout,
+    CapacityNotifier, CapacityWaiter, ConcurrencyGate, QueueFull, QueueTimeout,
+    WaiterHandle,
 )
 
 
@@ -554,9 +555,19 @@ class TestConcurrencyGateCrossThreadReads:
 
 
 class TestCapacityNotifier:
+    def test_capacity_waiter_defaults(self):
+        before = time.monotonic()
+        w = CapacityWaiter(model_id="m")
+        after = time.monotonic()
+        assert w.model_id == "m"
+        assert w.required_gb is None
+        assert w.priority == 0
+        assert before <= w.enqueued_at <= after
+
     async def test_arm_then_notify_wakes(self):
         n = CapacityNotifier()
         with n.arm_waiter("m") as h:
+            assert isinstance(h, WaiterHandle)
             assert not h.is_woken
             n.notify(loaded_models={"m"})  # same loop here
             await asyncio.wait_for(h.wait(), timeout=1)
@@ -576,6 +587,99 @@ class TestCapacityNotifier:
         with n.arm_waiter("m") as h:
             await asyncio.to_thread(n.notify, loaded_models={"m"})
             await asyncio.wait_for(h.wait(), timeout=1)
+
+    async def test_notify_broadcasts_to_all_armed_waiters(self):
+        n = CapacityNotifier()
+        with (
+            n.arm_waiter("model-a", required_gb=8.0, priority=10) as ha1,
+            n.arm_waiter("model-a", required_gb=8.0, priority=0) as ha2,
+            n.arm_waiter("model-b", required_gb=2.0, priority=-5) as hb,
+        ):
+            n.notify(loaded_models=(m for m in ["model-a"]), free_gb=0.0)
+            assert ha1.is_woken and ha2.is_woken and hb.is_woken
+            assert n._waiters == {}
+            await ha1.wait(timeout=0.0)
+            await ha2.wait(timeout=0.0)
+            await hb.wait(timeout=0.0)
+
+    async def test_waiter_armed_after_notify_waits_for_next_broadcast(self):
+        n = CapacityNotifier()
+        with n.arm_waiter("first") as h1:
+            n.notify()
+            assert h1.is_woken
+            with n.arm_waiter("second") as h2:
+                assert not h2.is_woken
+                with pytest.raises(asyncio.TimeoutError):
+                    await h2.wait(timeout=0.0)
+                n.notify()
+                assert h2.is_woken
+                await h2.wait(timeout=0.0)
+
+    async def test_handle_lifecycle_clock_close_and_timeout(self):
+        now = [50.0]
+        n = CapacityNotifier(clock=lambda: now[0])
+        with n.arm_waiter("a", required_gb=4.0, priority=2) as h1:
+            assert h1.model_id == "a"
+            assert h1.required_gb == 4.0
+            assert h1.priority == 2
+            assert h1.enqueued_at == 50.0
+            with pytest.raises(asyncio.TimeoutError):
+                await h1.wait(timeout=0.0)
+            assert id(h1) in n._waiters
+
+            async with n.arm_waiter("b", enqueued_at=12.5) as h2:
+                assert h2.enqueued_at == 12.5
+                assert len(n._waiters) == 2
+            assert len(n._waiters) == 1
+        assert n._waiters == {}
+
+        # Idempotent close and wait-after-close guard.
+        h1.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            await h1.wait(timeout=0.1)
+
+    async def test_cancelled_task_on_wakeup_tick_does_not_block_other_waiters(self):
+        n = CapacityNotifier()
+        a_parked = asyncio.Event()
+        b_parked = asyncio.Event()
+        b_woken = asyncio.Event()
+
+        async def waiter_a():
+            with n.arm_waiter("a", priority=5) as h:
+                a_parked.set()
+                await h.wait(timeout=5.0)
+
+        async def waiter_b():
+            with n.arm_waiter("b", priority=0) as h:
+                b_parked.set()
+                await h.wait(timeout=5.0)
+                b_woken.set()
+
+        ta = asyncio.create_task(waiter_a())
+        tb = asyncio.create_task(waiter_b())
+        await a_parked.wait()
+        await b_parked.wait()
+
+        n.notify()
+        ta.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ta
+
+        await asyncio.wait_for(tb, timeout=1.0)
+        assert b_woken.is_set()
+        assert n._waiters == {}
+
+    def test_notify_after_loop_closed_is_noop(self):
+        n = CapacityNotifier()
+        loop = asyncio.new_event_loop()
+        try:
+            async def arm():
+                n.arm_waiter("m")
+
+            loop.run_until_complete(arm())
+        finally:
+            loop.close()
+        n.notify(loaded_models={"m"}, free_gb=4.0)
 
 
 class TestConfigRows:

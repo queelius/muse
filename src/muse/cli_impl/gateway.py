@@ -2509,10 +2509,10 @@ async def _acquire_with_capacity_wait(
     """Retry one acquire attempt around capacity waits (spec 2026-07-08).
 
     `acquire_once` is a zero-arg async callable (the coalesced acquire).
-    Each attempt arms a waiter `(model_id, required_gb, priority)` with the
-    CapacityNotifier BEFORE trying, so no wakeup is missed; wakeups prefer
-    resident and zero-eviction co-resident models (with aging for competing
-    evictors). `deadline` None (a batch step) waits without a limit.
+    Each attempt arms a waiter with the CapacityNotifier BEFORE trying, so
+    no wakeup is missed; `notify()` broadcasts to every parked waiter so
+    each re-checks capacity cleanly. `deadline` None (a batch step) waits
+    without a limit.
     """
     waited_seconds = 0.0
     while True:

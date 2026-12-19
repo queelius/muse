@@ -399,40 +399,19 @@ class CapacityWaiter:
     enqueued_at: float = field(default_factory=time.monotonic)
 
 
-class _DispatchBatch:
-    """Tracks a group of waiters woken together for one model on a notify()."""
-
-    __slots__ = ("woken_remaining", "any_consumed", "loaded_models", "free_gb")
-
-    def __init__(
-        self,
-        count: int,
-        loaded_models: frozenset[str] | None,
-        free_gb: float | None,
-    ) -> None:
-        self.woken_remaining = count
-        self.any_consumed = False
-        self.loaded_models = loaded_models
-        self.free_gb = free_gb
-
-
 class WaiterHandle:
-    """Armed locality waiter handle returned by CapacityNotifier.arm_waiter().
+    """Armed waiter handle returned by ``CapacityNotifier.arm_waiter()``.
 
     Arm BEFORE attempting acquire to preserve the missed-wakeup-free invariant,
     and always clean up via ``with notifier.arm_waiter(...) as handle:`` or
-    ``handle.close()`` so timed-out or cancelled waiters are never leaked and
-    unused wakeups are re-dispatched to remaining parked waiters.
+    ``handle.close()`` so timed-out or cancelled waiters are never leaked.
     """
 
     def __init__(self, notifier: CapacityNotifier, waiter: CapacityWaiter) -> None:
         self._notifier = notifier
         self.waiter = waiter
         self._event = asyncio.Event()
-        self._woken = False
-        self._consumed = False
         self._closed = False
-        self._batch: _DispatchBatch | None = None
 
     @property
     def model_id(self) -> str:
@@ -452,21 +431,10 @@ class WaiterHandle:
 
     @property
     def is_woken(self) -> bool:
-        return self._woken
+        return self._event.is_set()
 
-    def _wake(self, batch: _DispatchBatch) -> None:
-        self._woken = True
-        self._batch = batch
+    def _wake(self) -> None:
         self._event.set()
-
-    def _mark_consumed(self) -> None:
-        with self._notifier._mutex:
-            if self._consumed:
-                return
-            self._consumed = True
-            if self._batch is not None:
-                self._batch.any_consumed = True
-                self._batch.woken_remaining = max(0, self._batch.woken_remaining - 1)
 
     async def wait(self, timeout: float | None = None) -> None:
         """Wait until woken by the notifier or ``timeout`` seconds elapse.
@@ -474,23 +442,23 @@ class WaiterHandle:
         If already woken before ``wait()`` is called, returns immediately even
         when ``timeout <= 0`` (missed-wakeup-free).
         """
-        if self._closed and not self._woken:
+        if self._closed and not self._event.is_set():
             raise RuntimeError("WaiterHandle is closed")
-        if not self._event.is_set():
-            if timeout is not None:
-                if timeout <= 0:
-                    raise asyncio.TimeoutError()
-                await asyncio.wait_for(self._event.wait(), timeout=timeout)
-            else:
-                await self._event.wait()
-        self._mark_consumed()
+        if self._event.is_set():
+            return
+        if timeout is not None:
+            if timeout <= 0:
+                raise asyncio.TimeoutError()
+            await asyncio.wait_for(self._event.wait(), timeout=timeout)
+        else:
+            await self._event.wait()
 
     def close(self) -> None:
-        """Unregister this waiter and re-dispatch if its wakeup went unused."""
+        """Unregister this waiter."""
         if self._closed:
             return
         self._closed = True
-        self._notifier._on_waiter_closed(self)
+        self._notifier._remove_waiter(self)
 
     def __enter__(self) -> WaiterHandle:
         return self
@@ -506,19 +474,13 @@ class WaiterHandle:
 
 
 class CapacityNotifier:
-    """Capacity wakeup coordinator, threadsafe on the fire side.
+    """Broadcast capacity wakeup coordinator, threadsafe on the fire side.
 
     Waiter protocol (missed-wakeup-free):
-       - ``with notifier.arm_waiter(model_id, required_gb=..., priority=...) as h:``
-       - attempt acquire; on retryable capacity failure: ``await h.wait(timeout)``
-       - ``notify(loaded_models=..., free_gb=...)`` wakes waiters in three tiers:
-         * Tier 0 (resident): all waiters for models already in ``loaded_models``
-         * Tier 1 (co-resident fit): models fitting within ``free_gb`` without
-           eviction (smaller, then older first)
-         * Tier 2 (eviction): single winning model by anti-starvation age
-           (``age >= starvation_seconds``) then locality score
-           ``count*10 + max_priority*5 + oldest_age*0.5``; skipped on a tick
-           where Tier 0/1 woke waiters unless a Tier 2 waiter is starved.
+      - ``with notifier.arm_waiter(model_id, ...) as h:``
+      - attempt acquire; on retryable capacity failure: ``await h.wait(timeout)``
+      - ``notify()`` broadcasts to every currently-armed waiter so each
+        re-checks capacity cleanly and either proceeds or re-arms.
 
     ``notify()`` may be called from any thread (the director's release /
     eviction paths). Before any waiter has captured a loop, ``notify()`` is a
@@ -531,9 +493,9 @@ class CapacityNotifier:
         clock: Callable[[], float] = time.monotonic,
         starvation_seconds: float = 30.0,
     ) -> None:
+        del starvation_seconds
         self._loop: asyncio.AbstractEventLoop | None = None
         self._clock = clock
-        self._starvation_seconds = float(starvation_seconds)
         self._mutex = threading.Lock()
         self._waiters: dict[int, WaiterHandle] = {}
 
@@ -545,7 +507,7 @@ class CapacityNotifier:
         priority: int = 0,
         enqueued_at: float | None = None,
     ) -> WaiterHandle:
-        """Register a locality-aware waiter BEFORE attempting acquire."""
+        """Register a waiter BEFORE attempting acquire."""
         self._loop = asyncio.get_running_loop()
         waiter = CapacityWaiter(
             model_id=model_id,
@@ -564,163 +526,32 @@ class CapacityNotifier:
         loaded_models: Iterable[str] | None = None,
         free_gb: float | None = None,
     ) -> None:
+        """Broadcast to every armed waiter that capacity may have freed."""
+        del loaded_models, free_gb
         loop = self._loop
         if loop is None:
             return
-        loaded_set = frozenset(loaded_models) if loaded_models is not None else None
-        free = float(free_gb) if free_gb is not None else None
-
-        def _fire() -> None:
-            self._dispatch_waiters(loaded_set, free)
-
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
         if running is loop:
-            _fire()
+            self._wake_all()
         else:
             try:
-                loop.call_soon_threadsafe(_fire)
+                loop.call_soon_threadsafe(self._wake_all)
             except RuntimeError:
                 pass  # loop closed during shutdown; nothing to wake
 
-    def _remove_waiter_locked(self, handle: WaiterHandle) -> bool:
-        return self._waiters.pop(id(handle), None) is not None
-
-    def _select_tier2_winner(
-        self,
-        by_model: dict[str, list[WaiterHandle]],
-        now: float,
-        *,
-        starved_only: bool,
-    ) -> str | None:
-        starved_candidates: list[tuple[float, float, str]] = []
-        scored_candidates: list[tuple[float, float, str]] = []
-
-        for mid, handles in by_model.items():
-            queued_count = len(handles)
-            max_priority = max(h.waiter.priority for h in handles)
-            oldest_enqueued_at = min(h.waiter.enqueued_at for h in handles)
-            oldest_age = max(0.0, now - oldest_enqueued_at)
-            score = (
-                (queued_count * 10.0)
-                + (max_priority * 5.0)
-                + (oldest_age * 0.5)
-            )
-            if (now - oldest_enqueued_at) >= self._starvation_seconds:
-                starved_candidates.append((oldest_enqueued_at, -score, mid))
-            elif not starved_only:
-                scored_candidates.append((-score, oldest_enqueued_at, mid))
-
-        if starved_candidates:
-            starved_candidates.sort()
-            return starved_candidates[0][2]
-        if starved_only or not scored_candidates:
-            return None
-        scored_candidates.sort()
-        return scored_candidates[0][2]
-
-    def _dispatch_waiters(
-        self,
-        loaded_models: frozenset[str] | None,
-        free_gb: float | None,
-    ) -> None:
+    def _wake_all(self) -> None:
         with self._mutex:
             if not self._waiters:
                 return
-            parked = list(self._waiters.values())
+            waiters = list(self._waiters.values())
+            self._waiters.clear()
+        for handle in waiters:
+            handle._wake()
 
-            by_model: dict[str, list[WaiterHandle]] = {}
-            for handle in parked:
-                by_model.setdefault(handle.waiter.model_id, []).append(handle)
-
-            woken_by_model: dict[str, list[WaiterHandle]] = {}
-
-            # Tier 0: Resident models (zero eviction)
-            if loaded_models is not None:
-                for mid in list(by_model):
-                    if mid in loaded_models:
-                        woken_by_model[mid] = by_model.pop(mid)
-
-            # Tier 1: Co-resident fit (zero eviction, smaller then older first)
-            if free_gb is not None and free_gb >= 0.0 and by_model:
-                candidates: list[tuple[float, float, str]] = []
-                for mid, handles in by_model.items():
-                    reqs = [
-                        h.waiter.required_gb
-                        for h in handles
-                        if h.waiter.required_gb is not None
-                    ]
-                    if not reqs:
-                        continue
-                    req_gb = max(0.0, max(reqs))
-                    if req_gb <= free_gb + 1e-9:
-                        oldest = min(h.waiter.enqueued_at for h in handles)
-                        candidates.append((req_gb, oldest, mid))
-                candidates.sort()
-                budget_gb = free_gb
-                for req_gb, _oldest, mid in candidates:
-                    if req_gb <= budget_gb + 1e-9:
-                        woken_by_model[mid] = by_model.pop(mid)
-                        budget_gb -= req_gb
-
-            # Tier 2: Requires eviction (locality + aging anti-starvation)
-            if by_model:
-                now = self._clock()
-                winner = self._select_tier2_winner(
-                    by_model, now, starved_only=bool(woken_by_model),
-                )
-                if winner is not None:
-                    woken_by_model[winner] = by_model.pop(winner)
-
-            batches: list[tuple[_DispatchBatch, list[WaiterHandle]]] = []
-            for handles in woken_by_model.values():
-                for h in handles:
-                    self._remove_waiter_locked(h)
-                batches.append((
-                    _DispatchBatch(len(handles), loaded_models, free_gb),
-                    handles,
-                ))
-
-        for batch, handles in batches:
-            for h in handles:
-                h._wake(batch)
-
-    def _on_waiter_closed(self, handle: WaiterHandle) -> None:
-        should_redispatch = False
-        batch_loaded: frozenset[str] | None = None
-        batch_free: float | None = None
+    def _remove_waiter(self, handle: WaiterHandle) -> None:
         with self._mutex:
-            self._remove_waiter_locked(handle)
-            batch = handle._batch
-            if batch is not None and not handle._consumed:
-                batch.woken_remaining = max(0, batch.woken_remaining - 1)
-                if (
-                    batch.woken_remaining == 0
-                    and not batch.any_consumed
-                    and bool(self._waiters)
-                ):
-                    should_redispatch = True
-                    batch_loaded = batch.loaded_models
-                    batch_free = batch.free_gb
-
-        if not should_redispatch:
-            return
-
-        loop = self._loop
-        if loop is None:
-            return
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        if running is loop:
-            self._dispatch_waiters(batch_loaded, batch_free)
-        else:
-            try:
-                loop.call_soon_threadsafe(
-                    self._dispatch_waiters, batch_loaded, batch_free,
-                )
-            except RuntimeError:
-                pass
+            self._waiters.pop(id(handle), None)

@@ -629,7 +629,7 @@ class TestGatewaySharedQueue:
         assert r.json()["error"]["code"] == "queue_timeout"
         await app.state.batch_runner.shutdown()
 
-    async def test_batch_step_and_direct_request_ordered_by_one_queue(
+    async def test_batch_step_and_direct_request_share_one_queue(
         self, gateway_env, monkeypatch,
     ):
         from muse.cli_impl.gateway import build_gateway
@@ -642,7 +642,7 @@ class TestGatewaySharedQueue:
         runner = app.state.batch_runner
         try:
             async with _client(app) as c:
-                # The direct request parks first (older), at priority 0.
+                # The direct request parks first, at priority 0.
                 direct = asyncio.create_task(c.post(
                     "/v1/audio/speech", json={"model": "model-b", "input": "y"}))
                 await _wait_until(lambda: _parked(state) == [("model-b", 0)])
@@ -654,14 +654,15 @@ class TestGatewaySharedQueue:
                 await _wait_until(
                     lambda: _parked(state) == [("model-a", 9), ("model-b", 0)])
 
-                # Room for one cold model: the shared queue's rule picks the
-                # higher-priority waiter, the batch step.
-                capacity.allowed.update({"model-a", "model-b"})
+                # Broadcast wakes both waiters: model-a is admitted while
+                # model-b re-checks capacity and stays parked cleanly.
+                capacity.allowed.add("model-a")
                 state.capacity_notifier.notify(loaded_models=[], free_gb=0.0)
                 await _wait_until(lambda: batch.is_terminal)
+                await _wait_until(lambda: _parked(state) == [("model-b", 0)])
                 assert capacity.served == ["model-a"]
-                assert _parked(state) == [("model-b", 0)]
 
+                capacity.allowed.add("model-b")
                 state.capacity_notifier.notify(loaded_models=[], free_gb=0.0)
                 assert (await direct).status_code == 200
                 assert capacity.served == ["model-a", "model-b"]
