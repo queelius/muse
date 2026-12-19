@@ -208,16 +208,6 @@ def test_cpu_models_are_unaffected():
     assert director.loaded["c"].pool == "cpu"
 
 
-def test_oom_recovery_evicts_on_the_requesters_card():
-    probe = CardsProbe({"cuda:0": 1.0, "cuda:1": 1.0})
-    director, disabled = _director(probe, POOLS[:2])
-    _resident(director, probe, "req", "cuda:1", 4.0, port=9001, refcount=1)
-    _resident(director, probe, "idle0", "cuda:0", 4.0, port=9002)
-    _resident(director, probe, "idle1", "cuda:1", 4.0, port=9003)
-    assert director.evict_one_idle_sibling("req", pool="cuda") == "idle1"
-    assert disabled == ["idle1"]
-
-
 def test_measurements_stay_keyed_cuda():
     probe = CardsProbe({"cuda:0": 20.0, "cuda:1": 20.0})
     director, _ = _director(probe, POOLS[:2])

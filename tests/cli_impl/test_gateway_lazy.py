@@ -1861,57 +1861,48 @@ class TestColdLoadCoalescing:
         assert state.director.acquire.call_count == 1   # NO retry herd
 
 
-async def test_cancel_during_oom_retry_releases_concurrency_slot():
-    import asyncio
-    import threading
+async def test_worker_cuda_oom_returned_directly_without_retry_or_eviction():
+    """Worker 503 cuda_oom surfaces directly with retryable=True; gateway does
+    not retry server-side or evict sibling models."""
+    import json
 
-    from fastapi.responses import JSONResponse
     from muse.cli_impl.gateway import _route_via_director
+    from muse.cli_impl.load_director import LoadDirector
     from muse.cli_impl.queueing import ConcurrencyGate
+    from muse.core.errors import gateway_error
+
+    assert not hasattr(LoadDirector, "evict_one_idle_sibling")
 
     state = _make_state_with_director()
     state.concurrency_gate = ConcurrencyGate()
-    retry_started = threading.Event()
-    finish_retry = threading.Event()
-    released = threading.Event()
-    first = True
-
-    def acquire(model, *, manifest):
-        nonlocal first
-        if first:
-            first = False
-        else:
-            retry_started.set()
-            assert finish_retry.wait(10)
-        return 9001
-
-    def release(model):
-        if finish_retry.is_set():
-            released.set()
+    forward_calls = 0
 
     async def forward(*args, release, **kwargs):
+        nonlocal forward_calls
+        forward_calls += 1
         release()
-        return JSONResponse({"error": {"code": "cuda_oom"}}, status_code=503)
+        return gateway_error(
+            503, "cuda_oom",
+            "GPU out of memory; try again or reduce request size",
+        )
 
-    state.director.acquire.side_effect = acquire
-    state.director.release.side_effect = release
-    state.director.evict_one_idle_sibling.return_value = "sibling"
     manifest = _manifest()
     manifest["capabilities"]["max_concurrency"] = 1
     with _patch_get_manifest(manifest), patch("muse.cli_impl.gateway._forward", new=forward):
-        task = asyncio.create_task(_route_via_director(
+        resp = await _route_via_director(
             MagicMock(), "v1/audio/speech", "fake-model", state, 1.0,
-        ))
-        try:
-            assert await asyncio.to_thread(retry_started.wait, 5)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert await state.concurrency_gate.acquire_slot("fake-model", 1, deadline=0.0)
-            state.concurrency_gate.release_slot("fake-model")
-        finally:
-            finish_retry.set()
-        assert await asyncio.to_thread(released.wait, 5)
+        )
+
+    assert resp.status_code == 503
+    body = json.loads(resp.body)
+    assert body["error"]["code"] == "cuda_oom"
+    assert body["error"]["retryable"] is True
+    assert forward_calls == 1
+    state.director.acquire.assert_called_once()
+    state.director.release.assert_called_once_with("fake-model")
+    assert state.concurrency_gate.depth("fake-model") == 0
+    assert await state.concurrency_gate.acquire_slot("fake-model", 1, deadline=0.0)
+    state.concurrency_gate.release_slot("fake-model")
 
 
 def test_hot_preparations_survive_unrelated_model_catalog_write():

@@ -162,14 +162,14 @@ class LoadEntry:
 
 @dataclass
 class DecisionLogEntry:
-    """One load or evict decision, surfaced in /v1/admin/memory.
+    """One load or evict decision recorded in ``LoadDirector.recent_decisions``.
 
     `timestamp` is wall-clock seconds (time.time(), not monotonic) so
-    the admin endpoint can render an ISO string for humans. The deque
-    holding these is capped at maxlen=20 by LoadDirector.
+    diagnostics can render an ISO string for humans. The deque holding
+    these is capped at maxlen=20 by LoadDirector.
 
-    `evicted` is always a list (possibly empty) so the wire shape is
-    uniform across load and evict actions.
+    `evicted` is always a list (possibly empty) so the shape is uniform
+    across load and evict actions.
     """
     timestamp: float
     model_id: str
@@ -789,66 +789,6 @@ class LoadDirector:
                 keep_blocked=False,
                 was_blocked=False,
             )
-
-    def evict_one_idle_sibling(
-        self,
-        exclude_model_id: str,
-        *,
-        pool: str = "cuda",
-        reason: str = "oom_recovery",
-    ) -> str | None:
-        """Evict the least-recently-used idle sibling model in ``pool``.
-
-        Used by the gateway when a live worker reports a transient ``cuda_oom``
-        503: freeing one idle sibling worker's VRAM allows a single clean retry
-        without disturbing any in-flight model (``refcount > 0``). Returns the
-        evicted ``model_id``, or ``None`` if no idle sibling exists or teardown
-        failed.
-        """
-        claim: ModelEviction | None = None
-        with self.lock:
-            requester = self.loaded.get(exclude_model_id)
-            if pool == "cuda" and requester is not None and is_gpu_pool(requester.pool):
-                # A CUDA OOM is local to the requester's card.
-                pool = requester.pool
-            busy_ports = self._busy_worker_ports_locked()
-            victim_entry = min((
-                entry for mid, entry in self.loaded.items()
-                if mid != exclude_model_id
-                and entry.pool == pool
-                and entry.worker_port not in busy_ports
-                and mid not in self._blocked_models
-                and mid not in self._evicting
-            ), key=lambda entry: entry.last_touched_at, default=None)
-            if victim_entry is None:
-                return None
-            victim_id = victim_entry.model_id
-            claim = self._begin_eviction_locked(
-                victim_id,
-                entry=victim_entry,
-                reason=reason,
-                keep_blocked=False,
-                was_blocked=False,
-            )
-
-        err: BaseException | None = None
-        try:
-            self.disable_fn(claim.model_id)
-        except BaseException as exc:  # noqa: BLE001
-            err = exc
-            if isinstance(exc, Exception):
-                logger.warning(
-                    "oom-recovery eviction of %r failed: %s",
-                    claim.model_id, exc,
-                )
-            self.finish_eviction(claim, success=False, error=err)
-            if not isinstance(exc, Exception):
-                raise
-            return None
-
-        self.release_eviction_reservation(claim)
-        self.finish_eviction(claim, success=True)
-        return claim.model_id
 
     def _begin_eviction_locked(
         self,
