@@ -125,3 +125,84 @@ def test_default_constructor_loads_from_disk():
     with patch("muse.core.resolvers_hf.discover_hf_plugins", return_value=[]) as mock_discover:
         HFResolver()
     mock_discover.assert_called_once()
+
+
+def test_resolve_raises_ambiguous_error_on_same_priority_conflict():
+    """install-4: multiple matches at the same priority fail asking for --modality."""
+    p_a = _make_plugin(
+        "a/first", priority=110, sniff_returns=True,
+        resolve_returns=ResolvedModel(
+            manifest={"model_id": "a", "hf_repo": "org/repo", "revision": "a" * 40},
+            backend_path="a:B",
+            download=lambda root: root,
+        ),
+    )
+    p_b = _make_plugin(
+        "b/second", priority=110, sniff_returns=True,
+        resolve_returns=ResolvedModel(
+            manifest={"model_id": "b", "hf_repo": "org/repo", "revision": "a" * 40},
+            backend_path="b:B",
+            download=lambda root: root,
+        ),
+    )
+    resolver = HFResolver(plugins=[p_a, p_b])
+    fake_info = MagicMock(sha="a" * 40)
+    with patch.object(resolver._api, "repo_info", return_value=fake_info):
+        with pytest.raises(ResolverError) as exc:
+            resolver.resolve("hf://org/repo")
+        msg = str(exc.value)
+        assert "a/first" in msg and "b/second" in msg and "--modality" in msg
+        p_a["sniff"].assert_called_once_with(fake_info)
+        p_b["sniff"].assert_called_once_with(fake_info)
+
+        # Passing --modality resolves the conflict deterministically.
+        resolved = resolver.resolve("hf://org/repo", modality="b/second")
+        assert resolved.manifest["model_id"] == "b"
+
+
+def test_dynamic_plugins_reload_when_modality_dirs_change(tmp_path, monkeypatch):
+    """install-5: default HFResolver() refreshes plugins when modality_dirs() changes."""
+    dir_a = tmp_path / "base"
+    dir_b = tmp_path / "pkg"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    active_dirs = [dir_a]
+    monkeypatch.setattr("muse.core.resolvers_hf.modality_dirs", lambda: list(active_dirs))
+
+    resolver = HFResolver()
+    with pytest.raises(ResolverError, match="no HF plugin for modality"):
+        resolver.resolve("hf://org/repo", modality="custom/demo")
+
+    # Simulate installing a package modality that ships hf.py.
+    mod_dir = dir_b / "custom_demo"
+    mod_dir.mkdir()
+    (mod_dir / "__init__.py").write_text('MODALITY = "custom/demo"\n')
+    (mod_dir / "hf.py").write_text(
+        'from pathlib import Path\n'
+        'from muse.core.resolvers import ResolvedModel, SearchResult\n'
+        'HF_PLUGIN = {\n'
+        '    "modality": "custom/demo",\n'
+        '    "runtime_path": "custom:Model",\n'
+        '    "pip_extras": (),\n'
+        '    "system_packages": (),\n'
+        '    "priority": 110,\n'
+        '    "sniff": lambda info: "custom-demo" in (getattr(info, "tags", None) or []),\n'
+        '    "resolve": lambda repo_id, variant, info: ResolvedModel(\n'
+        '        manifest={"model_id": "demo", "modality": "custom/demo", "hf_repo": repo_id, "revision": info.sha},\n'
+        '        backend_path="custom:Model",\n'
+        '        download=lambda root: Path(root),\n'
+        '    ),\n'
+        '    "search": lambda api, query, **kw: iter([SearchResult(\n'
+        '        uri="hf://org/demo", model_id="demo", modality="custom/demo",\n'
+        '        size_gb=None, downloads=1, license=None, description="demo",\n'
+        '    )]),\n'
+        '}\n'
+    )
+    active_dirs.append(dir_b)
+
+    fake_info = MagicMock(sha="a" * 40, tags=["custom-demo"], siblings=[])
+    with patch.object(resolver._api, "repo_info", return_value=fake_info):
+        resolved = resolver.resolve("hf://org/demo")
+    assert resolved.manifest["modality"] == "custom/demo"
+    rows = list(resolver.search("demo", modality="custom/demo"))
+    assert [r.modality for r in rows] == ["custom/demo"]

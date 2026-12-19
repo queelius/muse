@@ -18,6 +18,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 import inspect
 import logging
+from pathlib import Path
+import threading
 import time
 from typing import Iterable
 
@@ -180,14 +182,37 @@ _REPO_INFO_MAX_ATTEMPTS = 3
 _REPO_INFO_BACKOFF_BASE = 0.5  # seconds; exponential (0.5, 1.0, ...)
 
 
+def _hf_plugins_state_key(dirs: tuple[Path, ...]) -> tuple:
+    """Cache key over `modality_dirs()` and each discovered `*/hf.py` file."""
+    files: list[tuple[str, int, int]] = []
+    for directory in dirs:
+        if not directory or not directory.is_dir():
+            continue
+        try:
+            subdirs = sorted(directory.iterdir())
+        except OSError:
+            continue
+        for sub in subdirs:
+            if not sub.is_dir() or sub.name.startswith("_"):
+                continue
+            hf_py = sub / "hf.py"
+            try:
+                st = hf_py.stat()
+            except OSError:
+                continue
+            files.append((str(hf_py), st.st_mtime_ns, st.st_size))
+    return (dirs, tuple(files))
+
+
 class HFResolver(Resolver):
     """Resolver for hf:// URIs.
 
     Plugin-based dispatch: each modality contributes a hf.py exporting an
     HF_PLUGIN dict (see docs/HF_PLUGINS.md). On resolve, plugins are
-    iterated in (priority, modality) order; first sniff to return True
-    wins. On search, plugins are filtered by modality (or all consulted
-    when no filter).
+    evaluated by ascending priority tier; a unique match in the highest-
+    specificity tier wins, while multiple matches at the same priority
+    raise an ambiguous-modality error asking for `--modality`. On search,
+    plugins are filtered by modality (or all consulted when no filter).
     """
 
     scheme = "hf"
@@ -195,9 +220,64 @@ class HFResolver(Resolver):
 
     def __init__(self, plugins: list[dict] | None = None) -> None:
         self._api = HfApi()
-        self._plugins = plugins if plugins is not None else discover_hf_plugins(
-            modality_dirs()
-        )
+        self._explicit_plugins = plugins
+        self._plugins_lock = threading.Lock()
+        self._cached_plugins_key: tuple | None = None
+        self._cached_plugins: list[dict] = []
+        if plugins is None:
+            self._active_plugins()
+
+    def _active_plugins(self) -> list[dict]:
+        """Current HF plugins, refreshed when `modality_dirs()` or `hf.py` changes."""
+        if self._explicit_plugins is not None:
+            return self._explicit_plugins
+        dirs = tuple(modality_dirs())
+        key = _hf_plugins_state_key(dirs)
+        with self._plugins_lock:
+            if self._cached_plugins_key != key:
+                self._cached_plugins = discover_hf_plugins(list(dirs))
+                self._cached_plugins_key = key
+            return list(self._cached_plugins)
+
+    @property
+    def _plugins(self) -> list[dict]:
+        return self._active_plugins()
+
+    @staticmethod
+    def _select_plugin(repo_id: str, info, candidates: list[dict]) -> dict:
+        """Select the unique plugin in the highest-specificity matching tier.
+
+        Plugins are grouped by ascending priority number. Within one priority
+        tier, every plugin's sniff is evaluated so same-priority conflicts
+        fail cleanly asking for `--modality` instead of silently picking the
+        alphabetically first modality. Once a tier produces a unique match,
+        lower-specificity fallback tiers (e.g. priority 200 catch-alls) are
+        not consulted.
+        """
+        ordered = sorted(candidates, key=lambda p: p.get("priority", 100))
+        idx = 0
+        while idx < len(ordered):
+            tier_priority = ordered[idx].get("priority", 100)
+            tier: list[dict] = []
+            while (
+                idx < len(ordered)
+                and ordered[idx].get("priority", 100) == tier_priority
+            ):
+                tier.append(ordered[idx])
+                idx += 1
+            matched = [plugin for plugin in tier if plugin["sniff"](info)]
+            if len(matched) == 1:
+                return matched[0]
+            if len(matched) > 1:
+                claimed = ", ".join(
+                    sorted(str(plugin.get("modality", "?")) for plugin in matched)
+                )
+                raise ResolverError(
+                    f"ambiguous modality for {repo_id!r}: multiple plugins matched "
+                    f"at priority {tier_priority} ({claimed}); pass --modality <tag> "
+                    f"to choose one"
+                )
+        raise ResolverError(_undecided_message(repo_id, info, candidates))
 
     def _repo_info(self, repo_id: str, *, revision: str | None = None):
         """Fetch Hub repo metadata, resilient to transient failures.
@@ -269,12 +349,13 @@ class HFResolver(Resolver):
         scheme, repo_id, variant = parse_uri(uri)
         if scheme != "hf":
             raise ResolverError(f"HFResolver cannot resolve scheme {scheme!r}")
+        active_plugins = self._active_plugins()
         candidates = [
-            plugin for plugin in self._plugins
+            plugin for plugin in active_plugins
             if modality is None or plugin["modality"] == modality
         ]
         if not candidates:
-            supported = sorted({p["modality"] for p in self._plugins})
+            supported = sorted({p["modality"] for p in active_plugins})
             raise ResolverError(
                 f"no HF plugin for modality {modality!r}; "
                 f"registered: {supported}"
@@ -304,12 +385,10 @@ class HFResolver(Resolver):
                 f"{resolved_revision}, but muse supports this repo only at its "
                 f"reviewed commit {pin}"
             )
-        plugin = next(
-            (p for p in candidates if modality is not None or p["sniff"](info)),
-            None,
-        )
-        if plugin is None:
-            raise ResolverError(_undecided_message(repo_id, info, candidates))
+        if modality is not None:
+            plugin = candidates[0]
+        else:
+            plugin = self._select_plugin(repo_id, info, candidates)
 
         resolve_fn = plugin["resolve"]
         if base_override is None:
@@ -332,16 +411,17 @@ class HFResolver(Resolver):
         sort = filters.get("sort", "downloads")
         limit = filters.get("limit", 20)
 
+        active_plugins = self._active_plugins()
         if modality is not None:
-            matched = [p for p in self._plugins if p["modality"] == modality]
+            matched = [p for p in active_plugins if p["modality"] == modality]
             if not matched:
-                supported = sorted(p["modality"] for p in self._plugins)
+                supported = sorted(p["modality"] for p in active_plugins)
                 raise ResolverError(
                     f"HFResolver.search does not support modality {modality!r}; "
                     f"supported: {supported}"
                 )
         else:
-            matched = self._plugins
+            matched = active_plugins
 
         for plugin in matched:
             yield from plugin["search"](self._api, query, sort=sort, limit=limit)

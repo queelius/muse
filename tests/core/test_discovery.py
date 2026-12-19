@@ -586,3 +586,28 @@ class TestDeclarationSeamConsistency:
             assert sum("CANCEL_ON_DISCONNECT_PATHS" in m for m in warnings) == 1
         finally:
             _reset_model_optional_paths_cache()
+
+
+def test_same_layout_packages_do_not_collide_in_sys_modules(tmp_path):
+    """install-3: two modality packages with identical `<parent>/<pkg>` names
+    at different roots must receive distinct mangled module names so relative
+    imports and sys.modules never collide across packages or commits."""
+    for label in ("commit_a", "commit_b"):
+        pkg = tmp_path / label / "mods" / "text_shout"
+        pkg.mkdir(parents=True)
+        (pkg / "routes.py").write_text(f'VERSION = "{label}"\n')
+        (pkg / "__init__.py").write_text(
+            'from .routes import VERSION\n'
+            'MODALITY = "text/shout"\n'
+            'def build_router(registry):\n'
+            '    return VERSION\n'
+        )
+
+    mod_a = discover_modalities([tmp_path / "commit_a" / "mods"])["text/shout"]
+    mod_b = discover_modalities([tmp_path / "commit_b" / "mods"])["text/shout"]
+    assert mod_a(None) == "commit_a"
+    assert mod_b(None) == "commit_b"
+    assert mod_a.__module__ != mod_b.__module__
+    # External package loading must not leave __pycache__ in verified checkouts.
+    assert not (tmp_path / "commit_a" / "mods" / "text_shout" / "__pycache__").exists()
+    assert not (tmp_path / "commit_b" / "mods" / "text_shout" / "__pycache__").exists()

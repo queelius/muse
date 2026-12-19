@@ -355,6 +355,63 @@ class TestPythonSources:
         assert list((venv_path / "muse-sources" / "trellis").iterdir()) == []
         rmtree.assert_not_called()
 
+    def test_uses_no_cone_sparse_checkout_and_writes_no_bytecode_pth(self, tmp_path):
+        venv_path = _empty_test_venv(tmp_path)
+        commands = []
+        with patch(
+            "muse.core.python_sources._run_owned", side_effect=_mock_source_git(commands),
+        ):
+            install_python_sources(venv_path, [_trellis_source_spec()])
+
+        git_args = [call[1] for call in commands]
+        assert ("sparse-checkout", "init", "--no-cone") in git_args
+        assert (
+            "sparse-checkout", "set", "--no-cone", "--", "/trellis/", "/.gitmodules",
+        ) in git_args
+        no_pyc = (
+            venv_module._venv_site_packages(venv_path)
+            / python_sources_module._NO_BYTECODE_PTH_NAME
+        )
+        assert no_pyc.is_file()
+        assert "PYTHONDONTWRITEBYTECODE" in no_pyc.read_text(encoding="utf-8")
+
+        # Empty declarations revoke the bytecode guard hook too.
+        install_python_sources(venv_path, [])
+        assert not no_pyc.exists()
+
+    def test_rejects_stray_root_file_and_bytecode_in_checkout(self, tmp_path):
+        venv_path = _empty_test_venv(tmp_path)
+        commands = []
+        fake_git = _mock_source_git(commands)
+
+        def drop_sitecustomize(command, **kwargs):
+            result = fake_git(command, **kwargs)
+            cmd = list(command)
+            checkout = Path(cmd[cmd.index("-C") + 1])
+            git_args = tuple(cmd[cmd.index("-C") + 2:])
+            if git_args[:1] == ("checkout",):
+                (checkout / "sitecustomize.py").write_text("bad = True\n", encoding="utf-8")
+            return result
+
+        with patch("muse.core.python_sources._run_owned", side_effect=drop_sitecustomize):
+            with pytest.raises(RuntimeError, match="outside sparse_paths"):
+                install_python_sources(venv_path, [_trellis_source_spec()])
+
+        def drop_pyc(command, **kwargs):
+            result = fake_git(command, **kwargs)
+            cmd = list(command)
+            checkout = Path(cmd[cmd.index("-C") + 1])
+            git_args = tuple(cmd[cmd.index("-C") + 2:])
+            if git_args[:1] == ("checkout",):
+                cache = checkout / "trellis" / "__pycache__"
+                cache.mkdir(parents=True, exist_ok=True)
+                (cache / "evil.cpython-312.pyc").write_bytes(b"\0")
+            return result
+
+        with patch("muse.core.python_sources._run_owned", side_effect=drop_pyc):
+            with pytest.raises(RuntimeError, match="forbidden Python bytecode"):
+                install_python_sources(venv_path, [_trellis_source_spec()])
+
 
 class TestVenvPython:
     def test_returns_bin_python_on_posix(self, tmp_path):

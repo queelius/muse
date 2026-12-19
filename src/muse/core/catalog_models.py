@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import os
 import stat
 import threading
 from dataclasses import dataclass, field
@@ -141,26 +142,25 @@ def _manifest_to_catalog_entry(discovered: DiscoveredModel) -> CatalogEntry:
 
 
 # Discovery projection cache: the importlib-driven scan of model script
-# dirs. Built once per process (script imports execute module bodies, and
-# bundled/user scripts do not change under a running server); reset via
-# _reset_known_models_cache(). The scripts' MANIFEST dicts are kept beside
-# their projected entries for get_manifest().
+# dirs. Keyed by script-dir state (file names, dev, ino, size, mtime_ns,
+# ctime_ns) so newly dropped-in, edited, or removed scripts reload without
+# restarting `muse serve`, while catalog-only changes do not re-run script
+# imports. Also reset via _reset_known_models_cache(). The scripts'
+# MANIFEST dicts are kept beside their projected entries for get_manifest().
+_discovered_dirs_key: tuple | None = None
 _discovered_entries_cache: dict[str, CatalogEntry] | None = None
 _discovered_manifests_cache: dict[str, dict] | None = None
 _discovered_sources_cache: dict[str, Path] | None = None
 
 
-# Merged known-models cache, keyed by the catalog.json identity
-# (path_str, dev, ino, size, mtime_ns, ctime_ns) it was built against. A
+# Merged known-models cache, keyed by (catalog_key, script_dirs_key). A
 # catalog write from ANY process -- the admin pull endpoint's `muse pull`
 # subprocess, an operator running `muse pull` / `muse models remove` in a
-# shell beside a running supervisor -- replaces the file atomically, so the
-# next known_models() call rebuilds the merge instead of serving a frozen snapshot. Without this,
-# the supervisor 404'd "unknown model" on enable/route for anything pulled
-# after its cache was built, even though catalog.json and /v1/models both
-# showed the entry. _MISSING_CATALOG_KEY keeps the no-catalog-file state
-# cacheable (fresh install: nothing to merge, stable until a file appears).
-_known_models_cache: tuple[_CatalogFileKey, dict[str, CatalogEntry]] | None = None
+# shell beside a running supervisor -- or a drop-in model script change
+# invalidates the cache on the next known_models() call. _MISSING_CATALOG_KEY
+# keeps the no-catalog-file state cacheable (fresh install: nothing to merge,
+# stable until a file appears).
+_known_models_cache: tuple[tuple[_CatalogFileKey, tuple], dict[str, CatalogEntry]] | None = None
 _MISSING_CATALOG_KEY: _CatalogFileKey = ("<no-catalog>", -2, -2, -2, -2, -2)
 
 
@@ -264,37 +264,56 @@ def known_models() -> dict[str, CatalogEntry]:
     `muse models remove`.
 
     Caching is two-tier. The discovery scan (importlib over script dirs)
-    is cached for the process lifetime: new SCRIPTS still require a
-    restart. The merged result is memoized against catalog.json's file
-    identity (path, dev, ino, size, mtime_ns, ctime_ns), so catalog changes
-    written by ANY process (the admin pull subprocess, an operator's CLI
-    pull/remove beside a running supervisor) are picked up on the next call -- no restart, no manual
-    cache reset. The stat key is taken BEFORE the catalog read: if the
-    file changes between stat and read we cache newer content under an
-    older key, which the next call's key mismatch rebuilds away; the
-    reverse (stale content under a fresh key) cannot happen.
+    is keyed on script-dir state (paths, names, sizes, mtimes/ctimes), so
+    newly dropped-in or edited scripts reload without restarting `muse serve`,
+    while catalog-only changes reuse the cached discovery scan. The merged
+    result is memoized against (catalog file identity, script-dir state), so
+    catalog changes written by ANY process and script changes are picked up
+    on the next call -- no restart, no manual cache reset. The stat keys are
+    taken BEFORE reading: if a file changes between stat and read we cache
+    newer content under an older key, which the next call's key mismatch
+    rebuilds away; the reverse (stale content under a fresh key) cannot happen.
 
     Cache population uses double-checked locking under _KNOWN_MODELS_LOCK,
     which is always acquired before _CATALOG_WRITE_LOCK.
     """
-    global _known_models_cache, _discovered_entries_cache
-    global _discovered_manifests_cache, _discovered_sources_cache
-    # Fast path: cache built against the current catalog file identity.
-    key = _catalog_cache_key()
+    global _known_models_cache, _discovered_dirs_key
+    global _discovered_entries_cache, _discovered_manifests_cache
+    global _discovered_sources_cache
+    # Fast path: cache built against current catalog + script-dir state.
+    catalog_key = _catalog_cache_key()
+    dirs = _model_dirs()
+    scripts_key = _script_dirs_cache_key(dirs)
+    combined_key = (
+        (catalog_key, scripts_key)
+        if catalog_key is not None and scripts_key is not None
+        else None
+    )
     cached = _known_models_cache
-    if cached is not None and key is not None and cached[0] == key:
+    if cached is not None and combined_key is not None and cached[0] == combined_key:
         return cached[1]
     # Slow path: acquire the lock and re-check inside it.
     with _KNOWN_MODELS_LOCK:
-        # Re-key under the lock: the catalog may have changed while we
-        # waited, and another thread may have already rebuilt for the
-        # current key.
-        key = _catalog_cache_key()
+        # Re-key under the lock: the catalog or script dirs may have changed
+        # while we waited, and another thread may have already rebuilt for
+        # the current key.
+        catalog_key = _catalog_cache_key()
+        dirs = _model_dirs()
+        scripts_key = _script_dirs_cache_key(dirs)
+        combined_key = (
+            (catalog_key, scripts_key)
+            if catalog_key is not None and scripts_key is not None
+            else None
+        )
         cached = _known_models_cache
-        if cached is not None and key is not None and cached[0] == key:
+        if cached is not None and combined_key is not None and cached[0] == combined_key:
             return cached[1]
-        if _discovered_entries_cache is None:
-            discovered = discover_models(_model_dirs())
+        if (
+            _discovered_entries_cache is None
+            or scripts_key is None
+            or _discovered_dirs_key != scripts_key
+        ):
+            discovered = discover_models(dirs)
             _discovered_entries_cache = {
                 model_id: _manifest_to_catalog_entry(d)
                 for model_id, d in discovered.items()
@@ -307,6 +326,7 @@ def known_models() -> dict[str, CatalogEntry]:
                 for model_id, d in discovered.items()
                 if getattr(d, "source_path", None) is not None
             }
+            _discovered_dirs_key = scripts_key
         entries = dict(_discovered_entries_cache)
         catalog = _read_catalog()
         for model_id, entry_data in catalog.items():
@@ -338,9 +358,42 @@ def known_models() -> dict[str, CatalogEntry]:
                     model_id,
                     exc,
                 )
-        if key is not None:
-            _known_models_cache = (key, entries)
+        if combined_key is not None:
+            _known_models_cache = (combined_key, entries)
         return entries
+
+
+def _script_dirs_cache_key(dirs: list[Path]) -> tuple | None:
+    """Snapshot of model script dirs (paths and non-underscore *.py stats)."""
+    dir_states: list[tuple[str, tuple | None]] = []
+    for directory in dirs:
+        try:
+            with os.scandir(directory) as entries:
+                file_states: list[tuple] = []
+                for entry in entries:
+                    if not entry.name.endswith(".py") or entry.name.startswith("_"):
+                        continue
+                    try:
+                        info = entry.stat()
+                    except OSError:
+                        file_states.append((entry.name, None))
+                        continue
+                    file_states.append((
+                        entry.name,
+                        info.st_dev,
+                        info.st_ino,
+                        info.st_size,
+                        info.st_mtime_ns,
+                        info.st_ctime_ns,
+                    ))
+        except (FileNotFoundError, NotADirectoryError):
+            dir_states.append((str(directory), None))
+            continue
+        except OSError:
+            return None
+        file_states.sort(key=lambda item: item[0])
+        dir_states.append((str(directory), tuple(file_states)))
+    return tuple(dir_states)
 
 
 def _catalog_cache_key() -> _CatalogFileKey | None:
@@ -377,10 +430,12 @@ def _reset_known_models_cache() -> None:
     forces the invalidation to order strictly before or after any in-flight
     rebuild, so the next known_models() call always rebuilds fresh.
     """
-    global _known_models_cache, _discovered_entries_cache
-    global _discovered_manifests_cache, _discovered_sources_cache
+    global _known_models_cache, _discovered_dirs_key
+    global _discovered_entries_cache, _discovered_manifests_cache
+    global _discovered_sources_cache
     with _KNOWN_MODELS_LOCK:
         _known_models_cache = None
+        _discovered_dirs_key = None
         _discovered_entries_cache = None
         _discovered_manifests_cache = None
         _discovered_sources_cache = None

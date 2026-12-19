@@ -30,6 +30,7 @@ from muse.core.hf_plugin_helpers import (
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
+    hf_tags,
     transformers_allow_patterns,
 )
 
@@ -45,10 +46,16 @@ _ZERO_SHOT_RUNTIME = (
 _PIP_EXTRAS = ("transformers>=4.36.0", "torch>=2.1.0")
 
 def _sniff(info) -> bool:
-    return (
-        hf_has_task(info, "text-classification")
-        or hf_has_task(info, "zero-shot-classification")
-    )
+    if hf_has_task(info, "zero-shot-classification"):
+        return True
+    if not hf_has_task(info, "text-classification"):
+        return False
+    # Cross-encoder rerankers often carry `text-classification` alongside
+    # `cross-encoder` or `text-ranking`; leave them to `text/rerank`.
+    tags = hf_tags(info)
+    if "cross-encoder" in tags or hf_has_task(info, "text-ranking"):
+        return False
+    return True
 
 
 def _is_zero_shot(info) -> bool:

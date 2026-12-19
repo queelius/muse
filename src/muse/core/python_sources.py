@@ -41,6 +41,13 @@ _SOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _GITHUB_GIT_URL_RE = re.compile(
     r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$"
 )
+_NO_BYTECODE_PTH_NAME = "muse-no-bytecode.pth"
+_NO_BYTECODE_PTH_LINE = (
+    'import os, sys; sys.dont_write_bytecode = True; '
+    'os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")\n'
+)
+_SPARSE_ESCAPE_RE = re.compile(r"([\\*?\[\]])")
+_BYTECODE_SUFFIXES = (".pyc", ".pyo")
 _GIT_SAFE_CONFIG = (
     "-c", "protocol.allow=never",
     "-c", "protocol.https.allow=always",
@@ -285,6 +292,109 @@ def _validate_submodule_metadata(
             )
 
 
+def _escape_sparse_pattern(path: str) -> str:
+    """Escape gitignore wildcards so `--no-cone` matches a literal directory."""
+    escaped = _SPARSE_ESCAPE_RE.sub(r"\\\1", path)
+    if escaped.startswith(("!", "#")):
+        escaped = f"\\{escaped}"
+    return escaped
+
+
+def _no_cone_sparse_patterns(spec: _GitPythonSourceSpec) -> tuple[str, ...]:
+    """Git `--no-cone` sparse patterns matching ONLY declared sparse paths.
+
+    Cone mode checks out every root-level file (including an unhashed
+    `sitecustomize.py` or shadowing stdlib module) and every file in parent
+    directories of `sparse_paths`. `--no-cone` materializes only the declared
+    subtrees (plus `/.gitmodules` when submodules are explicitly declared).
+    """
+    patterns = [f"/{_escape_sparse_pattern(path)}/" for path in spec.sparse_paths]
+    if spec.submodules:
+        patterns.append("/.gitmodules")
+    return tuple(patterns)
+
+
+def _validate_checkout_tree(
+    checkout: Path,
+    spec: _GitPythonSourceSpec,
+) -> None:
+    """Reject stray files outside `sparse_paths` and any committed bytecode."""
+    sparse_roots = tuple(PurePosixPath(p) for p in spec.sparse_paths)
+    allowed_ancestors: set[PurePosixPath] = set()
+    for sp in sparse_roots:
+        for parent in sp.parents:
+            if parent != PurePosixPath("."):
+                allowed_ancestors.add(parent)
+    submodule_git_paths = {
+        PurePosixPath(sub.path) / ".git" for sub in spec.submodules
+    }
+
+    def _inside_sparse(rel: PurePosixPath) -> bool:
+        return any(rel == sp or sp in rel.parents for sp in sparse_roots)
+
+    git_root = checkout / ".git"
+    if git_root.exists() and git_root.is_symlink():
+        raise RuntimeError(
+            f"Python source {spec.name!r} has symlinked .git metadata"
+        )
+
+    for dirpath, dirnames, filenames in os.walk(checkout, followlinks=False):
+        current = Path(dirpath)
+        rel_dir = PurePosixPath(current.relative_to(checkout).as_posix())
+        if rel_dir == PurePosixPath(".") and ".git" in dirnames:
+            dirnames.remove(".git")
+
+        kept_dirs: list[str] = []
+        for name in sorted(dirnames):
+            entry = current / name
+            rel = PurePosixPath(name) if rel_dir == PurePosixPath(".") else rel_dir / name
+            if rel in submodule_git_paths:
+                if entry.is_symlink():
+                    raise RuntimeError(
+                        f"Python source {spec.name!r} has symlinked submodule .git: {rel}"
+                    )
+                continue
+            if name == "__pycache__":
+                raise RuntimeError(
+                    f"Python source {spec.name!r} contains forbidden Python bytecode: {rel}"
+                )
+            if _inside_sparse(rel):
+                kept_dirs.append(name)
+            elif rel in allowed_ancestors:
+                if entry.is_symlink():
+                    raise RuntimeError(
+                        f"Python source {spec.name!r} has symlinked parent directory: {rel}"
+                    )
+                kept_dirs.append(name)
+            else:
+                raise RuntimeError(
+                    f"Python source {spec.name!r} contains unexpected directory "
+                    f"outside sparse_paths: {rel}"
+                )
+        dirnames[:] = kept_dirs
+
+        for name in sorted(filenames):
+            entry = current / name
+            rel = PurePosixPath(name) if rel_dir == PurePosixPath(".") else rel_dir / name
+            if rel in submodule_git_paths:
+                if entry.is_symlink():
+                    raise RuntimeError(
+                        f"Python source {spec.name!r} has symlinked submodule .git: {rel}"
+                    )
+                continue
+            if rel == PurePosixPath(".gitmodules") and spec.submodules:
+                continue
+            if name.endswith(_BYTECODE_SUFFIXES):
+                raise RuntimeError(
+                    f"Python source {spec.name!r} contains forbidden Python bytecode: {rel}"
+                )
+            if not _inside_sparse(rel):
+                raise RuntimeError(
+                    f"Python source {spec.name!r} contains unexpected file "
+                    f"outside sparse_paths: {rel}"
+                )
+
+
 def _validate_git_checkout(
     checkout: Path,
     spec: _GitPythonSourceSpec,
@@ -338,6 +448,8 @@ def _validate_git_checkout(
                 f"Python source submodule {submodule.path!r} contains local changes"
             )
 
+    _validate_checkout_tree(checkout, spec)
+
     for relative in spec.required_paths:
         required = checkout.joinpath(*PurePosixPath(relative).parts)
         _require_path_inside(required, checkout, label=f"required path {relative!r}")
@@ -374,10 +486,12 @@ def _materialize_git_source(
             temp, ("remote", "add", "origin", remote), deadline=deadline,
         )
         _run_source_git(
-            temp, ("sparse-checkout", "init", "--cone"), deadline=deadline,
+            temp, ("sparse-checkout", "init", "--no-cone"), deadline=deadline,
         )
         _run_source_git(
-            temp, ("sparse-checkout", "set", *spec.sparse_paths), deadline=deadline,
+            temp,
+            ("sparse-checkout", "set", "--no-cone", "--", *_no_cone_sparse_patterns(spec)),
+            deadline=deadline,
         )
         _run_source_git(
             temp,
@@ -467,6 +581,56 @@ def _disable_source_pth(venv_path: Path, spec: _GitPythonSourceSpec) -> None:
         pass
 
 
+def _no_bytecode_pth_target(venv_path: Path) -> Path:
+    site_packages = _venv_site_packages(venv_path)
+    if not site_packages.is_dir() or site_packages.is_symlink():
+        raise RuntimeError(
+            f"venv site-packages is missing or unsafe: {site_packages}"
+        )
+    _require_path_inside(site_packages, venv_path, label="venv site-packages")
+    return site_packages / _NO_BYTECODE_PTH_NAME
+
+
+def _write_pth_atomic(target: Path, content: str) -> None:
+    fd, raw_temp = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent,
+    )
+    temp = Path(raw_temp)
+    open_fd: int | None = fd
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            open_fd = None
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+    except BaseException:
+        if open_fd is not None:
+            os.close(open_fd)
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _write_no_bytecode_pth(venv_path: Path) -> None:
+    """Disable bytecode writes in any Python process using this source venv."""
+    _write_pth_atomic(_no_bytecode_pth_target(venv_path), _NO_BYTECODE_PTH_LINE)
+
+
+def _disable_no_bytecode_pth(venv_path: Path) -> None:
+    target = _no_bytecode_pth_target(venv_path)
+    try:
+        mode = target.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(mode) and not stat.S_ISLNK(mode):
+        raise RuntimeError(f"Python source .pth target is an unsafe directory: {target}")
+    try:
+        target.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def _disable_all_source_pths(venv_path: Path) -> None:
     """Remove every hook in Muse's reserved reviewed-source namespace."""
     site_packages = _venv_site_packages(venv_path)
@@ -481,8 +645,13 @@ def _disable_all_source_pths(venv_path: Path) -> None:
         )
     _require_path_inside(site_packages, venv_path, label="venv site-packages")
 
+    targets = sorted(site_packages.glob("muse-source-*.pth"))
+    no_bytecode = site_packages / _NO_BYTECODE_PTH_NAME
+    if no_bytecode.exists() or no_bytecode.is_symlink():
+        targets.append(no_bytecode)
+
     unsafe_directories: list[Path] = []
-    for target in sorted(site_packages.glob("muse-source-*.pth")):
+    for target in targets:
         try:
             mode = target.lstat().st_mode
         except FileNotFoundError:
@@ -514,24 +683,7 @@ def _write_source_pth(
     if not python_root.is_dir():
         raise RuntimeError("Python source import path is not a directory")
 
-    fd, raw_temp = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent,
-    )
-    temp = Path(raw_temp)
-    open_fd: int | None = fd
-    try:
-        os.fchmod(fd, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            open_fd = None
-            handle.write(f"{python_root}\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, target)
-    except BaseException:
-        if open_fd is not None:
-            os.close(open_fd)
-        temp.unlink(missing_ok=True)
-        raise
+    _write_pth_atomic(target, f"{python_root}\n")
 
 
 def install_python_sources(
@@ -584,6 +736,7 @@ def install_python_sources(
                     source_root, spec, deadline=deadline,
                 ))
             # Activate only after every checkout has passed validation.
+            _write_no_bytecode_pth(venv_path)
             for spec, checkout in zip(specs, installed):
                 _write_source_pth(venv_path, checkout, spec)
             activated = True
@@ -593,6 +746,12 @@ def install_python_sources(
             raise
     finally:
         if not activated:
+            try:
+                _disable_no_bytecode_pth(venv_path)
+            except (OSError, RuntimeError) as exc:
+                logger.error(
+                    "could not fail-closed bytecode guard .pth: %s", exc,
+                )
             for spec in specs:
                 try:
                     _disable_source_pth(venv_path, spec)

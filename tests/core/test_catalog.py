@@ -4409,3 +4409,50 @@ def test_unapproved_stored_code_is_refused_before_backend_import(tmp_catalog):
          pytest.raises(RuntimeError, match="current approval"):
         load_backend("custom")
     load.assert_not_called()
+
+
+def test_known_models_reloads_when_dropin_script_changes(tmp_catalog, tmp_path, monkeypatch):
+    """docs-2: newly dropped-in, edited, or deleted model scripts reload
+    without restarting the server or calling _reset_known_models_cache()."""
+    from muse.core.catalog import get_manifest
+
+    dropin_dir = tmp_path / "dropin_models"
+    dropin_dir.mkdir()
+    monkeypatch.setenv("MUSE_MODELS_DIR", str(dropin_dir))
+    _reset_known_models_cache()
+
+    assert "live-dropin" not in known_models()
+
+    script = dropin_dir / "live_dropin.py"
+    script.write_text(
+        'MANIFEST = {\n'
+        '    "model_id": "live-dropin",\n'
+        '    "modality": "audio/process",\n'
+        '    "weights": "none",\n'
+        '    "description": "v1 description",\n'
+        '    "capabilities": {"memory_gb": 0.1, "device": "cpu"},\n'
+        '}\n'
+        'class Model:\n'
+        '    pass\n'
+    )
+    assert known_models()["live-dropin"].description == "v1 description"
+    assert get_manifest("live-dropin")["description"] == "v1 description"
+
+    # Edit the script in place (different size + mtime) without resetting cache.
+    script.write_text(
+        'MANIFEST = {\n'
+        '    "model_id": "live-dropin",\n'
+        '    "modality": "audio/process",\n'
+        '    "weights": "none",\n'
+        '    "description": "v2 updated description",\n'
+        '    "capabilities": {"memory_gb": 0.2, "device": "cpu"},\n'
+        '}\n'
+        'class Model:\n'
+        '    pass\n'
+    )
+    assert known_models()["live-dropin"].description == "v2 updated description"
+    assert get_manifest("live-dropin")["description"] == "v2 updated description"
+
+    # Removing the script drops it on the next call.
+    script.unlink()
+    assert "live-dropin" not in known_models()

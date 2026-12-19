@@ -176,18 +176,26 @@ def _try_sniff_context_length_from_repo(
 def _is_vlm(info) -> tuple[bool, bool]:
     """Detect VLM repos. Returns (is_vlm, supports_multi_image)."""
     tags = set(getattr(info, "tags", []) or [])
+    pipeline_tag = getattr(info, "pipeline_tag", None)
     cfg = getattr(info, "config", None) or {}
     model_type = (cfg.get("model_type") or "").lower()
-    if "image-text-to-text" in tags:
-        # Tag-only signal: assume multi-image (most VLMs of this generation
-        # support it). model_type can refine.
-        if model_type in _VLM_SINGLE_IMAGE_MODEL_TYPES:
-            return True, False
-        return True, True
+    # Vision-encoder-decoder checkpoints (TrOCR, Nougat, TexTeller) are OCR /
+    # vision2seq models, not AutoModelForImageTextToText chat VLMs, even when
+    # the Hub attaches the `image-text-to-text` tag.
+    if model_type == "vision-encoder-decoder" or "vision-encoder-decoder" in tags:
+        return False, False
     if model_type in _VLM_MULTI_IMAGE_MODEL_TYPES:
         return True, True
     if model_type in _VLM_SINGLE_IMAGE_MODEL_TYPES:
         return True, False
+    # Repos carrying `image-to-text` without a known VLM model_type belong to
+    # `image/ocr` (which declares priority 110); defer to it.
+    if "image-to-text" in tags or pipeline_tag == "image-to-text":
+        return False, False
+    if "image-text-to-text" in tags or pipeline_tag == "image-text-to-text":
+        # Tag-only signal: assume multi-image (most VLMs of this generation
+        # support it).
+        return True, True
     return False, False
 
 

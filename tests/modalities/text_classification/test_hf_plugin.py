@@ -131,3 +131,14 @@ def test_existing_text_moderation_resolves_to_classifier():
     result = HF_PLUGIN["resolve"]("KoalaAI/Text-Moderation", None, info)
     assert "HFTextClassifier" in result.backend_path
     assert result.manifest["capabilities"]["supports_classification"] is True
+
+
+def test_sniff_excludes_cross_encoder_and_text_ranking():
+    """install-4: cross-encoder rerankers carrying text-classification are left
+    to text/rerank rather than also matching text/classification."""
+    assert HF_PLUGIN["sniff"](
+        _fake_info(tags=["text-classification", "cross-encoder"])
+    ) is False
+    assert HF_PLUGIN["sniff"](
+        _fake_info(tags=["text-classification", "text-ranking"])
+    ) is False

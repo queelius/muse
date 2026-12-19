@@ -573,3 +573,131 @@ def test_running_gateway_publishes_a_pulled_modality(repo, installer):
     assert "github" in [p["scheme"] for p in capabilities["server"]["pull"]["providers"]]
     llms = client.get("/llms.txt").text
     assert "text/shout" in llms and "`github://`" in llms, llms
+
+
+# ---------------------------------------------------------------- hardening regressions
+
+
+@pytest.mark.parametrize("bad_req", [
+    "-r requirements.txt",
+    "--target=/tmp/pwn",
+    "--extra-index-url=https://evil.example/simple",
+    " -e .",
+    "./local-pkg",
+    "pkg @ file:///tmp/evil",
+    "numpy\n--target=/tmp/pwn",
+])
+def test_header_rejects_pip_flag_injection_and_invalid_requirements(bad_req):
+    header = HEADER.replace('requirements: ["numpy"]', f"requirements: [{bad_req!r}]")
+    with pytest.raises(HeaderError) as excinfo:
+        parse_header(header)
+    assert str(excinfo.value).startswith("muse.yaml: ")
+    assert ".requirements" in str(excinfo.value)
+
+
+def test_header_accepts_valid_pep508_requirements():
+    header = HEADER.replace(
+        'requirements: ["numpy"]',
+        'requirements: ["numpy>=1.24", "imageio[ffmpeg]>=2.31.0; python_version >= \'3.10\'"]',
+    )
+    parsed = parse_header(header)
+    assert parsed.select("echo-tools").model.requirements == (
+        "numpy>=1.24",
+        "imageio[ffmpeg]>=2.31.0; python_version >= '3.10'",
+    )
+
+
+def test_root_and_parent_stray_files_are_excluded_and_blocked(repo, installer):
+    """install-1: --no-cone omits root/parent files (e.g. sitecustomize.py)
+    and verify_installed rejects any stray file dropped outside the declared dir."""
+    _write(repo, {
+        "sitecustomize.py": "raise RuntimeError('root sitecustomize executed')\n",
+        "mods/sitecustomize.py": "raise RuntimeError('parent sitecustomize executed')\n",
+    })
+    commit = _commit(repo, "add root and parent sitecustomize")
+    pull("github://acme/tools/echo-tools")
+    pull("github://acme/tools/shout")
+
+    echo_row = _read_catalog()["echo-tools"]
+    echo_co = Path(echo_row["venv_path"]) / "muse-sources" / "pkg-echo-tools-model" / commit
+    assert not (echo_co / "sitecustomize.py").exists()
+    assert not (echo_co / "muse.yaml").exists()
+    assert (echo_co / "echo_tools" / "model.py").is_file()
+
+    shout_row = _read_catalog()["shout"]
+    shout_mod_co = Path(shout_row["venv_path"]) / "muse-sources" / "pkg-shout-modality" / commit
+    assert not (shout_mod_co / "sitecustomize.py").exists()
+    assert not (shout_mod_co / "mods" / "sitecustomize.py").exists()
+    assert (shout_mod_co / "mods" / "text_shout" / "__init__.py").is_file()
+
+    # Dropping a stray file outside the declared dir after pull must block load.
+    (echo_co / "sitecustomize.py").write_text("pwned = True\n")
+    with pytest.raises(RuntimeError, match="outside declared package directory"):
+        load_backend("echo-tools")
+
+
+@pytest.mark.parametrize("bytecode_rel", [
+    "echo_tools/__pycache__/model.cpython-312.pyc",
+    "echo_tools/model.pyc",
+])
+def test_committed_bytecode_is_rejected_at_checkout(repo, installer, bytecode_rel):
+    """install-2: committed __pycache__ or *.pyc files fail checkout validation."""
+    target = repo / bytecode_rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\x00\x01\x02\x03")
+    _commit(repo, "commit bytecode")
+    with pytest.raises(RuntimeError, match="forbidden Python bytecode"):
+        pull("github://acme/tools/echo-tools")
+
+
+def test_package_venv_disables_bytecode_writing_in_subprocess(repo, installer):
+    """install-2: installed source venv writes muse-no-bytecode.pth so worker
+    subprocesses run with PYTHONDONTWRITEBYTECODE=1 and write no __pycache__."""
+    import subprocess
+
+    pull("github://acme/tools/echo-tools")
+    row = _read_catalog()["echo-tools"]
+    venv_path = Path(row["venv_path"])
+    site = python_sources._venv_site_packages(venv_path)
+    assert (site / python_sources._NO_BYTECODE_PTH_NAME).is_file()
+
+    code = (
+        f"import os, site, sys; site.addsitedir({str(site)!r}); "
+        "import echo_tools.model; "
+        "assert sys.dont_write_bytecode is True; "
+        "assert os.environ.get('PYTHONDONTWRITEBYTECODE') == '1'; "
+        "assert echo_tools.model.Model is not None"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+    checkout = venv_path / "muse-sources" / "pkg-echo-tools-model" / repo.first_commit
+    assert not (checkout / "echo_tools" / "__pycache__").exists()
+
+
+def test_repaired_modality_is_not_wedged_by_negative_cache(repo, installer):
+    """#10-6: a verification failure must not permanently wedge the modality
+    when the operator repairs/re-pulls the same commit (same venv_path +
+    files_sha256) without restarting the server."""
+    pull("github://acme/tools/shout")
+    assert "text/shout" in discovery.modality_tags()
+
+    # Corrupt the installed checkout and force a cache miss (e.g. cold server
+    # or another catalog update seeing the corrupted files).
+    row = _read_catalog()["shout"]
+    expected_venv = row["venv_path"]
+    expected_hash = row["manifest"]["package"]["files_sha256"]
+    routes_file = (
+        Path(expected_venv) / "muse-sources" / "pkg-shout-modality"
+        / repo.first_commit / "mods" / "text_shout" / "routes.py"
+    )
+    routes_file.write_text("print('corrupted')\n")
+    packages._reset_cache_for_tests()
+    assert "text/shout" not in discovery.modality_tags()
+
+    # Now repair by purging and re-pulling the exact same commit (same
+    # venv_path and files_sha256), WITHOUT resetting packages' cache.
+    remove("shout", purge=True)
+    pull("github://acme/tools/shout")
+    repaired = _read_catalog()["shout"]
+    assert repaired["venv_path"] == expected_venv
+    assert repaired["manifest"]["package"]["files_sha256"] == expected_hash
+    assert "text/shout" in discovery.modality_tags()

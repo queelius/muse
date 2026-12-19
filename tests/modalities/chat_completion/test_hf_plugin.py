@@ -185,3 +185,43 @@ def test_active_context_is_capped_and_the_trained_maximum_recorded(trained, acti
         caps = HF_PLUGIN["resolve"]("org/Model-GGUF", "q4_k_m", info).manifest["capabilities"]
     assert caps["context_length"] == active
     assert caps["max_context_length"] == trained
+
+
+def test_sniff_excludes_vision_encoder_decoder_ocr_repos():
+    """install-4: OCR vision-encoder-decoder repos carrying image-text-to-text
+    must not be stolen by chat/completion ahead of image/ocr."""
+    from types import SimpleNamespace
+    from muse.core.resolvers_hf import HFResolver
+
+    # TexTeller-style: image-text-to-text + vision-encoder-decoder tag/config.
+    ocr_tag = SimpleNamespace(
+        tags=["image-text-to-text", "vision-encoder-decoder"],
+        pipeline_tag="image-text-to-text",
+        siblings=[],
+        config={},
+    )
+    assert HF_PLUGIN["sniff"](ocr_tag) is False
+
+    ocr_cfg = SimpleNamespace(
+        tags=["image-text-to-text"],
+        pipeline_tag="image-text-to-text",
+        siblings=[],
+        config={"model_type": "vision-encoder-decoder"},
+    )
+    assert HF_PLUGIN["sniff"](ocr_cfg) is False
+
+    # Dual-tagged TrOCR/Nougat: image-to-text + image-text-to-text routes to image/ocr.
+    dual_ocr = SimpleNamespace(
+        id="org/ocr-model",
+        sha="a" * 40,
+        tags=["image-to-text", "image-text-to-text"],
+        pipeline_tag="image-to-text",
+        siblings=[SimpleNamespace(rfilename="config.json", size=1)],
+        config={"model_type": "vision-encoder-decoder"},
+        card_data=SimpleNamespace(license="mit"),
+    )
+    assert HF_PLUGIN["sniff"](dual_ocr) is False
+    resolver = HFResolver()
+    with patch.object(resolver._api, "repo_info", return_value=dual_ocr):
+        resolved = resolver.resolve("hf://org/ocr-model")
+    assert resolved.manifest["modality"] == "image/ocr"

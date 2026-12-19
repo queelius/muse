@@ -147,6 +147,41 @@ def _string_list(value: Any, where: str) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _requirements(value: Any, where: str) -> tuple[str, ...]:
+    """Validate PEP 508 requirements and reject pip CLI flag injection."""
+    items = _string_list(value, where)
+    from packaging.requirements import InvalidRequirement, Requirement
+
+    for item in items:
+        stripped = item.strip()
+        if (
+            not stripped
+            or stripped != item
+            or "\n" in item
+            or "\r" in item
+            or "\x00" in item
+        ):
+            raise _fail(
+                where,
+                f"{item!r} must be a single-line PEP 508 requirement without surrounding whitespace",
+            )
+        if stripped.startswith("-"):
+            raise _fail(
+                where,
+                f"{item!r} must not start with '-' (pip options are not allowed)",
+            )
+        try:
+            parsed = Requirement(item)
+        except InvalidRequirement as exc:
+            raise _fail(
+                where,
+                f"{item!r} is not a valid PEP 508 requirement: {exc}",
+            ) from None
+        if parsed.url is not None and parsed.url.strip().lower().startswith("file:"):
+            raise _fail(where, f"{item!r} must not use a local file:// URL")
+    return items
+
+
 def _repo_path(value: Any, where: str) -> str:
     """A normalized repository-relative directory path."""
     text = _string(value, where)
@@ -220,7 +255,7 @@ def _model(value: Any, where: str) -> ModelSpec:
         entry=entry,
         weights=weights,
         capabilities=dict(capabilities),
-        requirements=_string_list(raw.get("requirements", []), f"{where}.requirements"),
+        requirements=_requirements(raw.get("requirements", []), f"{where}.requirements"),
         facts=facts,
     )
 

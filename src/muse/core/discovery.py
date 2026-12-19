@@ -20,8 +20,10 @@ from __future__ import annotations
 import copy
 import ast
 import functools
+import hashlib
 import importlib.util
 import logging
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -742,13 +744,27 @@ def discover_hf_plugins(dirs: list[Path]) -> list[dict]:
     return sorted(found, key=lambda p: (p["priority"], p["modality"]))
 
 
+_NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
+
+
+def _mangled_module_name(prefix: str, *parts: str, path: Path) -> str:
+    """Build a collision-free private `sys.modules` name for an external path.
+
+    Includes a short SHA-256 of the resolved path so two same-layout packages
+    (e.g. `mods/text_shout` from two commits or two packages) never collide.
+    """
+    digest = hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:12]
+    safe = "_".join(_NON_IDENT_RE.sub("_", part) for part in parts if part)
+    return f"{prefix}_{safe}_{digest}" if safe else f"{prefix}_{digest}"
+
+
 def _load_hf_plugin_script(path: Path) -> Any:
     """Import hf.py as a single-file module. Bypasses package __init__.py.
 
     The mangled module name avoids sys.modules collisions when multiple
     modalities each ship a hf.py.
     """
-    mod_name = f"_muse_hf_plugin_{path.parent.name}"
+    mod_name = _mangled_module_name("_muse_hf_plugin", path.parent.name, path=path)
     spec = importlib.util.spec_from_file_location(mod_name, path)
     if spec is None or spec.loader is None:
         raise ImportError(f"could not load spec for {path}")
@@ -791,7 +807,9 @@ def _load_script(path: Path) -> Any:
     # spec_from_file_location approach with a mangled name. These
     # scripts by design DON'T have a canonical parent chain; the
     # mangled name avoids sys.modules collisions with real modules.
-    mod_name = f"_muse_discover_{path.parent.name}_{path.stem}"
+    mod_name = _mangled_module_name(
+        "_muse_discover", path.parent.name, path.stem, path=path,
+    )
     spec = importlib.util.spec_from_file_location(mod_name, path)
     if spec is None or spec.loader is None:
         raise ImportError(f"could not load spec for {path}")
@@ -827,7 +845,9 @@ def _canonical_module_name(path: Path) -> str | None:
 
 def _load_package(pkg_dir: Path) -> Any:
     """Import a package (directory with __init__.py) from its path."""
-    mod_name = f"_muse_discover_mod_{pkg_dir.parent.name}_{pkg_dir.name}"
+    mod_name = _mangled_module_name(
+        "_muse_discover_mod", pkg_dir.parent.name, pkg_dir.name, path=pkg_dir,
+    )
     init_py = pkg_dir / "__init__.py"
     spec = importlib.util.spec_from_file_location(
         mod_name,
@@ -838,6 +858,14 @@ def _load_package(pkg_dir: Path) -> Any:
         raise ImportError(f"could not load spec for {pkg_dir}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
-    spec.loader.exec_module(module)
+    external = _canonical_module_name(pkg_dir) is None
+    prev_dont_write = sys.dont_write_bytecode
+    if external:
+        sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if external:
+            sys.dont_write_bytecode = prev_dont_write
     return module
 

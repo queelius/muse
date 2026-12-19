@@ -12,15 +12,17 @@ venv, one sparse checkout per declared directory:
     <venv>/muse-sources/pkg-<id>-model/<commit>/<model_path>
     <venv>/muse-sources/pkg-<id>-modality/<commit>/<modality_path>
 
-A cone-mode sparse checkout holds only the declared directory and the files
-of its parents, so the parent of `modality_path` contains exactly one
+A `--no-cone` sparse checkout holds only the declared directory and the
+empty parent directories leading to it (no root-level files such as
+`sitecustomize.py`), so the parent of `modality_path` contains exactly one
 package directory. That parent is a modality scan root, like
 `$MUSE_MODALITIES_DIR`, and the parent of `model_path` is put on the venv's
 import path by a `.pth` file, so `entry` imports as `module:Class`.
 
 `files_sha256` covers every file under the declared directories (Python
-bytecode caches excluded). It is checked before a model loads and before a
-modality root is offered to discovery; a mismatch says to pull again.
+bytecode caches excluded) and rejects any stray entry outside those
+directories inside the checkout. It is checked before a model loads and
+before a modality root is offered to discovery; a mismatch says to pull again.
 """
 from __future__ import annotations
 
@@ -84,14 +86,37 @@ def _checkout(venv_path: Path, package: Mapping[str, Any], role: str) -> Path:
     )
 
 
-def _declared_dirs(venv_path: Path, package: Mapping[str, Any]) -> list[tuple[str, Path]]:
+def _declared_dirs(venv_path: Path, package: Mapping[str, Any]) -> list[tuple[str, Path, Path, str]]:
     out = []
     for role in ("model", "modality"):
         path = package.get(f"{role}_path")
         if path:
-            out.append((f"{role}:{path}", _checkout(venv_path, package, role).joinpath(
-                *PurePosixPath(path).parts)))
+            checkout = _checkout(venv_path, package, role)
+            out.append((
+                f"{role}:{path}",
+                checkout,
+                checkout.joinpath(*PurePosixPath(path).parts),
+                str(path),
+            ))
     return out
+
+
+def _check_no_stray_checkout_entries(checkout: Path, declared_path: str) -> None:
+    """Reject any file or sibling directory outside `declared_path` in `checkout`."""
+    parts = PurePosixPath(declared_path).parts
+    current = checkout
+    for depth, expected in enumerate(parts):
+        info = current.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError(f"package checkout ancestor is not a directory: {current}")
+        allowed = {expected, ".git"} if depth == 0 else {expected}
+        for entry in sorted(os.listdir(current)):
+            if entry not in allowed:
+                rel = (current / entry).relative_to(checkout).as_posix()
+                raise OSError(
+                    f"unexpected entry outside declared package directory: {rel}"
+                )
+        current = current / expected
 
 
 def files_sha256(venv_path: Path, package: Mapping[str, Any]) -> str:
@@ -99,14 +124,19 @@ def files_sha256(venv_path: Path, package: Mapping[str, Any]) -> str:
 
     Each line is ``<role>:<declared dir>/<relative path>``, a NUL and the
     file's own SHA-256. ``__pycache__`` directories are skipped (Python
-    writes them on import). A symlink or special file is an error.
+    writes them on import). A symlink, special file, or stray entry outside
+    the declared package directory is an error.
     """
     lines: list[str] = []
-    for label, root in _declared_dirs(venv_path, package):
+    for label, checkout, root, declared_path in _declared_dirs(venv_path, package):
+        _check_no_stray_checkout_entries(checkout, declared_path)
         info = root.lstat()
         if not stat.S_ISDIR(info.st_mode):
             raise OSError(f"package directory is missing or not a directory: {root}")
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            for name in sorted(dirnames):
+                if stat.S_ISLNK((Path(dirpath) / name).lstat().st_mode):
+                    raise OSError(f"package directory is a symlink: {Path(dirpath) / name}")
             dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
             for name in sorted(filenames):
                 path = Path(dirpath) / name
@@ -115,9 +145,6 @@ def files_sha256(venv_path: Path, package: Mapping[str, Any]) -> str:
                 if not stat.S_ISREG(mode):
                     raise OSError(f"package file is not a regular file: {label}/{rel}")
                 lines.append(f"{label}/{rel}\0{_file_sha256(path)}\n")
-            for name in dirnames:
-                if stat.S_ISLNK((Path(dirpath) / name).lstat().st_mode):
-                    raise OSError(f"package directory is a symlink: {Path(dirpath) / name}")
     digest = hashlib.sha256()
     for line in sorted(lines):
         digest.update(line.encode("utf-8"))
@@ -183,7 +210,11 @@ def installed_packages() -> list[tuple[str, dict, dict]]:
 
 _ROOTS_LOCK = threading.Lock()
 _roots_cache: tuple[Any, tuple[Path, ...]] | None = None
-_verified: dict[tuple[str, str], bool] = {}
+# Positive-only verification cache, strictly guarded by _ROOTS_LOCK. Failures
+# are never cached here so repairing a corrupted checkout via `muse pull <id>`
+# (same venv_path + files_sha256, updated catalog key) immediately re-verifies
+# instead of staying wedged until server restart.
+_verified: set[tuple[str, str]] = set()
 
 
 def installed_modality_roots() -> tuple[Path, ...]:
@@ -191,7 +222,8 @@ def installed_modality_roots() -> tuple[Path, ...]:
 
     Memoized against the catalog file's identity, so a pull or removal in
     any process shows up on the next call. A root whose files no longer
-    match the pull's hash is left out (and logged once). Never raises.
+    match the pull's hash is left out (and logged once per catalog state).
+    Never raises.
     """
     global _roots_cache
     try:
@@ -201,31 +233,35 @@ def installed_modality_roots() -> tuple[Path, ...]:
         try:
             key = catalog_store._catalog_file_key(path, path.lstat())
         except OSError:
+            with _ROOTS_LOCK:
+                _roots_cache = None
+                _verified.clear()
             return ()
         with _ROOTS_LOCK:
             if _roots_cache is not None and _roots_cache[0] == key:
                 return _roots_cache[1]
-        roots: list[Path] = []
-        for model_id, entry, manifest in installed_packages():
-            package = manifest["package"]
-            venv_path = entry.get("venv_path")
-            root = modality_root(Path(venv_path), package) if isinstance(venv_path, str) else None
-            if root is None or root in roots:
-                continue
-            check = (venv_path, str(package.get("files_sha256")))
-            if check not in _verified:
-                try:
-                    verify_installed(model_id, manifest, entry)
-                    _verified[check] = True
-                except RuntimeError as exc:
-                    logger.error("leaving out the modality of %s: %s", model_id, exc)
-                    _verified[check] = False
-            if _verified[check]:
+            roots: list[Path] = []
+            active_checks: set[tuple[str, str]] = set()
+            for model_id, entry, manifest in installed_packages():
+                package = manifest["package"]
+                venv_path = entry.get("venv_path")
+                root = modality_root(Path(venv_path), package) if isinstance(venv_path, str) else None
+                if root is None or root in roots:
+                    continue
+                check = (venv_path, str(package.get("files_sha256")))
+                active_checks.add(check)
+                if check not in _verified:
+                    try:
+                        verify_installed(model_id, manifest, entry)
+                    except RuntimeError as exc:
+                        logger.error("leaving out the modality of %s: %s", model_id, exc)
+                        continue
+                    _verified.add(check)
                 roots.append(root)
-        result = tuple(roots)
-        with _ROOTS_LOCK:
+            _verified.intersection_update(active_checks)
+            result = tuple(roots)
             _roots_cache = (key, result)
-        return result
+            return result
     except Exception as exc:  # noqa: BLE001 - discovery never raises
         logger.warning("could not read installed package modalities: %s", exc)
         return ()
