@@ -20,19 +20,10 @@ Loaded via single-file import; no relative imports.
 """
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Iterable
+from typing import Any
 
-from huggingface_hub import HfApi, snapshot_download
-
-from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
-from muse.core.hf_plugin_helpers import (
-    hf_has_task,
-    hf_model_id,
-    hf_model_type,
-    hf_repo_license,
-    hf_tag_search,
-)
+from muse.core.hf_plugin_helpers import hf_has_task, hf_model_type
+from muse.modalities._common.hf_plugin_helpers import simple_plugin
 
 
 _RUNTIME_PATH = (
@@ -46,12 +37,18 @@ _PIP_EXTRAS = (
     "numpy",
 )
 
-
 # transformers model_type values AutoModelForMaskGeneration serves.
 _SAM_MODEL_TYPES = frozenset({"sam", "sam2", "sam_hq"})
+_capabilities = {
+    "device": "auto",
+    "supports_text_prompts": False,
+    "supports_point_prompts": True,
+    "supports_box_prompts": True,
+    "supports_automatic": True,
+}
 
 
-def _sniff(info) -> bool:
+def _sniff(info: Any) -> bool:
     if hf_has_task(info, "mask-generation"):
         return True
     return (
@@ -60,66 +57,19 @@ def _sniff(info) -> bool:
     )
 
 
-def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
-    capabilities = {
-        "device": "auto",
-        "supports_text_prompts": False,
-        "supports_point_prompts": True,
-        "supports_box_prompts": True,
-        "supports_automatic": True,
-    }
-    revision = hf_commit_revision(info)
-    manifest = {
-        "model_id": hf_model_id(repo_id),
-        "modality": "image/segmentation",
-        "hf_repo": repo_id,
-        "description": f"Promptable segmenter: {repo_id}",
-        "license": hf_repo_license(info),
-        "pip_extras": list(_PIP_EXTRAS),
-        "system_packages": [],
-        "capabilities": capabilities,
-    }
-    if revision is not None:
-        manifest["revision"] = revision
-
-    def _download(cache_root: Path) -> Path:
-        # SAM-2 repos ship a small set of files: weights, config,
-        # processor config. snapshot_download with a generous allowlist
-        # picks them all up without dragging in unnecessary extras.
-        allow_patterns = [
-            "*.safetensors",
-            "*.json",
-            "*.txt",
-            "preprocessor_config.json",
-        ]
-        return Path(snapshot_download(
-            repo_id=repo_id,
-            cache_dir=str(cache_root) if cache_root else None,
-            allow_patterns=allow_patterns,
-            revision=revision,
-        ))
-
-    return ResolvedModel(
-        manifest=manifest,
-        backend_path=_RUNTIME_PATH,
-        download=_download,
-    )
-
-
-def _search(api: HfApi, query: str, *, sort: str, limit: int) -> Iterable[SearchResult]:
-    return hf_tag_search(
-        api, query, sort=sort, limit=limit,
-        tag="mask-generation", modality="image/segmentation",
-    )
-
-
-HF_PLUGIN = {
-    "modality": "image/segmentation",
-    "runtime_path": _RUNTIME_PATH,
-    "pip_extras": _PIP_EXTRAS,
-    "system_packages": (),
-    "priority": 110,
-    "sniff": _sniff,
-    "resolve": _resolve,
-    "search": _search,
-}
+HF_PLUGIN = simple_plugin(
+    modality="image/segmentation",
+    runtime_path=_RUNTIME_PATH,
+    pip_extras=_PIP_EXTRAS,
+    priority=110,
+    sniff=_sniff,
+    description="Promptable segmenter",
+    capabilities=_capabilities,
+    allow_patterns=(
+        "*.safetensors",
+        "*.json",
+        "*.txt",
+        "preprocessor_config.json",
+    ),
+    search_tag="mask-generation",
+)

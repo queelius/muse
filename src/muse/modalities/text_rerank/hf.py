@@ -16,19 +16,12 @@ docs/HF_PLUGINS.md for authoring rules.
 """
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Iterable
+from typing import Any
 
-from huggingface_hub import HfApi, snapshot_download
-
-from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
-from muse.core.hf_plugin_helpers import (
-    hf_has_task,
-    hf_model_id,
-    hf_repo_license,
-    hf_tag_search,
-    hf_tags,
-    transformers_allow_patterns,
+from muse.core.hf_plugin_helpers import hf_has_task, hf_tags
+from muse.modalities._common.hf_plugin_helpers import (
+    simple_plugin,
+    transformers_patterns,
 )
 
 
@@ -36,9 +29,10 @@ _RUNTIME_PATH = (
     "muse.modalities.text_rerank.runtimes.cross_encoder:CrossEncoderRuntime"
 )
 _PIP_EXTRAS = ("torch>=2.1.0", "sentence-transformers>=5.0.0")
+_capabilities = {"device": "auto"}
 
 
-def _sniff(info) -> bool:
+def _sniff(info: Any) -> bool:
     tags = hf_tags(info)
     if "cross-encoder" in tags or hf_has_task(info, "text-ranking"):
         return True
@@ -47,62 +41,18 @@ def _sniff(info) -> bool:
     return "sentence-transformers" in tags and hf_has_task(info, "text-classification")
 
 
-def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
-    revision = hf_commit_revision(info)
-    manifest = {
-        "model_id": hf_model_id(repo_id),
-        "modality": "text/rerank",
-        "hf_repo": repo_id,
-        "description": f"Cross-encoder reranker: {repo_id}",
-        "license": hf_repo_license(info),
-        "pip_extras": list(_PIP_EXTRAS),
-        "system_packages": [],
-        "capabilities": {
-            "device": "auto",
-        },
-    }
-    if revision is not None:
-        manifest["revision"] = revision
-
-    def _download(cache_root: Path) -> Path:
-        allow_patterns = transformers_allow_patterns(info)
-        # Tokenizer files, including any SentencePiece model (spiece.model,
-        # XLM-R's sentencepiece.bpe.model for bge-reranker-v2-m3 et al).
-        allow_patterns.extend(["tokenizer*", "*.model", "*.py"])
-        download_kwargs = {
-            "repo_id": repo_id,
-            "allow_patterns": allow_patterns,
-            "cache_dir": str(cache_root) if cache_root else None,
-        }
-        if revision is not None:
-            download_kwargs["revision"] = revision
-        return Path(snapshot_download(**download_kwargs))
-
-    return ResolvedModel(
-        manifest=manifest,
-        backend_path=_RUNTIME_PATH,
-        download=_download,
-    )
-
-
-def _search(api: HfApi, query: str, *, sort: str, limit: int) -> Iterable[SearchResult]:
-    """Search HuggingFace for cross-encoder rerankers (the cross-encoder tag)."""
-    return hf_tag_search(
-        api, query, sort=sort, limit=limit,
-        tag="cross-encoder", modality="text/rerank",
-    )
-
-
-HF_PLUGIN = {
-    "modality": "text/rerank",
-    "runtime_path": _RUNTIME_PATH,
-    "pip_extras": _PIP_EXTRAS,
-    "system_packages": (),
+HF_PLUGIN = simple_plugin(
+    modality="text/rerank",
+    runtime_path=_RUNTIME_PATH,
+    pip_extras=_PIP_EXTRAS,
     # 115: more specific than embedding/text (110); wins over
     # text/classification (200, catch-all). Loses to file-pattern
     # plugins at 100 (GGUF, faster-whisper, diffusers).
-    "priority": 115,
-    "sniff": _sniff,
-    "resolve": _resolve,
-    "search": _search,
-}
+    priority=115,
+    sniff=_sniff,
+    description="Cross-encoder reranker",
+    capabilities=_capabilities,
+    # Tokenizer files, including SentencePiece (*.model) and dynamic modules (*.py).
+    allow_patterns=transformers_patterns("tokenizer*", "*.model", "*.py"),
+    search_tag="cross-encoder",
+)

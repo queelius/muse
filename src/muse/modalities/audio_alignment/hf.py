@@ -2,18 +2,16 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
-from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub import HfApi
 
-from muse.core.resolvers import (
-    ResolvedModel,
-    ResolverError,
-    SearchResult,
-    hf_commit_revision,
-)
 from muse.core.hf_plugin_helpers import hf_model_id, hf_repo_license
+from muse.core.resolvers import ResolverError, SearchResult
+from muse.modalities._common.hf_plugin_helpers import (
+    has_required_files,
+    simple_plugin,
+)
 
 
 _RUNTIME = (
@@ -53,70 +51,33 @@ _SUPPORTED_LANGUAGES = (
     "Russian",
     "Spanish",
 )
+_capabilities = {
+    "device": "auto",
+    "memory_gb": 4.0,
+    "sample_rate": 16000,
+    "max_duration_seconds": 300.0,
+    "max_input_tokens": 8192,
+    "max_reference_words": 2048,
+    "word_timestamps": True,
+    "confidence": True,
+    "supported_languages": list(_SUPPORTED_LANGUAGES),
+}
 
 
 def _is_supported_name(repo_id: str) -> bool:
     return repo_id.lower() == _REPO_NAME
 
 
-def _has_checkpoint_shape(info) -> bool:
-    siblings = {
-        sibling.rfilename
-        for sibling in (getattr(info, "siblings", None) or [])
-    }
-    return all(name in siblings for name in _REQUIRED_FILES)
-
-
-def _sniff(info) -> bool:
+def _sniff(info: Any) -> bool:
     repo_id = getattr(info, "id", "") or ""
-    return _is_supported_name(repo_id) and _has_checkpoint_shape(info)
+    return _is_supported_name(repo_id) and has_required_files(info, _REQUIRED_FILES)
 
 
-def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
-    if not _is_supported_name(repo_id) or not _has_checkpoint_shape(info):
+def _validate(repo_id: str, variant: str | None, info: Any) -> None:
+    if not _is_supported_name(repo_id):
         raise ResolverError(
             f"unsupported audio-alignment checkpoint shape for {repo_id!r}"
         )
-    revision = hf_commit_revision(info)
-    manifest = {
-        "model_id": hf_model_id(repo_id),
-        "modality": "audio/alignment",
-        "hf_repo": repo_id,
-        "description": (
-            "Qwen3 ForcedAligner 0.6B reference-text word alignment: "
-            f"{repo_id}"
-        ),
-        "license": hf_repo_license(info),
-        "pip_extras": list(_PIP_EXTRAS),
-        "system_packages": ["ffmpeg"],
-        "capabilities": {
-            "device": "auto",
-            "memory_gb": 4.0,
-            "sample_rate": 16000,
-            "max_duration_seconds": 300.0,
-            "max_input_tokens": 8192,
-            "max_reference_words": 2048,
-            "word_timestamps": True,
-            "confidence": True,
-            "supported_languages": list(_SUPPORTED_LANGUAGES),
-        },
-    }
-    if revision is not None:
-        manifest["revision"] = revision
-
-    def _download(cache_root: Path) -> Path:
-        return Path(snapshot_download(
-            repo_id=repo_id,
-            allow_patterns=list(_ALLOW_PATTERNS),
-            cache_dir=str(cache_root) if cache_root else None,
-            revision=revision,
-        ))
-
-    return ResolvedModel(
-        manifest=manifest,
-        backend_path=_RUNTIME,
-        download=_download,
-    )
 
 
 def _matches_query(query: str) -> bool:
@@ -147,7 +108,7 @@ def _search(
             continue
         siblings = getattr(repo, "siblings", None)
         info = repo if siblings else api.model_info(repo.id)
-        if not _has_checkpoint_shape(info):
+        if not has_required_files(info, _REQUIRED_FILES):
             continue
         yield SearchResult(
             uri=f"hf://{repo.id}",
@@ -165,13 +126,17 @@ def _search(
         return
 
 
-HF_PLUGIN = {
-    "modality": "audio/alignment",
-    "runtime_path": _RUNTIME,
-    "pip_extras": _PIP_EXTRAS,
-    "system_packages": ("ffmpeg",),
-    "priority": 90,
-    "sniff": _sniff,
-    "resolve": _resolve,
-    "search": _search,
-}
+HF_PLUGIN = simple_plugin(
+    modality="audio/alignment",
+    runtime_path=_RUNTIME,
+    pip_extras=_PIP_EXTRAS,
+    system_packages=("ffmpeg",),
+    priority=90,
+    sniff=_sniff,
+    validate=_validate,
+    required_files=_REQUIRED_FILES,
+    description="Qwen3 ForcedAligner 0.6B reference-text word alignment",
+    capabilities=_capabilities,
+    allow_patterns=_ALLOW_PATTERNS,
+    search=_search,
+)

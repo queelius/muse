@@ -16,24 +16,17 @@ docs/HF_PLUGINS.md for authoring rules.
 """
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Iterable
+from typing import Any
 
-from huggingface_hub import HfApi, snapshot_download
-
-from muse.core.resolvers import (
-    ResolvedModel,
-    ResolverError,
-    SearchResult,
-    hf_commit_revision,
-)
 from muse.core.hf_plugin_helpers import (
     diffusers_pipeline_class,
     hf_has_task,
-    hf_model_id,
-    hf_repo_license,
-    hf_sibling_names,
-    hf_tag_search,
+)
+from muse.core.resolvers import ResolverError
+from muse.modalities._common.hf_plugin_helpers import (
+    diffusers_patterns,
+    has_sibling,
+    simple_plugin,
 )
 
 
@@ -48,133 +41,57 @@ _PIP_EXTRAS = (
     "accelerate",
     "soundfile",
 )
-
-
 _PIPELINE_CLASS = "StableAudioPipeline"
 
-
-def _sniff(info) -> bool:
-    """Match Stable Audio Open shaped repos (and only those).
-
-    The `text-to-audio` task, a `model_index.json`, and the diffusers
-    pipeline class `StableAudioPipeline` must all be present. The class
-    is what excludes MusicGen, AudioGen, AudioLDM2, Bark, etc.
-    """
-    if not hf_has_task(info, "text-to-audio"):
-        return False
-    if not any(Path(f).name == "model_index.json" for f in hf_sibling_names(info)):
-        return False
-    return diffusers_pipeline_class(info) == _PIPELINE_CLASS
-
-
-def _stable_audio_capabilities() -> dict:
-    """Capability defaults for the Stable Audio Open lineage.
-
-    Hardcoded per the official Stable Audio Open 1.0 model card:
-    50 inference steps, guidance 7.0, 44.1kHz stereo, 47s native max,
-    10s default duration, 1s minimum.
-
-    Music + SFX both supported (the model is one of the few audio-gen
-    models that handles both well via prompt differentiation).
-    """
-    return {
-        "device": "auto",
-        "supports_music": True,
-        "supports_sfx": True,
-        "supports_lyrics": False,
-        "supports_negative_prompt": True,
-        "default_duration": 10.0,
-        "min_duration": 1.0,
-        "max_duration": 47.0,
-        "default_sample_rate": 44100,
-        "default_steps": 50,
-        "default_guidance": 7.0,
-        "memory_gb": 6.0,
-    }
+# Capability defaults per the official Stable Audio Open 1.0 model card.
+_capabilities = {
+    "device": "auto",
+    "supports_music": True,
+    "supports_sfx": True,
+    "supports_lyrics": False,
+    "supports_negative_prompt": True,
+    "default_duration": 10.0,
+    "min_duration": 1.0,
+    "max_duration": 47.0,
+    "default_sample_rate": 44100,
+    "default_steps": 50,
+    "default_guidance": 7.0,
+    "memory_gb": 6.0,
+}
 
 
-def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
+def _sniff(info: Any) -> bool:
+    """Match Stable Audio Open shaped repos (and only those)."""
+    return (
+        hf_has_task(info, "text-to-audio")
+        and has_sibling(info, "model_index.json")
+        and diffusers_pipeline_class(info) == _PIPELINE_CLASS
+    )
+
+
+def _validate(repo_id: str, variant: str | None, info: Any) -> None:
     pipeline_class = diffusers_pipeline_class(info)
     if pipeline_class != _PIPELINE_CLASS:
         raise ResolverError(
             f"audio/generation serves {_PIPELINE_CLASS} repos only; "
             f"{repo_id!r} declares diffusers pipeline class {pipeline_class!r}"
         )
-    revision = hf_commit_revision(info)
-    manifest = {
-        "model_id": hf_model_id(repo_id),
-        "modality": "audio/generation",
-        "hf_repo": repo_id,
-        "description": f"Stable Audio Open: {repo_id}",
-        "license": hf_repo_license(info),
-        "pip_extras": list(_PIP_EXTRAS),
-        # ffmpeg optional for mp3/opus codec; declaring so muse pull
-        # can install when available. Not required for wav/flac.
-        "system_packages": ["ffmpeg"],
-        "capabilities": _stable_audio_capabilities(),
-    }
-    if revision is not None:
-        manifest["revision"] = revision
-
-    siblings = [s.rfilename for s in getattr(info, "siblings", [])]
-    has_fp16 = any(".fp16." in f for f in siblings)
-
-    def _download(cache_root: Path) -> Path:
-        # Restrict to the diffusers fp16 subfolder layout so the cache
-        # stays lean (~3.4GB instead of ~7GB unrestricted). Stable Audio
-        # Open 1.0 ships transformer/, vae/, text_encoder/, tokenizer/,
-        # scheduler/. Top-level model_index.json is required.
-        if has_fp16:
-            allow_patterns = [
-                "model_index.json",
-                "*/*.json",
-                "*/*.txt",
-                "*/*.fp16.safetensors",
-                "tokenizer/*",
-            ]
-        else:
-            allow_patterns = [
-                "model_index.json",
-                "*/*.json",
-                "*/*.txt",
-                "*/*.safetensors",
-                "tokenizer/*",
-            ]
-        return Path(snapshot_download(
-            repo_id=repo_id,
-            cache_dir=str(cache_root) if cache_root else None,
-            allow_patterns=allow_patterns,
-            revision=revision,
-        ))
-
-    return ResolvedModel(
-        manifest=manifest,
-        backend_path=_RUNTIME_PATH,
-        download=_download,
-    )
 
 
-def _search(api: HfApi, query: str, *, sort: str, limit: int) -> Iterable[SearchResult]:
-    """Search HuggingFace for text-to-audio repos whose `diffusers:<Class>`
-    tag names StableAudioPipeline."""
-    return hf_tag_search(
-        api, query, sort=sort, limit=limit,
-        tag="text-to-audio", modality="audio/generation",
-        keep=lambda repo: diffusers_pipeline_class(repo) == _PIPELINE_CLASS,
-    )
-
-
-HF_PLUGIN = {
-    "modality": "audio/generation",
-    "runtime_path": _RUNTIME_PATH,
-    "pip_extras": _PIP_EXTRAS,
-    "system_packages": ("ffmpeg",),
-    # 105: more specific than embedding/text (110); less specific
-    # than file-pattern plugins at 100. Triple-guarded sniff (task +
-    # file shape + pipeline class) makes this plugin reliable on the
-    # Stable Audio Open lineage and inert elsewhere.
-    "priority": 105,
-    "sniff": _sniff,
-    "resolve": _resolve,
-    "search": _search,
-}
+HF_PLUGIN = simple_plugin(
+    modality="audio/generation",
+    runtime_path=_RUNTIME_PATH,
+    pip_extras=_PIP_EXTRAS,
+    # ffmpeg optional for mp3/opus codec; declaring so muse pull can install.
+    system_packages=("ffmpeg",),
+    # 105: more specific than embedding/text (110); less specific than
+    # file-pattern plugins at 100.
+    priority=105,
+    sniff=_sniff,
+    validate=_validate,
+    description="Stable Audio Open",
+    capabilities=_capabilities,
+    allow_patterns=diffusers_patterns("tokenizer/*"),
+    search_tag="text-to-audio",
+    search_keep=lambda repo: diffusers_pipeline_class(repo) == _PIPELINE_CLASS,
+)

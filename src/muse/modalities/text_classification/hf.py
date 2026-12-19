@@ -19,19 +19,12 @@ Loaded via single-file import; no relative imports.
 """
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Iterable
+from typing import Any
 
-from huggingface_hub import HfApi, snapshot_download
-
-from muse.core.resolvers import ResolvedModel, SearchResult, hf_commit_revision
-from muse.core.hf_plugin_helpers import (
-    hf_has_task,
-    hf_model_id,
-    hf_repo_license,
-    hf_tag_search,
-    hf_tags,
-    transformers_allow_patterns,
+from muse.core.hf_plugin_helpers import hf_has_task, hf_tags
+from muse.modalities._common.hf_plugin_helpers import (
+    simple_plugin,
+    transformers_patterns,
 )
 
 
@@ -45,8 +38,14 @@ _ZERO_SHOT_RUNTIME = (
 )
 _PIP_EXTRAS = ("transformers>=4.36.0", "torch>=2.1.0")
 
-def _sniff(info) -> bool:
-    if hf_has_task(info, "zero-shot-classification"):
+
+def _is_zero_shot(info: Any) -> bool:
+    """True when the repo declares the zero-shot-classification task."""
+    return hf_has_task(info, "zero-shot-classification")
+
+
+def _sniff(info: Any) -> bool:
+    if _is_zero_shot(info):
         return True
     if not hf_has_task(info, "text-classification"):
         return False
@@ -58,71 +57,36 @@ def _sniff(info) -> bool:
     return True
 
 
-def _is_zero_shot(info) -> bool:
-    """True when the repo declares the zero-shot-classification task."""
-    return hf_has_task(info, "zero-shot-classification")
-
-
-def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:
-    revision = hf_commit_revision(info)
+def _capabilities(repo_id: str, info: Any, revision: str | None) -> dict[str, Any]:
     is_zs = _is_zero_shot(info)
-    runtime_path = _ZERO_SHOT_RUNTIME if is_zs else _CLASSIFIER_RUNTIME
-    capabilities: dict = {
+    return {
         "supports_classification": not is_zs,
         "supports_zero_shot": is_zs,
     }
-    description = (
-        f"Zero-shot classifier (NLI): {repo_id}" if is_zs
-        else f"Text classifier: {repo_id}"
-    )
-    manifest = {
-        "model_id": hf_model_id(repo_id),
-        "modality": "text/classification",
-        "hf_repo": repo_id,
-        "description": description,
-        "license": hf_repo_license(info),
-        "pip_extras": list(_PIP_EXTRAS),
-        "system_packages": [],
-        "capabilities": capabilities,
-    }
-    if revision is not None:
-        manifest["revision"] = revision
-
-    def _download(cache_root: Path) -> Path:
-        allow_patterns = transformers_allow_patterns(info)
-        # SentencePiece tokenizers (DeBERTa-v3 spm.model, XLM-R
-        # sentencepiece.bpe.model) often ship without a tokenizer.json.
-        allow_patterns.append("*.model")
-        return Path(snapshot_download(
-            repo_id=repo_id,
-            allow_patterns=allow_patterns,
-            cache_dir=str(cache_root) if cache_root else None,
-            revision=revision,
-        ))
-
-    return ResolvedModel(
-        manifest=manifest,
-        backend_path=runtime_path,
-        download=_download,
-    )
 
 
-def _search(api: HfApi, query: str, *, sort: str, limit: int) -> Iterable[SearchResult]:
-    return hf_tag_search(
-        api, query, sort=sort, limit=limit,
-        tag="text-classification", modality="text/classification",
-    )
+def _description(repo_id: str, info: Any) -> str:
+    if _is_zero_shot(info):
+        return f"Zero-shot classifier (NLI): {repo_id}"
+    return f"Text classifier: {repo_id}"
 
 
-HF_PLUGIN = {
-    "modality": "text/classification",
+def _resolve_runtime(repo_id: str, info: Any) -> str:
+    return _ZERO_SHOT_RUNTIME if _is_zero_shot(info) else _CLASSIFIER_RUNTIME
+
+
+HF_PLUGIN = simple_plugin(
+    modality="text/classification",
     # Top-level runtime_path metadata is the catch-all classifier;
-    # _resolve() picks the zero-shot variant per-repo when appropriate.
-    "runtime_path": _CLASSIFIER_RUNTIME,
-    "pip_extras": _PIP_EXTRAS,
-    "system_packages": (),
-    "priority": 200,
-    "sniff": _sniff,
-    "resolve": _resolve,
-    "search": _search,
-}
+    # resolve_runtime picks the zero-shot variant per-repo when appropriate.
+    runtime_path=_CLASSIFIER_RUNTIME,
+    resolve_runtime=_resolve_runtime,
+    pip_extras=_PIP_EXTRAS,
+    priority=200,
+    sniff=_sniff,
+    description=_description,
+    capabilities=_capabilities,
+    # SentencePiece tokenizers (DeBERTa-v3 spm.model, XLM-R sentencepiece.bpe.model).
+    allow_patterns=transformers_patterns("*.model"),
+    search_tag="text-classification",
+)
