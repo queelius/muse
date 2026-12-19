@@ -96,7 +96,7 @@ class DiffusersUpscaleRuntime:
         # Access torch through this module so tests' patches survive.
         import muse.modalities.image_upscale.runtimes.diffusers_upscaler as _mod
         _torch = _mod.torch
-        torch_dtype = dtype_for_name(dtype, _torch)
+        torch_dtype = dtype_for_name(dtype, _torch, device=self._device)
         self._torch_dtype = torch_dtype
 
         logger.info(

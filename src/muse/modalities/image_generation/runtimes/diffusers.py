@@ -201,18 +201,20 @@ class DiffusersText2ImageModel:
         # Access torch through this module so tests' patches survive.
         import muse.modalities.image_generation.runtimes.diffusers as _mod
         _torch = _mod.torch
-        torch_dtype = dtype_for_name(dtype, _torch)
+        torch_dtype = dtype_for_name(dtype, _torch, device=self._device)
         self._torch_dtype = torch_dtype
 
         logger.info(
             "loading diffusers pipeline from %s (model_id=%s, device=%s, dtype=%s)",
             load_src, model_id, self._device, dtype,
         )
-        # Request the fp16 variant only when the local snapshot actually
-        # holds .fp16. weights; otherwise from_pretrained raises for repos
-        # that ship no fp16 files (e.g. flux-schnell). torch_dtype still
-        # governs the compute dtype independently of variant (H6).
-        use_fp16_variant = dtype == "float16" and _local_has_fp16_variant(load_src)
+        # Request the fp16 variant whenever the local snapshot actually
+        # holds .fp16. weights (sd-turbo/sdxl-turbo, where the downloader
+        # fetched ONLY the .fp16. files); otherwise from_pretrained raises
+        # for repos that ship no fp16 files (e.g. flux-schnell). Kept
+        # decoupled from effective CPU float32 upcasting so pulled .fp16.
+        # snapshots still load cleanly on CPU with torch_dtype=torch.float32 (H6).
+        use_fp16_variant = _local_has_fp16_variant(load_src)
         self._pipe = AutoPipelineForText2Image.from_pretrained(
             load_src,
             torch_dtype=torch_dtype,

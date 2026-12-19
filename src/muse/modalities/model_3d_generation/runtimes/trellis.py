@@ -146,7 +146,7 @@ class TRELLISRuntime:
             )
         self.model_id = model_id
         self._device = select_device(device, torch_module=torch)
-        self._dtype = dtype_for_name(dtype, torch_module=torch)
+        self._dtype = dtype_for_name(dtype, torch_module=torch, device=self._device)
         self._default_seed = seed
         self._default_sparse_structure_steps = int(sparse_structure_steps)
         self._default_slat_steps = int(slat_steps)

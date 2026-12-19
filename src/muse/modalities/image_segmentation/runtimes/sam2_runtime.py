@@ -322,7 +322,7 @@ class SAM2Runtime:
             src, model_id, self._device, dtype,
         )
 
-        torch_dtype = dtype_for_name(dtype, torch_module=torch)
+        torch_dtype = dtype_for_name(dtype, torch_module=torch, device=self._device)
         kwargs: dict = {}
         if torch_dtype is not None:
             kwargs["torch_dtype"] = torch_dtype

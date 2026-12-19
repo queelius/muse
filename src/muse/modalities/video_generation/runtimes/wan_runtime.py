@@ -106,7 +106,7 @@ class WanRuntime:
 
         import muse.modalities.video_generation.runtimes.wan_runtime as _mod
         _torch = _mod.torch
-        torch_dtype = dtype_for_name(dtype, _torch)
+        torch_dtype = dtype_for_name(dtype, _torch, device=self._device)
 
         src = local_dir or hf_repo
         cls_name = getattr(pipeline_cls, "__name__", "Pipeline")

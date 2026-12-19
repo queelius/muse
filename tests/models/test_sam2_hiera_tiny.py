@@ -30,6 +30,7 @@ def _fake_torch():
     fake.cuda.is_available.return_value = False
     fake.backends.mps.is_available.return_value = False
     fake.float16 = "float16"
+    fake.float32 = "float32"
     fake.inference_mode.return_value.__enter__ = MagicMock(return_value=None)
     fake.inference_mode.return_value.__exit__ = MagicMock(return_value=None)
     return fake
@@ -100,6 +101,7 @@ def test_manifest_capabilities_drive_construction_and_segmentation():
         result = model.segment(_FakeImage(), mode="points", points=[[3, 3]])
 
     assert fake_amg.from_pretrained.call_args.args[0] == "/tmp/sam"
+    assert fake_amg.from_pretrained.call_args.kwargs["torch_dtype"] == "float32"
     assert fake_ap.from_pretrained.call_args.args[0] == "/tmp/sam"
     assert model.model_id == "sam2-hiera-tiny"
     assert model.max_masks == 64

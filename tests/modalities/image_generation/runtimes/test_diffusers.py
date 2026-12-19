@@ -281,23 +281,56 @@ def test_no_fp16_variant_requested_when_snapshot_lacks_fp16_weights(tmp_path):
 def test_fp16_variant_requested_when_snapshot_has_fp16_weights(tmp_path):
     """When the snapshot holds .fp16. weights (sd-turbo/sdxl-turbo, where the
     downloader fetched ONLY the fp16 files), the runtime must request
-    variant='fp16' so from_pretrained finds them."""
+    variant='fp16' so from_pretrained finds them — even when CPU upcasts
+    torch_dtype to float32."""
     (tmp_path / "unet").mkdir()
     (tmp_path / "unet" / "diffusion_pytorch_model.fp16.safetensors").write_bytes(b"x")
     fake_class = MagicMock()
     fake_class.from_pretrained.return_value = _patched_pipe()
+    fake_torch = MagicMock()
     with patch(
         "muse.modalities.image_generation.runtimes.diffusers.AutoPipelineForText2Image",
         fake_class,
     ), patch(
         "muse.modalities.image_generation.runtimes.diffusers.torch",
-        MagicMock(),
+        fake_torch,
     ):
         DiffusersText2ImageModel(
             hf_repo="org/repo", local_dir=str(tmp_path), device="cpu",
             dtype="float16", model_id="m",
         )
     assert _variant_kwarg(fake_class) == "fp16"
+    assert fake_class.from_pretrained.call_args.kwargs["torch_dtype"] is fake_torch.float32
+
+    fake_class.reset_mock()
+    with patch(
+        "muse.modalities.image_generation.runtimes.diffusers.AutoPipelineForText2Image",
+        fake_class,
+    ), patch(
+        "muse.modalities.image_generation.runtimes.diffusers.torch",
+        fake_torch,
+    ):
+        DiffusersText2ImageModel(
+            hf_repo="org/repo", local_dir=str(tmp_path), device="cuda",
+            dtype="float16", model_id="m",
+        )
+    assert _variant_kwarg(fake_class) == "fp16"
+    assert fake_class.from_pretrained.call_args.kwargs["torch_dtype"] is fake_torch.float16
+
+    fake_class.reset_mock()
+    with patch(
+        "muse.modalities.image_generation.runtimes.diffusers.AutoPipelineForText2Image",
+        fake_class,
+    ), patch(
+        "muse.modalities.image_generation.runtimes.diffusers.torch",
+        fake_torch,
+    ):
+        DiffusersText2ImageModel(
+            hf_repo="org/repo", local_dir=str(tmp_path), device="cpu",
+            dtype="float32", model_id="m",
+        )
+    assert _variant_kwarg(fake_class) == "fp16"
+    assert fake_class.from_pretrained.call_args.kwargs["torch_dtype"] is fake_torch.float32
 
 
 def test_generate_with_init_image_uses_img2img_pipeline():
@@ -1149,7 +1182,7 @@ def _oom_model(fake_torch):
         "muse.modalities.image_generation.runtimes.diffusers.torch", fake_torch,
     ):
         m = DiffusersText2ImageModel(
-            hf_repo="org/repo", device="cpu", dtype="float16", model_id="m",
+            hf_repo="org/repo", device="cuda", dtype="float16", model_id="m",
         )
     return m, pipe
 

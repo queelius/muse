@@ -131,6 +131,31 @@ def test_dtype_for_name_unknown_falls_back_to_float32() -> None:
 
 def test_dtype_for_name_no_torch_returns_none() -> None:
     assert dtype_for_name("float16", None) is None
+    assert dtype_for_name("float16", None, device="cpu") is None
+
+
+@pytest.mark.parametrize("name", ["float16", "fp16", "bfloat16", "bf16"])
+@pytest.mark.parametrize("device", ["cpu", "cpu:0"])
+def test_dtype_for_name_upcasts_half_precision_on_cpu(name: str, device: str) -> None:
+    torch = _DTypeTorch()
+    assert dtype_for_name(name, torch, device=device) is torch.float32
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_attr"),
+    [
+        ("float16", "float16"),
+        ("fp16", "float16"),
+        ("bfloat16", "bfloat16"),
+        ("bf16", "bfloat16"),
+    ],
+)
+@pytest.mark.parametrize("device", [None, "cuda", "cuda:0", "mps"])
+def test_dtype_for_name_preserves_half_precision_off_cpu(
+    name: str, expected_attr: str, device: str | None,
+) -> None:
+    torch = _DTypeTorch()
+    assert dtype_for_name(name, torch, device=device) is getattr(torch, expected_attr)
 
 
 # ---------------------------------------------------------------------------

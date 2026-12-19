@@ -167,11 +167,20 @@ def test_sam2_runtime_constructor_calls_from_pretrained():
     scores = np.array([[0.9, 0.5]], dtype=np.float32)
     model = _make_model(masks, scores)
     proc = _make_processor(masks[0], scores[0])
-    rt, amg, ap = _build_runtime(model=model, processor=proc)
-    amg.from_pretrained.assert_called_once_with("test/sam2", torch_dtype="float16")
+    rt, amg, ap = _build_runtime(model=model, processor=proc, device="cpu")
+    amg.from_pretrained.assert_called_once_with("test/sam2", torch_dtype="float32")
     ap.from_pretrained.assert_called_once_with("test/sam2")
     assert rt.model_id == "sam2-test"
     assert rt.max_masks == 4
+
+
+def test_sam2_runtime_constructor_preserves_float16_on_cuda():
+    masks = np.zeros((1, 2, 8, 8), dtype=bool)
+    scores = np.array([[0.9, 0.5]], dtype=np.float32)
+    model = _make_model(masks, scores)
+    proc = _make_processor(masks[0], scores[0])
+    _, amg, _ = _build_runtime(model=model, processor=proc, device="cuda")
+    amg.from_pretrained.assert_called_once_with("test/sam2", torch_dtype="float16")
 
 
 def test_sam2_runtime_raises_without_transformers():

@@ -89,9 +89,16 @@ def _ensure_deps() -> None:
             logger.debug("AceStepRuntime: soundfile unavailable: %s", e)
 
 
-def _acestep_dtype(name: str) -> str:
+def _acestep_dtype(name: str, device: str | None = None) -> str:
     """Map a muse dtype alias to ACE-Step's expected dtype string."""
-    return _ACESTEP_DTYPES.get(str(name).lower(), "bfloat16")
+    resolved = _ACESTEP_DTYPES.get(str(name).lower(), "bfloat16")
+    if (
+        isinstance(device, str)
+        and (device == "cpu" or device.startswith("cpu:"))
+        and resolved in ("float16", "bfloat16")
+    ):
+        return "float32"
+    return resolved
 
 
 def _resolve_output_path(outputs: Any, fallback: str) -> str:
@@ -172,7 +179,7 @@ class AceStepRuntime:
         self._min_duration = min_duration
         self._max_duration = max_duration
 
-        acestep_dt = _acestep_dtype(dtype)
+        acestep_dt = _acestep_dtype(dtype, device=self._device)
         self._dtype = acestep_dt
         # ACE-Step indexes the GPU by integer id and has no CPU path.
         # Honor the resolved device (which already reflects an operator's

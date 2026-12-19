@@ -12,7 +12,7 @@ runtime module path; the helpers accept the patched module via
 
 Public surface:
 - ``select_device(requested, *, torch_module=None) -> str``
-- ``dtype_for_name(name, torch_module) -> torch.dtype``
+- ``dtype_for_name(name, torch_module, device=None) -> torch.dtype``
 - ``set_inference_mode(model) -> None``
 - ``LoadTimer(label, logger)`` (context manager)
 - ``resolve_model_source(ref: str) -> str``
@@ -66,11 +66,20 @@ def select_device(
     return "cpu"
 
 
-def dtype_for_name(name: str, torch_module: Any) -> Any:
+def dtype_for_name(
+    name: str,
+    torch_module: Any,
+    device: str | None = None,
+) -> Any:
     """Map a dtype string to a torch.dtype.
 
     Recognizes long-form (``float16``, ``bfloat16``, ``float32``) and
     short-form (``fp16``, ``bf16``, ``fp32``) aliases.
+
+    When ``device`` is a CPU target (``"cpu"`` or ``"cpu:*"``), half-precision
+    dtypes (``float16``/``fp16`` and ``bfloat16``/``bf16``) are automatically
+    upcast to ``torch.float32`` because CPU kernels either lack half-precision
+    implementations or fall back to slow software emulation.
 
     Returns ``None`` when ``torch_module`` is None (caller skips the
     dtype kwarg). Falls back to ``torch.float32`` when the name is
@@ -79,10 +88,13 @@ def dtype_for_name(name: str, torch_module: Any) -> Any:
     """
     if torch_module is None:
         return None
+    is_cpu = isinstance(device, str) and (
+        device == "cpu" or device.startswith("cpu:")
+    )
     if name in ("float16", "fp16"):
-        return torch_module.float16
+        return torch_module.float32 if is_cpu else torch_module.float16
     if name in ("bfloat16", "bf16"):
-        return torch_module.bfloat16
+        return torch_module.float32 if is_cpu else torch_module.bfloat16
     if name in ("float32", "fp32"):
         return torch_module.float32
     return torch_module.float32

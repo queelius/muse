@@ -162,7 +162,7 @@ class DiffusersReferenceModel:
                 pipeline_class, load_src, model_id, self._device, dtype,
             )
             pipe = cls.from_pretrained(
-                load_src, torch_dtype=dtype_for_name(dtype, torch),
+                load_src, torch_dtype=dtype_for_name(dtype, torch, device=self._device),
                 **({"revision": base_model_revision} if base_model_revision else {}),
             )
             if self._lora_adapter:

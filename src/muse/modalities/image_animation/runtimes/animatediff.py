@@ -97,7 +97,7 @@ class AnimateDiffRuntime:
 
         import muse.modalities.image_animation.runtimes.animatediff as _mod
         _torch = _mod.torch
-        torch_dtype = dtype_for_name(dtype, _torch)
+        torch_dtype = dtype_for_name(dtype, _torch, device=self._device)
 
         if local_dir is None:
             adapter_src = hf_repo
