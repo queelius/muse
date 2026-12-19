@@ -283,7 +283,7 @@ def test_flac_400_when_soundfile_missing():
     backend = _fake_backend()
     client = _make_client(backend)
     with patch(
-        "muse.modalities.audio_generation.codec._try_import_soundfile",
+        "muse.modalities._common.audio_codec._try_import_soundfile",
         return_value=None,
     ):
         r = client.post("/v1/audio/music", json={
@@ -298,7 +298,7 @@ def test_mp3_400_when_pydub_missing():
     backend = _fake_backend()
     client = _make_client(backend)
     with patch(
-        "muse.modalities.audio_generation.codec._try_import_pydub",
+        "muse.modalities._common.audio_codec._try_import_pydub",
         return_value=None,
     ):
         r = client.post("/v1/audio/music", json={

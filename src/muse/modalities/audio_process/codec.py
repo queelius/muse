@@ -21,18 +21,18 @@ import numpy as np
 
 from muse.core import config
 from muse.modalities._common.audio_codec import (
-    FfmpegUnavailableError,
-    pcm16_wav_bytes,
-    wav_bytes_to_opus,
+    UnsupportedFormatError,
+    _try_import_soundfile,
+    content_type_for as _shared_content_type_for,
+    encode_audio as _shared_encode_audio,
+    encode_flac,
+    encode_opus,
+    encode_wav,
 )
 from muse.modalities._common.audio_decode import AudioDecodeError
 from muse.modalities.audio_process.protocol import AudioProcessResult
 
 ALLOWED_OUTPUT_FORMATS = ("wav", "flac", "opus")
-
-
-class UnsupportedFormatError(Exception):
-    """Raised when an output_format requires deps that aren't installed."""
 
 
 class AudioSampleLimitError(ValueError):
@@ -66,14 +66,6 @@ class _DecodeLimits:
 def _check_frames(frames: int, limit: int) -> None:
     if frames > limit:
         raise AudioSampleLimitError("decoded or resampled audio exceeds the sample limit")
-
-
-def _try_import_soundfile() -> Any:
-    try:
-        import soundfile
-        return soundfile
-    except ImportError:
-        return None
 
 
 def _decode_pcm24(raw: bytes) -> np.ndarray:
@@ -188,47 +180,6 @@ def decode_audio_bytes(
     )
 
 
-def _normalize_shape(audio: np.ndarray, channels: int) -> np.ndarray:
-    if channels == 1:
-        if audio.ndim == 1:
-            return audio
-        if audio.ndim == 2 and audio.shape[1] == 1:
-            return audio[:, 0]
-        raise ValueError(f"audio shape {audio.shape} incompatible with channels=1")
-    if audio.ndim == 1 or audio.shape[1] != channels:
-        raise ValueError(f"audio shape {audio.shape} incompatible with channels={channels}")
-    return audio
-
-
-def encode_wav(audio: np.ndarray, sample_rate: int, channels: int = 1) -> bytes:
-    """Encode float32 [-1, 1] audio to 16-bit PCM WAV bytes."""
-    return pcm16_wav_bytes(_normalize_shape(audio, channels), sample_rate, channels)
-
-
-def encode_flac(audio: np.ndarray, sample_rate: int, channels: int = 1) -> bytes:
-    """Encode FLAC via ``soundfile``."""
-    sf = _try_import_soundfile()
-    if sf is None:
-        raise UnsupportedFormatError(
-            "flac output_format requires soundfile; install via `pip install soundfile` or use wav"
-        )
-    arr = _normalize_shape(audio, channels).astype(np.float32, copy=False)
-    buf = io.BytesIO()
-    sf.write(buf, arr, sample_rate, format="FLAC")
-    return buf.getvalue()
-
-
-def encode_opus(audio: np.ndarray, sample_rate: int, channels: int = 1) -> bytes:
-    """Encode Opus (OGG container) via owned ``ffmpeg``."""
-    wav_data = encode_wav(audio, sample_rate, channels)
-    try:
-        return wav_bytes_to_opus(wav_data)
-    except FfmpegUnavailableError as exc:
-        raise UnsupportedFormatError(
-            "opus output_format requires ffmpeg on PATH; install ffmpeg or use wav/flac"
-        ) from exc
-
-
 def encode_audio(
     audio: np.ndarray,
     sample_rate: int,
@@ -236,22 +187,14 @@ def encode_audio(
     output_format: str,
 ) -> bytes:
     """Dispatch audio encoding by ``output_format`` (wav | flac | opus)."""
-    if output_format == "wav":
-        return encode_wav(audio, sample_rate, channels)
-    if output_format == "flac":
-        return encode_flac(audio, sample_rate, channels)
-    if output_format == "opus":
-        return encode_opus(audio, sample_rate, channels)
-    raise UnsupportedFormatError(f"unknown output_format: {output_format!r}")
+    return _shared_encode_audio(
+        audio, sample_rate, channels, output_format, allowed=ALLOWED_OUTPUT_FORMATS,
+    )
 
 
 def content_type_for(output_format: str) -> str:
     """Map ``output_format`` to its HTTP Content-Type."""
-    return {
-        "wav": "audio/wav",
-        "flac": "audio/flac",
-        "opus": "audio/ogg",
-    }[output_format]
+    return _shared_content_type_for(output_format, allowed=ALLOWED_OUTPUT_FORMATS)
 
 
 def encode_json_response(
@@ -269,3 +212,17 @@ def encode_json_response(
         "b64_audio": base64.b64encode(audio_bytes).decode("ascii"),
         "metrics": result.metrics,
     }
+
+
+__all__ = [
+    "ALLOWED_OUTPUT_FORMATS",
+    "AudioSampleLimitError",
+    "UnsupportedFormatError",
+    "content_type_for",
+    "decode_audio_bytes",
+    "encode_audio",
+    "encode_flac",
+    "encode_json_response",
+    "encode_opus",
+    "encode_wav",
+]

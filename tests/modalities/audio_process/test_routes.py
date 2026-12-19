@@ -247,7 +247,7 @@ def test_process_flac_400_when_soundfile_missing():
     client = _make_client()
     wav = _make_wav_bytes(duration_s=0.2)
     with patch(
-        "muse.modalities.audio_process.codec._try_import_soundfile",
+        "muse.modalities._common.audio_codec._try_import_soundfile",
         return_value=None,
     ):
         r = client.post(

@@ -1,4 +1,4 @@
-"""PCM16 / WAV / Opus encoding shared by audio/speech and audio/generation.
+"""Shared audio encoding table (WAV, FLAC, Opus, MP3) for audio modalities.
 
 Audio is float32 in [-1, 1] at the protocol boundary: `(samples,)` mono or
 `(samples, channels)` interleaved frames.
@@ -10,7 +10,10 @@ import shutil
 import subprocess
 import tempfile
 import wave
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -25,9 +28,38 @@ class FfmpegUnavailableError(AudioFormatError):
     """ffmpeg is not on PATH, so the format cannot be produced here."""
 
 
+class UnsupportedFormatError(AudioFormatError):
+    """Raised when a format is unknown or requires optional deps that aren't installed."""
+
+
 _FFMPEG_TIMEOUT_SECONDS = 60.0
 _OPUS_OUTPUT_SLACK_BYTES = 1024 * 1024
 _WAV_BLOCK_FRAMES = 64 * 1024
+
+
+def normalize_audio_shape(audio: np.ndarray, channels: int) -> np.ndarray:
+    """Validate and normalize waveform shape for `channels`.
+
+    Returns `(samples,)` for mono (`channels == 1`, squeezing `(samples, 1)`)
+    or `(samples, channels)` for multi-channel. Raises ValueError on mismatch.
+    """
+    if channels == 1:
+        if audio.ndim == 1:
+            return audio
+        if audio.ndim == 2 and audio.shape[1] == 1:
+            return audio[:, 0]
+        raise ValueError(
+            f"audio shape {audio.shape} incompatible with channels=1"
+        )
+    if audio.ndim == 1:
+        raise ValueError(
+            f"audio is 1-D but channels={channels}; cannot demux"
+        )
+    if audio.shape[1] != channels:
+        raise ValueError(
+            f"audio shape {audio.shape} incompatible with channels={channels}"
+        )
+    return audio
 
 
 def float_to_pcm16(audio: np.ndarray) -> np.ndarray:
@@ -105,3 +137,137 @@ def wav_bytes_to_opus(wav_data: bytes) -> bytes:
         if not output:
             raise AudioFormatError("ffmpeg produced empty Opus output")
         return output
+
+
+def _try_import_soundfile() -> Any:
+    try:
+        import soundfile
+        return soundfile
+    except ImportError:
+        return None
+
+
+def _try_import_pydub() -> Any:
+    try:
+        import pydub
+        return pydub
+    except ImportError:
+        return None
+
+
+def encode_wav(
+    audio: np.ndarray, sample_rate: int, channels: int = 1,
+) -> bytes:
+    """Encode float32 [-1, 1] audio to 16-bit PCM WAV bytes (stdlib ``wave``)."""
+    return pcm16_wav_bytes(
+        normalize_audio_shape(audio, channels), int(sample_rate), channels,
+    )
+
+
+def encode_flac(
+    audio: np.ndarray, sample_rate: int, channels: int = 1,
+) -> bytes:
+    """Encode FLAC via ``soundfile``.
+
+    Raises UnsupportedFormatError when ``soundfile`` is missing.
+    """
+    sf = _try_import_soundfile()
+    if sf is None:
+        raise UnsupportedFormatError(
+            "flac format requires soundfile; "
+            "install via `pip install soundfile` or use wav"
+        )
+    arr = normalize_audio_shape(audio, channels).astype(np.float32, copy=False)
+    arr = np.clip(arr, -1.0, 1.0)
+    buf = io.BytesIO()
+    sf.write(buf, arr, int(sample_rate), format="FLAC")
+    return buf.getvalue()
+
+
+def encode_opus(
+    audio: np.ndarray, sample_rate: int, channels: int = 1,
+) -> bytes:
+    """Encode Opus (OGG container) with the shared owned-ffmpeg encoder.
+
+    Raises UnsupportedFormatError when ffmpeg is missing; any other
+    encoding failure raises AudioFormatError.
+    """
+    wav = encode_wav(audio, sample_rate, channels)
+    try:
+        return wav_bytes_to_opus(wav)
+    except FfmpegUnavailableError as exc:
+        raise UnsupportedFormatError(
+            "opus format requires ffmpeg on PATH; "
+            "install ffmpeg or use wav/flac"
+        ) from exc
+
+
+def encode_mp3(
+    audio: np.ndarray, sample_rate: int, channels: int = 1,
+) -> bytes:
+    """Encode MP3 by writing WAV in-memory then transcoding via pydub + ffmpeg.
+
+    Raises UnsupportedFormatError when pydub or ffmpeg is missing.
+    """
+    pydub = _try_import_pydub()
+    if pydub is None:
+        raise UnsupportedFormatError(
+            "mp3 format requires pydub; "
+            "install via `pip install pydub` or use wav/flac"
+        )
+    if shutil.which("ffmpeg") is None:
+        raise UnsupportedFormatError(
+            "mp3 format requires ffmpeg on PATH; "
+            "install ffmpeg or use wav/flac"
+        )
+    wav_bytes = encode_wav(audio, sample_rate, channels)
+    seg = pydub.AudioSegment.from_wav(io.BytesIO(wav_bytes))
+    out = io.BytesIO()
+    seg.export(out, format="mp3", bitrate="128k")
+    return out.getvalue()
+
+
+@dataclass(frozen=True)
+class AudioFormatSpec:
+    """Content-Type and encoder entry in the shared audio encoder table."""
+
+    content_type: str
+    encode: Callable[[np.ndarray, int, int], bytes]
+
+
+AUDIO_ENCODERS: dict[str, AudioFormatSpec] = {
+    "wav": AudioFormatSpec("audio/wav", encode_wav),
+    "flac": AudioFormatSpec("audio/flac", encode_flac),
+    "opus": AudioFormatSpec("audio/ogg", encode_opus),
+    "mp3": AudioFormatSpec("audio/mpeg", encode_mp3),
+}
+
+
+def encode_audio(
+    audio: np.ndarray,
+    sample_rate: int,
+    channels: int,
+    fmt: str,
+    *,
+    allowed: Collection[str] | None = None,
+) -> bytes:
+    """Encode audio via the shared ``AUDIO_ENCODERS`` table.
+
+    Raises UnsupportedFormatError if ``fmt`` is unknown or excluded by
+    ``allowed``.
+    """
+    if (allowed is not None and fmt not in allowed) or fmt not in AUDIO_ENCODERS:
+        raise UnsupportedFormatError(f"unsupported audio format: {fmt!r}")
+    return AUDIO_ENCODERS[fmt].encode(audio, sample_rate, channels)
+
+
+def content_type_for(
+    fmt: str, *, allowed: Collection[str] | None = None,
+) -> str:
+    """Return the HTTP Content-Type for ``fmt`` from ``AUDIO_ENCODERS``.
+
+    Raises KeyError if ``fmt`` is unknown or excluded by ``allowed``.
+    """
+    if allowed is not None and fmt not in allowed:
+        raise KeyError(fmt)
+    return AUDIO_ENCODERS[fmt].content_type

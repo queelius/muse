@@ -121,7 +121,7 @@ def test_encode_flac_returns_bytes_when_soundfile_available():
 
 def test_encode_flac_raises_when_soundfile_missing():
     with patch(
-        "muse.modalities.audio_generation.codec._try_import_soundfile",
+        "muse.modalities._common.audio_codec._try_import_soundfile",
         return_value=None,
     ):
         with pytest.raises(UnsupportedFormatError, match="soundfile"):
@@ -130,7 +130,7 @@ def test_encode_flac_raises_when_soundfile_missing():
 
 def test_encode_mp3_raises_when_pydub_missing():
     with patch(
-        "muse.modalities.audio_generation.codec._try_import_pydub",
+        "muse.modalities._common.audio_codec._try_import_pydub",
         return_value=None,
     ):
         with pytest.raises(UnsupportedFormatError, match="pydub"):
@@ -142,11 +142,11 @@ def test_encode_mp3_raises_when_ffmpeg_missing(monkeypatch):
     fake_pydub = type("p", (), {})
     fake_pydub.AudioSegment = type("AudioSegment", (), {})
     with patch(
-        "muse.modalities.audio_generation.codec._try_import_pydub",
+        "muse.modalities._common.audio_codec._try_import_pydub",
         return_value=fake_pydub,
     ):
         monkeypatch.setattr(
-            "muse.modalities.audio_generation.codec.shutil.which",
+            "muse.modalities._common.audio_codec.shutil.which",
             lambda _: None,
         )
         with pytest.raises(UnsupportedFormatError, match="ffmpeg"):
@@ -163,7 +163,7 @@ def test_encode_opus_raises_unsupported_when_ffmpeg_missing(monkeypatch):
 def test_encode_opus_uses_the_shared_ffmpeg_encoder(monkeypatch):
     """D3: one Opus encoder for speech and generation (stereo works too)."""
     import wave
-    import muse.modalities.audio_generation.codec as codec
+    import muse.modalities._common.audio_codec as shared
     seen = {}
 
     def _fake_opus(wav_bytes):
@@ -171,7 +171,7 @@ def test_encode_opus_uses_the_shared_ffmpeg_encoder(monkeypatch):
             seen["channels"] = w.getnchannels()
         return b"OggS-fake"
 
-    monkeypatch.setattr(codec, "wav_bytes_to_opus", _fake_opus)
+    monkeypatch.setattr(shared, "wav_bytes_to_opus", _fake_opus)
     assert encode_opus(_stereo(), 44100, channels=2) == b"OggS-fake"
     assert seen["channels"] == 2
 
@@ -193,11 +193,11 @@ def test_encode_mp3_calls_pydub_when_available(monkeypatch):
 
     fake_pydub = type("p", (), {"AudioSegment": FakeSegment})
     monkeypatch.setattr(
-        "muse.modalities.audio_generation.codec._try_import_pydub",
+        "muse.modalities._common.audio_codec._try_import_pydub",
         lambda: fake_pydub,
     )
     monkeypatch.setattr(
-        "muse.modalities.audio_generation.codec.shutil.which",
+        "muse.modalities._common.audio_codec.shutil.which",
         lambda _: "/usr/bin/ffmpeg",
     )
     out = encode_mp3(_mono(), 44100, channels=1)

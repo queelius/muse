@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import base64
-import io
 import secrets
 from typing import Any
 
 import numpy as np
 
-from muse.modalities._common.audio_codec import pcm16_wav_bytes
+from muse.modalities._common.audio_codec import (
+    content_type_for,
+    encode_audio,
+)
 from muse.modalities.audio_process.codec import decode_audio_bytes
 from muse.modalities.audio_separation.protocol import SeparationResult
 
@@ -19,18 +21,11 @@ ALLOWED_RESPONSE_FORMATS = ("json", "audio")
 def encode_stem_bytes(audio: np.ndarray, sample_rate: int, fmt: str = "wav") -> tuple[bytes, str]:
     """Encode a float32 ``[-1, 1]`` waveform into WAV or FLAC bytes + MIME type."""
     arr = np.asarray(audio, dtype=np.float32)
-    arr = np.clip(arr, -1.0, 1.0)
-    if fmt == "wav":
-        return pcm16_wav_bytes(arr, sample_rate), "audio/wav"
-    if fmt == "flac":
-        try:
-            import soundfile as sf  # noqa: PLC0415
-        except ImportError as exc:
-            raise ValueError("FLAC encoding requires soundfile") from exc
-        buf = io.BytesIO()
-        sf.write(buf, arr, int(sample_rate), format="FLAC", subtype="PCM_16")
-        return buf.getvalue(), "audio/flac"
-    raise ValueError(f"unsupported output_format: {fmt!r}")
+    channels = arr.shape[1] if arr.ndim == 2 else 1
+    raw = encode_audio(
+        arr, int(sample_rate), channels, fmt, allowed=ALLOWED_OUTPUT_FORMATS,
+    )
+    return raw, content_type_for(fmt, allowed=ALLOWED_OUTPUT_FORMATS)
 
 
 def encode_separation_result(
