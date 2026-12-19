@@ -1182,9 +1182,13 @@
 # target_language are REQUIRED here -- TranslationRuntime derives the
 # fixed pair only from the manifest capabilities; without both keys the
 # model loads but every /v1/translate call 400s as unsupported.
+# Pinned to the HF SFconvertbot safetensors PR commits directly on top of
+# each repo's main branch so downloads fetch model.safetensors instead of
+# the pre-PyTorch-1.6 legacy pickle pytorch_model.bin rejected by
+# torch.load(..., weights_only=True) on PyTorch >=2.6.
 - id: opus-mt-en-es
   uri: hf://Helsinki-NLP/opus-mt-en-es
-  revision: 5bc4493d463cf000c1f0b50f8d56886a392ed4ab
+  revision: fdaddf76f50fcc1583ba42f95965862a7ab30f97
   modality: text/translation
   size_gb: 0.3
   description: "Helsinki-NLP OPUS-MT en->es: fixed-pair English-to-Spanish, ~300MB, Apache 2.0"
@@ -1203,7 +1207,7 @@
 
 - id: opus-mt-en-de
   uri: hf://Helsinki-NLP/opus-mt-en-de
-  revision: 6183067f769a302e3861815543b9f312c71b0ca4
+  revision: 0012d6d6ff4b4dd06bee042d3294295f0e587abd
   modality: text/translation
   size_gb: 0.3
   description: "Helsinki-NLP OPUS-MT en->de: fixed-pair English-to-German, ~300MB, Apache 2.0"

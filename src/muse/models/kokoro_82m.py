@@ -122,8 +122,10 @@ MANIFEST = {
     "license": "Apache 2.0",
     # kokoro pulls torch + numpy transitively; declared explicitly so
     # the manifest stays self-describing for fresh-venv installs (#110).
+    # kokoro==0.9.4 calls torch.jit.script, which PyTorch 2.16 removed;
+    # cap torch in this isolated per-model venv (same pattern as lama-inpaint).
     "pip_extras": (
-        "torch>=2.1.0",
+        "torch>=2.1.0,<2.16",
         "numpy",
         "kokoro==0.9.4",
         "soundfile",

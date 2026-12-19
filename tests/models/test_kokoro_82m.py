@@ -439,3 +439,20 @@ def test_two_links_and_repeated_word_keep_original_coordinates(monkeypatch, spli
 def test_manifest_pins_preshed_below_broken_release():
     from muse.models.kokoro_82m import MANIFEST
     assert "preshed<3.0.14" in MANIFEST["pip_extras"]
+
+
+def test_manifest_caps_torch_below_2_16():
+    """kokoro==0.9.4 calls torch.jit.script, removed in PyTorch 2.16."""
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+
+    from muse.models.kokoro_82m import MANIFEST
+
+    torch_reqs = [
+        req for raw in MANIFEST["pip_extras"]
+        if (req := Requirement(raw)).name.lower() == "torch"
+    ]
+    assert len(torch_reqs) == 1
+    spec = torch_reqs[0].specifier
+    assert spec.contains(Version("2.15.0"))
+    assert not spec.contains(Version("2.16.0"))

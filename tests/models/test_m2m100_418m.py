@@ -130,3 +130,20 @@ def test_curated_opus_entries_declare_source_and_target_language():
         assert e is not None, f"missing curated entry {id_}"
         assert e.capabilities.get("source_language") == src, id_
         assert e.capabilities.get("target_language") == tgt, id_
+
+
+def test_curated_opus_entries_pin_safetensors_revisions():
+    """Helsinki-NLP main branches ship pre-PyTorch-1.6 non-zipfile pickle
+    checkpoints rejected by torch.load(..., weights_only=True) on PyTorch >=2.6.
+    Both curated opus-mt entries must stay pinned to their SFconvertbot
+    safetensors commits."""
+    _reset_curated()
+    entries = load_curated()
+    expected = {
+        "opus-mt-en-es": "fdaddf76f50fcc1583ba42f95965862a7ab30f97",
+        "opus-mt-en-de": "0012d6d6ff4b4dd06bee042d3294295f0e587abd",
+    }
+    for id_, revision in expected.items():
+        e = _find(entries, id_)
+        assert e is not None, f"missing curated entry {id_}"
+        assert e.revision == revision, id_
