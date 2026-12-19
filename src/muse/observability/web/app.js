@@ -2,8 +2,29 @@
 const el = id => document.getElementById(id);
 const key = "muse_dashboard_token";
 const dialog = el("dialog");
+let memoryToken = null;
+function storageGet(kind, name) {
+  try { return globalThis[kind]?.getItem(name) ?? null; }
+  catch { return null; }
+}
+function storageSet(kind, name, value) {
+  try { globalThis[kind]?.setItem(name, value); return true; }
+  catch { return false; }
+}
+function storageRemove(kind, name) {
+  try { globalThis[kind]?.removeItem(name); }
+  catch {}
+}
+function getToken() {
+  return storageGet("sessionStorage", key) ?? memoryToken;
+}
+function setToken(value) {
+  memoryToken = value || null;
+  if (value) storageSet("sessionStorage", key, value);
+  else storageRemove("sessionStorage", key);
+}
 async function read(path) {
-  const token = sessionStorage.getItem(key);
+  const token = getToken();
   const response = await fetch(path, {
     headers: token ? {Authorization: "Bearer " + token} : {},
     cache: "no-store", signal: AbortSignal.timeout(10000)
@@ -16,6 +37,37 @@ async function read(path) {
   return response.json();
 }
 const memory = n => Number.isFinite(n) ? n.toFixed(1) + " GiB" : "--";
+function gpuPools(pools) {
+  if (!pools || typeof pools !== "object") return [];
+  const entries = Object.entries(pools).filter(
+    ([name, pool]) => (name === "cuda" || name.startsWith("cuda:")) &&
+      pool && Number.isFinite(pool.free_gb)
+  );
+  const indexed = entries.filter(([name]) => name.startsWith("cuda:"));
+  if (indexed.length) {
+    indexed.sort(([a], [b]) => Number(a.slice(5)) - Number(b.slice(5)));
+    return indexed;
+  }
+  return entries;
+}
+function formatVram(pools) {
+  const cards = gpuPools(pools);
+  if (!cards.length) return {text: "--", title: ""};
+  if (cards.length === 1) {
+    const [name, pool] = cards[0];
+    const cardName = pool.gpu?.name ? " (" + pool.gpu.name + ")" : "";
+    const total = Number.isFinite(pool.total_gb) ? " / " + memory(pool.total_gb) : "";
+    const title = cardName || total ? name + cardName + ": " + memory(pool.free_gb) + " free" + total : "";
+    return {text: memory(pool.free_gb), title};
+  }
+  const totalFree = cards.reduce((sum, [, pool]) => sum + pool.free_gb, 0);
+  const title = cards.map(([name, pool]) => {
+    const cardName = pool.gpu?.name ? " (" + pool.gpu.name + ")" : "";
+    const total = Number.isFinite(pool.total_gb) ? " / " + memory(pool.total_gb) : "";
+    return name + cardName + ": " + memory(pool.free_gb) + " free" + total;
+  }).join("\n");
+  return {text: memory(totalFree), title};
+}
 function renderActivity(events) {
   const list = el("recent");
   list.replaceChildren();
@@ -59,8 +111,12 @@ function render(data) {
   el("node").textContent = data.node;
   el("active").textContent = data.active;
   el("waiting").textContent = data.waiting;
-  el("vram").textContent = memory(data.pools.cuda?.free_gb);
-  el("ram").textContent = memory(data.pools.cpu?.free_gb);
+  const vram = el("vram");
+  const vramDisplay = formatVram(data.pools);
+  vram.textContent = vramDisplay.text;
+  if (vramDisplay.title) vram.title = vramDisplay.title;
+  else vram.removeAttribute("title");
+  el("ram").textContent = memory(data.pools?.cpu?.free_gb);
   const models = data.models.filter(m => m.loaded || m.queue_depth || data.loading.includes(m.id));
   const list = el("resident");
   const focus = list.contains(document.activeElement) ? document.activeElement.dataset.model : null;
@@ -136,7 +192,7 @@ dialog.onclose = () => { ++logRequest; el("logs").textContent = ""; };
 el("reload").onclick = () => showLogs(el("model").textContent);
 el("auth").onsubmit = e => {
   e.preventDefault();
-  sessionStorage.setItem(key,el("token").value);
+  setToken(el("token").value);
   el("token").value = "";
   refresh();
 };
@@ -156,7 +212,7 @@ function applyTheme(id) {
 }
 async function loadThemes() {
   const select = el("theme");
-  const saved = localStorage.getItem(themeKey) || "";
+  const saved = storageGet("localStorage", themeKey) || "";
   applyTheme(saved);
   try {
     const response = await fetch("dashboard/themes.json", {signal: AbortSignal.timeout(10000)});
@@ -169,13 +225,13 @@ async function loadThemes() {
   } catch (e) { return; }
   select.value = saved;
   if (select.value !== saved) {
-    localStorage.removeItem(themeKey);
+    storageRemove("localStorage", themeKey);
     applyTheme("");
   }
 }
 el("theme").onchange = e => {
   const id = e.target.value;
-  if (id) localStorage.setItem(themeKey, id); else localStorage.removeItem(themeKey);
+  if (id) storageSet("localStorage", themeKey, id); else storageRemove("localStorage", themeKey);
   applyTheme(id);
 };
 loadThemes();

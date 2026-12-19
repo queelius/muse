@@ -195,3 +195,131 @@ def test_unknown_files_are_404(client, path):
 
 def test_assets_are_read_once():
     assert dashboard_assets() is dashboard_assets()
+
+
+def test_app_js_handles_multi_gpu_vram_and_blocked_storage():
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not available for app.js runtime verification")
+
+    app_js = WEB.joinpath("app.js").read_text()
+    harness = r"""
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = new Map();
+function makeEl(id, tag = "div") {
+  const attrs = new Map();
+  const obj = {
+    id,
+    tagName: tag.toUpperCase(),
+    hidden: false,
+    textContent: "",
+    className: "",
+    title: "",
+    value: "",
+    href: "",
+    media: "",
+    open: false,
+    children: [],
+    dataset: {},
+    setAttribute(k, v) { attrs.set(k, String(v)); if (k === "title") this.title = String(v); },
+    removeAttribute(k) { attrs.delete(k); if (k === "title") this.title = ""; },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    contains() { return false; },
+    showModal() { this.open = true; },
+    close() { this.open = false; if (this.onclose) this.onclose(); },
+    querySelector() { return { focus() {} }; },
+  };
+  elements.set(id, obj);
+  return obj;
+}
+
+for (const id of [
+  "dialog", "auth", "summary", "status", "node", "active", "waiting",
+  "vram", "ram", "resident", "recent", "model", "note", "logs",
+  "close", "reload", "token", "theme", "theme-dark", "theme-light", "refresh",
+]) makeEl(id);
+
+const authHeadersSeen = [];
+let statusPayload = {
+  node: "rig",
+  active: 1,
+  waiting: 0,
+  loading: [],
+  recent: [],
+  models: [],
+  pools: {
+    "cuda:0": { free_gb: 20.5, total_gb: 24.0, gpu: { name: "RTX 4090" } },
+    "cuda:1": { free_gb: 14.2, total_gb: 16.0, gpu: { name: "RTX 4080" } },
+    cpu: { free_gb: 48.0 },
+  },
+};
+
+const sandbox = {
+  document: {
+    hidden: false,
+    activeElement: null,
+    getElementById: id => elements.get(id),
+    createElement: tag => makeEl("anon", tag),
+    addEventListener() {},
+  },
+  AbortSignal: { timeout: () => ({}) },
+  setInterval: () => 0,
+  fetch: async (path, opts = {}) => {
+    if (path === "dashboard/themes.json") {
+      return { ok: true, status: 200, json: async () => ({ themes: [{ id: "dark", name: "Dark" }] }) };
+    }
+    authHeadersSeen.push(opts.headers?.Authorization || null);
+    return { ok: true, status: 200, json: async () => statusPayload };
+  },
+};
+sandbox.globalThis = sandbox;
+Object.defineProperty(sandbox, "localStorage", {
+  get() { throw new Error("SecurityError: localStorage blocked"); },
+});
+Object.defineProperty(sandbox, "sessionStorage", {
+  get() { throw new Error("SecurityError: sessionStorage blocked"); },
+});
+
+const ctx = vm.createContext(sandbox);
+vm.runInContext(process.env.APP_JS_SOURCE, ctx);
+
+(async () => {
+  await new Promise(r => setImmediate(r));
+  // Multi-GPU aggregates free VRAM cleanly instead of "--".
+  assert.strictEqual(elements.get("vram").textContent, "34.7 GiB");
+  assert.ok(elements.get("vram").title.includes("cuda:0 (RTX 4090): 20.5 GiB free / 24.0 GiB"));
+  assert.ok(elements.get("vram").title.includes("cuda:1 (RTX 4080): 14.2 GiB free / 16.0 GiB"));
+  assert.strictEqual(elements.get("ram").textContent, "48.0 GiB");
+
+  // Single-GPU ("cuda") and CPU-only hosts still render accurately.
+  vm.runInContext('render({node:"n",active:0,waiting:0,loading:[],recent:[],models:[],pools:{cuda:{free_gb:11.4,total_gb:12.0},cpu:{free_gb:16.0}}})', ctx);
+  assert.strictEqual(elements.get("vram").textContent, "11.4 GiB");
+
+  vm.runInContext('render({node:"n",active:0,waiting:0,loading:[],recent:[],models:[],pools:{cpu:{free_gb:32.0}}})', ctx);
+  assert.strictEqual(elements.get("vram").textContent, "--");
+  assert.strictEqual(elements.get("vram").title, "");
+  assert.strictEqual(elements.get("ram").textContent, "32.0 GiB");
+
+  // Theme change & token submit must not throw when storage is blocked, and
+  // the in-memory token fallback still authenticates subsequent reads.
+  elements.get("theme").onchange({ target: { value: "dark" } });
+  elements.get("token").value = "tab-secret";
+  elements.get("auth").onsubmit({ preventDefault() {} });
+  await new Promise(r => setImmediate(r));
+  assert.ok(authHeadersSeen.includes("Bearer tab-secret"));
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+    res = subprocess.run(
+        [node, "-e", harness],
+        env={"APP_JS_SOURCE": app_js},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr or res.stdout

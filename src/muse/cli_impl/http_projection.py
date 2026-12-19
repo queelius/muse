@@ -23,6 +23,7 @@ that carry an outcome (doctor, prune).
 """
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import os
@@ -45,6 +46,10 @@ _JOB_POLL_SECONDS = 0.5
 
 class _Unreachable(Exception):
     """The server did not accept a connection."""
+
+
+class _InvalidResponse(Exception):
+    """The server returned a 2xx response whose body is invalid for the operation."""
 
 
 # ---------------------------------------------------------------------------
@@ -142,9 +147,25 @@ class _Http:
         except (self._httpx.ConnectError, self._httpx.ConnectTimeout) as exc:
             raise _Unreachable(str(exc)) from exc
 
+    @contextlib.contextmanager
     def stream(self, method: str, path: str, **kwargs: Any):
         headers = {**self._headers, **kwargs.pop("headers", {})}
-        return self._client.stream(method, f"{self.base}{path}", headers=headers, **kwargs)
+        try:
+            with self._client.stream(
+                method, f"{self.base}{path}", headers=headers, **kwargs,
+            ) as resp:
+                yield resp
+        except (self._httpx.ConnectError, self._httpx.ConnectTimeout) as exc:
+            raise _Unreachable(str(exc)) from exc
+
+
+def _decode_json_response(resp, url: str) -> Any:
+    try:
+        return resp.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise _InvalidResponse(
+            f"server at {url} returned HTTP {resp.status_code} with invalid JSON ({exc})"
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -188,13 +209,22 @@ def execute_operation(
             return _status_exit(resp.status_code)
         if op.response_kind == "binary":
             return _save_download(resp, output, op, force=force, as_json=as_json)
-        payload = resp.json()
+        payload = _decode_json_response(resp, f"{base}{path}")
         if op.job:
-            return _follow_job(http, payload["job_id"], as_json=as_json, timeout=wait)
+            job_id = payload.get("job_id") if isinstance(payload, dict) else None
+            if not isinstance(job_id, str) or not job_id:
+                raise _InvalidResponse(
+                    f"server at {base}{path} returned HTTP {resp.status_code} "
+                    "without a valid 'job_id'"
+                )
+            return _follow_job(http, job_id, as_json=as_json, timeout=wait)
         emit_result(op, payload, as_json=as_json)
         return op.exit_code(payload) if op.exit_code is not None else 0
     except _Unreachable as exc:
         typer.echo(_unreachable_message(base, exc), err=True)
+        return 1
+    except _InvalidResponse as exc:
+        typer.echo(f"error: {exc}", err=True)
         return 1
     except httpx.TimeoutException as exc:
         typer.echo(f"error: request to {base}{path} timed out ({exc}); "
@@ -215,11 +245,17 @@ def _follow_job(http: _Http, job_id: str, *, as_json: bool, timeout: float | Non
     job: dict[str, Any] = {}
     try:
         while True:
-            resp = http.request("GET", f"/v1/admin/jobs/{quote(job_id, safe='')}")
+            job_path = f"/v1/admin/jobs/{quote(job_id, safe='')}"
+            resp = http.request("GET", job_path)
             if resp.status_code >= 400:
                 typer.echo(f"error: job {job_id}: {_error_message(resp)}", err=True)
                 return 1
-            job = resp.json()
+            job = _decode_json_response(resp, f"{http.base}{job_path}")
+            if not isinstance(job, dict):
+                raise _InvalidResponse(
+                    f"server at {http.base}{job_path} returned HTTP {resp.status_code} "
+                    "with a non-object job payload"
+                )
             offset = int(job.get("log_offset") or 0)
             for index, line in enumerate(job.get("log_lines") or []):
                 if offset + index >= printed:
@@ -629,6 +665,9 @@ def register_projected_command(target_app: typer.Typer, op: OperationSpec) -> No
                 force=force,
                 timeout=local.get("cli_timeout"),
             )
+        except json.JSONDecodeError as exc:
+            typer.echo(f"error: invalid JSON response from server: {exc}", err=True)
+            raise typer.Exit(1) from exc
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
         raise typer.Exit(code)

@@ -403,7 +403,14 @@ class MCPServer:
                 if watcher is not None:
                     watcher.cancel()
 
-    def build_http_app(self, *, admin_token: str | None = None) -> Any:
+    def build_http_app(
+        self,
+        *,
+        admin_token: str | None = None,
+        host: str = "127.0.0.1",
+        allowed_hosts: list[str] | None = None,
+        allowed_origins: list[str] | None = None,
+    ) -> Any:
         """Build (but don't run) the Starlette app for Streamable HTTP mode.
 
         Factored out so tests can mount the app on a TestClient without
@@ -411,19 +418,31 @@ class MCPServer:
         lifespan-bound background task; tests that exercise the full
         wire path can drive the app via httpx.AsyncClient.
 
-        Auth: when ``admin_token`` is provided (or ``MUSE_ADMIN_TOKEN`` is
-        set), every request to ``/mcp`` must carry
-        ``Authorization: Bearer <token>``.  Requests without a valid token
-        receive 401. When no token is configured the server starts with a
-        prominent WARNING log so operators know the endpoint is open.
+        Auth: requires a non-empty token via ``admin_token`` or
+        ``MUSE_ADMIN_TOKEN``; refuses to start when none is configured.
+        Every request to ``/mcp`` must carry
+        ``Authorization: Bearer <token>``. DNS-rebinding protection is
+        enabled on the Streamable HTTP session manager with a loopback
+        plus configured-host allowlist.
         """
         import contextlib
         import json as _json
+
+        from muse.core import config
+
+        token = (admin_token or config.get("admin.token") or "").strip()
+        if not token:
+            raise RuntimeError(
+                "MCP HTTP transport requires an admin token. "
+                "Set MUSE_ADMIN_TOKEN (or pass --admin-token) before "
+                "starting `muse mcp --http`."
+            )
 
         try:
             from mcp.server.streamable_http_manager import (
                 StreamableHTTPSessionManager,
             )
+            from mcp.server.transport_security import TransportSecuritySettings
         except ImportError as exc:
             raise RuntimeError(
                 "MCP HTTP transport requires mcp>=1.19,<2; reinstall "
@@ -433,48 +452,46 @@ class MCPServer:
         from starlette.responses import Response
         from starlette.routing import Mount
 
-        from muse.core import config
-
-        token = (admin_token or config.get("admin.token") or "").strip()
-
-        manager = StreamableHTTPSessionManager(app=self._server, stateless=True)
-
-        if not token:
-            log.warning(
-                "MCP HTTP transport is running WITHOUT authentication. "
-                "Any client that can reach this port can call all MCP tools. "
-                "Set MUSE_ADMIN_TOKEN (or pass --admin-token) and restart, "
-                "or bind to localhost and place the server behind an "
-                "authenticated reverse proxy."
-            )
+        hosts, origins = _default_transport_allowlists(host)
+        security_settings = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=list(allowed_hosts) if allowed_hosts is not None else hosts,
+            allowed_origins=(
+                list(allowed_origins) if allowed_origins is not None else origins
+            ),
+        )
+        manager = StreamableHTTPSessionManager(
+            app=self._server,
+            stateless=True,
+            security_settings=security_settings,
+        )
 
         async def handle_streamable_http(scope, receive, send):
-            if token:
-                # The admin API's bearer check (fastapi-free), read straight
-                # from the ASGI scope: case-insensitive scheme, constant-time
-                # compare, a token that is never echoed.
-                from muse.admin import auth as admin_auth
+            # The admin API's bearer check (fastapi-free), read straight
+            # from the ASGI scope: case-insensitive scheme, constant-time
+            # compare, a token that is never echoed.
+            from muse.admin import auth as admin_auth
 
-                headers = dict(scope.get("headers", []))
-                header = headers.get(b"authorization", b"").decode("latin-1")
-                try:
-                    admin_auth.check_bearer(
-                        header or None,
-                        expected=token,
-                        closed_code="mcp_auth_closed",
-                        closed_message="MCP token not configured",
-                        invalid_message="Bad MCP token",
-                    )
-                except admin_auth.BearerAuthError as e:
-                    resp = Response(
-                        content=_json.dumps(
-                            {"error": {"code": e.code, "message": e.message}},
-                        ),
-                        status_code=e.status,
-                        media_type="application/json",
-                    )
-                    await resp(scope, receive, send)
-                    return
+            headers = dict(scope.get("headers", []))
+            header = headers.get(b"authorization", b"").decode("latin-1")
+            try:
+                admin_auth.check_bearer(
+                    header or None,
+                    expected=token,
+                    closed_code="mcp_auth_closed",
+                    closed_message="MCP token not configured",
+                    invalid_message="Bad MCP token",
+                )
+            except admin_auth.BearerAuthError as e:
+                resp = Response(
+                    content=_json.dumps(
+                        {"error": {"code": e.code, "message": e.message}},
+                    ),
+                    status_code=e.status,
+                    media_type="application/json",
+                )
+                await resp(scope, receive, send)
+                return
             await manager.handle_request(scope, receive, send)
 
         @contextlib.asynccontextmanager
@@ -493,13 +510,20 @@ class MCPServer:
         port: int = 8088,
         *,
         admin_token: str | None = None,
+        allowed_hosts: list[str] | None = None,
+        allowed_origins: list[str] | None = None,
     ) -> None:
         """Drive the MCP server over Streamable HTTP via uvicorn."""
         import uvicorn
 
         from muse.cli_impl.serve_util import shutdown_grace_seconds
 
-        app = self.build_http_app(admin_token=admin_token)
+        app = self.build_http_app(
+            admin_token=admin_token,
+            host=host,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
+        )
         # Bound graceful shutdown so Ctrl-C releases the port even with a
         # lingering SSE connection, matching `muse serve` / `muse _worker`.
         # uvicorn's default (None) waits forever, orphaning the bound port.
@@ -508,6 +532,38 @@ class MCPServer:
             timeout_graceful_shutdown=shutdown_grace_seconds(),
         )
         await uvicorn.Server(config).serve()
+
+
+def _default_transport_allowlists(host: str) -> tuple[list[str], list[str]]:
+    """Build DNS-rebinding Host/Origin allowlists for loopback plus ``host``."""
+    hosts = [
+        "127.0.0.1", "127.0.0.1:*",
+        "localhost", "localhost:*",
+        "[::1]", "[::1]:*",
+    ]
+    origins = [
+        "http://127.0.0.1", "http://127.0.0.1:*",
+        "http://localhost", "http://localhost:*",
+        "http://[::1]", "http://[::1]:*",
+        "https://127.0.0.1", "https://127.0.0.1:*",
+        "https://localhost", "https://localhost:*",
+        "https://[::1]", "https://[::1]:*",
+    ]
+    cleaned = (host or "").strip()
+    if cleaned and cleaned not in ("0.0.0.0", "::", "[::]"):
+        formatted = (
+            f"[{cleaned}]"
+            if ":" in cleaned and not (cleaned.startswith("[") and cleaned.endswith("]"))
+            else cleaned
+        )
+        for entry in (formatted, f"{formatted}:*"):
+            if entry not in hosts:
+                hosts.append(entry)
+        for scheme in ("http", "https"):
+            for entry in (f"{scheme}://{formatted}", f"{scheme}://{formatted}:*"):
+                if entry not in origins:
+                    origins.append(entry)
+    return hosts, origins
 
 
 def _to_result(blocks: list[dict]) -> Any:

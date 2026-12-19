@@ -227,6 +227,86 @@ def test_unreachable_server_names_the_url(monkeypatch, capsys):
     assert url in err and "muse serve" in err
 
 
+def test_unreachable_stream_prints_friendly_error(capsys):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    assert main(["telemetry", "logs", "kokoro-82m", "--follow", "--server", url]) == 1
+    err = capsys.readouterr().err
+    assert url in err and "muse serve" in err
+
+
+def test_non_json_200_response_exits_1_with_url_and_status(monkeypatch, capsys):
+    app = FastAPI()
+
+    @app.get("/v1/admin/models")
+    def bad_proxy():
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse("<html>proxy error</html>", status_code=200)
+
+    monkeypatch.setenv("MUSE_SERVER", SERVER)
+    monkeypatch.setattr(
+        httpx, "Client",
+        lambda *a, **kw: TestClient(app, base_url=SERVER, raise_server_exceptions=False),
+    )
+    assert main(["models", "list"]) == 1
+    err = capsys.readouterr().err
+    assert f"{SERVER}/v1/admin/models" in err
+    assert "200" in err
+
+
+@pytest.mark.parametrize("body", [
+    {"status": "queued"},
+    {"job_id": 123},
+    ["not-a-dict"],
+])
+def test_malformed_202_job_response_exits_1_without_keyerror(monkeypatch, capsys, body):
+    from fastapi.responses import JSONResponse
+
+    app = FastAPI()
+
+    @app.post("/v1/admin/models/pull")
+    def bad_job():
+        return JSONResponse(body, status_code=202)
+
+    monkeypatch.setenv("MUSE_SERVER", SERVER)
+    monkeypatch.setattr(
+        httpx, "Client",
+        lambda *a, **kw: TestClient(app, base_url=SERVER, raise_server_exceptions=False),
+    )
+    assert main(["pull", "kokoro-82m"]) == 1
+    err = capsys.readouterr().err
+    assert f"{SERVER}/v1/admin/models/pull" in err
+    assert "202" in err
+    assert "job_id" in err
+
+
+def test_non_json_job_poll_response_exits_1(monkeypatch, capsys):
+    from fastapi.responses import HTMLResponse, JSONResponse
+
+    app = FastAPI()
+
+    @app.post("/v1/admin/models/pull")
+    def start_job():
+        return JSONResponse({"job_id": "job-1", "status": "queued"}, status_code=202)
+
+    @app.get("/v1/admin/jobs/job-1")
+    def poll_job():
+        return HTMLResponse("<html>truncated</html>", status_code=200)
+
+    monkeypatch.setenv("MUSE_SERVER", SERVER)
+    monkeypatch.setattr(
+        httpx, "Client",
+        lambda *a, **kw: TestClient(app, base_url=SERVER, raise_server_exceptions=False),
+    )
+    assert main(["pull", "kokoro-82m"]) == 1
+    err = capsys.readouterr().err
+    assert f"{SERVER}/v1/admin/jobs/job-1" in err
+    assert "200" in err
+
+
 def test_build_request_places_each_parameter(calls):
     from muse.admin.spec import ADMIN_OPS_BY_ID
 
