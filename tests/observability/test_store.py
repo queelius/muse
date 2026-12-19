@@ -359,3 +359,16 @@ def test_historical_costs_require_matching_pool_and_success(store):
     ])
     assert store.last_costs("m", "cuda") == {"last_cold_load_seconds": 3, "last_forward_ms": 15}
     assert store.last_costs("m", "cpu") == {"last_cold_load_seconds": None, "last_forward_ms": 51}
+
+
+def test_last_costs_matches_multi_gpu_cuda_pools(store):
+    """Med #6: cuda / cuda:0 / cuda:1 share GPU cost history while cpu stays isolated."""
+    store.insert_many([
+        event_to_row("model_load", 10, model_id="m", pool="cuda:0", cold_load_seconds=4.5),
+        event_to_row("request", 11, model_id="m", pool="cuda:0", forward_ms=22.0, status=200),
+        event_to_row("request", 12, model_id="m", pool="cpu", forward_ms=99.0, status=200),
+    ])
+    expected_gpu = {"last_cold_load_seconds": 4.5, "last_forward_ms": 22.0}
+    assert store.last_costs("m", "cuda") == expected_gpu
+    assert store.last_costs("m", "cuda:1") == expected_gpu
+    assert store.last_costs("m", "cpu") == {"last_cold_load_seconds": None, "last_forward_ms": 99.0}

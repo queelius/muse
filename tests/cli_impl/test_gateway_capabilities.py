@@ -452,3 +452,33 @@ def test_legacy_residency_flags_are_inert(gateway_client):
     text = gateway_client.get("/llms.txt?model=fake-tts").text
     assert "pinned" not in text.lower() and "Pins protect" not in text
     assert "idle_remaining_seconds" in text
+
+
+def test_capabilities_uses_durable_profile_fallback_for_multi_gpu_loaded_model(
+    state, monkeypatch, tmp_path,
+):
+    """Med #6: loaded model on pool='cuda:1' matches durable profile pool='cuda'."""
+    from types import SimpleNamespace
+    from muse.observability.profiles import record_request_observations
+
+    state.director.loaded = {
+        "fake-tts": SimpleNamespace(pool="cuda:1", memory_gb=4.0),
+    }
+    state.telemetry_store = None
+    record_request_observations([
+        {
+            "type": "request",
+            "model_id": "fake-tts",
+            "pool": "cuda:1",
+            "status": 200,
+            "cold": True,
+            "load_ms": 4200.0,
+            "forward_ms": 120.0,
+            "latency_ms": 4320.0,
+        },
+    ])
+    client = TestClient(build_gateway(state=state))
+    row, = client.get("/v1/capabilities?model=fake-tts").json()["models"]
+    assert row["pool"] == "cuda:1"
+    assert row["profile"]["pool"] == "cuda"
+    assert row["last_cold_load_seconds"] == 4.2

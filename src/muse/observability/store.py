@@ -348,20 +348,34 @@ class TelemetryStore:
         return int(count)
 
     def last_costs(self, model: str, pool: str) -> dict[str, float | None]:
-        """One indexed lookup per measurement. Never infer a pool for old requests."""
+        """One indexed lookup per measurement. Never infer a pool for old requests.
+
+        Any CUDA pool (``"cuda"``, ``"cuda:0"``, ``"cuda:1"``, ...) matches
+        measurements recorded on any CUDA card so unloaded GPU rows and
+        multi-GPU hosts surface prior load/forward costs, while ``"cpu"``
+        remains isolated.
+        """
+        from muse.core.memory_probe import is_gpu_pool
+
+        if is_gpu_pool(pool):
+            pool_clause = "(pool = 'cuda' OR pool LIKE 'cuda:%')"
+            params: dict[str, Any] = {"id": model}
+        else:
+            pool_clause = "pool = :pool"
+            params = {"id": model, "pool": pool}
         with self._lock:
             return self._fetch_dicts_locked(
-                """
+                f"""
                 SELECT
                   (SELECT cold_load_seconds FROM events
-                   WHERE model_id=:id AND pool=:pool AND type='model_load'
+                   WHERE model_id=:id AND {pool_clause} AND type='model_load'
                      AND cold_load_seconds IS NOT NULL
                    ORDER BY ts DESC, rowid DESC LIMIT 1) AS last_cold_load_seconds,
                   (SELECT forward_ms FROM events
-                   WHERE model_id=:id AND pool=:pool AND type='request'
+                   WHERE model_id=:id AND {pool_clause} AND type='request'
                      AND status BETWEEN 200 AND 299 AND forward_ms IS NOT NULL
                    ORDER BY ts DESC, rowid DESC LIMIT 1) AS last_forward_ms
-                """, {"id": model, "pool": pool},
+                """, params,
             )[0]
 
     def recent_events(self, *, limit: int, model: str | None = None) -> list[dict[str, Any]]:

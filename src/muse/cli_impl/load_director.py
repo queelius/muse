@@ -291,6 +291,7 @@ class LoadDirector:
         eviction_policy: Literal["lru", "fewest"] = "lru",
         gpu_pools: "list[str] | tuple[str, ...] | None" = None,
         gpu_affinity_fn: Callable[[str], str | None] | None = None,
+        default_device: str = "auto",
     ):
         self.enable_fn = enable_fn
         # One accounting pool per NVIDIA card muse uses, in preference order
@@ -300,6 +301,7 @@ class LoadDirector:
         # model_id -> the GPU pool of an existing shared worker it would join
         # (colocation), else None. Called without the director lock.
         self.gpu_affinity_fn = gpu_affinity_fn
+        self.default_device = default_device
         self.disable_fn = disable_fn
         self.memory_probe = memory_probe
         if eviction_policy not in ("lru", "fewest"):
@@ -1382,7 +1384,9 @@ class LoadDirector:
         try:
             # No director lock may span native I/O or a shared-query wait:
             # the ASGI loop also reads resident state under this lock.
-            device = resolve_model_placement(model_id, snapshot, entry=entry).device
+            device = resolve_model_placement(
+                model_id, snapshot, requested=self.default_device, entry=entry,
+            ).device
         except Exception as exc:
             failure = exc
         from muse.admin.operations import OperationError

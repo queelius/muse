@@ -423,3 +423,91 @@ def test_process_tree_gpu_used_bytes_returns_none_without_nvml(monkeypatch):
     monkeypatch.setattr(mod, "init_pynvml", lambda: False)
     assert mod.process_tree_gpu_used_bytes(100) is None
     assert mod.process_tree_gpu_used_gb(100) is None
+
+
+class _FakeTwoCardNVML:
+    """Minimal NVML double exposing two GPUs (10 GB free, 20 GB free)."""
+
+    def __init__(self):
+        gib = 1024 ** 3
+        self._cards = [
+            (b"NVIDIA RTX 3060", "GPU-aaaa1111", 12 * gib, 10 * gib),
+            (b"NVIDIA RTX 4090", "GPU-bbbb2222", 24 * gib, 20 * gib),
+        ]
+
+    def nvmlInit(self):
+        pass
+
+    def nvmlDeviceGetCount(self):
+        return len(self._cards)
+
+    def nvmlDeviceGetHandleByIndex(self, index):
+        return index
+
+    def nvmlDeviceGetName(self, handle):
+        return self._cards[handle][0]
+
+    def nvmlDeviceGetUUID(self, handle):
+        return self._cards[handle][1]
+
+    def nvmlDeviceGetMemoryInfo(self, handle):
+        from types import SimpleNamespace
+        _, _, total, free = self._cards[handle]
+        return SimpleNamespace(total=total, free=free)
+
+
+@pytest.mark.parametrize("raw", ["-1", "NoDevFiles", "nodevfiles", " -1 "])
+def test_cuda_visible_devices_hiding_sentinels_yield_zero_gpus(monkeypatch, raw):
+    """Low #13: CUDA_VISIBLE_DEVICES=-1 and NoDevFiles cleanly hide all GPUs."""
+    import muse.core.memory_probe as mp
+    from muse.core import config
+
+    monkeypatch.delenv("MUSE_GPUS", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", raw)
+    config.reset_config()
+    monkeypatch.setattr(mp, "pynvml", _FakeTwoCardNVML())
+    monkeypatch.setattr(mp, "_init_attempted", True)
+    monkeypatch.setattr(mp, "_init_ok", True)
+    mp.clear_pinned_gpus()
+    try:
+        assert mp.configured_gpus() == []
+        assert mp.gpu_pools() == ["cuda"]
+        assert mp.gpu_free_gb() is None
+    finally:
+        mp.clear_pinned_gpus()
+
+
+def test_pinned_boot_gpus_stay_consistent_across_live_config_edits(monkeypatch):
+    """Low #14: live edits to server.gpus must not desync boot-snapshotted GPU pools."""
+    import muse.core.memory_probe as mp
+    from muse.cli_impl import supervisor
+    from muse.core import config
+
+    monkeypatch.delenv("MUSE_GPUS", raising=False)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    config.reset_config()
+    monkeypatch.setattr(mp, "pynvml", _FakeTwoCardNVML())
+    monkeypatch.setattr(mp, "_init_attempted", True)
+    monkeypatch.setattr(mp, "_init_ok", True)
+    mp.clear_pinned_gpus()
+
+    pinned = mp.pin_configured_gpus()
+    try:
+        assert [c.pool for c in pinned] == ["cuda:0", "cuda:1"]
+        state = supervisor.SupervisorState(workers=[], device="auto")
+        director = supervisor._build_load_director(state)
+        assert director.gpu_pools == ["cuda:0", "cuda:1"]
+
+        # Live edit server.gpus to a single card while serving.
+        monkeypatch.setenv("MUSE_GPUS", "1")
+        config.reset_config()
+        assert [c.pool for c in mp.configured_gpus()] == ["cuda:0", "cuda:1"]
+        assert mp.gpu_card("cuda:0") is not None
+        assert mp.gpu_free_gb("cuda:0") == pytest.approx(10.0)
+        assert director.memory_probe.gpu_free_gb("cuda:0") == pytest.approx(10.0)
+        assert director.memory_probe.gpu_free_gb("cuda:1") == pytest.approx(20.0)
+    finally:
+        mp.clear_pinned_gpus()
+
+    assert [c.index for c in mp.configured_gpus()] == [1]
+    mp.clear_pinned_gpus()

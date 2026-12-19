@@ -1575,9 +1575,14 @@ class _MemoryProbeAdapter:
     free functions; this adapter satisfies the duck-typed composition seam.
     """
 
+    def __init__(self, *, cards: "list[Any] | None" = None) -> None:
+        self._cards = list(cards) if cards is not None else None
+
     def gpu_free_gb(self, card: "int | str | None" = None) -> float | None:
         """Free VRAM on one card (a pool name or position); None is the first."""
         from muse.core import memory_probe
+        if self._cards is not None:
+            return memory_probe.gpu_free_gb(card, cards=self._cards)
         return memory_probe.gpu_free_gb(card)
 
     def cpu_free_gb(self) -> float:
@@ -1591,6 +1596,10 @@ class _MemoryProbeAdapter:
         one card. With a single card both readings are the same.
         """
         from muse.core import memory_probe
+        if self._cards is not None:
+            if card is None:
+                return memory_probe.largest_gpu_total_gb(cards=self._cards)
+            return memory_probe.gpu_total_gb(card, cards=self._cards)
         if card is None:
             return memory_probe.largest_gpu_total_gb()
         return memory_probe.gpu_total_gb(card)
@@ -2530,6 +2539,8 @@ def build_load_director(
     disable_fn: Callable[[str], None],
     memory_probe: Any,
     gpu_affinity_fn: "Callable[[str], str | None] | None" = None,
+    gpu_pools: "list[str] | None" = None,
+    default_device: str = "auto",
 ) -> "Any":
     """Construct a LoadDirector with config-derived budgets/headroom.
 
@@ -2547,7 +2558,7 @@ def build_load_director(
     simply start working for operators who do set them.
     """
     from muse.cli_impl.load_director import LoadDirector
-    from muse.core.memory_probe import gpu_pools
+    from muse.core.memory_probe import gpu_pools as resolve_gpu_pools
 
     return LoadDirector(
         enable_fn=enable_fn,
@@ -2559,8 +2570,9 @@ def build_load_director(
         cpu_headroom_gb=config.get("server.cpu_headroom_gb"),
         eviction_policy=config.get("server.eviction_policy"),
         cuda_available_fn=probe_method(memory_probe, "cuda_available"),
-        gpu_pools=gpu_pools(),
+        gpu_pools=gpu_pools if gpu_pools is not None else resolve_gpu_pools(),
         gpu_affinity_fn=gpu_affinity_fn,
+        default_device=default_device,
     )
 
 
@@ -2584,6 +2596,7 @@ def _build_load_director(state: SupervisorState) -> "Any":
         load_model_into_worker,
         unload_model_from_worker,
     )
+    from muse.core.memory_probe import configured_gpus
 
     def enable_fn(model_id: str) -> int:
         return load_model_into_worker(model_id, state=state)
@@ -2595,11 +2608,21 @@ def _build_load_director(state: SupervisorState) -> "Any":
         from muse.admin.operations import shared_worker_gpu_pool
         return shared_worker_gpu_pool(state, model_id)
 
+    cards = configured_gpus()
+    pools = [c.pool for c in cards] if len(cards) > 1 else ["cuda"]
+    try:
+        probe = _MemoryProbeAdapter(cards=cards)
+    except TypeError:
+        # Tests may monkeypatch _MemoryProbeAdapter with a zero-arg fake.
+        probe = _MemoryProbeAdapter()
+
     return build_load_director(
         enable_fn=enable_fn,
         disable_fn=disable_fn,
-        memory_probe=_MemoryProbeAdapter(),
+        memory_probe=probe,
         gpu_affinity_fn=gpu_affinity_fn,
+        gpu_pools=pools,
+        default_device=state.device,
     )
 
 
@@ -2843,10 +2866,16 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
     # configuration snapshot for this supervisor boot.
     config.validated_config()
     # The GPU set is fixed for this boot: a listed card that is missing is a
-    # startup error, never a silent fallback.
-    from muse.core.memory_probe import GpuConfigError, configured_gpus
+    # startup error, never a silent fallback. Pinning keeps LoadDirector,
+    # spawn_worker, Sampler, and /status consistent even if server.gpus in
+    # config.yaml is edited live while serving.
+    from muse.core.memory_probe import (
+        GpuConfigError,
+        clear_pinned_gpus,
+        pin_configured_gpus,
+    )
     try:
-        gpus = configured_gpus()
+        gpus = pin_configured_gpus()
     except GpuConfigError as exc:
         logger.error("%s", exc)
         print(f"error: {exc}", file=sys.stderr)
@@ -2910,6 +2939,7 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
             )
 
     with contextlib.ExitStack() as stack:
+        stack.callback(clear_pinned_gpus)
         # Registered in reverse teardown order (ExitStack runs LIFO):
         # 1. stop_event.set() (inner finally, before stack unwinds)
         # 2. background threads (auto-reload, idle sweeper, worker monitor)

@@ -445,5 +445,71 @@ def test_gpu_model_never_joins_a_worker_on_another_card():
     assert not operations._same_card(state, on1, "cuda:0")
     assert not operations._same_card(state, cpu, "cuda:0")
     assert operations._same_card(state, on1, None)  # a CPU model may join
+    # Even on a single configured card (e.g. MUSE_GPUS=1 on a 2-GPU host), a
+    # GPU model must never join an unpinned CPU worker (gpu_pool=None).
     state.director.gpu_pools = ["cuda"]
-    assert operations._same_card(state, cpu, "cuda")  # single card: unchanged
+    assert not operations._same_card(state, cpu, "cuda")
+
+
+@pytest.mark.parametrize(
+    ("gpu_pools", "placed_pool"),
+    [
+        (["cuda"], "cuda"),
+        (["cuda:0", "cuda:1"], "cuda:0"),
+    ],
+)
+def test_shared_venv_cpu_first_worker_spawns_isolated_gpu_worker(
+    monkeypatch, gpu_pools, placed_pool,
+):
+    """Med #9: CPU-first shared-venv worker (gpu_pool=None) must neither absorb
+    a GPU sibling (breaking MUSE_GPUS=1) nor livelock 503 model_placement_changed."""
+    from muse.admin import operations
+    from muse.cli_impl.supervisor import SupervisorState, WorkerSpec
+
+    cpu_worker = WorkerSpec(
+        models=["cpu-model"],
+        python_path="/shared/venv/bin/python",
+        port=9001,
+        device="auto",
+        status="running",
+        gpu_pool=None,
+        worker_nonce="cpu-nonce",
+    )
+    state = SupervisorState(workers=[cpu_worker], device="auto")
+    state.director = type(
+        "D",
+        (),
+        {
+            "gpu_pools": gpu_pools,
+            "placed_pool": staticmethod(lambda mid: placed_pool if mid == "gpu-model" else None),
+            "begin_worker_transition": staticmethod(
+                lambda siblings: pytest.fail(f"must not disrupt CPU worker siblings: {siblings}")
+            ),
+            "finish_worker_transition": staticmethod(lambda *_a, **_k: None),
+        },
+    )()
+
+    spawned: list[WorkerSpec] = []
+    monkeypatch.setattr(operations, "_require_model_python_path", lambda _: "/shared/venv/bin/python")
+    monkeypatch.setattr(operations, "_catalog_python_path", lambda _: "/shared/venv/bin/python")
+    monkeypatch.setattr(operations, "_colocation_group", lambda _: None)
+    monkeypatch.setattr(operations, "_read_catalog", lambda: {})
+    monkeypatch.setattr(operations, "_pick_free_port", lambda _s: 9002)
+    monkeypatch.setattr(
+        operations, "spawn_worker",
+        lambda spec, **kw: spawned.append(spec),
+    )
+    monkeypatch.setattr(operations, "wait_for_ready", lambda *a, **kw: True)
+
+    outcome = operations._load_model_with_ownership(
+        "gpu-model", state=state, owner="load-gpu", enable_in_catalog=False,
+    )
+    assert outcome.port == 9002
+    assert outcome.spawned_new is True
+    assert len(spawned) == 1
+    assert spawned[0].gpu_pool == placed_pool
+    assert spawned[0].models == ["gpu-model"]
+    # The running CPU worker remains intact and untouched.
+    assert cpu_worker in state.workers
+    assert cpu_worker.models == ["cpu-model"]
+    assert cpu_worker.gpu_pool is None

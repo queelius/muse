@@ -1984,3 +1984,201 @@ def test_acquire_off_loop_uses_dedicated_load_executor_and_closes_on_lifespan_ex
     assert seen_threads and seen_threads[0].startswith("muse-load")
     assert executor._shutdown is True
     assert state.load_executor is None
+
+
+@pytest.mark.asyncio
+async def test_native_gguf_hot_to_cold_eviction_race_under_cpu_device_stays_on_cpu(
+    monkeypatch,
+):
+    """Med #7: under --device cpu on a GPU host, a native GGUF evicted between
+    hot preparation and try_acquire_loaded must still reload onto CPU."""
+    from fastapi.responses import JSONResponse
+    import time
+    from muse.cli_impl import gateway
+    from muse.cli_impl.load_director import LoadDirector, LoadEntry
+    from muse.core import placement
+
+    class GpuHostProbe:
+        def gpu_free_gb(self, card=None):
+            return 20.0
+
+        def gpu_total_gb(self, card=None):
+            return 24.0
+
+        def cpu_free_gb(self):
+            return 32.0
+
+        def cpu_total_gb(self):
+            return 64.0
+
+    director = LoadDirector(
+        enable_fn=lambda _: 9005,
+        disable_fn=lambda _: None,
+        memory_probe=GpuHostProbe(),
+        default_device="cpu",
+    )
+    director._drain_observed_peak_writebacks = lambda: None
+    now = time.monotonic()
+    director.loaded["gguf-cpu"] = LoadEntry(
+        "gguf-cpu", 9001, 2.0, 0, now, now, pool="cpu",
+    )
+    state = SupervisorState(device="cpu")
+    state.director = director
+
+    native_manifest = {
+        "model_id": "gguf-cpu",
+        "modality": "chat/completion",
+        "backend_path": "muse.modalities.chat_completion.runtimes.llama_server:LlamaServerModel",
+        "capabilities": {"memory_gb": 2.0},
+    }
+    catalog_data = {"gguf-cpu": {"enabled": True, "manifest": native_manifest}}
+    seen_requested: list[str] = []
+
+    def fake_resolve(model_id, manifest, *, requested="auto", entry=None):
+        seen_requested.append(requested)
+        if requested == "cpu":
+            return placement.Placement("cpu", "cpu", 0)
+        return placement.Placement("cuda", "cuda", -1)
+
+    monkeypatch.setattr(placement, "resolve_model_placement", fake_resolve)
+
+    # Simulate the eviction race: model is resident during _prepare_director_manifest
+    # (so resolve_placement=False runs), then evicted right when try_acquire_loaded runs.
+    real_try = director.try_acquire_loaded
+
+    def evict_then_try(mid):
+        director.loaded.pop(mid, None)
+        return real_try(mid)
+
+    monkeypatch.setattr(director, "try_acquire_loaded", evict_then_try)
+    gateway._hot_preparations.clear()
+
+    req = MagicMock()
+    req.method = "POST"
+    req.headers = {}
+    req.scope = {}
+    req.is_disconnected = AsyncMock(return_value=False)
+
+    with patch("muse.cli_impl.gateway._read_catalog", return_value=catalog_data), \
+         patch("muse.cli_impl.supervisor._read_catalog", return_value=catalog_data), \
+         patch("muse.cli_impl.load_director._read_catalog", return_value=catalog_data), \
+         patch("muse.cli_impl.gateway.get_manifest", return_value=native_manifest), \
+         patch("muse.cli_impl.gateway.revalidate_servability", return_value=None), \
+         patch("muse.cli_impl.gateway._forward", new=AsyncMock(return_value=JSONResponse({"ok": True}))):
+        resp = await gateway._route_via_director(
+            req, "v1/chat/completions", "gguf-cpu", state, 5.0,
+        )
+
+    assert resp.status_code == 200
+    assert director.loaded["gguf-cpu"].pool == "cpu"
+    assert seen_requested and all(r == "cpu" for r in seen_requested)
+
+
+@pytest.mark.asyncio
+async def test_coalesced_waiters_take_hot_fast_path_and_reenter_gate_on_eviction():
+    """Med #8: post-load waiters use try_acquire_loaded on the event loop instead
+    of stalling on load_executor, and re-coalesce if evicted in the gap."""
+    from concurrent.futures import ThreadPoolExecutor
+    from muse.cli_impl.gateway import _acquire_coalesced
+    from muse.cli_impl.load_director import LoadDirector
+
+    class Probe:
+        def cpu_free_gb(self):
+            return 32.0
+
+        def gpu_free_gb(self, card=None):
+            return None
+
+    started = threading.Event()
+    release = threading.Event()
+    enable_calls = 0
+
+    def enable(mid):
+        nonlocal enable_calls
+        enable_calls += 1
+        if enable_calls == 1:
+            started.set()
+            assert release.wait(timeout=5)
+        return 9000 + enable_calls
+
+    director = LoadDirector(
+        enable_fn=enable, disable_fn=lambda _: None, memory_probe=Probe(),
+    )
+    director._drain_observed_peak_writebacks = lambda: None
+    state = SupervisorState(device="cpu")
+    state.director = director
+    manifest = _manifest(memory_gb=1.0, device="cpu")
+
+    # Part A: 1-thread load_executor gets clogged right after loader finishes;
+    # waiters must still complete immediately on the event loop via try_acquire_loaded.
+    blocker_started = threading.Event()
+    blocker_release = threading.Event()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        state.load_executor = executor
+        loader = asyncio.create_task(_acquire_coalesced(state, "M", manifest))
+        await asyncio.to_thread(started.wait, 5)
+        waiters = [
+            asyncio.create_task(_acquire_coalesced(state, "M", manifest))
+            for _ in range(4)
+        ]
+        await asyncio.sleep(0.05)
+
+        # Queue a slow unrelated task right behind the loader on the 1-thread executor.
+        def clog():
+            blocker_started.set()
+            blocker_release.wait(timeout=5)
+
+        clog_fut = executor.submit(clog)
+        release.set()
+        try:
+            ports = await asyncio.wait_for(
+                asyncio.gather(loader, *waiters), timeout=2.0,
+            )
+        finally:
+            blocker_release.set()
+            clog_fut.result(timeout=5)
+
+    assert ports == [9001] * 5
+    assert director.loaded["M"].refcount == 5
+    assert enable_calls == 1
+
+    # Part B: model evicted before waiters wake -> waiters re-enter cold_load_gates
+    # so only ONE waiter reloads off-loop instead of N waiters flooding load_executor.
+    director.loaded.clear()
+    reload_started = threading.Event()
+    reload_release = threading.Event()
+    reload_count = 0
+
+    def reload_enable(mid):
+        nonlocal reload_count
+        reload_count += 1
+        reload_started.set()
+        assert reload_release.wait(timeout=5)
+        return 9100
+
+    director.enable_fn = reload_enable
+    loop = asyncio.get_running_loop()
+    stale_gate = loop.create_future()
+    state.cold_load_gates["M"] = stale_gate
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        state.load_executor = executor
+        waiters = [
+            asyncio.create_task(_acquire_coalesced(state, "M", manifest))
+            for _ in range(4)
+        ]
+        await asyncio.sleep(0.05)
+        # First loader "succeeded" then model was evicted before waiters woke.
+        state.cold_load_gates.pop("M", None)
+        stale_gate.set_result(None)
+
+        await asyncio.to_thread(reload_started.wait, 5)
+        await asyncio.sleep(0.05)
+        assert reload_count == 1  # re-coalesced into a single reloader
+        reload_release.set()
+        ports = await asyncio.wait_for(asyncio.gather(*waiters), timeout=2.0)
+
+    assert ports == [9100] * 4
+    assert reload_count == 1
+    assert state.cold_load_gates == {}

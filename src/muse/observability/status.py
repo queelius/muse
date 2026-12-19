@@ -115,7 +115,12 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
                 mid for mid, live in loaded.items() if live["pool"] == name
             )
     gpu_free = next(
-        (c.get("free_gb") for n, c in capacity.items() if is_gpu_pool(n)), None,
+        (
+            c.get("free_gb")
+            for n, c in capacity.items()
+            if is_gpu_pool(n) and c.get("free_gb") is not None
+        ),
+        None,
     )
     rows = []
     now = time.monotonic()

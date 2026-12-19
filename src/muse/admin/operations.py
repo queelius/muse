@@ -210,14 +210,13 @@ def _placed_gpu_pool(state: SupervisorState, model_id: str) -> str | None:
 def _same_card(state: SupervisorState, spec: WorkerSpec, placed: str | None) -> bool:
     """Whether a model placed on ``placed`` may join ``spec``'s process.
 
-    A CPU model may join any worker. A GPU model joins only a worker on its
-    own card; with a single card an unpinned (CPU) worker also qualifies,
-    since that worker can see no other card.
+    A CPU model (``placed is None``) may join any worker. A GPU model joins
+    only a worker already pinned to its exact GPU pool — never an unpinned
+    CPU worker (``spec.gpu_pool is None``), which was spawned without
+    ``CUDA_VISIBLE_DEVICES`` and could bind to the wrong physical card under
+    ``MUSE_GPUS`` or conflict on multi-GPU hosts.
     """
-    if placed is None or spec.gpu_pool == placed:
-        return True
-    pools = getattr(getattr(state, "director", None), "gpu_pools", None) or ["cuda"]
-    return spec.gpu_pool is None and len(pools) == 1
+    return placed is None or spec.gpu_pool == placed
 
 
 def shared_worker_gpu_pool(state: SupervisorState, model_id: str) -> str | None:
@@ -443,23 +442,54 @@ def _allow_director_model(state: SupervisorState, model_id: str) -> None:
 
 
 def _claim_worker_siblings(
-    state: SupervisorState, python_path: str, model_id: str, *, loading: bool = False,
+    state: SupervisorState,
+    python_path: str,
+    model_id: str,
+    *,
+    loading: bool = False,
+    gpu_pool: str | None = None,
 ) -> object | None:
     """Claim idle siblings before changing a worker's immutable model plan."""
     begin = _director_method(state, "begin_worker_transition")
     if begin is None:
         return None
     with state.lock:
-        if loading and any(
-            model_id in spec.models and spec.status == "running"
-            for spec in state.workers
-        ):
-            return None  # Idempotent enable does not restart anything.
-        siblings = sorted({
-            sibling
-            for spec in state.workers if spec.python_path == python_path
-            for sibling in spec.models if sibling != model_id
-        })
+        if loading:
+            if any(
+                model_id in spec.models and spec.status == "running"
+                for spec in state.workers
+            ):
+                return None  # Idempotent enable does not restart anything.
+            compatible = [
+                spec for spec in state.workers
+                if spec.python_path == python_path
+                and spec.status == "running"
+                and _same_card(state, spec, gpu_pool)
+            ]
+            target = next(
+                (s for s in compatible if s.gpu_pool == gpu_pool),
+                compatible[0] if compatible else None,
+            )
+            siblings = sorted(
+                sibling for sibling in (target.models if target is not None else ())
+                if sibling != model_id
+            )
+        else:
+            host = next(
+                (
+                    spec for spec in state.workers
+                    if model_id in spec.models or model_id in spec.pending_loads
+                ),
+                None,
+            )
+            if host is not None:
+                siblings = sorted(m for m in host.models if m != model_id)
+            else:
+                siblings = sorted({
+                    sibling
+                    for spec in state.workers if spec.python_path == python_path
+                    for sibling in spec.models if sibling != model_id
+                })
     return begin(siblings) if siblings else None
 
 
@@ -623,19 +653,20 @@ def _load_model_with_ownership(
             with state.lock:
                 other_card = any(
                     s.python_path == python_path and s.status == "running"
+                    and s.gpu_pool is not None
                     and model_id not in s.models and not _same_card(state, s, placed_gpu)
                     for s in state.workers
                 )
             if other_card:
                 # The director placed this model on another card than its
-                # running same-venv worker (they raced); re-decide.
+                # running same-venv GPU worker (they raced); re-decide.
                 raise OperationError(
                     "model_placement_changed",
                     f"model {model_id!r} shares a worker on another GPU; retry",
                     status=503, retryable=True,
                 )
             transition = _claim_worker_siblings(
-                state, python_path, model_id, loading=True,
+                state, python_path, model_id, loading=True, gpu_pool=placed_gpu,
             )
             with state.lock:
                 worker_positions = {
@@ -657,13 +688,15 @@ def _load_model_with_ownership(
                         state.workers.remove(existing)
                         dropped.append(existing)
 
+                    compatible_siblings = [
+                        s for s in state.workers
+                        if s.python_path == python_path
+                        and s.status == "running"
+                        and _same_card(state, s, placed_gpu)
+                    ]
                     sibling = next(
-                        (
-                            s for s in state.workers
-                            if s.python_path == python_path
-                            and s.status == "running"
-                        ),
-                        None,
+                        (s for s in compatible_siblings if s.gpu_pool == placed_gpu),
+                        compatible_siblings[0] if compatible_siblings else None,
                     )
                     if sibling is not None:
                         sibling_rollback = (
@@ -681,12 +714,14 @@ def _load_model_with_ownership(
                         plan = "extend_sibling"
                         spec_ref = sibling
                     else:
-                        # Reap any stale same-venv records before adding the
-                        # sole replacement spec. This also heals historical
-                        # duplicate pending records deterministically.
+                        # Reap any stale same-venv records for this pool before
+                        # adding the replacement spec. Never reap a live running
+                        # CPU worker when spawning a GPU-pinned worker.
                         stale_siblings = [
                             s for s in state.workers
                             if s.python_path == python_path
+                            and s.status != "running"
+                            and s.gpu_pool == placed_gpu
                         ]
                         for stale in stale_siblings:
                             dropped_positions[id(stale)] = worker_positions[id(stale)]

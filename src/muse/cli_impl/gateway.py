@@ -1469,16 +1469,18 @@ def _capabilities_document(
     )
 
     notes = operator_notes()
-    from muse.observability.profiles import load_profiles, profile_for_model
+    from muse.observability.profiles import _profile_pool, load_profiles, profile_for_model
     all_profiles = load_profiles()
     for entry in doc["models"]:
         if note := notes.get(entry["id"]):
             entry["operator_note"] = note
         if prof := profile_for_model(entry["id"], entry.get("pool"), all_profiles=all_profiles):
             entry["profile"] = prof
+            entry_pool = _profile_pool(entry.get("pool"))
             if (
                 entry.get("last_cold_load_seconds") is None
-                and prof.get("pool") == entry.get("pool") and not prof.get("stale")
+                and entry_pool is not None
+                and prof.get("pool") == entry_pool and not prof.get("stale")
                 and isinstance(prof.get("cold_load_ms"), (int, float))
             ):
                 entry["last_cold_load_seconds"] = round(prof["cold_load_ms"] / 1000.0, 2)
@@ -2126,6 +2128,47 @@ async def _route_via_director_inner(
         # (#319). _acquire_with_capacity_wait parks on a retryable capacity 503
         # until a release/eviction fires capacity_notifier or the deadline lapses.
         fast_port = state.director.try_acquire_loaded(model_id) if hot else None
+        if fast_port is None and hot:
+            # The model looked resident at request entry, so preparation may
+            # have skipped native placement resolution (or reused
+            # _hot_preparations). It was evicted before try_acquire_loaded;
+            # invalidate the hot cache and resolve native placement with
+            # state.device so director.acquire never falls back to
+            # requested="auto" under --device cpu.
+            _hot_preparations.pop(model_id, None)
+            from muse.core.placement import is_native_gguf
+            if is_native_gguf(manifest):
+                local_unservable = None
+                try:
+                    local_unservable, manifest = await _prepare_director_manifest(
+                        state, model_id, catalog_entry, check_servability=True,
+                    )
+                except KeyError:
+                    _release_slot()
+                    return gateway_error(
+                        404, "model_not_found",
+                        f"model {model_id!r} is not in the catalog",
+                    )
+                except CatalogError as exc:
+                    _release_slot()
+                    logger.error(
+                        "manifest preparation for %r failed: catalog is unavailable: %s",
+                        model_id, exc,
+                    )
+                    return gateway_error(
+                        503,
+                        "catalog_unavailable",
+                        f"model catalog is unavailable: {exc}",
+                    )
+                except RuntimeError as exc:
+                    local_unservable = str(exc)
+                if local_unservable is not None:
+                    _release_slot()
+                    return gateway_error(
+                        503,
+                        "model_unservable",
+                        f"model {model_id!r} cannot be served: {local_unservable}",
+                    )
         raw_mem = (
             (manifest.get("capabilities") or {}).get("memory_gb")
             if isinstance(manifest, dict) else None
@@ -2599,68 +2642,76 @@ async def _acquire_coalesced(state, model_id, manifest, *, limits: bool = True) 
     loop (await a shared Future), not in the ThreadPoolExecutor.
     """
     gates = state.cold_load_gates
-    gate = gates.get(model_id)
-    if gate is None:
-        # LOADER: create + store the gate BEFORE any await (atomic election),
-        # then run the one off-loop load. _settle owns the gate lifecycle.
-        loop = asyncio.get_running_loop()
-        gate = loop.create_future()
-        gates[model_id] = gate
+    while True:
+        gate = gates.get(model_id)
+        if gate is None:
+            # LOADER: create + store the gate BEFORE any await (atomic election),
+            # then run the one off-loop load. _settle owns the gate lifecycle.
+            loop = asyncio.get_running_loop()
+            gate = loop.create_future()
+            gates[model_id] = gate
 
-        def _settle(acq_fut: "asyncio.Future") -> None:
-            # Runs on the loop thread when the load settles. Compare-and-remove
-            # (only this Future's owner deletes its entry, so a re-elected
-            # loader's gate is never clobbered). The loader's exception (None
-            # on success) is the gate's RESULT, never set_exception, so zero
-            # waiters means no "exception never retrieved" noise. A cancelled
-            # load counts as an unmapped failure.
-            if gates.get(model_id) is gate:
-                del gates[model_id]
-            if gate.done():
-                return
-            if acq_fut.cancelled():
-                gate.set_result(asyncio.CancelledError())
-            else:
-                gate.set_result(acq_fut.exception())
+            def _settle(acq_fut: "asyncio.Future", *, _gate=gate) -> None:
+                # Runs on the loop thread when the load settles. Compare-and-remove
+                # (only this Future's owner deletes its entry, so a re-elected
+                # loader's gate is never clobbered). The loader's exception (None
+                # on success) is the gate's RESULT, never set_exception, so zero
+                # waiters means no "exception never retrieved" noise. A cancelled
+                # load counts as an unmapped failure.
+                if gates.get(model_id) is _gate:
+                    del gates[model_id]
+                if _gate.done():
+                    return
+                if acq_fut.cancelled():
+                    _gate.set_result(asyncio.CancelledError())
+                else:
+                    _gate.set_result(acq_fut.exception())
 
-        return await _acquire_off_loop(state, model_id, manifest, on_settle=_settle)
+            return await _acquire_off_loop(state, model_id, manifest, on_settle=_settle)
 
-    # WAITER: await the shared gate WITHOUT a thread. shield so cancelling THIS
-    # waiter cannot cancel the shared gate and poison the whole group.
-    wait_t0 = time.monotonic()
-    try:
-        with state.concurrency_gate.capacity_waiter(
-                model_id, _effective_max_queue_depth(manifest), limits=limits):
-            await asyncio.shield(gate)
-    finally:
-        note_queued_ms((time.monotonic() - wait_t0) * 1000.0)
-    failure = gate.result()
-    if failure is not None:
-        # Propagate the loader's failure; do NOT re-acquire. A retry herd would
-        # re-park N-1 threads -- the exact #319 pathology. A mapped failure is
-        # rebuilt per waiter (concurrent waiters never share one exception
-        # object) with the loader's status, code, message and `retryable`, so
-        # a transient capacity 503 still capacity-waits instead of failing
-        # fast. A rare UNMAPPED one (director.acquire raised a
-        # non-OperationError, e.g. a pynvml hiccup in _decide) becomes a
-        # generic 503 so waiters still fail-fast without re-dispatching a
-        # thundering herd of cold acquires.
-        if isinstance(failure, OperationError):
+        # WAITER: await the shared gate WITHOUT a thread. shield so cancelling THIS
+        # waiter cannot cancel the shared gate and poison the whole group.
+        wait_t0 = time.monotonic()
+        try:
+            with state.concurrency_gate.capacity_waiter(
+                    model_id, _effective_max_queue_depth(manifest), limits=limits):
+                await asyncio.shield(gate)
+        finally:
+            note_queued_ms((time.monotonic() - wait_t0) * 1000.0)
+        failure = gate.result()
+        if failure is not None:
+            # Propagate the loader's failure; do NOT re-acquire. A retry herd would
+            # re-park N-1 threads -- the exact #319 pathology. A mapped failure is
+            # rebuilt per waiter (concurrent waiters never share one exception
+            # object) with the loader's status, code, message and `retryable`, so
+            # a transient capacity 503 still capacity-waits instead of failing
+            # fast. A rare UNMAPPED one (director.acquire raised a
+            # non-OperationError, e.g. a pynvml hiccup in _decide) becomes a
+            # generic 503 so waiters still fail-fast without re-dispatching a
+            # thundering herd of cold acquires.
+            if isinstance(failure, OperationError):
+                raise OperationError(
+                    failure.code, failure.message,
+                    status=failure.status, retryable=failure.retryable,
+                    details=failure.details, retry_at=failure.retry_at,
+                )
             raise OperationError(
-                failure.code, failure.message,
-                status=failure.status, retryable=failure.retryable,
-                details=failure.details, retry_at=failure.retry_at,
+                "model_load_failed",
+                f"load of {model_id!r} failed",
+                status=503,
             )
-        raise OperationError(
-            "model_load_failed",
-            f"load of {model_id!r} failed",
-            status=503,
-        )
-    # Success: take our OWN refcount via a full acquire. This re-decides
-    # hot-or-cold -- the model may have been evicted between the loader's
-    # commit and now; the director's own singleton collapse handles a genuine
-    # reload. The hot case is a sub-ms refcount bump.
-    return await _acquire_off_loop(state, model_id, manifest)
+        # Success: try taking our OWN refcount on the event loop first so
+        # waiters for the already-hot model never head-of-line stall behind
+        # unrelated slow loads on load_executor. If the model was evicted in
+        # the gap, re-enter cold_load_gates so one waiter becomes the coalesced
+        # reloader instead of N waiters flooding load_executor simultaneously.
+        try_hot = getattr(state.director, "try_acquire_loaded", None)
+        if callable(try_hot) and isinstance(getattr(state.director, "loaded", None), dict):
+            port = try_hot(model_id)
+            if port is not None:
+                return port
+            continue
+        return await _acquire_off_loop(state, model_id, manifest)
 
 
 async def _forward(

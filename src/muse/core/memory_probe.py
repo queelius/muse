@@ -129,6 +129,7 @@ class GpuCard:
 
 _gpu_cache_lock = threading.Lock()
 _gpu_cache: tuple[tuple[Any, ...], list[GpuCard]] | None = None
+_pinned_gpus: list[GpuCard] | None = None
 
 
 def _text(value: Any) -> str:
@@ -178,8 +179,9 @@ def _visible_cards() -> list[tuple[int, str, str, float]]:
     """NVML cards, restricted by an operator-set CUDA_VISIBLE_DEVICES.
 
     NVML ignores CUDA_VISIBLE_DEVICES, so muse applies it here: an entry
-    is a GPU index (as nvidia-smi numbers them) or a UUID. An empty value
-    hides every card.
+    is a GPU index (as nvidia-smi numbers them) or a UUID. An empty value,
+    ``-1``, or ``NoDevFiles`` hides remaining cards (standard CUDA/NVIDIA
+    conventions).
     """
     cards = _nvml_cards()
     raw = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -189,6 +191,8 @@ def _visible_cards() -> list[tuple[int, str, str, float]]:
     for entry in (part.strip() for part in raw.split(",")):
         if not entry:
             continue
+        if entry == "-1" or entry.lower() == "nodevfiles":
+            break
         if not (entry.isdigit() or entry.upper().startswith("GPU-")):
             raise GpuConfigError(
                 f"CUDA_VISIBLE_DEVICES entry {entry!r} is not a GPU index or GPU UUID; "
@@ -200,6 +204,31 @@ def _visible_cards() -> list[tuple[int, str, str, float]]:
     # The restriction selects cards; it does not reorder them. Preference
     # order comes only from server.gpus (else index order).
     return sorted(visible)
+
+
+def pin_configured_gpus(cards: list[GpuCard] | None = None) -> list[GpuCard]:
+    """Freeze the configured GPU card list for the lifetime of a supervisor boot.
+
+    Editing ``server.gpus`` in ``config.yaml`` while serving must not desync
+    ``configured_gpus()`` / ``gpu_card()`` from ``LoadDirector.gpu_pools``.
+    """
+    global _pinned_gpus
+    if cards is None:
+        clear_pinned_gpus()
+        resolved = configured_gpus()
+    else:
+        resolved = list(cards)
+    with _gpu_cache_lock:
+        _pinned_gpus = list(resolved)
+    return list(resolved)
+
+
+def clear_pinned_gpus() -> None:
+    """Release the boot-time GPU snapshot (called on supervisor shutdown/tests)."""
+    global _pinned_gpus, _gpu_cache
+    with _gpu_cache_lock:
+        _pinned_gpus = None
+        _gpu_cache = None
 
 
 def configured_gpus() -> list[GpuCard]:
@@ -214,6 +243,9 @@ def configured_gpus() -> list[GpuCard]:
     refuses to start on an error.
     """
     global _gpu_cache
+    with _gpu_cache_lock:
+        if _pinned_gpus is not None:
+            return list(_pinned_gpus)
     from muse.core import config  # noqa: PLC0415
 
     try:
@@ -268,14 +300,18 @@ def is_gpu_pool(pool: Any) -> bool:
     return text == "cuda" or (text.startswith("cuda:") and text[5:].isdigit())
 
 
-def gpu_card(card: int | str | None = None) -> GpuCard | None:
+def gpu_card(
+    card: int | str | None = None,
+    *,
+    cards: list[GpuCard] | None = None,
+) -> GpuCard | None:
     """A configured card by position or pool name; ``None`` means the first."""
-    cards = configured_gpus()
+    resolved = list(cards) if cards is not None else configured_gpus()
     if card is None or card == "cuda":
-        return cards[0] if cards else None
+        return resolved[0] if resolved else None
     if isinstance(card, str):
-        return next((c for c in cards if c.pool == card), None)
-    return cards[card] if 0 <= card < len(cards) else None
+        return next((c for c in resolved if c.pool == card), None)
+    return resolved[card] if 0 <= card < len(resolved) else None
 
 
 def gpu_child_env(env: dict[str, str], pool: str | None = None) -> dict[str, str]:
@@ -296,11 +332,16 @@ def gpu_child_env(env: dict[str, str], pool: str | None = None) -> dict[str, str
     return env
 
 
-def _card_memory(card: int | str | None, field: str) -> float | None:
+def _card_memory(
+    card: int | str | None,
+    field: str,
+    *,
+    cards: list[GpuCard] | None = None,
+) -> float | None:
     if not init_pynvml() or pynvml is None:
         return None
     try:
-        chosen = gpu_card(card)
+        chosen = gpu_card(card, cards=cards)
     except GpuConfigError:
         raise
     if chosen is None:
@@ -314,7 +355,11 @@ def _card_memory(card: int | str | None, field: str) -> float | None:
     return float(getattr(mem, field)) / _BYTES_PER_GB
 
 
-def gpu_free_gb(card: int | str | None = None) -> float | None:
+def gpu_free_gb(
+    card: int | str | None = None,
+    *,
+    cards: list[GpuCard] | None = None,
+) -> float | None:
     """Live free VRAM on one of muse's cards, in gibibytes.
 
     ``card`` is a position in :func:`configured_gpus` or a pool name;
@@ -322,10 +367,14 @@ def gpu_free_gb(card: int | str | None = None) -> float | None:
     NVML failed to initialise, there is no such card, or the query raises.
     Raises ``GpuConfigError`` when ``server.gpus`` names a missing card.
     """
-    return _card_memory(card, "free")
+    return _card_memory(card, "free", cards=cards)
 
 
-def gpu_total_gb(card: int | str | None = None) -> float | None:
+def gpu_total_gb(
+    card: int | str | None = None,
+    *,
+    cards: list[GpuCard] | None = None,
+) -> float | None:
     """Physical VRAM capacity of one of muse's cards, in gibibytes.
 
     This deliberately does not derive a ceiling from current free VRAM.
@@ -334,13 +383,17 @@ def gpu_total_gb(card: int | str | None = None) -> float | None:
     creates false ``model_unservable`` stamps.  The soft-failure behavior
     mirrors :func:`gpu_free_gb`.
     """
-    return _card_memory(card, "total")
+    return _card_memory(card, "total", cards=cards)
 
 
-def largest_gpu_total_gb() -> float | None:
+def largest_gpu_total_gb(*, cards: list[GpuCard] | None = None) -> float | None:
     """The largest card's capacity: a model fits muse only if it fits one card."""
-    totals = [t for c in configured_gpus() if (t := gpu_total_gb(c.position)) is not None]
-    return max(totals) if totals else gpu_total_gb()
+    resolved = list(cards) if cards is not None else configured_gpus()
+    totals = [
+        t for c in resolved
+        if (t := gpu_total_gb(c.position, cards=resolved)) is not None
+    ]
+    return max(totals) if totals else gpu_total_gb(cards=resolved)
 
 
 def gpu_report(pool_of: dict[str, Any] | None = None) -> list[dict[str, Any]]:
