@@ -32,7 +32,7 @@ import secrets
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1149,6 +1149,7 @@ class Principal:
     source: str | None = None
     parent_id: str | None = None
     expires_at: float | None = None
+    secret_sha256: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not self.account_id:
@@ -1245,6 +1246,7 @@ class AuthPolicy:
                     source=matched_static.source,
                     parent_id=matched_static.parent_id,
                     expires_at=matched_static.expires_at,
+                    secret_sha256=matched_static.secret_sha256,
                 )
             if matched_db is not None:
                 return Principal(
@@ -1273,6 +1275,19 @@ class AuthPolicy:
             account_id="anonymous",
         )
 
+    def active_static_tokens(self, *, now: float | None = None) -> list[TokenSpec]:
+        """Return non-expired static tokens whose ``account_id`` is not disabled in ``auth.db``."""
+        current = time.time() if now is None else float(now)
+        return [
+            spec
+            for spec in self.tokens
+            if not spec.is_expired(now=current)
+            and not (
+                spec.account_id
+                and self.auth_db.is_account_disabled(spec.account_id)
+            )
+        ]
+
     def any_token_allows(
         self,
         endpoint: Endpoint,
@@ -1284,19 +1299,16 @@ class AuthPolicy:
         for spec in self.tokens:
             if (
                 not spec.is_expired(now=current)
+                and spec.scope.matches(endpoint)
                 and not (
                     spec.account_id
                     and self.auth_db.is_account_disabled(spec.account_id)
                 )
-                and spec.scope.matches(endpoint)
             ):
                 return True
-        for spec in self.auth_db.list_active(
-            include_all=True, now=current, named_sets=self.named_sets,
-        ):
-            if spec.scope.matches(endpoint):
-                return True
-        return False
+        return self.auth_db.any_active_allows(
+            endpoint, now=current, named_sets=self.named_sets,
+        )
 
     def authorize(
         self,

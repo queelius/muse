@@ -272,3 +272,82 @@ def test_resolve_revalidates_static_tokens_and_anonymous_scope(tmp_path):
         assert store.resolve(t_anon, policy=policy_removed) is None
     finally:
         auth_db.close()
+
+
+def test_resolve_invalidates_rotated_static_secret_and_uses_last_unexpired_match(tmp_path):
+    from muse.cli_impl.auth_routes import _principal_dict
+    from muse.core.auth import TokenSpec, classify_endpoint, hash_token
+
+    auth_db = AuthDB(tmp_path / "auth.db")
+    try:
+        store = LogTicketStore(60.0)
+        log_ep = classify_endpoint("GET", "/v1/telemetry/logs/kokoro")
+
+        orig_spec = TokenSpec(
+            token_id="ops",
+            name="ops-static",
+            scope=parse_scope("telemetry"),
+            secret_sha256=hash_token("secret-v1"),
+            source="file",
+            account_id="acct_ops",
+        )
+        policy_v1 = AuthPolicy(
+            anonymous_scope=parse_scope("none"),
+            tokens=(orig_spec,),
+            auth_db=auth_db,
+        )
+        principal = policy_v1.authenticate("Bearer secret-v1")
+        assert principal.kind == "token"
+        assert principal.secret_sha256 == orig_spec.secret_sha256
+        # Digest is hidden from repr() and API serialization.
+        assert orig_spec.secret_sha256 not in repr(principal)
+        assert "secret_sha256" not in _principal_dict(principal)
+
+        ticket, _ = store.mint(principal)
+        assert store.resolve(ticket, policy=policy_v1) == principal
+
+        # Rotating secret on the same explicit token_id immediately invalidates the ticket.
+        rotated_spec = TokenSpec(
+            token_id="ops",
+            name="ops-static",
+            scope=parse_scope("telemetry"),
+            secret_sha256=hash_token("secret-v2"),
+            source="file",
+            account_id="acct_ops",
+        )
+        policy_v2 = AuthPolicy(
+            anonymous_scope=parse_scope("none"),
+            tokens=(rotated_spec,),
+            auth_db=auth_db,
+        )
+        assert store.resolve(ticket, policy=policy_v2) is None
+
+        # Duplicate explicit id with same secret uses last-unexpired-match-wins, matching authenticate().
+        dup_last = TokenSpec(
+            token_id="ops",
+            name="ops-narrow",
+            scope=parse_scope("discovery"),
+            secret_sha256=hash_token("secret-v1"),
+            source="file",
+            account_id="acct_ops",
+            expires_at=2000.0,
+        )
+        policy_dup = AuthPolicy(
+            anonymous_scope=parse_scope("none"),
+            tokens=(orig_spec, dup_last),
+            auth_db=auth_db,
+        )
+        auth_at_1000 = policy_dup.authenticate("Bearer secret-v1", now=1000.0)
+        resolved_at_1000 = store.resolve(ticket, policy=policy_dup, now=1000.0)
+        assert resolved_at_1000 is not None
+        assert resolved_at_1000.scope == auth_at_1000.scope
+        assert resolved_at_1000.allows(log_ep) is False
+
+        # Once the later duplicate expires, last-unexpired-match falls back to orig_spec.
+        auth_at_2500 = policy_dup.authenticate("Bearer secret-v1", now=2500.0)
+        resolved_at_2500 = store.resolve(ticket, policy=policy_dup, now=2500.0)
+        assert resolved_at_2500 is not None
+        assert resolved_at_2500.scope == auth_at_2500.scope
+        assert resolved_at_2500.allows(log_ep) is True
+    finally:
+        auth_db.close()

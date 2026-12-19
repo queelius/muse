@@ -125,17 +125,23 @@ class LogTicketStore:
                         return replace(principal, scope=anon_scope)
             elif kind == "token" and source in ("env", "config", "file"):
                 tokens = getattr(policy, "tokens", ())
-                matched = next(
-                    (
-                        spec
-                        for spec in tokens
-                        if getattr(spec, "token_id", None) == principal.id
-                    ),
-                    None,
-                )
+                principal_digest = getattr(principal, "secret_sha256", None)
+                matched = None
+                for spec in tokens:
+                    if getattr(spec, "token_id", None) != principal.id:
+                        continue
+                    if principal_digest is not None:
+                        spec_digest = getattr(spec, "secret_sha256", None)
+                        if not isinstance(
+                            spec_digest, str
+                        ) or not secrets.compare_digest(
+                            spec_digest.lower(), str(principal_digest).lower()
+                        ):
+                            continue
+                    if spec.is_expired(now=wall_now):
+                        continue
+                    matched = spec
                 if matched is None:
-                    return None
-                if matched.is_expired(now=wall_now):
                     return None
                 acct = getattr(matched, "account_id", None)
                 if (
@@ -149,6 +155,7 @@ class LogTicketStore:
                     (
                         matched.scope != getattr(principal, "scope", None)
                         or matched.expires_at != getattr(principal, "expires_at", None)
+                        or matched.account_id != getattr(principal, "account_id", None)
                     )
                     and is_dataclass(principal)
                 ):
@@ -156,6 +163,7 @@ class LogTicketStore:
                         principal,
                         scope=matched.scope,
                         expires_at=matched.expires_at,
+                        account_id=matched.account_id,
                     )
 
         return principal

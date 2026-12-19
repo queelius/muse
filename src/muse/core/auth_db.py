@@ -22,12 +22,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 import logging
 import math
 import os
 from pathlib import Path
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 from typing import Any
@@ -40,8 +42,10 @@ from muse.core.auth import (
     ScopeExpr,
     ScopeSyntaxError,
     TokenSpec,
+    _UniverseIndex,
     _normalize_sha256,
     _presented_digest,
+    _universe_index,
     generate_token,
     hash_token,
     parse_scope,
@@ -127,14 +131,14 @@ def _tighten_private_file(path: Path, *, label: str) -> None:
         os.close(fd)
 
 
-def _hydrate_token(
-    row: sqlite3.Row,
+def _parse_persisted_scope(
+    raw_scope: str,
     *,
+    token_id: str | None = None,
     named_sets: Mapping[str, Any] | None = None,
-) -> TokenSpec:
-    raw_scope = str(row["scope"])
+) -> ScopeExpr:
     try:
-        scope = parse_scope(
+        return parse_scope(
             raw_scope,
             named_sets=named_sets,
             allow_unknown_routes=True,
@@ -143,11 +147,23 @@ def _hydrate_token(
         logger.warning(
             "auth.db token %s has unparseable persisted scope %r (%s); "
             "treating as empty scope",
-            row["token_id"],
+            token_id or "<active>",
             raw_scope,
             exc,
         )
-        scope = EMPTY
+        return EMPTY
+
+
+def _hydrate_token(
+    row: sqlite3.Row,
+    *,
+    named_sets: Mapping[str, Any] | None = None,
+) -> TokenSpec:
+    scope = _parse_persisted_scope(
+        str(row["scope"]),
+        token_id=str(row["token_id"]),
+        named_sets=named_sets,
+    )
     return TokenSpec(
         token_id=str(row["token_id"]),
         name=str(row["name"]),
@@ -161,6 +177,17 @@ def _hydrate_token(
     )
 
 
+@dataclass(frozen=True)
+class _ActiveScopeCache:
+    version_key: tuple[tuple[int, int] | None, int, int]
+    universe_index: _UniverseIndex
+    named_sets_key: tuple[tuple[str, str], ...]
+    built_at: float
+    next_expires_at: float | None
+    allowed_endpoints: frozenset[Endpoint]
+    union_scope: ScopeExpr
+
+
 class AuthDB:
     """Dedicated ``0600`` SQLite WAL store for Muse accounts and bearer tokens."""
 
@@ -169,18 +196,54 @@ class AuthDB:
         self._lock = threading.RLock()
         self._tx_depth = 0
         self._conn: sqlite3.Connection | None = None
+        self._db_inode: tuple[int, int] | None = None
+        self._write_version: int = 0
+        self._active_scope_cache: _ActiveScopeCache | None = None
+        self._disabled_accounts_cache: (
+            tuple[tuple[tuple[int, int] | None, int, int], frozenset[str]] | None
+        ) = None
         if create or self.db_path.exists() or self.db_path.is_symlink():
             self._open_locked(create=create)
 
-    def _ensure_private_modes(self) -> None:
-        _tighten_private_file(self.db_path, label="auth.db")
+    def _invalidate_caches_locked(self) -> None:
+        self._active_scope_cache = None
+        self._disabled_accounts_cache = None
+
+    def _close_conn_locked(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
+                self._db_inode = None
+                self._write_version += 1
+                self._invalidate_caches_locked()
+
+    def _tighten_sidecars(self) -> None:
         for suffix in ("-wal", "-shm"):
             sidecar = Path(f"{self.db_path}{suffix}")
             _tighten_private_file(sidecar, label=f"auth.db{suffix}")
 
+    def _ensure_private_modes(self) -> None:
+        _tighten_private_file(self.db_path, label="auth.db")
+        self._tighten_sidecars()
+
     def _open_locked(self, *, create: bool) -> sqlite3.Connection | None:
         if self._conn is not None:
-            return self._conn
+            if self._tx_depth > 0:
+                return self._conn
+            try:
+                st = os.lstat(self.db_path)
+            except OSError:
+                self._close_conn_locked()
+            else:
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and self._db_inode is not None
+                    and (st.st_dev, st.st_ino) == self._db_inode
+                ):
+                    return self._conn
+                self._close_conn_locked()
 
         if create:
             securefs.ensure_directory(
@@ -189,6 +252,14 @@ class AuthDB:
                 label="auth.db directory",
                 private=True,
             )
+        elif not securefs.validate_directory(
+            self.db_path.parent,
+            error=AuthDBError,
+            label="auth.db directory",
+            private=False,
+            missing_ok=True,
+        ):
+            return None
 
         try:
             fd = securefs.open_regular_file(
@@ -204,10 +275,16 @@ class AuthDB:
                 return None
             raise
         try:
+            info = os.fstat(fd)
+            opened_inode = (info.st_dev, info.st_ino)
             if os.name == "posix":
                 os.fchmod(fd, securefs.PRIVATE_FILE_MODE)
         finally:
             os.close(fd)
+
+        # Validate and tighten any pre-existing WAL/SHM sidecars before SQLite
+        # opens or mmaps them.
+        self._tighten_sidecars()
 
         conn = sqlite3.connect(
             str(self.db_path),
@@ -228,6 +305,9 @@ class AuthDB:
                     f"(expected {AUTH_SCHEMA_VERSION})"
                 )
             self._conn = conn
+            self._db_inode = opened_inode
+            self._write_version += 1
+            self._invalidate_caches_locked()
             self._ensure_private_modes()
             return conn
         except BaseException:
@@ -250,6 +330,8 @@ class AuthDB:
                 yield conn
                 if is_outer and (started_tx or conn.in_transaction):
                     conn.commit()
+                    self._write_version += 1
+                    self._invalidate_caches_locked()
                     self._ensure_private_modes()
             except BaseException:
                 if is_outer and (started_tx or conn.in_transaction):
@@ -263,9 +345,28 @@ class AuthDB:
 
     def close(self) -> None:
         with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
+            self._close_conn_locked()
+
+    def _version_key_locked(
+        self, conn: sqlite3.Connection,
+    ) -> tuple[tuple[int, int] | None, int, int]:
+        data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+        return (self._db_inode, self._write_version, data_version)
+
+    def _disabled_accounts_locked(
+        self,
+        conn: sqlite3.Connection,
+        version_key: tuple[tuple[int, int] | None, int, int],
+    ) -> frozenset[str]:
+        cached = self._disabled_accounts_cache
+        if cached is not None and cached[0] == version_key:
+            return cached[1]
+        rows = conn.execute(
+            "SELECT id FROM accounts WHERE disabled_at IS NOT NULL"
+        ).fetchall()
+        disabled = frozenset(str(r["id"]) for r in rows)
+        self._disabled_accounts_cache = (version_key, disabled)
+        return disabled
 
     # --- Accounts ----------------------------------------------------------
 
@@ -345,11 +446,9 @@ class AuthDB:
             conn = self._open_locked(create=False)
             if conn is None:
                 return False
-            row = conn.execute(
-                "SELECT 1 FROM accounts WHERE id = ? AND disabled_at IS NOT NULL LIMIT 1",
-                (aid,),
-            ).fetchone()
-        return row is not None
+            version_key = self._version_key_locked(conn)
+            disabled = self._disabled_accounts_locked(conn, version_key)
+        return aid in disabled
 
     def list_accounts(self, *, now: float | None = None) -> list[dict[str, Any]]:
         """List accounts alongside active (non-revoked, non-expired) token counts."""
@@ -740,7 +839,7 @@ class AuthDB:
                 """
                 WITH RECURSIVE tree(id) AS (
                     SELECT token_id FROM tokens WHERE token_id = ? OR parent_id = ?
-                    UNION ALL
+                    UNION
                     SELECT t.token_id FROM tokens t JOIN tree tr ON t.parent_id = tr.id
                 )
                 SELECT 1
@@ -765,7 +864,7 @@ class AuthDB:
                 """
                 WITH RECURSIVE tree(id) AS (
                     SELECT token_id FROM tokens WHERE token_id = ?
-                    UNION ALL
+                    UNION
                     SELECT t.token_id FROM tokens t JOIN tree tr ON t.parent_id = tr.id
                 )
                 SELECT token_id FROM tokens
@@ -790,6 +889,94 @@ class AuthDB:
             if token_id in ids:
                 return [token_id] + [tid for tid in ids if tid != token_id]
             return ids
+
+    def any_active_allows(
+        self,
+        endpoint: Endpoint,
+        *,
+        now: float | None = None,
+        named_sets: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Return ``True`` if at least one active DB token grants ``endpoint``.
+
+        Caches the evaluated union of active token scopes keyed by DB inode,
+        in-process write counter, SQLite ``PRAGMA data_version``, active
+        ``endpoint_universe()`` identity, ``named_sets``, and ``min(expires_at)``
+        so unauthenticated/invalid requests do an O(1) in-memory check instead
+        of scanning SQLite and parsing scopes per row.
+        """
+        current = time.time() if now is None else float(now)
+        named_sets_key = (
+            tuple(
+                sorted(
+                    (k, v.raw if isinstance(v, ScopeExpr) else str(v))
+                    for k, v in named_sets.items()
+                )
+            )
+            if named_sets
+            else ()
+        )
+        with self._lock:
+            conn = self._open_locked(create=False)
+            if conn is None:
+                return False
+            version_key = self._version_key_locked(conn)
+            u_index = _universe_index()
+            cached = self._active_scope_cache
+            if (
+                cached is not None
+                and cached.version_key == version_key
+                and cached.universe_index is u_index
+                and cached.named_sets_key == named_sets_key
+                and cached.built_at <= current
+                and (
+                    cached.next_expires_at is None
+                    or current < cached.next_expires_at
+                )
+            ):
+                entry = cached
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT t.scope, MIN(t.expires_at) AS min_exp
+                    FROM tokens t
+                    JOIN accounts a ON a.id = t.account_id
+                    WHERE t.revoked_at IS NULL
+                      AND a.disabled_at IS NULL
+                      AND (t.expires_at IS NULL OR t.expires_at > ?)
+                    GROUP BY t.scope
+                    """,
+                    (current,),
+                ).fetchall()
+                union_scope = EMPTY
+                next_exp: float | None = None
+                for row in rows:
+                    row_exp = row["min_exp"]
+                    if row_exp is not None:
+                        f_exp = float(row_exp)
+                        if next_exp is None or f_exp < next_exp:
+                            next_exp = f_exp
+                    parsed = _parse_persisted_scope(
+                        str(row["scope"]), named_sets=named_sets,
+                    )
+                    union_scope = union_scope | parsed
+                allowed = union_scope.evaluate(u_index.endpoints)
+                entry = _ActiveScopeCache(
+                    version_key=version_key,
+                    universe_index=u_index,
+                    named_sets_key=named_sets_key,
+                    built_at=current,
+                    next_expires_at=next_exp,
+                    allowed_endpoints=allowed,
+                    union_scope=union_scope,
+                )
+                self._active_scope_cache = entry
+
+        if endpoint in entry.allowed_endpoints:
+            return True
+        if entry.universe_index.exact.get((endpoint.method, endpoint.path)) == endpoint:
+            return False
+        return entry.union_scope.matches(endpoint)
 
     def list_active(
         self,
@@ -820,7 +1007,7 @@ class AuthDB:
                     """
                     WITH RECURSIVE tree(id) AS (
                         SELECT token_id FROM tokens WHERE token_id = ? OR parent_id = ?
-                        UNION ALL
+                        UNION
                         SELECT t.token_id FROM tokens t JOIN tree tr ON t.parent_id = tr.id
                     )
                     SELECT t.token_id, t.account_id, t.parent_id, t.name, t.scope,

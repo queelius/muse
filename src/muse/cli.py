@@ -163,9 +163,9 @@ def _warn_if_no_auth_configured() -> None:
         return
     if not policy.anonymous_scope.is_empty():
         return
-    if any(not spec.is_expired() for spec in policy.tokens):
-        return
     try:
+        if policy.active_static_tokens():
+            return
         has_db_tokens = bool(
             policy.auth_db.list_active(
                 include_all=True, named_sets=policy.named_sets,
@@ -257,11 +257,17 @@ def mcp(
     """Run an MCP server bridging muse to LLM clients (Claude Desktop, Cursor)."""
     from muse.cli_impl.mcp_server import run_mcp_server
     from muse.core import config
-    server_url = server or config.get("client.server_url")
-    token = token or config.get("auth.token")
+    try:
+        cfg = config.validated_config()
+    except config.ConfigError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    server_url = server or cfg.get("client.server_url")
+    clean_token = token.strip() if isinstance(token, str) else ""
+    effective_token = clean_token or (cfg.get("auth.token") or "").strip() or None
     raise typer.Exit(run_mcp_server(
         http=http, port=port, server_url=server_url,
-        token=token, filter_kind=filter_kind.value,
+        token=effective_token, filter_kind=filter_kind.value,
     ) or 0)
 
 

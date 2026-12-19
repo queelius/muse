@@ -342,7 +342,7 @@ def _list_command(
     try:
         explicit_db = get_auth_db(db_path=db.expanduser()) if db is not None else None
         policy = load_policy(auth_db=explicit_db)
-        specs = [s for s in policy.tokens if not s.is_expired()]
+        specs = policy.active_static_tokens()
         if account:
             specs = [s for s in specs if s.account_id == account]
             db_specs = policy.auth_db.list_active(
@@ -509,6 +509,7 @@ def _policy_command(
     try:
         explicit_db = get_auth_db(db_path=auth_db_path) if db is not None else None
         policy = load_policy(auth_db=explicit_db)
+        all_specs = policy.active_static_tokens()
         db_specs = policy.auth_db.list_active(
             include_all=True, named_sets=policy.named_sets,
         )
@@ -517,7 +518,6 @@ def _policy_command(
         raise typer.Exit(2)
 
     tokens_path = _resolve_tokens_file_path()
-    all_specs = list(policy.tokens)
     seen_ids = {s.token_id for s in all_specs}
     for spec in db_specs:
         if spec.token_id not in seen_ids:

@@ -206,7 +206,7 @@ def build_auth_router(
                     specs.append(item)
 
         if principal.is_universal(universe):
-            active_static = [s for s in policy.tokens if not s.is_expired()]
+            active_static = policy.active_static_tokens()
             _append_unique(active_static)
             _append_unique(
                 policy.auth_db.list_active(
@@ -216,8 +216,8 @@ def build_auth_router(
         else:
             own_static = [
                 s
-                for s in policy.tokens
-                if s.token_id == principal.id and not s.is_expired()
+                for s in policy.active_static_tokens()
+                if s.token_id == principal.id
             ]
             _append_unique(own_static)
             _append_unique(

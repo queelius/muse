@@ -40,10 +40,14 @@ def run_mcp_server(
         )
         return 2
 
+    clean_token = token.strip() if isinstance(token, str) else ""
+    effective_token = clean_token or (config.get("auth.token") or "").strip()
+    token_arg = effective_token or None
+
     # Probe muse server reachability. Failure is a warning, not fatal:
     # muse may come up later, and the MCP client should not refuse to
     # register tools just because the gateway isn't listening yet.
-    client = MuseClient(server_url=server_url, token=token)
+    client = MuseClient(server_url=server_url, token=token_arg)
     try:
         client.health()
     except Exception as e:  # noqa: BLE001
@@ -52,7 +56,6 @@ def run_mcp_server(
             file=sys.stderr,
         )
 
-    effective_token = (token or config.get("auth.token") or "").strip()
     if not http and not effective_token:
         print(
             f"warning: --filter {filter_kind} without MUSE_TOKEN; "
@@ -84,7 +87,7 @@ def run_mcp_server(
                 file=sys.stderr,
             )
             asyncio.run(
-                server.run_http(host="127.0.0.1", port=port, token=token)
+                server.run_http(host="127.0.0.1", port=port, token=token_arg)
             )
         else:
             # Stdio mode: avoid printing to stdout (it's the wire).

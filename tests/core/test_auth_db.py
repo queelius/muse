@@ -548,3 +548,197 @@ def test_auth_db_refuses_symlinks_and_tightens_parent_dir(tmp_path: Path):
         assert stat.S_IMODE(os.stat(loose_dir / "auth.db").st_mode) == 0o600
     finally:
         db.close()
+
+
+def test_any_token_allows_caches_active_db_scopes_and_invalidates_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    import muse.core.auth_db as auth_db_mod
+
+    db_path = tmp_path / "auth.db"
+    db = AuthDB(db_path)
+    try:
+        _, spec_inf = db.issue_token(
+            name="inf-1", scope="inference", account_id="acct_a",
+        )
+        _, spec_adm = db.issue_token(
+            name="adm-temp",
+            scope="admin",
+            account_id="acct_b",
+            expires_at=2000.0,
+        )
+        policy = AuthPolicy(anonymous_scope=parse_scope("none"), auth_db=db)
+        ep_inf = classify_endpoint("POST", "/v1/audio/speech")
+        ep_adm = classify_endpoint("GET", "/v1/admin/status")
+        ep_tel = classify_endpoint("GET", "/status")
+        ep_404 = classify_endpoint("GET", "/v1/not-a-real-route")
+
+        parse_calls = 0
+        real_parse = auth_db_mod.parse_scope
+
+        def _counting_parse(*args, **kwargs):
+            nonlocal parse_calls
+            parse_calls += 1
+            return real_parse(*args, **kwargs)
+
+        monkeypatch.setattr(auth_db_mod, "parse_scope", _counting_parse)
+
+        # First call populates cache; repeated calls hit cache with zero parse_scope calls.
+        assert policy.any_token_allows(ep_inf, now=1000.0) is True
+        first_count = parse_calls
+        assert first_count == 2  # 2 distinct scopes: inference, admin
+        assert policy.any_token_allows(ep_adm, now=1000.0) is True
+        assert policy.any_token_allows(ep_tel, now=1000.0) is False
+        assert policy.any_token_allows(ep_404, now=1000.0) is True
+        assert parse_calls == first_count
+
+        # Token expiry invalidates cache once now >= min(expires_at).
+        assert policy.any_token_allows(ep_adm, now=2000.0) is False
+        assert policy.any_token_allows(ep_inf, now=2000.0) is True
+        after_exp_count = parse_calls
+        assert after_exp_count > first_count
+        # Subsequent checks at later times hit cache again (remaining token has no expiry).
+        assert policy.any_token_allows(ep_adm, now=3000.0) is False
+        assert parse_calls == after_exp_count
+
+        # Cross-connection write (e.g. CLI mint) invalidates via PRAGMA data_version.
+        other_handle = AuthDB(db_path)
+        try:
+            other_handle.issue_token(
+                name="tel-cli", scope="telemetry", account_id="acct_c",
+            )
+        finally:
+            other_handle.close()
+        assert policy.any_token_allows(ep_tel, now=3000.0) is True
+
+        # In-process revocation invalidates immediately via write counter.
+        db.revoke(spec_inf.token_id, now=3000.0)
+        assert policy.any_token_allows(ep_inf, now=3000.0) is False
+        assert spec_adm.token_id  # keep reference clear
+    finally:
+        db.close()
+
+
+def test_auth_db_detects_external_replacement_and_unlink(tmp_path: Path):
+    db_path = tmp_path / "auth.db"
+    db = AuthDB(db_path)
+    try:
+        raw_a, _ = db.issue_token(name="tok-a", scope="discovery", account_id="acct_a")
+        assert raw_a is not None
+        assert db.match(raw_a) is not None
+
+        # Build a replacement DB at a staging path and atomically swap it in.
+        staging = tmp_path / "staging.db"
+        db2 = AuthDB(staging)
+        try:
+            raw_b, spec_b = db2.issue_token(
+                name="tok-b", scope="telemetry", account_id="acct_b",
+            )
+            assert raw_b is not None
+        finally:
+            db2.close()
+
+        # Remove any stale WAL/SHM sidecars from the old DB before swapping.
+        for suffix in ("-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+            Path(f"{staging}{suffix}").unlink(missing_ok=True)
+        os.replace(staging, db_path)
+
+        # Existing handle detects the new inode, rejects old token, accepts new token.
+        assert db.match(raw_a) is None
+        matched_b = db.match(raw_b)
+        assert matched_b is not None and matched_b.token_id == spec_b.token_id
+
+        # Unlinking auth.db invalidates the stale connection cleanly.
+        db_path.unlink()
+        assert db.match(raw_b) is None
+        assert db.list_active(include_all=True) == []
+    finally:
+        db.close()
+
+
+def test_auth_db_validates_parent_dir_on_readonly_and_tightens_sidecars_before_connect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    # 1. Symlinked parent directory is rejected even when create=False.
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir(mode=0o700)
+    seed = AuthDB(real_dir / "auth.db", create=True)
+    seed.close()
+
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(AuthDBError):
+        AuthDB(link_dir / "auth.db", create=False)
+
+    # 2. Planted symlink at -wal sidecar is rejected BEFORE sqlite3.connect runs.
+    sidecar_dir = tmp_path / "sidecar_dir"
+    sidecar_dir.mkdir(mode=0o700)
+    db_file = sidecar_dir / "auth.db"
+    init_db = AuthDB(db_file, create=True)
+    init_db.close()
+    wal_path = Path(f"{db_file}-wal")
+    wal_path.unlink(missing_ok=True)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched", encoding="utf-8")
+    os.chmod(victim, 0o644)
+    wal_path.symlink_to(victim)
+
+    connect_called = False
+    real_connect = sqlite3.connect
+
+    def _guarded_connect(*args, **kwargs):
+        nonlocal connect_called
+        connect_called = True
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", _guarded_connect)
+    with pytest.raises(AuthDBError):
+        AuthDB(db_file, create=False)
+    assert connect_called is False
+    assert stat.S_IMODE(os.stat(victim).st_mode) == 0o644
+
+    # 3. Pre-existing loose regular -wal sidecar is tightened to 0600 before connect.
+    wal_path.unlink()
+    wal_path.write_bytes(b"")
+    os.chmod(wal_path, 0o644)
+    observed_wal_mode: list[int] = []
+
+    def _recording_connect(*args, **kwargs):
+        observed_wal_mode.append(stat.S_IMODE(os.stat(wal_path).st_mode))
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", _recording_connect)
+    db_ok = AuthDB(db_file, create=False)
+    try:
+        assert observed_wal_mode == [0o600]
+    finally:
+        db_ok.close()
+
+
+def test_auth_db_recursive_ctes_terminate_on_corrupted_cycle(tmp_path: Path):
+    db_path = tmp_path / "auth.db"
+    db = AuthDB(db_path)
+    try:
+        _, spec_a = db.issue_token(name="a", scope="discovery", account_id="acct_c")
+        _, spec_b = db.issue_token(
+            name="b", scope="discovery", account_id="acct_c", parent_id=spec_a.token_id,
+        )
+        # Corrupt parent_id to form a cycle A -> B -> A directly in SQLite.
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "UPDATE tokens SET parent_id = ? WHERE token_id = ?",
+                (spec_b.token_id, spec_a.token_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        assert db.owns_token(spec_a.token_id, spec_b.token_id) is True
+        listed = db.list_active(owner_id=spec_a.token_id)
+        assert {s.token_id for s in listed} == {spec_a.token_id, spec_b.token_id}
+        revoked = db.revoke(spec_a.token_id)
+        assert set(revoked) == {spec_a.token_id, spec_b.token_id}
+    finally:
+        db.close()

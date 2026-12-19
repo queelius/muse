@@ -1212,3 +1212,81 @@ class TestAuthSecurityRegressions:
             res = runner.invoke(app, args)
             assert res.exit_code == 2, (args, res.output)
             assert res.exception is None or isinstance(res.exception, SystemExit)
+
+    def test_disabled_and_expired_static_tokens_excluded_from_listings_policy_and_startup_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from muse.cli import _warn_if_no_auth_configured
+
+        monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+        monkeypatch.delenv("MUSE_TOKEN", raising=False)
+        monkeypatch.delenv("MUSE_ANONYMOUS_SCOPE", raising=False)
+
+        tokens_yaml = tmp_path / "tokens.yaml"
+        tokens_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "tokens": [
+                        {
+                            "id": "tok_ops",
+                            "name": "ops-static",
+                            "account_id": "acct_ops",
+                            "sha256": hash_token("secret-ops"),
+                            "scope": "discovery",
+                        },
+                        {
+                            "id": "tok_expired",
+                            "name": "expired-static",
+                            "account_id": "acct_exp",
+                            "sha256": hash_token("secret-exp"),
+                            "scope": "discovery",
+                            "expires_at": "2000-01-01T00:00:00Z",
+                        },
+                    ],
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("MUSE_AUTH_TOKENS_FILE", str(tokens_yaml))
+        config.reset_config()
+        reset_policy_cache()
+
+        db = AuthDB(tmp_path / "auth.db")
+        try:
+            db.ensure_account("acct_ops")
+            db.disable_account("acct_ops")
+        finally:
+            db.close()
+
+        # 1. muse auth list & muse auth policy exclude disabled-account and expired static tokens.
+        runner = CliRunner()
+        cli_app = build_auth_app()
+        r_list = runner.invoke(cli_app, ["list", "--json"])
+        assert r_list.exit_code == 0, r_list.output
+        assert json.loads(r_list.stdout)["tokens"] == []
+
+        r_pol = runner.invoke(cli_app, ["policy", "--json"])
+        assert r_pol.exit_code == 0, r_pol.output
+        assert json.loads(r_pol.stdout)["tokens"] == []
+
+        # 2. muse serve startup warning triggers when the only static token's account is disabled.
+        with caplog.at_level("WARNING", logger="muse.cli"):
+            _warn_if_no_auth_configured()
+        assert any("all protected endpoints will return 503" in rec.message for rec in caplog.records)
+
+        # 3. GET /v1/auth/tokens excludes disabled-account and expired static tokens for universal callers.
+        monkeypatch.setenv("MUSE_TOKEN", "root-secret")
+        config.reset_config()
+        reset_policy_cache()
+        policy = load_policy()
+        client = _make_test_app(policy)
+        resp = client.get(
+            "/v1/auth/tokens",
+            headers={"Authorization": "Bearer root-secret"},
+        )
+        assert resp.status_code == 200, resp.text
+        ids = [row["token_id"] for row in resp.json()["data"]]
+        assert "tok_ops" not in ids
+        assert "tok_expired" not in ids
+        assert len(ids) == 1  # only the active root token

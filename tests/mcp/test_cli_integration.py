@@ -69,6 +69,33 @@ class TestTyperBindings:
         assert kw["server_url"] == "http://other:8000"
         assert kw["token"] == "abc"
 
+    def test_mcp_rejects_legacy_071_env_with_migration_guidance(self, monkeypatch):
+        from muse.core import config
+
+        monkeypatch.setenv("MUSE_ADMIN_TOKEN", "legacy-admin")
+        config.reset_config()
+        try:
+            result, kw = self._invoke(["mcp"])
+            assert result.exit_code == 2
+            assert "MUSE_TOKEN" in result.output
+            assert kw == {}
+        finally:
+            monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+            config.reset_config()
+
+    def test_mcp_whitespace_token_falls_back_to_auth_token(self, monkeypatch):
+        from muse.core import config
+
+        monkeypatch.setenv("MUSE_TOKEN", "env-secret")
+        config.reset_config()
+        try:
+            result, kw = self._invoke(["mcp", "--token", "   "])
+            assert result.exit_code == 0, result.output
+            assert kw["token"] == "env-secret"
+        finally:
+            monkeypatch.delenv("MUSE_TOKEN", raising=False)
+            config.reset_config()
+
 
 class TestRunMcpServer:
     def test_runs_stdio_by_default(self, monkeypatch):
@@ -291,3 +318,32 @@ class TestRunMcpServer:
                 filter_kind="all",
             )
         assert rc == 0
+
+    def test_run_mcp_server_whitespace_token_falls_back_to_config_token(self, monkeypatch):
+        from muse.cli_impl.mcp_server import run_mcp_server
+
+        captured: dict = {}
+
+        def fake_asyncio_run(coro):
+            frame = coro.cr_frame
+            assert frame is not None
+            captured["client_token"] = frame.f_locals["self"].client.token
+            captured["http_token"] = frame.f_locals.get("token")
+            coro.close()
+            return None
+
+        monkeypatch.setattr("muse.cli_impl.mcp_server.asyncio.run", fake_asyncio_run)
+        with (
+            patch("muse.mcp.client.MuseClient.health", return_value={"status": "ok"}),
+            patch("muse.cli_impl.mcp_server.config.get", return_value="  cfg-secret  "),
+        ):
+            rc = run_mcp_server(
+                http=True,
+                port=8088,
+                server_url="http://test",
+                token="   ",
+                filter_kind="all",
+            )
+        assert rc == 0
+        assert captured["client_token"] == "cfg-secret"
+        assert captured["http_token"] == "cfg-secret"
