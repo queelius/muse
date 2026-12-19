@@ -85,7 +85,6 @@ from muse.core.server import (
     app_base_url,
     app_route_path,
     build_model_entry,
-    scope_route_path,
 )
 
 # Bare name (not `from muse.observability import recorder`) so tests can
@@ -975,66 +974,14 @@ def build_gateway(
 
     install_agent_routes(app, capabilities=capabilities_document)
 
-    # Single unified admission check backed by muse.core.auth's finite-universe
-    # Boolean set algebra: every route (admin, telemetry, batches, auth,
-    # inference, discovery) reduces to one `principal.allows(endpoint)` test.
-    def admission(scope: dict) -> Response | None:
-        # A /v1/batches step was authorized against the submitting
-        # principal at submission. The mark is an ASGI scope key that only
-        # the in-process dispatcher sets; no HTTP header can produce it.
-        if scope.get(BATCH_STEP_SCOPE_KEY) is True:
-            return None
-        request = Request(scope)
-        # Authorize the path the router will match. `request.url` is rebuilt
-        # from request headers and must never decide what a request is.
-        route_path = scope_route_path(scope)
-        # Short-lived SSE log-stream ticket bypass (EventSource cannot set headers).
-        follow_q = (request.query_params.get("follow") or "").lower() in {"1", "true", "yes"}
-        accept_sse = "text/event-stream" in (request.headers.get("accept") or "").lower()
-        if (
-            request.method == "GET"
-            and route_path.startswith("/v1/telemetry/logs/")
-            and (follow_q or accept_sse)
-            and tickets
-            and tickets.validate(request.query_params.get("ticket"))
-        ):
-            return None
+    # Single unified admission check backed by muse.core.auth's exact finite
+    # Boolean set algebra (Design S3: authorize once, at admission).
+    from muse.core.auth_middleware import make_admission_check
 
-        policy = load_policy()
-        ep = classify_endpoint(request.method, route_path, routed=True)
-        decision = policy.authorize(
-            ep,
-            request.headers.get("authorization"),
-            trusted_lan=is_trusted_lan_request(request),
-        )
-        scope.setdefault("state", {})["auth_principal"] = decision.principal
-        # Public discovery endpoints remain readable by any caller (with scoped
-        # tokens receiving a capabilities/llms.txt view filtered to their set).
-        # Open-to-anonymous inference endpoints also accept unrecognized dummy
-        # Bearer headers (as sent by OpenAI SDK clients).
-        if policy.anonymous_scope.matches(ep) and (
-            ep.group == "discovery" or decision.principal.kind == "invalid"
-        ):
-            return None
-        # Any non-invalid caller may self-inspect via GET /v1/auth/whoami.
-        if (
-            ep.method == "GET"
-            and ep.path == "/v1/auth/whoami"
-            and decision.principal.kind != "invalid"
-        ):
-            return None
-        # With telemetry switched off its routes are not mounted: answer 404
-        # here rather than ask for a token to a surface that does not exist.
-        # The request ends here, so nothing passes on unauthorized.
-        if ep.group == "telemetry" and not app.state.dashboard_enabled:
-            return gateway_error(404, "not_found", "Unknown gateway operation")
-        if not decision.allowed:
-            return gateway_error(
-                decision.status,
-                decision.code or "insufficient_scope",
-                decision.message or "Forbidden",
-            )
-        return None
+    admission = make_admission_check(
+        tickets=tickets,
+        dashboard_enabled=lambda: bool(app.state.dashboard_enabled),
+    )
 
     app.add_middleware(
         RequestBodyLimitMiddleware,

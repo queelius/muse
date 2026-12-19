@@ -1,6 +1,6 @@
 """Exception handler that unwraps OpenAI-shaped HTTPException details.
 
-The admin auth dependency (`muse.admin.auth.verify_admin_token`) signals
+The admission principal guard (`muse.core.auth_middleware.require_admitted_principal`) signals
 failures by raising `HTTPException(detail={"error": {...}})`. FastAPI's
 default HTTPException handler serializes that as
 `{"detail": {"error": {...}}}`, which double-wraps the envelope and

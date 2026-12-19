@@ -33,13 +33,13 @@ import contextlib
 import queue
 import time
 
-from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
 from muse.admin.auth import _err
 from muse.core import config
-from muse.observability.dashboard_auth import check_dashboard_token, require_dashboard_auth
+from muse.core.auth_middleware import require_admitted_principal
 from muse.observability.events import decode_evicted_models
 from muse.observability.log_tickets import LogTicketStore
 from muse.observability.profiles import load_profiles
@@ -114,6 +114,7 @@ def build_dashboard_router(
     router = APIRouter()
     if tickets is None:
         tickets = LogTicketStore(config.get("telemetry.log_ticket_ttl_seconds"))
+    router.tickets = tickets  # type: ignore[attr-defined]
 
     assets = dashboard_assets()
 
@@ -148,7 +149,7 @@ def build_dashboard_router(
         operation_id=TELEMETRY_SNAPSHOT_OP.operation_id,
         tags=["Observability"],
         summary=TELEMETRY_SNAPSHOT_OP.summary,
-        dependencies=[Depends(require_dashboard_auth)],
+        dependencies=[Depends(require_admitted_principal)],
         response_class=Response,
         responses={
             200: {"content": {MEDIA: {"schema": {"type": "string", "format": "binary"}}}},
@@ -166,7 +167,7 @@ def build_dashboard_router(
         operation_id=STATUS_OP.operation_id,
         tags=["Observability"],
         summary=STATUS_OP.summary,
-        dependencies=[Depends(require_dashboard_auth)],
+        dependencies=[Depends(require_admitted_principal)],
     )
     def status(
         response: Response,
@@ -195,7 +196,7 @@ def build_dashboard_router(
         operation_id=TELEMETRY_SERIES_OP.operation_id,
         tags=["Observability"],
         summary=TELEMETRY_SERIES_OP.summary,
-        dependencies=[Depends(require_dashboard_auth)],
+        dependencies=[Depends(require_admitted_principal)],
     )
     def series(
         metric: str = Query(
@@ -221,7 +222,7 @@ def build_dashboard_router(
         operation_id=TELEMETRY_REPORT_OP.operation_id,
         tags=["Observability"],
         summary=TELEMETRY_REPORT_OP.summary,
-        dependencies=[Depends(require_dashboard_auth)],
+        dependencies=[Depends(require_admitted_principal)],
     )
     def report(
         window: str = Query(
@@ -240,7 +241,7 @@ def build_dashboard_router(
         operation_id=TELEMETRY_TRACES_OP.operation_id,
         tags=["Observability"],
         summary=TELEMETRY_TRACES_OP.summary,
-        dependencies=[Depends(require_dashboard_auth)],
+        dependencies=[Depends(require_admitted_principal)],
     )
     def traces(
         response: Response,
@@ -293,7 +294,7 @@ def build_dashboard_router(
         operation_id=TELEMETRY_PROFILES_OP.operation_id,
         tags=["Observability"],
         summary=TELEMETRY_PROFILES_OP.summary,
-        dependencies=[Depends(require_dashboard_auth)],
+        dependencies=[Depends(require_admitted_principal)],
     )
     def profiles(
         response: Response,
@@ -311,10 +312,11 @@ def build_dashboard_router(
         operation_id="telemetry_logs_ticket",
         tags=["Observability"],
         summary="Mint a short-lived ticket for browser EventSource log streaming",
-        dependencies=[Depends(require_dashboard_auth)],
+        dependencies=[Depends(require_admitted_principal)],
     )
-    def mint_logs_ticket() -> dict:
-        ticket, expires_in = tickets.mint()
+    def mint_logs_ticket(request: Request) -> dict:
+        principal = require_admitted_principal(request)
+        ticket, expires_in = tickets.mint(principal)
         return {"ticket": ticket, "expires_in": expires_in}
 
     @router.get(
@@ -322,6 +324,7 @@ def build_dashboard_router(
         operation_id=TELEMETRY_LOGS_OP.operation_id,
         tags=["Observability"],
         summary=TELEMETRY_LOGS_OP.summary,
+        dependencies=[Depends(require_admitted_principal)],
     )
     async def logs(
         model: str,
@@ -337,19 +340,14 @@ def build_dashboard_router(
             description=TELEMETRY_LOGS_OP.param("follow").description,
         ),
         ticket: str | None = Query(default=None),
-        authorization: str | None = Header(default=None),
     ):
         """Read buffered worker log lines (JSON) or stream live lines (SSE with follow=true)."""
+        del ticket  # Validated and bound to request.state.auth_principal at admission.
         streaming = _wants_sse(request, follow)
         if streaming:
-            # EventSource cannot send Authorization headers, so SSE accepts a
-            # short-lived ticket OR Bearer auth. Never ?access_token=.
-            if not (ticket and tickets.validate(ticket)):
-                check_dashboard_token(authorization, request=request)
             key = _worker_log_key(state, model)
             return EventSourceResponse(_stream_model_logs(state.log_hub, key, request))
 
-        check_dashboard_token(authorization, request=request)
         key = _worker_log_key(state, model)
         lines = state.log_hub.snapshot(key)
         return JSONResponse(

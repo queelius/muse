@@ -234,7 +234,7 @@ keep every field beside the `error` text.
 | Code | HTTP | Retryable | When | What the caller can do |
 |---|---|---|---|---|
 | `queue_full` | 503 | true | The model's waiting queue reached `server.max_queue_depth` or the modality's limit. | Retry later, or send fewer concurrent requests. |
-| `queue_timeout` | 503 | true | No slot or no memory came free within `server.queue_timeout_seconds`. | Retry later; `blocked_by` names what held it up. Use `/v1/submit` for work that may wait without a limit. |
+| `queue_timeout` | 503 | true | No slot or no memory came free within `server.queue_timeout_seconds`. | Retry later; `blocked_by` names what held it up. Use `/v1/batches` for work that may wait without a limit. |
 | `memory_busy` | 503 | true | Active requests, loads or unloads in muse hold the memory the model needs (seen directly only when queueing is off). | Retry later. |
 | `insufficient_memory` | 503 | false | The model fits the empty pool, but memory is held by things muse cannot evict: other processes or failed unloads. | Choose a smaller model or another pool. `retryable` is false because nothing muse does will free this memory; a later request can succeed once the other process releases it. |
 | `model_too_large_for_device` | 503 | false | The model exceeds the pool's total capacity or configured budget even with nothing else loaded. | Choose a smaller model, or ask the operator to change placement or budget. |
@@ -269,11 +269,17 @@ keep every field beside the `error` text.
 | `request_too_large` | 413 | false | The body exceeds the gateway limit. | Send less data. |
 | `not_found` | 404 | false | Unknown route or gateway operation. | Check the route in `/v1/capabilities`. |
 | `method_not_allowed` | 405 | false | The route exists with other methods (`Allow` header). | Use an allowed method. |
+| `missing_token` | 401 | false | Endpoint requires a Bearer token and none was sent. | Send `Authorization: Bearer <token>`. |
+| `invalid_token` | 403 | false | Bearer token is unrecognized, expired, or revoked. | Supply a valid active token. |
+| `insufficient_scope` | 403 | false | Authenticated token does not grant this method and path. | Use a token whose scope covers the endpoint (check `GET /v1/auth/whoami`). |
+| `admin_disabled` | 503 | false | No configured token grants admin access. | Ask the operator to configure an admin token. |
+| `dashboard_closed` | 503 | false | No configured token grants telemetry/dashboard access. | Ask the operator to configure a token covering `telemetry`. |
+| `endpoint_disabled` | 503 | false | No configured token grants access to this endpoint. | Ask the operator to configure a token covering this route. |
 | `client_disconnected` | 499 | false | The client went away (recorded only). | Nothing. |
 | `internal_error` | 500 | false | Unexpected failure in the gateway. | Report it with `X-Muse-Request-Id`. |
 
-Auth refusals (`unauthorized`, `insufficient_scope`, ...) are described in
-[auth](AUTH.md); errors produced by a model's worker keep their own codes.
+See [auth](AUTH.md) for token scopes and attenuation; errors produced by a
+model's worker keep their own codes.
 
 ### Priority among waiting requests
 

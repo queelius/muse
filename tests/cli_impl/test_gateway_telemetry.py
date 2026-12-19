@@ -490,15 +490,15 @@ def test_admission_classifies_by_the_in_app_path_under_a_mount(monkeypatch, tmp_
     state.director.acquire.assert_not_called()
 
 
-def test_admission_sees_the_name_the_handler_will_serve(monkeypatch, tmp_path):
-    """`%3F` and `%20` decode into the routed path. A token for one voice is
-    not a token for a voice whose name merely starts the same way."""
+def test_admission_sees_the_routed_path_literally(monkeypatch, tmp_path):
+    """`%3F` and `%20` decode into the routed path and are NOT stripped as a
+    query string: a token for `GET /v1/models` must not grant `/v1/models%3Fx=1`."""
     from muse.core.auth import hash_token
 
     (tmp_path / "tokens.yaml").write_text(
         "anonymous: none\ntrusted: none\ntokens:\n"
-        f"  - name: one-voice\n    sha256: {hash_token('voice-secret')}\n"
-        "    scope: GET /v1/audio/speech/voices/a\n",
+        f"  - name: models-only\n    sha256: {hash_token('models-secret')}\n"
+        "    scope: GET /v1/models\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
@@ -506,11 +506,11 @@ def test_admission_sees_the_name_the_handler_will_serve(monkeypatch, tmp_path):
     reset_policy_cache()
     state = _make_state_with_director(acquire_port=9001)
     client = TestClient(build_gateway(state=state))
-    headers = {"Authorization": "Bearer voice-secret"}
+    headers = {"Authorization": "Bearer models-secret"}
 
-    assert client.get("/v1/audio/speech/voices/a", headers=headers).status_code not in (401, 403)
-    assert client.get("/v1/audio/speech/voices/a?x=1", headers=headers).status_code not in (401, 403)
-    for other in ("a%3Fb", "a%20", "%20a", "ab", "a%3F"):
-        r = client.get(f"/v1/audio/speech/voices/{other}", headers=headers)
+    assert client.get("/v1/models", headers=headers).status_code not in (401, 403)
+    assert client.get("/v1/models?x=1", headers=headers).status_code not in (401, 403)
+    for other in ("/v1/models%3Fx=1", "/v1/models%20", "/v1/models%3F"):
+        r = client.get(other, headers=headers)
         assert r.status_code == 403, (other, r.text)
         assert r.json()["error"]["code"] == "insufficient_scope"

@@ -17,8 +17,8 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 
-from muse.admin.auth import verify_admin_token
 from muse.admin.spec import ADMIN_OPS
+from muse.core.auth_middleware import require_admitted_principal
 from muse.core.errors import error_response
 from muse.core.opspec import OperationSpec, ParamSpec
 
@@ -132,7 +132,7 @@ def build_admin_router() -> APIRouter:
     """One route per admin row, with the admin auth dependency applied once."""
     from muse.admin.manage import HANDLERS, PRECHECKS
 
-    router = APIRouter(dependencies=[Depends(verify_admin_token)])
+    router = APIRouter(dependencies=[Depends(require_admitted_principal)])
     for op in ADMIN_OPS:
         router.add_api_route(
             op.path,

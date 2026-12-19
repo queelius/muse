@@ -22,8 +22,10 @@ def build_app():
 
     from muse.admin.errors import install_admin_error_handler
     from muse.admin.routes import build_admin_router
+    from muse.core.auth_middleware import AuthAdmissionMiddleware
 
     app = FastAPI()
+    app.add_middleware(AuthAdmissionMiddleware)
     app.include_router(build_admin_router())
     install_admin_error_handler(app)
     return app

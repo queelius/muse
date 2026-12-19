@@ -73,6 +73,13 @@ GATEWAY_ERRORS: dict[str, ErrorCode] = {
     "worker_unavailable": ErrorCode((502,), _T),
     "cuda_oom": ErrorCode((503,), _T),
     "server_shutting_down": ErrorCode((503,), _T),
+    # Auth admission.
+    "missing_token": ErrorCode((401,), _F),
+    "invalid_token": ErrorCode((403,), _F),
+    "insufficient_scope": ErrorCode((403,), _F),
+    "admin_disabled": ErrorCode((503,), _F),
+    "dashboard_closed": ErrorCode((503,), _F),
+    "endpoint_disabled": ErrorCode((503,), _F),
     # Other.
     "client_disconnected": ErrorCode((499,), _F),
     "internal_error": ErrorCode((500,), _F),

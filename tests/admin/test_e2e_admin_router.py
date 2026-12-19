@@ -27,11 +27,14 @@ from muse.cli_impl.supervisor import (
 
 @pytest.fixture
 def app():
+    from muse.admin.errors import install_admin_error_handler
+    from muse.core.auth_middleware import AuthAdmissionMiddleware
+
     app = FastAPI()
+    app.add_middleware(AuthAdmissionMiddleware)
     app.include_router(build_admin_router())
     # Match the gateway wiring: unwrap admin auth's OpenAI-shaped
     # HTTPException details to a bare {"error": {...}} envelope.
-    from muse.admin.errors import install_admin_error_handler
     install_admin_error_handler(app)
     return app
 

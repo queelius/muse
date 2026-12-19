@@ -1,18 +1,8 @@
-"""Bearer-token verification for admin endpoints.
+"""FastAPI-free bearer-token helpers and LAN CIDR trust check.
 
-The token is read via muse.core.config's admin.token setting, which
-resolves the MUSE_ADMIN_TOKEN environment variable first and falls back
-to admin.token in config.yaml. With no token configured (either source),
-every admin request is rejected with 503; this is the closed-by-default
-policy. With a token configured, the request must carry an
-Authorization: Bearer <token> header matching it. The scheme is matched
-case-insensitively (RFC 7235); the credential must match exactly.
-
-`check_bearer` is the one implementation of that check. It is
-fastapi-free (it raises `BearerAuthError`), so muse.observability's
-dashboard auth and the MCP HTTP transport (whose light install has no
-fastapi) can share it. `verify_admin_token` is the FastAPI dependency
-built on it, and is the only name here that needs fastapi.
+HTTP authorization runs once at admission (`muse.core.auth_middleware`).
+`check_bearer` stays here as a fastapi-free primitive shared with the MCP
+HTTP transport (`museq[mcp]` light install has no fastapi).
 
 The token is never echoed in error messages or logs.
 """
@@ -169,54 +159,3 @@ def _err(status: int, code: str, message: str):
             "type": error_type_for_status(status),
         }},
     )
-
-
-def http_bearer_check(authorization: str | None, **kwargs) -> None:
-    """`check_bearer` against admin.token, raising the HTTPException form."""
-    try:
-        check_bearer(authorization, expected=config.get("admin.token"), **kwargs)
-    except BearerAuthError as exc:
-        raise _err(exc.status, exc.code, exc.message) from None
-
-
-try:
-    from fastapi import Header, Request
-except ImportError:  # light MCP install: check_bearer works without fastapi
-    Header = None
-    Request = None
-
-if Header is not None:
-    def verify_admin_token(
-        request: Request = None,
-        authorization: str | None = Header(default=None),
-    ) -> None:
-        """FastAPI dependency: authorize an admin request via the unified
-        ``muse.core.auth`` set-algebra policy.
-
-        Preserves the exact status codes: 503 ``admin_disabled`` when no
-        token grants admin access, 401 ``missing_token`` when anonymous,
-        403 ``invalid_token`` / ``insufficient_scope`` otherwise.
-        """
-        from muse.core.auth import Endpoint, classify_endpoint, load_policy
-
-        method = getattr(request, "method", "POST") if request is not None else "POST"
-        url = getattr(request, "url", None)
-        path = getattr(url, "path", "/v1/admin/") if url is not None else "/v1/admin/"
-        ep = classify_endpoint(method, path)
-        if ep.group != "admin":
-            ep = Endpoint(ep.method, ep.path, group="admin")
-        decision = load_policy().authorize(
-            ep,
-            authorization,
-            trusted_lan=is_trusted_lan_request(request),
-        )
-        if not decision.allowed:
-            raise _err(
-                decision.status,
-                decision.code or "insufficient_scope",
-                decision.message or "Forbidden",
-            )
-        if request is not None:
-            state = getattr(request, "state", None)
-            if state is not None:
-                state.auth_principal = decision.principal

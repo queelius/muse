@@ -59,12 +59,16 @@ def _make_test_app(
     *,
     preset_principal: Principal | None = None,
 ) -> TestClient:
+    from muse.core.auth_middleware import AuthAdmissionMiddleware
+
     app = FastAPI()
     if preset_principal is not None:
         @app.middleware("http")
         async def _inject_principal(request: Request, call_next):
             request.state.auth_principal = preset_principal
             return await call_next(request)
+    else:
+        app.add_middleware(AuthAdmissionMiddleware, policy_fn=lambda: policy)
 
     app.include_router(build_auth_router(policy_fn=lambda: policy))
     return TestClient(app)
@@ -96,14 +100,14 @@ def isolated_policy(monkeypatch: pytest.MonkeyPatch):
                 audio_raw,
                 token_id="tok_audio000002",
                 name="audio-bot",
-                scope_expr="modality:audio/*",
+                scope_expr="modality:audio/* | auth",
                 source="file",
             ),
             _make_static_spec(
                 image_raw,
                 token_id="tok_image000003",
                 name="image-bot",
-                scope_expr="modality:image/*",
+                scope_expr="modality:image/* | auth",
                 source="file",
             ),
         ),
@@ -191,11 +195,15 @@ class TestAuthWhoami:
         assert body["principal"]["id"] == "tok_audio000002"
         assert body["principal"]["name"] == "audio-bot"
         assert body["principal"]["kind"] == "token"
-        assert body["principal"]["scope"] == "modality:audio/*"
-        assert body["groups"] == ["inference"]
+        assert body["principal"]["scope"] == "modality:audio/* | auth"
+        assert body["groups"] == ["auth", "inference"]
         assert body["modalities"]
         assert all(m.startswith("audio/") for m in body["modalities"])
-        assert all(ep["modality"].startswith("audio/") for ep in body["endpoints"])
+        assert all(
+            ep["modality"].startswith("audio/")
+            for ep in body["endpoints"]
+            if ep["group"] == "inference"
+        )
         assert isolated_policy["audio_raw"] not in resp.text
 
     def test_whoami_anonymous(self, isolated_policy) -> None:
@@ -287,7 +295,7 @@ class TestAuthDerive:
         )
         assert resp.status_code == 201
         body = resp.json()
-        assert body["scope"] == "modality:audio/*"
+        assert body["scope"] == "modality:audio/* | auth"
         who = client.get("/v1/auth/whoami", headers=_bearer(body["token"])).json()
         assert who["universal"] is False
         assert all(m.startswith("audio/") for m in who["modalities"])
@@ -303,6 +311,15 @@ class TestAuthDerive:
         who2 = client.get("/v1/auth/whoami", headers=_bearer(body2["token"])).json()
         assert who2["modalities"] == ["audio/speech"]
         assert "admin" not in who2["groups"]
+
+        # Child token without `auth` scope cannot derive further (enforced at admission).
+        resp3 = client.post(
+            "/v1/auth/derive",
+            headers=_bearer(body2["token"]),
+            json={"scope": "modality:audio/speech"},
+        )
+        assert resp3.status_code == 403
+        assert resp3.json()["error"]["code"] == "insufficient_scope"
 
     def test_derive_empty_intersection_returns_400(self, isolated_policy) -> None:
         client = isolated_policy["client"]
@@ -357,7 +374,7 @@ class TestAuthDerive:
         parent = client.post(
             "/v1/auth/derive",
             headers=_bearer(isolated_policy["audio_raw"]),
-            json={"scope": "modality:audio/*", "name": "short-parent", "ttl_seconds": 60},
+            json={"scope": "modality:audio/* | auth", "name": "short-parent", "ttl_seconds": 60},
         )
         assert parent.status_code == 201
         parent_body = parent.json()
@@ -386,7 +403,7 @@ class TestAuthListTokens:
         a_child = client.post(
             "/v1/auth/derive",
             headers=_bearer(isolated_policy["audio_raw"]),
-            json={"scope": "modality:audio/speech", "name": "audio-child"},
+            json={"scope": "modality:audio/speech | auth", "name": "audio-child"},
         ).json()
         a_grand = client.post(
             "/v1/auth/derive",
@@ -467,7 +484,7 @@ class TestAuthRevokeToken:
         child = client.post(
             "/v1/auth/derive",
             headers=_bearer(isolated_policy["audio_raw"]),
-            json={"scope": "modality:audio/speech", "name": "child"},
+            json={"scope": "modality:audio/speech | auth", "name": "child"},
         ).json()
         grandchild = client.post(
             "/v1/auth/derive",
@@ -518,7 +535,7 @@ class TestAuthRevokeToken:
         self_tok = client.post(
             "/v1/auth/derive",
             headers=_bearer(isolated_policy["audio_raw"]),
-            json={"scope": "modality:audio/speech", "name": "ephemeral"},
+            json={"scope": "modality:audio/speech | auth", "name": "ephemeral"},
         ).json()
         r_self = client.delete(
             f"/v1/auth/tokens/{self_tok['token_id']}",

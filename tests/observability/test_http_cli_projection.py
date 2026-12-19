@@ -61,8 +61,12 @@ def _make_app(tmp_path, monkeypatch):
         ],
         node_id="frodo",
     )
+    from muse.core.auth_middleware import AuthAdmissionMiddleware
+
     app = FastAPI()
-    app.include_router(build_dashboard_router(state))
+    router = build_dashboard_router(state)
+    app.add_middleware(AuthAdmissionMiddleware, tickets=router.tickets)
+    app.include_router(router)
     return app, store
 
 

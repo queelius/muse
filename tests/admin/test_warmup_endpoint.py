@@ -224,8 +224,10 @@ class TestWarmupBackfillsMemory:
 def auth_app():
     """A FastAPI app mounting the models router with auth applied."""
     from muse.admin.errors import install_admin_error_handler
+    from muse.core.auth_middleware import AuthAdmissionMiddleware
 
     app = FastAPI()
+    app.add_middleware(AuthAdmissionMiddleware)
     app.include_router(build_admin_router())
     install_admin_error_handler(app)
     return app

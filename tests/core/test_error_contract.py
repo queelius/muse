@@ -110,11 +110,24 @@ def _all_raised() -> dict[str, set[int | None]]:
         status = status_node.value if isinstance(status_node, ast.Constant) else None
         codes.setdefault(code, set()).add(status)
 
-    for path in (SRC / "cli_impl" / "gateway.py", SRC / "core" / "server.py"):
+    for path in (
+        SRC / "cli_impl" / "gateway.py",
+        SRC / "core" / "server.py",
+        SRC / "core" / "auth_middleware.py",
+    ):
         # `reject` is the body-limit middleware's wrapper around gateway_error.
         for call in ("gateway_error", "reject"):
             for code, node in _raised_codes(path, call, 1):
                 add(code, node.args[0])
+    # AuthDecision(..., status=..., code=...) in core/auth.py flows through
+    # gateway_error(decision.status, decision.code, ...) at admission.
+    tree = ast.parse((SRC / "core" / "auth.py").read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _call_name(node) == "AuthDecision":
+            code_node = _kw(node, "code")
+            status_node = _kw(node, "status")
+            if isinstance(code_node, ast.Constant) and isinstance(code_node.value, str):
+                add(code_node.value, status_node)
     for code, node in _raised_codes(SRC / "cli_impl" / "load_director.py", "OperationError", 0):
         add(code, _kw(node, "status") or (node.args[2] if len(node.args) > 2 else None))
     for code, node in _raised_codes(SRC / "admin" / "operations.py", "OperationError", 0):
@@ -217,8 +230,21 @@ def test_permanent_code_never_gets_a_retry_after():
 
 
 def test_unlisted_code_has_no_retryable_claim():
-    err = _body(gateway_error(403, "insufficient_scope", "no"))
+    err = _body(gateway_error(403, "synthetic_unlisted_code", "no"))
     assert "retryable" not in err
+
+
+def test_admission_codes_are_published_as_non_retryable():
+    for code, status in (
+        ("missing_token", 401),
+        ("invalid_token", 403),
+        ("insufficient_scope", 403),
+        ("admin_disabled", 503),
+        ("dashboard_closed", 503),
+        ("endpoint_disabled", 503),
+    ):
+        err = _body(gateway_error(status, code, "denied"))
+        assert err["retryable"] is False, code
 
 
 def test_facts_cannot_override_the_contract_fields():

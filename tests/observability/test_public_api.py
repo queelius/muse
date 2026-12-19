@@ -32,6 +32,11 @@ def test_public_api_reexports():
     assert callable(build_dashboard_router)
     assert TelemetryStore is not None
 
+    import muse.observability as obs
+
+    assert not hasattr(obs, "require_dashboard_auth")
+    assert not hasattr(obs, "check_dashboard_token")
+
 
 def test_recorder_import_is_fastapi_free_in_a_clean_interpreter():
     """Guard the import-light contract in a fresh interpreter.

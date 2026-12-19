@@ -1,71 +1,88 @@
 """Tests for muse.observability.log_tickets.LogTicketStore.
 
-Stdlib-only, no fastapi. A ticket authorizes the SSE logs surface for a
-short, configurable TTL; it is reusable within that window (not
-single-use), so EventSource auto-reconnect works without re-minting.
+Stdlib-only, no fastapi. A ticket binds the minting Principal for a short,
+configurable TTL; it is reusable within that window (not single-use), so
+EventSource auto-reconnect works without re-minting, while still enforcing
+principal expiry and derived-token revocation.
 """
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
+from muse.core.auth import AuthPolicy, DerivedTokenStore, Principal, UNIVERSAL, parse_scope
 from muse.observability.log_tickets import LogTicketStore
+
+
+def _principal(
+    *,
+    pid: str = "tok_admin",
+    name: str = "admin",
+    kind: str = "token",
+    scope_expr: str = "telemetry",
+    expires_at: float | None = None,
+) -> Principal:
+    return Principal(
+        id=pid,
+        name=name,
+        kind=kind,
+        scope=parse_scope(scope_expr),
+        expires_at=expires_at,
+    )
+
+
+def test_mint_requires_principal():
+    store = LogTicketStore(60.0)
+    with pytest.raises(ValueError, match="principal"):
+        store.mint(None)
 
 
 def test_mint_returns_nonempty_urlsafe_ticket_and_positive_expires_in():
     store = LogTicketStore(60.0)
-    ticket, expires_in = store.mint()
+    ticket, expires_in = store.mint(_principal())
     assert isinstance(ticket, str) and len(ticket) > 0
     assert isinstance(expires_in, int)
     assert expires_in > 0
 
 
-def test_validate_minted_ticket_returns_true():
+def test_resolve_and_validate_minted_ticket():
     store = LogTicketStore(60.0)
-    ticket, _ = store.mint()
+    p = _principal(name="reader", scope_expr="GET /v1/telemetry/logs/{model}")
+    ticket, _ = store.mint(p)
+    assert store.resolve(ticket) == p
     assert store.validate(ticket) is True
 
 
-def test_validate_unknown_ticket_returns_false():
+def test_validate_unknown_empty_or_none_returns_false():
     store = LogTicketStore(60.0)
     assert store.validate("nope") is False
-
-
-def test_validate_empty_or_none_returns_false():
-    store = LogTicketStore(60.0)
     assert store.validate("") is False
     assert store.validate(None) is False
+    assert store.resolve("nope") is None
 
 
 def test_expired_ticket_validates_false_and_is_pruned():
     store = LogTicketStore(0.0)
-    ticket, _ = store.mint()
-    # A 0.0 TTL means the ticket is already expired by the time we check.
+    ticket, _ = store.mint(_principal())
     assert store.validate(ticket) is False
-    # Pruned: a second validate call must not find it either (no crash,
-    # and it's genuinely gone from internal state).
     assert ticket not in store._tickets
 
 
 def test_reusable_within_ttl_not_single_use():
     store = LogTicketStore(60.0)
-    ticket, _ = store.mint()
-    assert store.validate(ticket) is True
-    # Validating again must still succeed -- NOT single-use.
-    assert store.validate(ticket) is True
+    p = _principal()
+    ticket, _ = store.mint(p)
+    assert store.resolve(ticket) == p
+    assert store.resolve(ticket) == p
     assert store.validate(ticket) is True
 
 
 def test_validate_prunes_all_expired_tickets_not_just_the_one_checked():
-    """Regression: validate() only pruned the ticket it was checking, so
-    abandoned expired tickets accumulated in the store for process
-    lifetime. validate() must sweep every expired entry on each call.
-    """
     store = LogTicketStore(0.0)
-    t1, _ = store.mint()
-    t2, _ = store.mint()
-    # Both already expired (0.0 TTL). Validate an unrelated third token.
+    t1, _ = store.mint(_principal())
+    t2, _ = store.mint(_principal())
     assert store.validate("some-other-unknown-token") is False
     assert t1 not in store._tickets
     assert t2 not in store._tickets
@@ -73,21 +90,52 @@ def test_validate_prunes_all_expired_tickets_not_just_the_one_checked():
 
 def test_two_mints_are_distinct():
     store = LogTicketStore(60.0)
-    t1, _ = store.mint()
-    t2, _ = store.mint()
+    p = _principal()
+    t1, _ = store.mint(p)
+    t2, _ = store.mint(p)
     assert t1 != t2
 
 
 def test_mint_capacity_evicts_oldest_ticket():
     store = LogTicketStore(60.0, max_tickets=2)
-    first, _ = store.mint()
-    second, _ = store.mint()
-    third, _ = store.mint()
+    p = _principal()
+    first, _ = store.mint(p)
+    second, _ = store.mint(p)
+    third, _ = store.mint(p)
 
     assert len(store._tickets) == 2
     assert store.validate(first) is False
     assert store.validate(second) is True
     assert store.validate(third) is True
+
+
+def test_expired_principal_and_revoked_derived_token_invalidate_ticket():
+    store = LogTicketStore(60.0)
+    expired = _principal(expires_at=time.time() - 5.0)
+    t_exp, _ = store.mint(expired)
+    assert store.resolve(t_exp) is None
+
+    derived_store = DerivedTokenStore()
+    policy = AuthPolicy(
+        anonymous_scope=parse_scope("discovery"),
+        trusted_scope=UNIVERSAL,
+        derived_store=derived_store,
+    )
+    root = _principal(pid="tok_root", name="root", scope_expr="*")
+    _, spec = derived_store.derive(root, parse_scope("telemetry"), ttl_seconds=300.0)
+    derived_p = Principal(
+        id=spec.token_id,
+        name=spec.name,
+        kind="derived",
+        scope=spec.scope,
+        parent_id=spec.parent_id,
+        expires_at=spec.expires_at,
+    )
+    ticket, _ = store.mint(derived_p)
+    assert store.resolve(ticket, policy=policy) == derived_p
+
+    derived_store.revoke(spec.token_id)
+    assert store.resolve(ticket, policy=policy) is None
 
 
 def test_nonpositive_ticket_capacity_rejected():
@@ -109,12 +157,13 @@ def test_invalid_ticket_capacity_type_rejected(capacity):
 
 def test_concurrent_mint_and_validate_does_not_raise():
     store = LogTicketStore(60.0)
+    p = _principal()
     errors = []
 
     def worker():
         try:
             for _ in range(50):
-                ticket, _ = store.mint()
+                ticket, _ = store.mint(p)
                 store.validate(ticket)
                 store.validate("garbage")
         except Exception as exc:  # pragma: no cover - failure path
@@ -130,7 +179,5 @@ def test_concurrent_mint_and_validate_does_not_raise():
 
 
 def test_sub_second_ttl_reports_a_nonzero_expires_in():
-    from muse.observability.log_tickets import LogTicketStore
-
-    _, expires_in = LogTicketStore(0.5).mint()
+    _, expires_in = LogTicketStore(0.5).mint(_principal())
     assert expires_in == 1

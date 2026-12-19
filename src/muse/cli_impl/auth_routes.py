@@ -19,7 +19,6 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from muse.admin.auth import is_trusted_lan_request
 from muse.core.auth import (
     MAX_REQUEST_SCOPE_CHARS,
     AuthPolicy,
@@ -31,6 +30,7 @@ from muse.core.auth import (
     load_policy,
     parse_scope,
 )
+from muse.core.auth_middleware import require_admitted_principal
 from muse.core.errors import error_response
 
 
@@ -47,15 +47,9 @@ class DeriveTokenRequest(BaseModel):
     )
 
 
-def _caller_principal(request: Request, policy: AuthPolicy) -> Principal:
-    """Resolve the caller's :class:`Principal`, reusing gateway admission state when set."""
-    existing = getattr(request.state, "auth_principal", None)
-    if isinstance(existing, Principal):
-        return existing
-    return policy.authenticate(
-        request.headers.get("authorization"),
-        trusted_lan=is_trusted_lan_request(request),
-    )
+def _caller_principal(request: Request) -> Principal:
+    """Return the admitted :class:`Principal`, failing closed if admission did not run."""
+    return require_admitted_principal(request)
 
 
 def _endpoint_dict(ep: Endpoint) -> dict[str, Any]:
@@ -111,8 +105,7 @@ def build_auth_router(
 
     @router.get("/whoami")
     async def auth_whoami(request: Request) -> JSONResponse:
-        policy = get_policy()
-        principal = _caller_principal(request, policy)
+        principal = _caller_principal(request)
         if principal.kind == "invalid":
             return error_response(403, "invalid_token", "Invalid bearer token")
 
@@ -140,7 +133,7 @@ def build_auth_router(
         body: DeriveTokenRequest,
     ) -> JSONResponse:
         policy = get_policy()
-        principal = _caller_principal(request, policy)
+        principal = _caller_principal(request)
         rejected = _require_authenticated(principal)
         if rejected is not None:
             return rejected
@@ -189,7 +182,7 @@ def build_auth_router(
     @router.get("/tokens")
     async def auth_list_tokens(request: Request) -> JSONResponse:
         policy = get_policy()
-        principal = _caller_principal(request, policy)
+        principal = _caller_principal(request)
         rejected = _require_authenticated(principal)
         if rejected is not None:
             return rejected
@@ -231,7 +224,7 @@ def build_auth_router(
         request: Request,
     ) -> JSONResponse:
         policy = get_policy()
-        principal = _caller_principal(request, policy)
+        principal = _caller_principal(request)
         rejected = _require_authenticated(principal)
         if rejected is not None:
             return rejected

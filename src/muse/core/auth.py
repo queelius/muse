@@ -1191,6 +1191,13 @@ class DerivedTokenStore:
 
         return [spec for spec in snapshot if spec.token_id in owned_ids]
 
+    def is_active(self, token_id: str, *, now: float | None = None) -> bool:
+        """Return ``True`` iff derived ``token_id`` exists and has not expired."""
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune_unlocked(current)
+            return token_id in self._tokens
+
     def clear(self) -> None:
         with self._lock:
             self._tokens.clear()

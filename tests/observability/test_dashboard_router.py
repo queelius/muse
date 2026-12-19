@@ -44,9 +44,13 @@ def _make_state(tmp_path):
 
 
 def _make_app(tmp_path):
+    from muse.core.auth_middleware import AuthAdmissionMiddleware
+
     state = _make_state(tmp_path)
     app = FastAPI()
-    app.include_router(build_dashboard_router(state))
+    router = build_dashboard_router(state)
+    app.add_middleware(AuthAdmissionMiddleware, tickets=router.tickets)
+    app.include_router(router)
     return app, state
 
 
@@ -482,11 +486,9 @@ def test_logs_stream_rejects_removed_access_token_query_path(client_with_token):
 
 
 def test_logs_endpoint_opens_stream_with_valid_ticket(tmp_path, monkeypatch):
-    # Direct-call pattern (see test_logs_endpoint_returns_event_source_response_with_token
-    # below): TestClient/ASGITransport fully drain an unbounded SSE generator
-    # before returning, so a real HTTP round-trip through a 200 stream-open
-    # would hang. Calling the route function directly avoids the ASGI
-    # dispatch while still exercising the real auth branch (ticket path).
+    from muse.core.auth import Principal, UNIVERSAL
+    from muse.core.auth_middleware import make_admission_check
+
     monkeypatch.setenv("MUSE_ADMIN_TOKEN", "t")
     config.reset_config()
     state = _make_state(tmp_path)
@@ -500,12 +502,28 @@ def test_logs_endpoint_opens_stream_with_valid_ticket(tmp_path, monkeypatch):
 
     class _UnusedRequest:
         headers = {}
+        state = SimpleNamespace(
+            auth_principal=Principal(id="tok_admin", name="admin", kind="token", scope=UNIVERSAL)
+        )
 
         async def is_disconnected(self):
             raise AssertionError("must not be invoked without ASGI dispatch")
 
-    mint_body = mint_route.endpoint()
+    mint_body = mint_route.endpoint(_UnusedRequest())
     ticket = mint_body["ticket"]
+
+    # Verify admission accepts the bound ticket and populates auth_principal.
+    admission = make_admission_check(tickets=router.tickets)
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/v1/telemetry/logs/m",
+        "raw_path": b"/v1/telemetry/logs/m",
+        "query_string": f"follow=true&ticket={ticket}".encode("ascii"),
+        "headers": [],
+    }
+    assert admission(scope) is None
+    assert scope["state"]["auth_principal"].id == "tok_admin"
 
     response = asyncio.run(
         route.endpoint(
@@ -513,7 +531,6 @@ def test_logs_endpoint_opens_stream_with_valid_ticket(tmp_path, monkeypatch):
             request=_UnusedRequest(),
             follow=True,
             ticket=ticket,
-            authorization=None,
         )
     )
     assert isinstance(response, EventSourceResponse)
@@ -522,15 +539,8 @@ def test_logs_endpoint_opens_stream_with_valid_ticket(tmp_path, monkeypatch):
 
 
 def test_logs_endpoint_returns_event_source_response_with_token(tmp_path, monkeypatch):
-    # The ASGI test transports available here (Starlette TestClient and
-    # httpx.ASGITransport) both fully await the app callable before
-    # returning a response, which would hang forever against an
-    # intentionally unbounded SSE generator. So this exercises the route
-    # function directly (no ASGI invocation, no generator iteration) to
-    # confirm an authorized request gets back a 200 EventSourceResponse;
-    # the 503-without-token path above already covers real HTTP gating,
-    # and the generator's own snapshot/subscribe/disconnect/unsubscribe
-    # contract is covered by the _stream_model_logs tests below.
+    from muse.core.auth import Principal, UNIVERSAL
+
     monkeypatch.setenv("MUSE_ADMIN_TOKEN", "t")
     config.reset_config()
     state = _make_state(tmp_path)
@@ -541,6 +551,9 @@ def test_logs_endpoint_returns_event_source_response_with_token(tmp_path, monkey
 
     class _UnusedRequest:
         headers = {}
+        state = SimpleNamespace(
+            auth_principal=Principal(id="tok_admin", name="admin", kind="token", scope=UNIVERSAL)
+        )
 
         async def is_disconnected(self):
             raise AssertionError("must not be invoked without ASGI dispatch")
@@ -551,12 +564,120 @@ def test_logs_endpoint_returns_event_source_response_with_token(tmp_path, monkey
             request=_UnusedRequest(),
             follow=True,
             ticket=None,
-            authorization="Bearer t",
         )
     )
     assert isinstance(response, EventSourceResponse)
     assert response.status_code == 200
     state.telemetry_store.close()
+
+
+def test_sse_log_ticket_cannot_escalate_beyond_minting_principal_scope(tmp_path, monkeypatch):
+    """Surface-3 regression: a token granted POST /v1/telemetry/logs-ticket ONLY
+    (without GET /v1/telemetry/logs/{model}) must not use a minted ticket to
+    stream logs, and revoking a derived token invalidates its minted ticket."""
+    import yaml
+
+    from muse.core.auth import (
+        DerivedTokenStore,
+        hash_token,
+        load_policy,
+        parse_scope,
+        reset_policy_cache,
+    )
+    from muse.core.auth_middleware import AuthAdmissionMiddleware, make_admission_check
+
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    monkeypatch.delenv("MUSE_ADMIN_TOKEN", raising=False)
+    (tmp_path / "tokens.yaml").write_text(
+        yaml.safe_dump({
+            "tokens": [
+                {
+                    "name": "mint-only",
+                    "sha256": hash_token("mint-only-secret"),
+                    "scope": "POST /v1/telemetry/logs-ticket",
+                },
+                {
+                    "name": "root",
+                    "sha256": hash_token("root-secret"),
+                    "scope": "*",
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+    config.reset_config()
+    reset_policy_cache()
+
+    state = _make_state(tmp_path)
+    app = FastAPI()
+    router = build_dashboard_router(state)
+    app.add_middleware(AuthAdmissionMiddleware, tickets=router.tickets)
+    app.include_router(router)
+    try:
+        with TestClient(app) as client:
+            r_mint = client.post(
+                "/v1/telemetry/logs-ticket",
+                headers={"Authorization": "Bearer mint-only-secret"},
+            )
+            assert r_mint.status_code == 200
+            ticket = r_mint.json()["ticket"]
+
+            # Presenting that ticket to the SSE logs endpoint MUST fail 403 insufficient_scope.
+            r_sse = client.get(f"/v1/telemetry/logs/m?follow=true&ticket={ticket}")
+            assert r_sse.status_code == 403
+            assert r_sse.json()["error"]["code"] == "insufficient_scope"
+
+        # Derived telemetry token: ticket works while active, rejected once revoked.
+        derived_store = DerivedTokenStore()
+        policy = load_policy(derived_store=derived_store)
+        root_p = policy.authenticate("Bearer root-secret")
+        _, derived_spec = derived_store.derive(root_p, parse_scope("telemetry"))
+        from muse.core.auth import Principal
+
+        dp = Principal(
+            id=derived_spec.token_id,
+            name=derived_spec.name,
+            kind="derived",
+            scope=derived_spec.scope,
+            parent_id=derived_spec.parent_id,
+            expires_at=derived_spec.expires_at,
+        )
+        derived_ticket, _ = router.tickets.mint(dp)
+        admission = make_admission_check(
+            tickets=router.tickets, policy_fn=lambda: policy,
+        )
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/v1/telemetry/logs/m",
+            "raw_path": b"/v1/telemetry/logs/m",
+            "query_string": f"follow=true&ticket={derived_ticket}".encode("ascii"),
+            "headers": [],
+        }
+        assert admission(scope) is None
+
+        derived_store.revoke(derived_spec.token_id)
+        rejected = admission(dict(scope))
+        assert rejected is not None
+        assert rejected.status_code == 401
+    finally:
+        reset_policy_cache()
+        state.telemetry_store.close()
+
+
+def test_dashboard_router_fails_closed_without_admission_middleware(tmp_path, monkeypatch):
+    """Design S3 regression: handlers fail closed when mounted without admission."""
+    monkeypatch.setenv("MUSE_ADMIN_TOKEN", "t")
+    config.reset_config()
+    state = _make_state(tmp_path)
+    app = FastAPI()
+    app.include_router(build_dashboard_router(state))
+    try:
+        with TestClient(app) as client:
+            r = client.get("/status", headers={"Authorization": "Bearer t"})
+            assert r.status_code == 403
+    finally:
+        state.telemetry_store.close()
 
 
 class _FakeSSERequest:
