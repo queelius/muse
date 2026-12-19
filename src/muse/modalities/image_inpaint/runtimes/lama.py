@@ -96,6 +96,32 @@ def _pad_to_modulo(arr: Any, modulo: int = _PAD_MODULO, *, mode: str = "reflect"
     return np.pad(arr, pad_spec, mode=effective_mode)
 
 
+def _load_torchscript(
+    ckpt_path: str,
+    device: str,
+    torch_module: Any,
+) -> Any:
+    """Load a TorchScript checkpoint across PyTorch <2.16 and 2.16+.
+
+    PyTorch 2.16 removed ``torch.jit.load`` from the public ``torch.jit``
+    namespace while retaining ``torch.jit._serialization.load``. Fall back
+    to the private loader when present, otherwise fail with an actionable
+    error pointing to the isolated ``torch<2.16`` venv.
+    """
+    jit = getattr(torch_module, "jit", None)
+    loader = getattr(jit, "load", None)
+    if not callable(loader):
+        serialization = getattr(jit, "_serialization", None)
+        loader = getattr(serialization, "load", None)
+    if not callable(loader):
+        raise RuntimeError(
+            "LamaInpaintModel requires TorchScript loading (torch.jit.load), "
+            "which is unavailable in this PyTorch build; install torch<2.16 "
+            "(run `muse pull lama-inpaint` to rebuild its isolated venv)"
+        )
+    return loader(ckpt_path, map_location=device)
+
+
 class LamaInpaintModel:
     """Fast mask-guided inpainting powered by Samsung Big-LaMa TorchScript."""
 
@@ -113,7 +139,7 @@ class LamaInpaintModel:
         self._device = select_device(device, torch_module=torch)
         ckpt_path = _find_checkpoint(local_dir, hf_repo)
         with LoadTimer(model_id, logger):
-            model = torch.jit.load(ckpt_path, map_location=self._device)
+            model = _load_torchscript(ckpt_path, self._device, torch)
             set_inference_mode(model)
             self._model = model
 

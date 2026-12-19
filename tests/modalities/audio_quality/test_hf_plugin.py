@@ -66,7 +66,7 @@ def test_sniff_requires_known_name_and_files():
 
 
 def test_resolve_utmos_manifest():
-    info = _info("Blinorot/UTMOS-PyTorch", ["utmos_scripted.pt"])
+    info = _info("Blinorot/UTMOS-PyTorch", ["utmos_state_dict.pt"])
     resolved = HF_PLUGIN["resolve"](
         "Blinorot/UTMOS-PyTorch", None, info,
     )
@@ -77,6 +77,7 @@ def test_resolve_utmos_manifest():
     assert resolved.backend_path.endswith(":UTMOSRuntime")
     extras = resolved.manifest["pip_extras"]
     assert any(extra.startswith("torch>=2.11") for extra in extras)
+    assert any(extra.startswith("utmos-pytorch") for extra in extras)
     assert any(extra.startswith("torchcodec") for extra in extras)
     assert "ffmpeg" in resolved.manifest["system_packages"]
 
@@ -124,7 +125,7 @@ def test_search_yields_only_supported_families():
     infos = {
         "mosmodels/utmos": _info("mosmodels/utmos", ["wav2vec_small.pt"]),
         "Blinorot/UTMOS-PyTorch": _info(
-            "Blinorot/UTMOS-PyTorch", ["utmos_scripted.pt"], downloads=12,
+            "Blinorot/UTMOS-PyTorch", ["utmos_state_dict.pt"], downloads=12,
         ),
         "thunnai/audiobox-aesthetics": _info(
             "thunnai/audiobox-aesthetics", ["config.json"], downloads=100,
@@ -168,7 +169,7 @@ def test_search_uses_family_queries_and_honors_specific_query():
     ]
     api.model_info.side_effect = lambda repo_id: {
         "Blinorot/UTMOS-PyTorch": _info(
-            "Blinorot/UTMOS-PyTorch", ["utmos_scripted.pt"], downloads=12,
+            "Blinorot/UTMOS-PyTorch", ["utmos_state_dict.pt"], downloads=12,
         ),
         "facebook/audiobox-aesthetics": _info(
             "facebook/audiobox-aesthetics",

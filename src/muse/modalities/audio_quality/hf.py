@@ -1,7 +1,7 @@
 """HF resolver plugin for ``audio/quality`` model families.
 
 Families are told apart by their files, never by the repo name. A UTMOS
-checkpoint ships ``utmos_scripted.pt``, a file name unique to it, so the
+checkpoint ships ``utmos_state_dict.pt``, a file name unique to it, so the
 sniff claims it. An Audiobox Aesthetics checkpoint is a plain
 ``model.safetensors`` plus ``config.json``, which identifies no modality,
 so it resolves only with an explicit modality (the curated entry or
@@ -31,7 +31,11 @@ _AUDIOBOX_RUNTIME = (
     "muse.modalities.audio_quality.runtimes.audiobox_aesthetics"
     ":AudioboxAestheticsRuntime"
 )
-_UTMOS_EXTRAS = ("torch>=2.11", "torchcodec>=0.12")
+_UTMOS_EXTRAS = (
+    "torch>=2.11",
+    "utmos-pytorch>=0.1.0",
+    "torchcodec>=0.12",
+)
 _AUDIOBOX_EXTRAS = (
     "torch>=2.11",
     "audiobox_aesthetics>=0.0.4",
@@ -58,11 +62,11 @@ class _Family:
 
 _UTMOS = _Family(
     search_hint="utmos",
-    required_files=("utmos_scripted.pt",),
+    required_files=("utmos_state_dict.pt",),
     runtime_path=_UTMOS_RUNTIME,
     pip_extras=_UTMOS_EXTRAS,
     system_packages=("ffmpeg",),
-    allow_patterns=("utmos_scripted.pt", "README.md"),
+    allow_patterns=("utmos_state_dict.pt", "README.md"),
     description="UTMOS speech-naturalness MOS predictor",
     search_terms=(
         "audio", "speech", "quality", "naturalness", "mos", "tts",
@@ -92,7 +96,7 @@ _AUDIOBOX = _Family(
     primary_score="production_quality",
     files_identify_family=False,
 )
-# File-identified families first: a repo with utmos_scripted.pt is UTMOS
+# File-identified families first: a repo with utmos_state_dict.pt is UTMOS
 # even if it also ships a model.safetensors + config.json.
 _FAMILIES = (_UTMOS, _AUDIOBOX)
 

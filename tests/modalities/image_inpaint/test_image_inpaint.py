@@ -207,3 +207,30 @@ def test_lama_runtime_padding_compositing_and_empty_mask(
     assert len(seen_shapes) == 1
 
 
+def test_lama_torchscript_loader_resolves_real_torch_and_guards_removal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import torch
+
+    ckpt = tmp_path / "big-lama.pt"
+    ckpt.write_bytes(b"fake-jit")
+    seen: list[tuple[str, Any]] = []
+    sentinel = object()
+
+    def _fake_load(path: str, map_location: Any = None) -> Any:
+        seen.append((path, map_location))
+        return sentinel
+
+    if callable(getattr(torch.jit, "load", None)):
+        monkeypatch.setattr(torch.jit, "load", _fake_load)
+    else:
+        monkeypatch.setattr(torch.jit._serialization, "load", _fake_load)
+
+    loaded = lama_mod._load_torchscript(str(ckpt), "cpu", torch)
+    assert loaded is sentinel
+    assert seen == [(str(ckpt), "cpu")]
+
+    # When both public and private TorchScript loaders are gone, fail clearly.
+    no_jit_torch = SimpleNamespace(jit=SimpleNamespace())
+    with pytest.raises(RuntimeError, match="torch<2.16"):
+        lama_mod._load_torchscript(str(ckpt), "cpu", no_jit_torch)

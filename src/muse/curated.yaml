@@ -773,7 +773,7 @@
 # ---------- audio/quality (naturalness + production quality) ----------
 
 # Single-ended speech-naturalness MOS predictor. The fairseq-free
-# TorchScript conversion is MIT licensed and expects 16kHz mono input.
+# PyTorch state-dict conversion is MIT licensed and expects 16kHz mono input.
 - id: utmos
   uri: hf://Blinorot/UTMOS-PyTorch
   revision: 4f2447e519df3b88567b45583d3500006729502b

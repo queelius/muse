@@ -69,7 +69,7 @@ _PLUGIN_CASES = (
     _case(
         "muse.modalities.audio_quality.hf",
         "Blinorot/UTMOS-PyTorch",
-        files=("utmos_scripted.pt",),
+        files=("utmos_state_dict.pt",),
     ),
     _case(
         "muse.modalities.audio_transcription.hf",

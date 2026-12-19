@@ -1,4 +1,4 @@
-"""UTMOS TorchScript runtime for speech-naturalness MOS prediction."""
+"""UTMOS PyTorch runtime for speech-naturalness MOS prediction."""
 from __future__ import annotations
 
 import logging
@@ -15,22 +15,29 @@ from muse.modalities.audio_quality.protocol import (
 
 logger = logging.getLogger(__name__)
 torch: Any = None
+UTMOSScoreTorch: Any = None
 MINIMUM_REVIEW_WINDOW_SECONDS = 1.0
 
 
 def _ensure_deps() -> None:
-    global torch
+    global torch, UTMOSScoreTorch
     if torch is None:
         try:
             import torch as _torch
             torch = _torch
         except Exception as exc:  # noqa: BLE001
             logger.debug("UTMOS torch unavailable: %s", exc)
+    if UTMOSScoreTorch is None:
+        try:
+            from utmos_pytorch import UTMOSScoreTorch as _UTMOSScoreTorch
+            UTMOSScoreTorch = _UTMOSScoreTorch
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("utmos_pytorch unavailable: %s", exc)
 
 
 def _checkpoint(source: str) -> Path:
     path = Path(source)
-    candidate = path if path.is_file() else path / "utmos_scripted.pt"
+    candidate = path if path.is_file() else path / "utmos_state_dict.pt"
     if not candidate.is_file():
         raise FileNotFoundError(
             f"UTMOS checkpoint not found at {candidate}; pull the model first"
@@ -39,7 +46,7 @@ def _checkpoint(source: str) -> Path:
 
 
 class UTMOSRuntime:
-    """Run the fairseq-free UTMOS TorchScript checkpoint."""
+    """Run the fairseq-free UTMOS PyTorch state-dict checkpoint."""
 
     def __init__(
         self,
@@ -53,9 +60,9 @@ class UTMOSRuntime:
         **_: Any,
     ) -> None:
         _ensure_deps()
-        if torch is None:
+        if torch is None or UTMOSScoreTorch is None:
             raise RuntimeError(
-                "UTMOS requires torch; run `muse pull` to "
+                "UTMOS requires torch and utmos-pytorch; run `muse pull` to "
                 "install the model dependencies"
             )
         self.model_id = model_id
@@ -64,8 +71,8 @@ class UTMOSRuntime:
         self._max_duration_seconds = float(max_duration_seconds)
         checkpoint = _checkpoint(local_dir or hf_repo)
         with LoadTimer(f"loading UTMOS from {checkpoint}", logger):
-            self._model = torch.jit.load(
-                str(checkpoint), map_location=self._device,
+            self._model = UTMOSScoreTorch(
+                ckpt_path=str(checkpoint), device=self._device,
             )
         set_inference_mode(self._model)
 
@@ -92,8 +99,6 @@ class UTMOSRuntime:
         for window in reader:
             waveform = window.waveform.to(self._device)
             with torch.inference_mode():
-                # The raw TorchScript artifact exports only ``forward``;
-                # the Python package's convenience wrapper adds ``score``.
                 raw = self._model(waveform)
             value = float(raw.reshape(-1)[0].detach().cpu().item())
             duration = window.duration_seconds

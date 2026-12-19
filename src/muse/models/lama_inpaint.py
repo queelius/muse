@@ -32,7 +32,7 @@ MANIFEST = {
     "quality_tier": "good",
     "license": "Apache-2.0",
     "pip_extras": (
-        "torch>=2.1.0",
+        "torch>=2.1.0,<2.16",
         "Pillow>=10.0",
         "numpy>=1.24.0",
     ),

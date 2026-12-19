@@ -8,13 +8,13 @@ from muse.modalities.audio_quality.runtimes import utmos as runtime_module
 
 
 def _runtime(tmp_path, monkeypatch, *, scores=(4.2,), windows=None):
-    checkpoint = tmp_path / "utmos_scripted.pt"
+    checkpoint = tmp_path / "utmos_state_dict.pt"
     checkpoint.write_bytes(b"checkpoint")
     model = MagicMock()
     model.side_effect = [torch.tensor([score]) for score in scores]
-    load = MagicMock(return_value=model)
-    monkeypatch.setattr(torch.jit, "load", load)
+    model_class = MagicMock(return_value=model)
     monkeypatch.setattr(runtime_module, "torch", torch)
+    monkeypatch.setattr(runtime_module, "UTMOSScoreTorch", model_class)
     if windows is None:
         windows = [AudioWindow(torch.ones(1, 16000), 16000, 0, 1)]
     reader = MagicMock(return_value=windows)
@@ -25,13 +25,15 @@ def _runtime(tmp_path, monkeypatch, *, scores=(4.2,), windows=None):
         local_dir=str(tmp_path),
         device="cpu",
     )
-    return runtime, model, reader, load
+    return runtime, model, reader, model_class
 
 
-def test_loads_local_torchscript_checkpoint(tmp_path, monkeypatch):
-    _, _, _, load = _runtime(tmp_path, monkeypatch)
-    assert load.call_args.args[0].endswith("utmos_scripted.pt")
-    assert load.call_args.kwargs["map_location"] == "cpu"
+def test_loads_local_state_dict_checkpoint(tmp_path, monkeypatch):
+    _, _, _, model_class = _runtime(tmp_path, monkeypatch)
+    assert model_class.call_args.kwargs["ckpt_path"].endswith(
+        "utmos_state_dict.pt"
+    )
+    assert model_class.call_args.kwargs["device"] == "cpu"
 
 
 def test_assess_aggregates_windows_and_reports_worst_segment(
@@ -81,6 +83,7 @@ def test_subsecond_tail_is_not_used_as_worst_review_window(
 
 def test_missing_checkpoint_fails_clearly(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_module, "torch", torch)
+    monkeypatch.setattr(runtime_module, "UTMOSScoreTorch", MagicMock())
     with pytest.raises(FileNotFoundError, match="pull the model first"):
         runtime_module.UTMOSRuntime(
             model_id="utmos", hf_repo="unused", local_dir=str(tmp_path),
