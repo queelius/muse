@@ -25,7 +25,6 @@ from dataclasses import dataclass
 from typing import Any, BinaryIO, Sequence
 
 from muse.core.owned_process import (
-    REAL_POPEN_TYPE,
     BoundedTail,
     cleanup_deadlines,
     concrete_safe_id,
@@ -53,7 +52,6 @@ _CAPTURE_JOIN_TIMEOUT = 1.0
 # TERM and KILL share the budget instead of each receiving a full timeout.
 _CLEANUP_TIMEOUT = 5.0
 _OS_NAME = os.name
-_REAL_POPEN_TYPE = REAL_POPEN_TYPE
 
 
 @dataclass
@@ -361,39 +359,17 @@ def _signal_exact_process(target: _OwnedProcess, *, force: bool) -> bool:
 
 def _signal_owned(target: _OwnedProcess, sig: signal.Signals, *, force: bool) -> bool:
     """Signal a pinned group, or use a documented best-effort fallback."""
-    process_group = target.process_group
-    pinned = _supports_pinned_leader(target) and not target.leader_reaped
-    # Mock children retain the legacy double-poll path so safety behavior is
-    # deterministic in unit tests. A real child that cannot be pinned (no
-    # WNOWAIT and no psutil, or no validated group) deliberately avoids
-    # numeric group signaling and falls back to the exact Popen handle.
-    mocked_group = (
-        process_group is not None
-        and _OS_NAME == "posix"
-        and not isinstance(target.process, _REAL_POPEN_TYPE)
-    )
-    if pinned or mocked_group:
-        if mocked_group and not _target_alive(target):
-            logger.warning(
-                "refusing installer signal after exact leader exit "
-                "(pid=%r pgid=%r)",
-                target.pid, process_group,
-            )
-            return False
+    if _supports_pinned_leader(target) and not target.leader_reaped:
         # A verified group that failed signaling must not fall through to a
-        # second numeric identity; the caller reports cleanup failure. Mock
-        # children re-poll between validation and killpg (double poll).
+        # second numeric identity; the caller reports cleanup failure.
         # ESRCH/EPERM counts as delivered only for a pinned leader that is
         # still our unreaped, exited child right after the signal.
         return signal_isolated_group(
             target.pid,
-            process_group,
+            target.process_group,
             sig,
             label="installer",
-            still_owned=(
-                (lambda: _target_alive(target)) if mocked_group else None
-            ),
-            pinned=pinned,
+            pinned=True,
         )
 
     if not _target_alive(target):

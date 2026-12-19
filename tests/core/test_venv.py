@@ -469,7 +469,7 @@ class TestCreateVenv:
         assert not (tmp_path / "doomed").exists()
         assert list(tmp_path.glob(".doomed.staging-*")) == []
 
-    def test_timeout_cleans_descendant_group_and_preserves_bounded_output(self, tmp_path):
+    def test_timeout_cleans_child_and_preserves_bounded_output(self, tmp_path):
         process = _mock_process(stdout=b"partial out", stderr=b"partial err")
         process.wait.side_effect = [
             subprocess.TimeoutExpired(
@@ -477,36 +477,40 @@ class TestCreateVenv:
             ),
             0,
         ]
-        signals, killpg, alive = _group_signal_that_exits_on(signal.SIGTERM)
+        alive = {"value": True}
         process.poll.side_effect = lambda: None if alive["value"] else 0
+        process.terminate.side_effect = lambda: alive.update(value=False)
         with patch("muse.core.owned_command._OS_NAME", "posix"), \
              patch("muse.core.venv.os.getpgid", return_value=4242), \
              patch("muse.core.venv.os.getpgrp", return_value=31337), \
-             patch("muse.core.venv.os.killpg", side_effect=killpg), \
+             patch("muse.core.venv.os.killpg") as killpg, \
              patch("muse.core.venv.subprocess.Popen", return_value=process):
             with pytest.raises(subprocess.TimeoutExpired) as exc_info:
                 create_venv(tmp_path / "slow")
 
-        assert (4242, signal.SIGTERM) in signals
+        process.terminate.assert_called_once_with()
+        killpg.assert_not_called()
         assert exc_info.value.stdout == "partial out"
         assert exc_info.value.stderr == "partial err"
         assert not (tmp_path / "slow").exists()
         assert list(tmp_path.glob(".slow.staging-*")) == []
 
-    def test_keyboard_interrupt_cleans_descendant_group(self, tmp_path):
+    def test_keyboard_interrupt_cleans_child(self, tmp_path):
         process = _mock_process()
         process.wait.side_effect = [KeyboardInterrupt, 0]
-        signals, killpg, alive = _group_signal_that_exits_on(signal.SIGTERM)
+        alive = {"value": True}
         process.poll.side_effect = lambda: None if alive["value"] else 0
+        process.terminate.side_effect = lambda: alive.update(value=False)
         with patch("muse.core.owned_command._OS_NAME", "posix"), \
              patch("muse.core.venv.os.getpgid", return_value=4242), \
              patch("muse.core.venv.os.getpgrp", return_value=31337), \
-             patch("muse.core.venv.os.killpg", side_effect=killpg), \
+             patch("muse.core.venv.os.killpg") as killpg, \
              patch("muse.core.venv.subprocess.Popen", return_value=process):
             with pytest.raises(KeyboardInterrupt):
                 create_venv(tmp_path / "interrupted")
 
-        assert (4242, signal.SIGTERM) in signals
+        process.terminate.assert_called_once_with()
+        killpg.assert_not_called()
         assert not (tmp_path / "interrupted").exists()
         assert list(tmp_path.glob(".interrupted.staging-*")) == []
 
@@ -765,7 +769,7 @@ class TestInstallIntoVenv:
 
         assert signals == []
 
-    def test_group_that_ignores_term_is_killed_within_shared_budget(self, tmp_path):
+    def test_child_that_ignores_term_is_killed_within_shared_budget(self, tmp_path):
         (tmp_path / "bin").mkdir()
         (tmp_path / "bin" / "python").touch()
         process = _mock_process(returncode=1)
@@ -773,19 +777,21 @@ class TestInstallIntoVenv:
             subprocess.TimeoutExpired(cmd="pip", timeout=pip_install_module._PIP_TIMEOUT),
             1,
         ]
-        signals, killpg, alive = _group_signal_that_exits_on(signal.SIGKILL)
+        alive = {"value": True}
         process.poll.side_effect = lambda: None if alive["value"] else 1
+        process.kill.side_effect = lambda: alive.update(value=False)
         with patch("muse.core.owned_command._OS_NAME", "posix"), \
              patch("muse.core.venv.os.getpgid", return_value=4242), \
              patch("muse.core.venv.os.getpgrp", return_value=31337), \
-             patch("muse.core.venv.os.killpg", side_effect=killpg), \
+             patch("muse.core.venv.os.killpg") as killpg, \
              patch("muse.core.venv.subprocess.Popen", return_value=process), \
              patch("muse.core.owned_command._CLEANUP_TIMEOUT", 0.0):
             with pytest.raises(subprocess.TimeoutExpired):
                 install_into_venv(tmp_path, ["bogus"])
 
-        assert (4242, signal.SIGTERM) in signals
-        assert (4242, signal.SIGKILL) in signals
+        process.terminate.assert_called_once_with()
+        process.kill.assert_called_once_with()
+        killpg.assert_not_called()
 
     def test_invalid_mock_pid_never_reaches_signal_methods(self, tmp_path):
         (tmp_path / "bin").mkdir()
@@ -826,9 +832,9 @@ class TestInstallIntoVenv:
         process.kill.assert_not_called()
         killpg.assert_not_called()
 
-    def test_group_revalidation_exit_never_falls_back_to_reusable_pid(self):
+    def test_exited_or_reaped_leader_never_signals_reusable_pid(self):
         process = _mock_process(returncode=1)
-        process.poll.side_effect = [None, 1]
+        process.poll.return_value = 1
         target = owned_command_module._OwnedProcess(
             process=process,
             pid=4242,
@@ -843,7 +849,7 @@ class TestInstallIntoVenv:
             )
 
         assert signalled is False
-        assert process.poll.call_count == 2
+        assert target.leader_reaped is True
         killpg.assert_not_called()
         process.terminate.assert_not_called()
         process.kill.assert_not_called()
