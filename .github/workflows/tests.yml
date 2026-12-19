@@ -27,9 +27,9 @@ jobs:
           # macOS before Python 3.13 has no os.waitid, so it exercises the
           # owned-process exact-handle fallback; 3.13+ takes the pinned
           # waitid(WNOWAIT) path, which therefore needs Mac coverage too.
-          - os: macos-14
+          - os: macos-15
             python-version: "3.12"
-          - os: macos-14
+          - os: macos-15
             python-version: "3.13"
     steps:
       - name: checkout

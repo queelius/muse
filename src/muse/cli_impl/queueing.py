@@ -410,7 +410,8 @@ class WaiterHandle:
     def __init__(self, notifier: CapacityNotifier, waiter: CapacityWaiter) -> None:
         self._notifier = notifier
         self.waiter = waiter
-        self._event = asyncio.Event()
+        self._woken = False
+        self._waiter: asyncio.Future[None] | None = None
         self._closed = False
 
     @property
@@ -431,27 +432,48 @@ class WaiterHandle:
 
     @property
     def is_woken(self) -> bool:
-        return self._event.is_set()
+        return self._woken
 
     def _wake(self) -> None:
-        self._event.set()
+        self._woken = True
+        waiter = self._waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
 
     async def wait(self, timeout: float | None = None) -> None:
         """Wait until woken by the notifier or ``timeout`` seconds elapse.
 
         If already woken before ``wait()`` is called, returns immediately even
-        when ``timeout <= 0`` (missed-wakeup-free).
+        when ``timeout <= 0`` (missed-wakeup-free). Uses a direct Future plus
+        loop timer instead of ``asyncio.wait_for`` so Python 3.10/3.11 never
+        swallow a cancellation that lands on the same tick as ``_wake()``.
         """
-        if self._closed and not self._event.is_set():
+        if self._closed and not self._woken:
             raise RuntimeError("WaiterHandle is closed")
-        if self._event.is_set():
+        if self._woken:
             return
+        if timeout is not None and timeout <= 0:
+            raise asyncio.TimeoutError()
+
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[None] = loop.create_future()
+        self._waiter = waiter
+        timer: asyncio.TimerHandle | None = None
         if timeout is not None:
-            if timeout <= 0:
-                raise asyncio.TimeoutError()
-            await asyncio.wait_for(self._event.wait(), timeout=timeout)
-        else:
-            await self._event.wait()
+            def _on_timeout() -> None:
+                if not waiter.done():
+                    waiter.set_exception(asyncio.TimeoutError())
+
+            timer = loop.call_later(timeout, _on_timeout)
+        try:
+            await waiter
+        finally:
+            if timer is not None:
+                timer.cancel()
+            if self._waiter is waiter:
+                self._waiter = None
+            if waiter.done() and not waiter.cancelled():
+                waiter.exception()  # mark retrieved if cancelled on timeout tick
 
     def close(self) -> None:
         """Unregister this waiter."""

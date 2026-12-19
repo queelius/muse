@@ -625,6 +625,8 @@ class TestCapacityNotifier:
             assert h1.enqueued_at == 50.0
             with pytest.raises(asyncio.TimeoutError):
                 await h1.wait(timeout=0.0)
+            with pytest.raises(asyncio.TimeoutError):
+                await h1.wait(timeout=0.01)
             assert id(h1) in n._waiters
 
             async with n.arm_waiter("b", enqueued_at=12.5) as h2:

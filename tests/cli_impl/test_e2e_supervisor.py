@@ -40,6 +40,7 @@ def test_supervisor_gateway_serves_empty_catalog(tmp_catalog):
     """
     env = os.environ.copy()
     env["MUSE_CATALOG_DIR"] = str(tmp_catalog)
+    env["MUSE_ANONYMOUS_SCOPE"] = "discovery | inference | batches"
 
     # Spawn muse serve on port 18765 (non-conflicting).
     # plan_workers() will return no specs, the supervisor logs

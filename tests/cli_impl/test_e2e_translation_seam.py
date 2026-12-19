@@ -35,6 +35,13 @@ from muse.core.catalog import CatalogEntry
 pytestmark = pytest.mark.slow
 
 
+@pytest.fixture(autouse=True)
+def _isolate_gateway_env(tmp_path, monkeypatch):
+    """Isolate catalog/auth state and opt into anonymous inference for routing tests."""
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
+
+
 _MODEL_ID = "fake-translator"
 _WORKER_PORT = 9321
 _MANIFEST = {

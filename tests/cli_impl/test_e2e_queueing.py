@@ -100,7 +100,7 @@ def _slow_worker_stream(windows: list[tuple[float, float]], lock: threading.Lock
     return _make_ctx
 
 
-def _run_four_concurrent(monkeypatch):
+def _run_four_concurrent(monkeypatch, tmp_path):
     """Fire N_REQUESTS concurrent POSTs at the capped model; return
     (status_codes, windows, elapsed_seconds).
     """
@@ -112,6 +112,8 @@ def _run_four_concurrent(monkeypatch):
     # (plenty for a ~1.2s serialized burst), and no config-level
     # concurrency default (the manifest's own max_concurrency=1 must be
     # what gates this).
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
     monkeypatch.setenv("MUSE_MAX_QUEUE_DEPTH", "0")
     monkeypatch.setenv("MUSE_QUEUE_TIMEOUT_SECONDS", "300")
     monkeypatch.setenv("MUSE_DEFAULT_MAX_CONCURRENCY", "0")
@@ -157,8 +159,8 @@ def _run_four_concurrent(monkeypatch):
 
 
 @pytest.mark.timeout(30)
-def test_cap_one_serializes_four_concurrent_requests(monkeypatch):
-    results, windows, elapsed = _run_four_concurrent(monkeypatch)
+def test_cap_one_serializes_four_concurrent_requests(monkeypatch, tmp_path):
+    results, windows, elapsed = _run_four_concurrent(monkeypatch, tmp_path)
 
     # All four requests completed successfully.
     assert all(status == 200 for status in results), results

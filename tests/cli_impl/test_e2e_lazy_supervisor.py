@@ -75,11 +75,12 @@ def _status(director) -> dict:
         }
 
 @pytest.fixture(autouse=True)
-def _reset_supervisor_state():
+def _reset_supervisor_state(monkeypatch):
     """Belt-and-suspenders: nothing in this file registers a global
     SupervisorState, but other test files in the slow lane might leave
     one behind. Clear before + after to keep each test hermetic.
     """
+    monkeypatch.setenv("MUSE_ANONYMOUS_SCOPE", "discovery | inference | batches")
     clear_supervisor_state()
     yield
     clear_supervisor_state()
