@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 from pathlib import Path
+import time
 from typing import Any, Optional
 
 import typer
@@ -18,15 +20,18 @@ from muse.core.auth import (
     Endpoint,
     ScopeExpr,
     ScopeSyntaxError,
+    _resolve_auth_db_path,
     _resolve_tokens_file_path,
     classify_endpoint,
     endpoint_universe,
     generate_token,
+    get_auth_db,
     hash_token,
     load_policy,
     parse_scope,
     write_token_entry,
 )
+from muse.core.auth_db import AuthDBError
 
 
 def _endpoint_dict(ep: Endpoint) -> dict[str, Any]:
@@ -171,15 +176,30 @@ def _check_command(
 def _mint_command(
     name: Annotated[str, typer.Option("--name", help="Human-readable name for the token.")],
     scope: Annotated[str, typer.Option("--scope", help="Scope expression granted to the token.")],
+    account: Annotated[
+        Optional[str],
+        typer.Option("--account", help="Account ID that owns the token (defaults to token ID)."),
+    ] = None,
+    ttl: Annotated[
+        Optional[float],
+        typer.Option("--ttl", help="Optional token lifetime in seconds."),
+    ] = None,
     write: Annotated[
         bool,
-        typer.Option("--write", help="Atomically write the hashed token entry to tokens.yaml."),
+        typer.Option("--write", help="Persist the hashed token to auth.db (or --file tokens.yaml)."),
     ] = False,
+    db: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--db",
+            help="Explicit auth.db path (defaults to auth.db_path or <catalog_dir>/auth.db).",
+        ),
+    ] = None,
     file: Annotated[
         Optional[Path],
         typer.Option(
             "--file",
-            help="Explicit tokens.yaml path (defaults to auth.tokens_file or <catalog_dir>/tokens.yaml).",
+            help="Explicit tokens.yaml path (writes YAML instead of auth.db when set).",
         ),
     ] = None,
     allow_empty: Annotated[
@@ -188,10 +208,14 @@ def _mint_command(
     ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
-    """Generate a new bearer token and optionally save its SHA-256 hash to tokens.yaml."""
+    """Generate a new bearer token and optionally save its SHA-256 hash to auth.db."""
     clean_name = name.strip()
     if not clean_name:
         typer.echo("error: --name must be non-empty", err=True)
+        raise typer.Exit(2)
+
+    if ttl is not None and (not math.isfinite(ttl) or ttl <= 0):
+        typer.echo("error: --ttl must be positive and finite", err=True)
         raise typer.Exit(2)
 
     try:
@@ -209,12 +233,15 @@ def _mint_command(
         )
         raise typer.Exit(2)
 
-    raw = generate_token()
-    digest = hash_token(raw)
-
+    expires_at = (time.time() + float(ttl)) if ttl is not None else None
+    token_id: str | None = None
+    account_id: str | None = account.strip() if account and account.strip() else None
     written_to: str | None = None
-    if write:
-        target = file.expanduser() if file is not None else _resolve_tokens_file_path()
+
+    if write and file is not None:
+        raw = generate_token()
+        digest = hash_token(raw)
+        target = file.expanduser()
         try:
             written = write_token_entry(
                 target,
@@ -226,12 +253,38 @@ def _mint_command(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2)
         written_to = str(written)
+    elif write:
+        target_db = db.expanduser() if db is not None else _resolve_auth_db_path()
+        try:
+            auth_db = get_auth_db(db_path=target_db, create=True)
+            issued_raw, spec = auth_db.issue_token(
+                name=clean_name,
+                scope=parsed,
+                account_id=account_id,
+                expires_at=expires_at,
+                named_sets=named_sets,
+            )
+        except (AuthDBError, ScopeSyntaxError, ValueError, OSError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2)
+        assert issued_raw is not None
+        raw = issued_raw
+        digest = spec.secret_sha256
+        token_id = spec.token_id
+        account_id = spec.account_id
+        written_to = str(target_db)
+    else:
+        raw = generate_token()
+        digest = hash_token(raw)
 
     payload = {
+        "token_id": token_id,
+        "account_id": account_id,
         "name": clean_name,
         "scope": parsed.raw,
         "token": raw,
         "sha256": digest,
+        "expires_at": expires_at,
         "written_to": written_to,
     }
 
@@ -239,18 +292,156 @@ def _mint_command(
         typer.echo(json.dumps(payload, indent=2))
         return
 
-    snippet = yaml.safe_dump(
-        [{"name": clean_name, "sha256": digest, "scope": parsed.raw}],
-        sort_keys=False,
-    ).rstrip()
     typer.echo(f"Token (shown once — save it now): {raw}")
+    if token_id is not None:
+        typer.echo(f"Token ID:   {token_id}")
+    if account_id is not None:
+        typer.echo(f"Account ID: {account_id}")
     typer.echo(f"Digest: {digest}")
     typer.echo(f"Scope:  {parsed.raw}")
     if written_to is not None:
         typer.echo(f"Written to: {written_to} (mode 0600)")
-    typer.echo("")
-    typer.echo("YAML entry:")
-    typer.echo(snippet)
+    elif file is not None:
+        snippet = yaml.safe_dump(
+            [{"name": clean_name, "sha256": digest, "scope": parsed.raw}],
+            sort_keys=False,
+        ).rstrip()
+        typer.echo("")
+        typer.echo("YAML entry:")
+        typer.echo(snippet)
+
+
+def _list_command(
+    account: Annotated[
+        Optional[str],
+        typer.Option("--account", help="Filter tokens to a single account ID."),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """List active static and auth.db tokens (never secrets or hashes)."""
+    try:
+        policy = load_policy()
+    except ScopeSyntaxError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2)
+
+    specs = [s for s in policy.tokens if not s.is_expired()]
+    if account:
+        specs = [s for s in specs if s.account_id == account]
+        db_specs = policy.auth_db.list_active(
+            account_id=account, named_sets=policy.named_sets,
+        )
+    else:
+        db_specs = policy.auth_db.list_active(
+            include_all=True, named_sets=policy.named_sets,
+        )
+    seen = {s.token_id for s in specs}
+    for spec in db_specs:
+        if spec.token_id not in seen:
+            seen.add(spec.token_id)
+            specs.append(spec)
+
+    rows = [
+        {
+            "token_id": spec.token_id,
+            "account_id": spec.account_id,
+            "name": spec.name,
+            "scope": spec.scope.raw,
+            "source": spec.source,
+            "parent_id": spec.parent_id,
+            "created_at": spec.created_at,
+            "expires_at": spec.expires_at,
+        }
+        for spec in specs
+    ]
+
+    if as_json:
+        typer.echo(json.dumps({"tokens": rows}, indent=2))
+        return
+
+    typer.echo(f"Tokens ({len(rows)}):")
+    if not rows:
+        typer.echo("  (none)")
+        return
+    for row in rows:
+        exp = _fmt_timestamp(row["expires_at"])
+        exp_part = f"  expires_at={exp}" if exp else ""
+        typer.echo(
+            f"  {row['token_id']}  account={row['account_id']}  {row['name']}  "
+            f"[{row['source']}]  scope={row['scope']}{exp_part}"
+        )
+
+
+def _revoke_command(
+    token_id: Annotated[str, typer.Argument(help="Token ID in auth.db to cascade-revoke.")],
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Revoke a token in auth.db and all derived descendants atomically."""
+    auth_db = get_auth_db()
+    revoked_ids = auth_db.revoke(token_id)
+    if not revoked_ids:
+        typer.echo(f"error: active token {token_id!r} not found in auth.db", err=True)
+        raise typer.Exit(1)
+
+    payload = {
+        "token_id": token_id,
+        "revoked_ids": revoked_ids,
+        "revoked": True,
+    }
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    typer.echo(f"Revoked {len(revoked_ids)} token(s): {', '.join(revoked_ids)}")
+
+
+def _accounts_command(
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """List accounts stored in auth.db."""
+    auth_db = get_auth_db()
+    accounts = auth_db.list_accounts()
+    if as_json:
+        typer.echo(json.dumps({"accounts": accounts}, indent=2))
+        return
+
+    typer.echo(f"Accounts ({len(accounts)}):")
+    if not accounts:
+        typer.echo("  (none)")
+        return
+    for acct in accounts:
+        status = "disabled" if acct["disabled_at"] is not None else "active"
+        typer.echo(
+            f"  {acct['id']}  name={acct['name']}  status={status}  "
+            f"active_tokens={acct['active_tokens']}"
+        )
+
+
+def _disable_account_command(
+    account_id: Annotated[str, typer.Argument(help="Account ID to disable in auth.db.")],
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Disable an account and cascade-revoke every active token belonging to it."""
+    auth_db = get_auth_db()
+    try:
+        if auth_db.get_account(account_id) is None:
+            typer.echo(f"error: account {account_id!r} not found in auth.db", err=True)
+            raise typer.Exit(1)
+        revoked_ids = auth_db.disable_account(account_id)
+    except AuthDBError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2)
+
+    payload = {
+        "account_id": account_id,
+        "disabled": True,
+        "revoked_ids": revoked_ids,
+    }
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    typer.echo(
+        f"Disabled account {account_id!r} (revoked {len(revoked_ids)} active token(s))"
+    )
 
 
 def _policy_command(
@@ -263,21 +454,32 @@ def _policy_command(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2)
 
+    auth_db_path = _resolve_auth_db_path()
     tokens_path = _resolve_tokens_file_path()
+    all_specs = list(policy.tokens)
+    seen_ids = {s.token_id for s in all_specs}
+    for spec in policy.auth_db.list_active(include_all=True, named_sets=policy.named_sets):
+        if spec.token_id not in seen_ids:
+            seen_ids.add(spec.token_id)
+            all_specs.append(spec)
+
     payload = {
+        "auth_db": str(auth_db_path),
         "tokens_file": str(tokens_path),
         "anonymous": policy.anonymous_scope.raw,
         "named_sets": {k: v.raw for k, v in sorted(policy.named_sets.items())},
         "tokens": [
             {
                 "token_id": spec.token_id,
+                "account_id": spec.account_id,
                 "name": spec.name,
                 "scope": spec.scope.raw,
                 "source": spec.source,
+                "parent_id": spec.parent_id,
                 "created_at": spec.created_at,
                 "expires_at": spec.expires_at,
             }
-            for spec in policy.tokens
+            for spec in all_specs
         ],
     }
 
@@ -285,6 +487,7 @@ def _policy_command(
         typer.echo(json.dumps(payload, indent=2))
         return
 
+    typer.echo(f"Auth DB:     {payload['auth_db']}")
     typer.echo(f"Tokens file: {payload['tokens_file']}")
     typer.echo(f"Anonymous:   {policy.anonymous_scope.raw}")
 
@@ -293,23 +496,28 @@ def _policy_command(
         for set_name, set_scope in sorted(policy.named_sets.items()):
             typer.echo(f"  {set_name}: {set_scope.raw}")
 
-    typer.echo(f"Tokens ({len(policy.tokens)}):")
-    if not policy.tokens:
+    typer.echo(f"Tokens ({len(all_specs)}):")
+    if not all_specs:
         typer.echo("  (none)")
     else:
-        for spec in policy.tokens:
+        for spec in all_specs:
             exp = _fmt_timestamp(spec.expires_at)
             exp_part = f"  expires_at={exp}" if exp else ""
             typer.echo(
-                f"  {spec.token_id}  {spec.name}  [{spec.source}]  scope={spec.scope.raw}{exp_part}"
+                f"  {spec.token_id}  account={spec.account_id}  {spec.name}  "
+                f"[{spec.source}]  scope={spec.scope.raw}{exp_part}"
             )
 
 
 def register_auth_commands(app: typer.Typer) -> typer.Typer:
-    """Register ``explain``, ``check``, ``mint``, and ``policy`` onto ``app``."""
+    """Register auth subcommands onto ``app``."""
     app.command("explain")(_explain_command)
     app.command("check")(_check_command)
     app.command("mint")(_mint_command)
+    app.command("list")(_list_command)
+    app.command("revoke")(_revoke_command)
+    app.command("accounts")(_accounts_command)
+    app.command("disable-account")(_disable_account_command)
     app.command("policy")(_policy_command)
     return app
 

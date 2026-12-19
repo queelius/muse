@@ -13,22 +13,23 @@ from muse.core.auth import (
     EMPTY,
     UNIVERSAL,
     AuthPolicy,
-    DerivedTokenStore,
     Principal,
     ScopeSyntaxError,
     TokenSpec,
     classify_endpoint,
     endpoint_universe,
-    get_derived_store,
+    get_auth_db,
     hash_token,
     load_policy,
     parse_scope,
     reset_policy_cache,
 )
+from muse.core.auth_db import AuthDB
 
 AUTH_ENV_VARS = (
     "MUSE_TOKEN",
     "MUSE_ANONYMOUS_SCOPE",
+    "MUSE_AUTH_DB",
     "MUSE_AUTH_TOKENS_FILE",
 )
 
@@ -40,11 +41,9 @@ def _clean_auth(monkeypatch, tmp_path):
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
     config.reset_config()
     reset_policy_cache()
-    get_derived_store().clear()
     yield
     config.reset_config()
     reset_policy_cache()
-    get_derived_store().clear()
 
 
 # --- Exact finite Boolean algebra properties --------------------------------
@@ -303,13 +302,16 @@ def test_a_policy_that_fails_to_build_is_not_cached(tmp_path):
     assert [t.name for t in fixed.tokens] == ["ok"]
 
 
-def test_policy_cache_is_per_derived_store():
+def test_policy_cache_is_per_auth_db(tmp_path):
     default = load_policy()
-    other_store = DerivedTokenStore()
-    other = load_policy(derived_store=other_store)
-    assert other is not default
-    assert other.derived_store is other_store
-    assert load_policy().derived_store is get_derived_store()
+    other_db = AuthDB(tmp_path / "other.db")
+    try:
+        other = load_policy(auth_db=other_db)
+        assert other is not default
+        assert other.auth_db is other_db
+        assert load_policy().auth_db is get_auth_db()
+    finally:
+        other_db.close()
 
 
 def _static(name: str, secret: str, scope: str = "discovery") -> TokenSpec:
@@ -320,64 +322,76 @@ def _static(name: str, secret: str, scope: str = "discovery") -> TokenSpec:
 
 
 @pytest.mark.parametrize("bearer", ["secret-0", "secret-7", "not-a-token"])
-def test_credential_is_hashed_once_and_compared_with_every_token(monkeypatch, bearer):
-    store = DerivedTokenStore()
-    policy = AuthPolicy(
-        anonymous_scope=parse_scope("discovery"),
-        tokens=[_static(f"t{i}", f"secret-{i}") for i in range(8)],
-        derived_store=store,
-    )
-    parent = policy.authenticate("Bearer secret-0")
-    for _ in range(5):
-        store.derive(parent, parse_scope("discovery"))
+def test_credential_is_hashed_once_and_compared_with_every_static_token(
+    tmp_path, monkeypatch, bearer,
+):
+    store = AuthDB(tmp_path / "auth.db")
+    try:
+        policy = AuthPolicy(
+            anonymous_scope=parse_scope("discovery"),
+            tokens=[_static(f"t{i}", f"secret-{i}") for i in range(8)],
+            auth_db=store,
+        )
+        parent = policy.authenticate("Bearer secret-0")
+        for _ in range(5):
+            store.derive(parent, parse_scope("discovery"))
 
-    hashed: list[str] = []
-    compared: list[tuple[bytes, bytes]] = []
-    real_hash, real_compare = auth.hash_token, auth.secrets.compare_digest
-    monkeypatch.setattr(auth, "hash_token", lambda raw: hashed.append(raw) or real_hash(raw))
-    monkeypatch.setattr(
-        auth.secrets, "compare_digest",
-        lambda a, b: compared.append((a, b)) or real_compare(a, b),
-    )
-    principal = policy.authenticate(f"Bearer {bearer}")
+        hashed: list[str] = []
+        compared: list[tuple[bytes, bytes]] = []
+        real_hash, real_compare = auth.hash_token, auth.secrets.compare_digest
+        monkeypatch.setattr(auth, "hash_token", lambda raw: hashed.append(raw) or real_hash(raw))
+        monkeypatch.setattr(
+            auth.secrets, "compare_digest",
+            lambda a, b: compared.append((a, b)) or real_compare(a, b),
+        )
+        principal = policy.authenticate(f"Bearer {bearer}")
 
-    assert principal.kind == ("invalid" if bearer == "not-a-token" else "token")
-    assert hashed == [bearer, bearer]
-    assert len(compared) == 8 + 5
-    assert all(
-        isinstance(a, bytes) and isinstance(b, bytes) and len(a) == len(b) == 71
-        for a, b in compared
-    )
-
-
-def test_last_unexpired_token_wins_when_two_share_a_secret():
-    policy = AuthPolicy(
-        anonymous_scope=parse_scope("discovery"),
-        tokens=[
-            _static("first", "shared", "discovery"),
-            _static("second", "shared", "*"),
-            TokenSpec(
-                token_id="tok_expired", name="expired", scope=UNIVERSAL,
-                secret_sha256=hash_token("shared"), source="file", expires_at=1.0,
-            ),
-        ],
-        derived_store=DerivedTokenStore(),
-    )
-    assert policy.authenticate("Bearer shared").name == "second"
-    assert policy.authenticate("Bearer ").kind == "invalid"
+        assert principal.kind == ("invalid" if bearer == "not-a-token" else "token")
+        assert hashed == [bearer, bearer]
+        assert len(compared) == 8
+        assert all(
+            isinstance(a, bytes) and isinstance(b, bytes) and len(a) == len(b) == 71
+            for a, b in compared
+        )
+    finally:
+        store.close()
 
 
-def test_derived_token_expiry_and_revocation_still_end_a_match():
-    store = DerivedTokenStore()
-    parent = Principal(id="tok_p", name="p", kind="token", scope=UNIVERSAL)
-    raw, spec = store.derive(parent, parse_scope("discovery"), ttl_seconds=60, now=1000.0)
-    assert store.match(raw, now=1001.0) is spec
-    assert store.match(raw, now=1061.0) is None
-    raw2, spec2 = store.derive(parent, parse_scope("discovery"))
-    assert store.match(raw2) is spec2
-    assert store.revoke(spec2.token_id) == [spec2.token_id]
-    assert store.match(raw2) is None
-    assert store.match("") is None
+def test_last_unexpired_token_wins_when_two_share_a_secret(tmp_path):
+    store = AuthDB(tmp_path / "auth.db")
+    try:
+        policy = AuthPolicy(
+            anonymous_scope=parse_scope("discovery"),
+            tokens=[
+                _static("first", "shared", "discovery"),
+                _static("second", "shared", "*"),
+                TokenSpec(
+                    token_id="tok_expired", name="expired", scope=UNIVERSAL,
+                    secret_sha256=hash_token("shared"), source="file", expires_at=1.0,
+                ),
+            ],
+            auth_db=store,
+        )
+        assert policy.authenticate("Bearer shared").name == "second"
+        assert policy.authenticate("Bearer ").kind == "invalid"
+    finally:
+        store.close()
+
+
+def test_derived_token_expiry_and_revocation_still_end_a_match(tmp_path):
+    store = AuthDB(tmp_path / "auth.db")
+    try:
+        parent = Principal(id="tok_p", name="p", kind="token", scope=UNIVERSAL)
+        raw, spec = store.derive(parent, parse_scope("discovery"), ttl_seconds=60, now=1000.0)
+        assert store.match(raw, now=1001.0) == spec
+        assert store.match(raw, now=1061.0) is None
+        raw2, spec2 = store.derive(parent, parse_scope("discovery"))
+        assert store.match(raw2) == spec2
+        assert store.revoke(spec2.token_id) == [spec2.token_id]
+        assert store.match(raw2) is None
+        assert store.match("") is None
+    finally:
+        store.close()
 
 
 def test_universal_token_is_a_sensitive_setting_readable_from_env_or_file(tmp_path, monkeypatch):

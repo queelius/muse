@@ -12,7 +12,8 @@ import time
 
 import pytest
 
-from muse.core.auth import AuthPolicy, DerivedTokenStore, Principal, parse_scope
+from muse.core.auth import AuthPolicy, Principal, parse_scope
+from muse.core.auth_db import AuthDB
 from muse.observability.log_tickets import LogTicketStore
 
 
@@ -109,32 +110,37 @@ def test_mint_capacity_evicts_oldest_ticket():
     assert store.validate(third) is True
 
 
-def test_expired_principal_and_revoked_derived_token_invalidate_ticket():
+def test_expired_principal_and_revoked_derived_token_invalidate_ticket(tmp_path):
     store = LogTicketStore(60.0)
     expired = _principal(expires_at=time.time() - 5.0)
     t_exp, _ = store.mint(expired)
     assert store.resolve(t_exp) is None
 
-    derived_store = DerivedTokenStore()
-    policy = AuthPolicy(
-        anonymous_scope=parse_scope("discovery"),
-        derived_store=derived_store,
-    )
-    root = _principal(pid="tok_root", name="root", scope_expr="*")
-    _, spec = derived_store.derive(root, parse_scope("telemetry"), ttl_seconds=300.0)
-    derived_p = Principal(
-        id=spec.token_id,
-        name=spec.name,
-        kind="derived",
-        scope=spec.scope,
-        parent_id=spec.parent_id,
-        expires_at=spec.expires_at,
-    )
-    ticket, _ = store.mint(derived_p)
-    assert store.resolve(ticket, policy=policy) == derived_p
+    auth_db = AuthDB(tmp_path / "auth.db")
+    try:
+        policy = AuthPolicy(
+            anonymous_scope=parse_scope("discovery"),
+            auth_db=auth_db,
+        )
+        root = _principal(pid="tok_root", name="root", scope_expr="*")
+        _, spec = auth_db.derive(root, parse_scope("telemetry"), ttl_seconds=300.0)
+        derived_p = Principal(
+            id=spec.token_id,
+            name=spec.name,
+            kind="derived",
+            scope=spec.scope,
+            account_id=spec.account_id,
+            source="derived",
+            parent_id=spec.parent_id,
+            expires_at=spec.expires_at,
+        )
+        ticket, _ = store.mint(derived_p)
+        assert store.resolve(ticket, policy=policy) == derived_p
 
-    derived_store.revoke(spec.token_id)
-    assert store.resolve(ticket, policy=policy) is None
+        auth_db.revoke(spec.token_id)
+        assert store.resolve(ticket, policy=policy) is None
+    finally:
+        auth_db.close()
 
 
 def test_nonpositive_ticket_capacity_rejected():

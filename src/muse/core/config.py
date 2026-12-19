@@ -293,6 +293,10 @@ SETTINGS: list[Setting] = [
             "Seconds a dashboard SSE log-stream ticket stays valid.",
             minimum=0, minimum_exclusive=True),
     # --- auth ---
+    Setting("auth.db_path", "MUSE_AUTH_DB",
+            "opt_str", None, "auth",
+            "Path to the 0600 SQLite WAL auth database for accounts and tokens "
+            "(defaults to <catalog_dir>/auth.db)."),
     Setting("auth.tokens_file", "MUSE_AUTH_TOKENS_FILE",
             "opt_str", None, "auth",
             "Optional YAML policy file defining named endpoint sets and scoped Bearer tokens "

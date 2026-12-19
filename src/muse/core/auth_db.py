@@ -1,0 +1,774 @@
+"""Isolated ``0600`` SQLite WAL store for Muse accounts and bearer tokens.
+
+Stores account state and SHA-256 token hashes (never raw secrets) in
+``<catalog_dir>/auth.db`` (or ``auth.db_path`` / ``MUSE_AUTH_DB``).
+
+Design properties:
+- **0600 permissions**: the database file is created with ``O_CREAT`` mode
+  ``0o600``, and the database plus its ``-wal``/``-shm`` sidecars are tightened
+  to ``0o600`` on open and after every committed write transaction.
+- **WAL + BEGIN IMMEDIATE**: concurrent readers (HTTP gateway workers, CLI,
+  SSE ticket checks) never block writers, and multi-statement mutations
+  (account disable, recursive cascade revocation) serialize atomically via
+  reentrant ``BEGIN IMMEDIATE`` transactions.
+- **Durable delegation & cascade revocation**: derived tokens persist across
+  ``auto_reload_on_idle`` / server restarts, inherit their parent's
+  ``account_id``, and cascade-revoke transitively via a recursive CTE while
+  zeroing ``secret_sha256 = NULL``.
+- **Import-light**: stdlib + :mod:`muse.core.auth` only (never imports
+  ``fastapi``, ``httpx``, or ML packages).
+"""
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+import math
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import threading
+import time
+from typing import Any
+
+from muse.core.auth import (
+    Endpoint,
+    Principal,
+    ScopeExpr,
+    TokenSpec,
+    _normalize_sha256,
+    _presented_digest,
+    generate_token,
+    hash_token,
+    parse_scope,
+)
+
+AUTH_SCHEMA_VERSION = 1
+ROOT_ACCOUNT_ID = "root"
+
+_CONNECTION_PRAGMAS = (
+    "PRAGMA journal_mode=WAL",
+    "PRAGMA synchronous=NORMAL",
+    "PRAGMA busy_timeout=5000",
+    "PRAGMA foreign_keys=ON",
+)
+
+_AUTH_SCHEMA = """
+BEGIN IMMEDIATE;
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    disabled_at REAL
+);
+
+INSERT OR IGNORE INTO accounts (id, name, created_at, disabled_at)
+VALUES ('root', 'root', 0.0, NULL);
+
+CREATE TABLE IF NOT EXISTS tokens (
+    token_id      TEXT PRIMARY KEY,
+    account_id    TEXT NOT NULL REFERENCES accounts(id),
+    parent_id     TEXT,
+    name          TEXT NOT NULL,
+    scope         TEXT NOT NULL,
+    secret_sha256 TEXT UNIQUE,
+    source        TEXT NOT NULL,
+    created_at    REAL NOT NULL,
+    expires_at    REAL,
+    revoked_at    REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tokens_account ON tokens(account_id);
+CREATE INDEX IF NOT EXISTS idx_tokens_parent ON tokens(parent_id);
+
+PRAGMA user_version = 1;
+COMMIT;
+"""
+
+
+class AuthDBError(ValueError):
+    """Base error for :class:`AuthDB` mutations."""
+
+
+class AccountDisabledError(AuthDBError):
+    """Raised when issuing or deriving a token for a disabled account."""
+
+
+class TokenConflictError(AuthDBError):
+    """Raised when attempting to create a token with an existing ``token_id`` or digest."""
+
+
+def _chmod_private(path: Path) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _hydrate_token(
+    row: sqlite3.Row,
+    *,
+    named_sets: Mapping[str, Any] | None = None,
+) -> TokenSpec:
+    scope = parse_scope(str(row["scope"]), named_sets=named_sets)
+    return TokenSpec(
+        token_id=str(row["token_id"]),
+        name=str(row["name"]),
+        scope=scope,
+        secret_sha256=str(row["secret_sha256"] or ""),
+        source=str(row["source"]),
+        account_id=str(row["account_id"]),
+        parent_id=str(row["parent_id"]) if row["parent_id"] is not None else None,
+        created_at=float(row["created_at"]) if row["created_at"] is not None else None,
+        expires_at=float(row["expires_at"]) if row["expires_at"] is not None else None,
+    )
+
+
+class AuthDB:
+    """Dedicated ``0600`` SQLite WAL store for Muse accounts and bearer tokens."""
+
+    def __init__(self, db_path: str | Path, *, create: bool = True) -> None:
+        self.db_path = Path(db_path).expanduser()
+        self._lock = threading.RLock()
+        self._tx_depth = 0
+        self._conn: sqlite3.Connection | None = None
+        if create or self.db_path.exists():
+            self._open_locked(create=True)
+
+    def _ensure_private_modes(self) -> None:
+        if self.db_path.exists():
+            _chmod_private(self.db_path)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{self.db_path}{suffix}")
+            if sidecar.exists():
+                _chmod_private(sidecar)
+
+    def _open_locked(self, *, create: bool) -> sqlite3.Connection | None:
+        if self._conn is not None:
+            return self._conn
+        if not create and not self.db_path.exists():
+            return None
+
+        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not self.db_path.exists():
+            fd = os.open(str(self.db_path), os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+        _chmod_private(self.db_path)
+
+        conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            timeout=10.0,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            for pragma in _CONNECTION_PRAGMAS:
+                conn.execute(pragma)
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if version == 0:
+                conn.executescript(_AUTH_SCHEMA)
+            elif version != AUTH_SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Incompatible Muse auth.db schema version {version} "
+                    f"(expected {AUTH_SCHEMA_VERSION})"
+                )
+            self._conn = conn
+            self._ensure_private_modes()
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Reentrant serialized ``BEGIN IMMEDIATE`` write transaction."""
+        with self._lock:
+            conn = self._open_locked(create=True)
+            assert conn is not None
+            is_outer = self._tx_depth == 0
+            self._tx_depth += 1
+            started_tx = False
+            try:
+                if is_outer and not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                    started_tx = True
+                yield conn
+                if is_outer and (started_tx or conn.in_transaction):
+                    conn.commit()
+                    self._ensure_private_modes()
+            except BaseException:
+                if is_outer and (started_tx or conn.in_transaction):
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                raise
+            finally:
+                self._tx_depth -= 1
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    # --- Accounts ----------------------------------------------------------
+
+    def _ensure_account_locked(
+        self,
+        conn: sqlite3.Connection,
+        account_id: str,
+        *,
+        name: str | None = None,
+        now: float,
+    ) -> dict[str, Any]:
+        aid = account_id.strip()
+        if not aid:
+            raise AuthDBError("account_id must be non-empty")
+        row = conn.execute(
+            "SELECT id, name, created_at, disabled_at FROM accounts WHERE id = ?",
+            (aid,),
+        ).fetchone()
+        if row is None:
+            display = (name or aid).strip() or aid
+            conn.execute(
+                "INSERT INTO accounts (id, name, created_at, disabled_at) "
+                "VALUES (?, ?, ?, NULL)",
+                (aid, display, now),
+            )
+            return {
+                "id": aid,
+                "name": display,
+                "created_at": now,
+                "disabled_at": None,
+            }
+        if row["disabled_at"] is not None:
+            raise AccountDisabledError(f"Account {aid!r} is disabled")
+        return {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "created_at": float(row["created_at"]),
+            "disabled_at": None,
+        }
+
+    def ensure_account(
+        self,
+        account_id: str,
+        *,
+        name: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Create ``account_id`` if missing, or raise if it is disabled."""
+        current = time.time() if now is None else float(now)
+        with self.transaction() as conn:
+            return self._ensure_account_locked(conn, account_id, name=name, now=current)
+
+    def get_account(self, account_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._open_locked(create=False)
+            if conn is None:
+                return None
+            row = conn.execute(
+                "SELECT id, name, created_at, disabled_at FROM accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "created_at": float(row["created_at"]),
+            "disabled_at": float(row["disabled_at"]) if row["disabled_at"] is not None else None,
+        }
+
+    def list_accounts(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        """List accounts alongside active (non-revoked, non-expired) token counts."""
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            conn = self._open_locked(create=False)
+            if conn is None:
+                return []
+            rows = conn.execute(
+                """
+                SELECT a.id, a.name, a.created_at, a.disabled_at,
+                       COUNT(t.token_id) AS active_tokens
+                FROM accounts a
+                LEFT JOIN tokens t
+                  ON t.account_id = a.id
+                 AND t.revoked_at IS NULL
+                 AND a.disabled_at IS NULL
+                 AND t.secret_sha256 IS NOT NULL
+                 AND (t.expires_at IS NULL OR t.expires_at > ?)
+                GROUP BY a.id
+                ORDER BY a.id ASC
+                """,
+                (current,),
+            ).fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "name": str(r["name"]),
+                "created_at": float(r["created_at"]),
+                "disabled_at": float(r["disabled_at"]) if r["disabled_at"] is not None else None,
+                "active_tokens": int(r["active_tokens"]),
+            }
+            for r in rows
+        ]
+
+    def disable_account(
+        self,
+        account_id: str,
+        *,
+        now: float | None = None,
+    ) -> list[str]:
+        """Disable ``account_id`` and atomically revoke all its active tokens."""
+        aid = account_id.strip()
+        if aid == ROOT_ACCOUNT_ID:
+            raise AuthDBError("Cannot disable the root account")
+        current = time.time() if now is None else float(now)
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT disabled_at FROM accounts WHERE id = ?",
+                (aid,),
+            ).fetchone()
+            if row is None:
+                return []
+            conn.execute(
+                "UPDATE accounts SET disabled_at = ? WHERE id = ? AND disabled_at IS NULL",
+                (current, aid),
+            )
+            active_rows = conn.execute(
+                """
+                SELECT token_id FROM tokens
+                WHERE account_id = ? AND revoked_at IS NULL
+                ORDER BY created_at ASC, token_id ASC
+                """,
+                (aid,),
+            ).fetchall()
+            active_ids = [str(r["token_id"]) for r in active_rows]
+            if active_ids:
+                conn.execute(
+                    """
+                    UPDATE tokens
+                    SET secret_sha256 = NULL, revoked_at = ?
+                    WHERE account_id = ? AND revoked_at IS NULL
+                    """,
+                    (current, aid),
+                )
+            return active_ids
+
+    # --- Tokens ------------------------------------------------------------
+
+    def issue_token(
+        self,
+        *,
+        name: str,
+        scope: str | ScopeExpr,
+        account_id: str | None = None,
+        token_id: str | None = None,
+        parent_id: str | None = None,
+        raw_token: str | None = None,
+        secret_sha256: str | None = None,
+        source: str = "db",
+        created_at: float | None = None,
+        expires_at: float | None = None,
+        named_sets: Mapping[str, Any] | None = None,
+    ) -> tuple[str | None, TokenSpec]:
+        """Insert a new token (generating a fresh secret unless provided) under ``account_id``."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise AuthDBError("token name must be non-empty")
+
+        parsed_scope = (
+            scope if isinstance(scope, ScopeExpr)
+            else parse_scope(scope, named_sets=named_sets)
+        )
+
+        issued_raw: str | None = raw_token
+        if secret_sha256 is not None:
+            digest = _normalize_sha256(secret_sha256)
+            if digest is None:
+                raise AuthDBError("secret_sha256 must be a valid sha256:<64-hex> digest")
+        elif raw_token is not None:
+            if not raw_token:
+                raise AuthDBError("raw_token must be non-empty")
+            digest = hash_token(raw_token)
+        else:
+            issued_raw = generate_token(derived=(source == "derived"))
+            digest = hash_token(issued_raw)
+
+        current = time.time() if created_at is None else float(created_at)
+        tid = (token_id or f"tok_{secrets.token_hex(6)}").strip()
+        if not tid:
+            raise AuthDBError("token_id must be non-empty")
+        aid = (account_id or tid).strip()
+
+        with self.transaction() as conn:
+            if conn.execute(
+                "SELECT 1 FROM tokens WHERE token_id = ?", (tid,)
+            ).fetchone():
+                raise TokenConflictError(f"Token {tid!r} already exists")
+            self._ensure_account_locked(conn, aid, name=clean_name, now=current)
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO tokens (
+                        token_id, account_id, parent_id, name, scope,
+                        secret_sha256, source, created_at, expires_at, revoked_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        tid,
+                        aid,
+                        parent_id,
+                        clean_name,
+                        parsed_scope.raw,
+                        digest,
+                        source,
+                        current,
+                        expires_at,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise TokenConflictError(f"Duplicate token credential or id: {tid!r}") from exc
+
+        spec = TokenSpec(
+            token_id=tid,
+            name=clean_name,
+            scope=parsed_scope,
+            secret_sha256=digest,
+            source=source,
+            account_id=aid,
+            parent_id=parent_id,
+            created_at=current,
+            expires_at=expires_at,
+        )
+        return issued_raw, spec
+
+    def derive(
+        self,
+        parent: Principal,
+        requested_scope: ScopeExpr,
+        *,
+        name: str | None = None,
+        ttl_seconds: float = 3600.0,
+        max_ttl_seconds: float = 86400.0,
+        universe: Iterable[Endpoint] | None = None,
+        now: float | None = None,
+    ) -> tuple[str, TokenSpec]:
+        """Mint and persist an attenuated child token inheriting ``parent.account_id``.
+
+        - Effective scope is ``parent.scope & requested_scope`` (never escalates).
+        - Rejects empty resulting scope with ``ValueError("derived scope is empty")``.
+        - Caps ``expires_at`` by ``max_ttl_seconds`` and ``parent.expires_at``.
+        - Inherits ``parent.account_id`` (falling back to ``parent.id``).
+        - Returns ``(raw_token, spec)``; the raw token is never persisted.
+        """
+        if parent.kind == "invalid":
+            raise ValueError("cannot derive from an invalid principal")
+        if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive and finite")
+        if not math.isfinite(max_ttl_seconds) or max_ttl_seconds <= 0:
+            raise ValueError("max_ttl_seconds must be positive and finite")
+
+        current = time.time() if now is None else float(now)
+        if parent.expires_at is not None and current >= parent.expires_at:
+            raise ValueError("parent token is expired")
+
+        effective_scope = parent.scope & requested_scope
+        if effective_scope.is_empty(universe):
+            raise ValueError("derived scope is empty")
+
+        capped_ttl = min(float(ttl_seconds), float(max_ttl_seconds))
+        expires_at = current + capped_ttl
+        if parent.expires_at is not None:
+            expires_at = min(expires_at, parent.expires_at)
+
+        raw_token = generate_token(derived=True)
+        digest = hash_token(raw_token)
+        token_id = f"tok_{secrets.token_hex(6)}"
+        token_name = name.strip() if name and name.strip() else f"{parent.name}/{token_id}"
+        account_id = (parent.account_id or parent.id).strip()
+
+        with self.transaction() as conn:
+            if parent.kind == "derived" or parent.source in ("db", "derived"):
+                parent_row = conn.execute(
+                    """
+                    SELECT t.revoked_at, t.expires_at, a.disabled_at
+                    FROM tokens t
+                    JOIN accounts a ON a.id = t.account_id
+                    WHERE t.token_id = ?
+                    """,
+                    (parent.id,),
+                ).fetchone()
+                if (
+                    parent_row is None
+                    or parent_row["revoked_at"] is not None
+                    or parent_row["disabled_at"] is not None
+                    or (
+                        parent_row["expires_at"] is not None
+                        and current >= float(parent_row["expires_at"])
+                    )
+                ):
+                    raise ValueError("parent token is revoked or expired")
+
+            self._ensure_account_locked(conn, account_id, name=parent.name, now=current)
+            conn.execute(
+                """
+                INSERT INTO tokens (
+                    token_id, account_id, parent_id, name, scope,
+                    secret_sha256, source, created_at, expires_at, revoked_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'derived', ?, ?, NULL)
+                """,
+                (
+                    token_id,
+                    account_id,
+                    parent.id,
+                    token_name,
+                    effective_scope.raw,
+                    digest,
+                    current,
+                    expires_at,
+                ),
+            )
+
+        spec = TokenSpec(
+            token_id=token_id,
+            name=token_name,
+            scope=effective_scope,
+            secret_sha256=digest,
+            source="derived",
+            account_id=account_id,
+            parent_id=parent.id,
+            created_at=current,
+            expires_at=expires_at,
+        )
+        return raw_token, spec
+
+    def match(
+        self,
+        presented: str,
+        *,
+        now: float | None = None,
+        named_sets: Mapping[str, Any] | None = None,
+    ) -> TokenSpec | None:
+        """Identify an active, non-revoked, non-expired token from an enabled account."""
+        digest_bytes = _presented_digest(presented)
+        if digest_bytes is None:
+            return None
+        digest = digest_bytes.decode("utf-8")
+        current = time.time() if now is None else float(now)
+
+        with self._lock:
+            conn = self._open_locked(create=False)
+            if conn is None:
+                return None
+            row = conn.execute(
+                """
+                SELECT t.token_id, t.account_id, t.parent_id, t.name, t.scope,
+                       t.secret_sha256, t.source, t.created_at, t.expires_at
+                FROM tokens t
+                JOIN accounts a ON a.id = t.account_id
+                WHERE t.secret_sha256 = ?
+                  AND t.revoked_at IS NULL
+                  AND a.disabled_at IS NULL
+                """,
+                (digest,),
+            ).fetchone()
+
+        if row is None:
+            return None
+        stored = str(row["secret_sha256"] or "")
+        if not secrets.compare_digest(digest_bytes, stored.encode("utf-8")):
+            return None
+        if row["expires_at"] is not None and current >= float(row["expires_at"]):
+            return None
+        return _hydrate_token(row, named_sets=named_sets)
+
+    def get_token(
+        self,
+        token_id: str,
+        *,
+        include_inactive: bool = False,
+        now: float | None = None,
+        named_sets: Mapping[str, Any] | None = None,
+    ) -> TokenSpec | None:
+        """Fetch token metadata by ``token_id`` (active-only by default)."""
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            conn = self._open_locked(create=False)
+            if conn is None:
+                return None
+            if include_inactive:
+                row = conn.execute(
+                    """
+                    SELECT t.token_id, t.account_id, t.parent_id, t.name, t.scope,
+                           t.secret_sha256, t.source, t.created_at, t.expires_at
+                    FROM tokens t
+                    WHERE t.token_id = ?
+                    """,
+                    (token_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT t.token_id, t.account_id, t.parent_id, t.name, t.scope,
+                           t.secret_sha256, t.source, t.created_at, t.expires_at
+                    FROM tokens t
+                    JOIN accounts a ON a.id = t.account_id
+                    WHERE t.token_id = ?
+                      AND t.revoked_at IS NULL
+                      AND a.disabled_at IS NULL
+                      AND (t.expires_at IS NULL OR t.expires_at > ?)
+                    """,
+                    (token_id, current),
+                ).fetchone()
+        if row is None:
+            return None
+        return _hydrate_token(row, named_sets=named_sets)
+
+    def is_active(self, token_id: str, *, now: float | None = None) -> bool:
+        """Return ``True`` iff ``token_id`` exists, is unrevoked, unexpired, and its account is enabled."""
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            conn = self._open_locked(create=False)
+            if conn is None:
+                return False
+            row = conn.execute(
+                """
+                SELECT 1
+                FROM tokens t
+                JOIN accounts a ON a.id = t.account_id
+                WHERE t.token_id = ?
+                  AND t.revoked_at IS NULL
+                  AND a.disabled_at IS NULL
+                  AND (t.expires_at IS NULL OR t.expires_at > ?)
+                LIMIT 1
+                """,
+                (token_id, current),
+            ).fetchone()
+        return row is not None
+
+    def revoke(self, token_id: str, *, now: float | None = None) -> list[str]:
+        """Atomically revoke ``token_id`` and recursively cascade-revoke all descendants."""
+        current = time.time() if now is None else float(now)
+        with self.transaction() as conn:
+            rows = conn.execute(
+                """
+                WITH RECURSIVE tree(id) AS (
+                    SELECT token_id FROM tokens WHERE token_id = ?
+                    UNION ALL
+                    SELECT t.token_id FROM tokens t JOIN tree tr ON t.parent_id = tr.id
+                )
+                SELECT token_id FROM tokens
+                WHERE token_id IN (SELECT id FROM tree)
+                  AND revoked_at IS NULL
+                ORDER BY created_at ASC, token_id ASC
+                """,
+                (token_id,),
+            ).fetchall()
+            ids = [str(r["token_id"]) for r in rows]
+            if not ids:
+                return []
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"""
+                UPDATE tokens
+                SET secret_sha256 = NULL, revoked_at = ?
+                WHERE token_id IN ({placeholders})
+                """,
+                (current, *ids),
+            )
+            if token_id in ids:
+                return [token_id] + [tid for tid in ids if tid != token_id]
+            return ids
+
+    def list_active(
+        self,
+        *,
+        owner_id: str | None = None,
+        account_id: str | None = None,
+        include_all: bool = False,
+        now: float | None = None,
+        named_sets: Mapping[str, Any] | None = None,
+    ) -> list[TokenSpec]:
+        """List active non-expired tokens from enabled accounts.
+
+        - ``include_all=True`` (or neither ``owner_id`` nor ``account_id``):
+          returns all active DB tokens.
+        - ``owner_id``: returns ``owner_id`` (if in DB) and all its transitive
+          descendants (including when ``owner_id`` is an env/config/YAML token
+          whose children live in ``auth.db``).
+        - ``account_id``: filters to active tokens belonging to ``account_id``.
+        """
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            conn = self._open_locked(create=False)
+            if conn is None:
+                return []
+
+            if owner_id is not None and not include_all:
+                rows = conn.execute(
+                    """
+                    WITH RECURSIVE tree(id) AS (
+                        SELECT token_id FROM tokens WHERE token_id = ? OR parent_id = ?
+                        UNION ALL
+                        SELECT t.token_id FROM tokens t JOIN tree tr ON t.parent_id = tr.id
+                    )
+                    SELECT t.token_id, t.account_id, t.parent_id, t.name, t.scope,
+                           t.secret_sha256, t.source, t.created_at, t.expires_at
+                    FROM tokens t
+                    JOIN accounts a ON a.id = t.account_id
+                    WHERE t.token_id IN (SELECT id FROM tree)
+                      AND t.revoked_at IS NULL
+                      AND a.disabled_at IS NULL
+                      AND (t.expires_at IS NULL OR t.expires_at > ?)
+                    ORDER BY t.created_at ASC, t.token_id ASC
+                    """,
+                    (owner_id, owner_id, current),
+                ).fetchall()
+            elif account_id is not None and not include_all:
+                rows = conn.execute(
+                    """
+                    SELECT t.token_id, t.account_id, t.parent_id, t.name, t.scope,
+                           t.secret_sha256, t.source, t.created_at, t.expires_at
+                    FROM tokens t
+                    JOIN accounts a ON a.id = t.account_id
+                    WHERE t.account_id = ?
+                      AND t.revoked_at IS NULL
+                      AND a.disabled_at IS NULL
+                      AND (t.expires_at IS NULL OR t.expires_at > ?)
+                    ORDER BY t.created_at ASC, t.token_id ASC
+                    """,
+                    (account_id, current),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT t.token_id, t.account_id, t.parent_id, t.name, t.scope,
+                           t.secret_sha256, t.source, t.created_at, t.expires_at
+                    FROM tokens t
+                    JOIN accounts a ON a.id = t.account_id
+                    WHERE t.revoked_at IS NULL
+                      AND a.disabled_at IS NULL
+                      AND (t.expires_at IS NULL OR t.expires_at > ?)
+                    ORDER BY t.created_at ASC, t.token_id ASC
+                    """,
+                    (current,),
+                ).fetchall()
+
+        return [_hydrate_token(r, named_sets=named_sets) for r in rows]
+
+    def clear(self) -> None:
+        """Delete all tokens and non-root accounts (test seam)."""
+        with self._lock:
+            conn = self._open_locked(create=False)
+            if conn is None:
+                return
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM tokens")
+            conn.execute("DELETE FROM accounts WHERE id != ?", (ROOT_ACCOUNT_ID,))

@@ -247,6 +247,7 @@ operate independently. See the [workload comparison](benchmarks/2026-12-12-resid
 
 | key | env | default |
 |---|---|---|
+| `auth.db_path` | `MUSE_AUTH_DB` | null (-> catalog_dir/auth.db; 0600 SQLite WAL store) |
 | `auth.tokens_file` | `MUSE_AUTH_TOKENS_FILE` | null (-> catalog_dir/tokens.yaml; see [AUTH.md](AUTH.md)) |
 | `auth.token` | `MUSE_TOKEN` | null (set adds a universal `*` token; see [AUTH.md](AUTH.md)) |
 | `auth.anonymous_scope` | `MUSE_ANONYMOUS_SCOPE` | `none` (closed-by-default; set e.g. `discovery` for public docs) |

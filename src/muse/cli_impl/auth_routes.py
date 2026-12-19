@@ -64,6 +64,7 @@ def _endpoint_dict(ep: Endpoint) -> dict[str, Any]:
 def _principal_dict(principal: Principal) -> dict[str, Any]:
     return {
         "id": principal.id,
+        "account_id": principal.account_id,
         "name": principal.name,
         "kind": principal.kind,
         "scope": principal.scope.raw,
@@ -75,6 +76,7 @@ def _principal_dict(principal: Principal) -> dict[str, Any]:
 def _token_metadata_dict(spec: TokenSpec) -> dict[str, Any]:
     return {
         "token_id": spec.token_id,
+        "account_id": spec.account_id,
         "name": spec.name,
         "scope": spec.scope.raw,
         "source": spec.source,
@@ -154,7 +156,7 @@ def build_auth_router(
 
         universe = endpoint_universe()
         try:
-            raw_token, spec = policy.derived_store.derive(
+            raw_token, spec = policy.auth_db.derive(
                 principal,
                 requested_scope,
                 name=body.name,
@@ -171,6 +173,7 @@ def build_auth_router(
                 "object": "auth.token.derived",
                 "token": raw_token,
                 "token_id": spec.token_id,
+                "account_id": spec.account_id,
                 "name": spec.name,
                 "scope": spec.scope.raw,
                 "parent_id": spec.parent_id,
@@ -200,7 +203,11 @@ def build_auth_router(
         if principal.is_universal(universe):
             active_static = [s for s in policy.tokens if not s.is_expired()]
             _append_unique(active_static)
-            _append_unique(policy.derived_store.list_active(include_all=True))
+            _append_unique(
+                policy.auth_db.list_active(
+                    include_all=True, named_sets=policy.named_sets,
+                )
+            )
         else:
             own_static = [
                 s
@@ -208,7 +215,11 @@ def build_auth_router(
                 if s.token_id == principal.id and not s.is_expired()
             ]
             _append_unique(own_static)
-            _append_unique(policy.derived_store.list_active(owner_id=principal.id))
+            _append_unique(
+                policy.auth_db.list_active(
+                    owner_id=principal.id, named_sets=policy.named_sets,
+                )
+            )
 
         return JSONResponse(
             status_code=200,
@@ -236,19 +247,21 @@ def build_auth_router(
                 f"Static token {token_id!r} cannot be revoked via HTTP; edit tokens.yaml or environment configuration",
             )
 
-        active_all = policy.derived_store.list_active(include_all=True)
-        if not any(spec.token_id == token_id for spec in active_all):
+        target = policy.auth_db.get_token(token_id, named_sets=policy.named_sets)
+        if target is None:
             return error_response(
                 404,
                 "token_not_found",
-                f"Derived token {token_id!r} not found",
+                f"Token {token_id!r} not found",
             )
 
         universe = endpoint_universe()
         if not principal.is_universal(universe):
             owned_ids = {
                 spec.token_id
-                for spec in policy.derived_store.list_active(owner_id=principal.id)
+                for spec in policy.auth_db.list_active(
+                    owner_id=principal.id, named_sets=policy.named_sets,
+                )
             }
             if token_id not in owned_ids:
                 return error_response(
@@ -257,12 +270,12 @@ def build_auth_router(
                     f"Principal {principal.name!r} is not authorized to revoke token {token_id!r}",
                 )
 
-        revoked_ids = policy.derived_store.revoke(token_id)
+        revoked_ids = policy.auth_db.revoke(token_id)
         if not revoked_ids:
             return error_response(
                 404,
                 "token_not_found",
-                f"Derived token {token_id!r} not found",
+                f"Token {token_id!r} not found",
             )
 
         return JSONResponse(

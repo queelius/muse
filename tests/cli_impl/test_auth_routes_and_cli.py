@@ -23,7 +23,6 @@ from muse.core.auth import (
     TOKEN_PREFIX,
     UNIVERSAL,
     AuthPolicy,
-    DerivedTokenStore,
     Principal,
     TokenSpec,
     classify_endpoint,
@@ -33,6 +32,7 @@ from muse.core.auth import (
     parse_scope,
     reset_policy_cache,
 )
+from muse.core.auth_db import AuthDB
 
 
 def _make_static_spec(
@@ -75,16 +75,16 @@ def _make_test_app(
 
 
 @pytest.fixture
-def isolated_policy(monkeypatch: pytest.MonkeyPatch):
-    """Build an isolated AuthPolicy with static universal + scoped tokens and fresh store."""
-    monkeypatch.setenv("MUSE_ADMIN_TRUSTED_CIDRS", "")
+def isolated_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Build an isolated AuthPolicy with static universal + scoped tokens and fresh auth.db."""
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
     config.reset_config()
 
     admin_raw = "muse_test_admin_secret_0001"
     audio_raw = "muse_test_audio_secret_0002"
     image_raw = "muse_test_image_secret_0003"
 
-    store = DerivedTokenStore()
+    store = AuthDB(tmp_path / "auth.db")
     policy = AuthPolicy(
         anonymous_scope=parse_scope("discovery"),
         tokens=(
@@ -114,9 +114,9 @@ def isolated_policy(monkeypatch: pytest.MonkeyPatch):
             "tts_only": parse_scope("POST /v1/audio/speech"),
             "readonly_discovery": parse_scope("discovery & GET"),
         },
-        derived_store=store,
+        auth_db=store,
     )
-    return {
+    yield {
         "policy": policy,
         "client": _make_test_app(policy),
         "admin_raw": admin_raw,
@@ -124,6 +124,7 @@ def isolated_policy(monkeypatch: pytest.MonkeyPatch):
         "image_raw": image_raw,
         "store": store,
     }
+    store.close()
 
 
 def _bearer(secret: str) -> dict[str, str]:
@@ -145,6 +146,7 @@ class TestAuthWhoami:
         assert body["universal"] is True
         assert body["principal"] == {
             "id": "tok_admin000001",
+            "account_id": "tok_admin000001",
             "name": "admin",
             "kind": "token",
             "scope": "*",
@@ -435,6 +437,7 @@ class TestAuthListTokens:
         for item in admin_data["data"]:
             assert set(item.keys()) == {
                 "token_id",
+                "account_id",
                 "name",
                 "scope",
                 "source",
@@ -598,16 +601,17 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Point catalog dir to tmp_path and clear auth env vars."""
     for var in (
         "MUSE_TOKEN",
-        "MUSE_ADMIN_TOKEN",
-        "MUSE_INFERENCE_TOKEN",
-        "MUSE_TOKENS_FILE",
-        "MUSE_ADMIN_TRUSTED_CIDRS",
+        "MUSE_ANONYMOUS_SCOPE",
+        "MUSE_AUTH_DB",
+        "MUSE_AUTH_TOKENS_FILE",
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
     config.reset_config()
     reset_policy_cache()
-    return tmp_path
+    yield tmp_path
+    config.reset_config()
+    reset_policy_cache()
 
 
 class TestAuthCli:
@@ -762,11 +766,24 @@ class TestAuthCli:
         app = build_auth_app()
         res = runner.invoke(
             app,
-            ["mint", "--name", "speech-client", "--scope", "POST /v1/audio/speech", "--write", "--json"],
+            [
+                "mint",
+                "--name",
+                "speech-client",
+                "--account",
+                "acct_speech",
+                "--scope",
+                "POST /v1/audio/speech",
+                "--write",
+                "--json",
+            ],
         )
         assert res.exit_code == 0, res.output
         minted = json.loads(res.stdout)
-        assert minted["written_to"] == str(isolated_env / "tokens.yaml")
+        db_path = isolated_env / "auth.db"
+        assert minted["written_to"] == str(db_path)
+        assert minted["account_id"] == "acct_speech"
+        assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
 
         policy = load_policy()
         decision_ok = policy.authorize(
@@ -775,6 +792,7 @@ class TestAuthCli:
         )
         assert decision_ok.allowed is True
         assert decision_ok.principal.name == "speech-client"
+        assert decision_ok.principal.account_id == "acct_speech"
 
         decision_no = policy.authorize(
             classify_endpoint("GET", "/v1/admin/jobs"),

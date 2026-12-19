@@ -3,17 +3,19 @@
 Models every Muse HTTP endpoint as an element of a finite universe ``U``
 (combining static discovery/telemetry/batches/auth/admin routes with every
 modality route discovered via AST from :func:`muse.core.discovery.modality_routes`).
-Every token, anonymous caller, and trusted-LAN peer carries a :class:`ScopeExpr`
-representing an exact Boolean subset of ``U`` built with union (``|``),
-intersection (``&``), difference (``-``), and complement (``~`` / ``!``).
+Every token and anonymous caller carries a :class:`ScopeExpr` representing an
+exact Boolean subset of ``U`` built with union (``|``), intersection (``&``),
+difference (``-``), and complement (``~`` / ``!``).
 
 Because scope atoms name only finite subsets of ``U`` (``*``, ``none``, groups,
 HTTP methods, ``modality:<glob>``, and exact route templates from ``U``), every
 :class:`ScopeExpr` evaluates to an exact ``frozenset[Endpoint]``.
 
-Attenuated child tokens (:class:`DerivedTokenStore`) are pure intersections
-``parent.scope & requested_scope`` with expiry capped by the parent, making
-privilege escalation mathematically impossible.
+Durable accounts, minted tokens, and attenuated child tokens live in an
+isolated ``0600`` SQLite WAL database (:class:`muse.core.auth_db.AuthDB`).
+Derived tokens are pure intersections ``parent.scope & requested_scope`` with
+inherited ``account_id`` and expiry capped by the parent, making privilege
+escalation mathematically impossible.
 
 Import-light by design: stdlib + ``yaml`` + ``muse.core.{config,discovery,securefs}``
 only. Never imports ``fastapi``, ``httpx``, ``torch``, or any ML library.
@@ -32,13 +34,16 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from muse.admin.spec import ADMIN_OPS
 from muse.core import config, securefs
 from muse.core.discovery import modality_routes
+
+if TYPE_CHECKING:
+    from muse.core.auth_db import AuthDB
 
 logger = logging.getLogger("muse.auth")
 
@@ -991,7 +996,7 @@ def _stable_token_id(secret_sha256: str) -> str:
     return f"tok_{digest[:12]}"
 
 
-# --- Principals, TokenSpec & DerivedTokenStore -----------------------------
+# --- Principals & TokenSpec ------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -1002,10 +1007,15 @@ class TokenSpec:
     name: str
     scope: ScopeExpr
     secret_sha256: str
-    source: str  # "env" | "config" | "file" | "derived"
+    source: str  # "env" | "config" | "file" | "db" | "derived"
+    account_id: str | None = None
     parent_id: str | None = None
     created_at: float | None = None
     expires_at: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.account_id:
+            object.__setattr__(self, "account_id", self.token_id)
 
     def is_expired(self, *, now: float | None = None) -> bool:
         if self.expires_at is None:
@@ -1016,14 +1026,20 @@ class TokenSpec:
 
 @dataclass(frozen=True)
 class Principal:
-    """Authenticated (or anonymous / trusted / invalid) caller identity."""
+    """Authenticated (or anonymous / invalid) caller identity."""
 
     id: str
     name: str
-    kind: str  # "anonymous" | "trusted" | "token" | "derived" | "invalid"
+    kind: str  # "anonymous" | "token" | "derived" | "invalid"
     scope: ScopeExpr
+    account_id: str | None = None
+    source: str | None = None
     parent_id: str | None = None
     expires_at: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.account_id:
+            object.__setattr__(self, "account_id", self.id)
 
     def allows(self, endpoint: Endpoint) -> bool:
         """Whether this caller may invoke ``endpoint``."""
@@ -1031,176 +1047,6 @@ class Principal:
 
     def is_universal(self, universe: Iterable[Endpoint] | None = None) -> bool:
         return self.scope.is_universal(universe)
-
-
-class DerivedTokenStore:
-    """Thread-safe in-memory store for attenuated runtime-derived child tokens."""
-
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._tokens: dict[str, TokenSpec] = {}
-
-    def _prune_unlocked(self, now: float) -> None:
-        expired = [
-            tid for tid, spec in self._tokens.items()
-            if spec.expires_at is not None and now >= spec.expires_at
-        ]
-        for tid in expired:
-            del self._tokens[tid]
-
-    def derive(
-        self,
-        parent: Principal,
-        requested_scope: ScopeExpr,
-        *,
-        name: str | None = None,
-        ttl_seconds: float = 3600.0,
-        max_ttl_seconds: float = 86400.0,
-        universe: Iterable[Endpoint] | None = None,
-        now: float | None = None,
-    ) -> tuple[str, TokenSpec]:
-        """Mint a child token with ``effective_scope = parent.scope & requested_scope``.
-
-        - Mathematically cannot escalate beyond ``parent.scope``.
-        - Rejects empty resulting scope with ``ValueError("derived scope is empty")``.
-        - Caps ``expires_at`` by both ``max_ttl_seconds`` and ``parent.expires_at``.
-        - Returns ``(raw_token, spec)``; the raw token is never stored.
-        """
-        if parent.kind == "invalid":
-            raise ValueError("cannot derive from an invalid principal")
-        if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
-            raise ValueError("ttl_seconds must be positive and finite")
-        if not math.isfinite(max_ttl_seconds) or max_ttl_seconds <= 0:
-            raise ValueError("max_ttl_seconds must be positive and finite")
-
-        current = time.time() if now is None else float(now)
-        if parent.expires_at is not None and current >= parent.expires_at:
-            raise ValueError("parent token is expired")
-
-        effective_scope = parent.scope & requested_scope
-        if effective_scope.is_empty(universe):
-            raise ValueError("derived scope is empty")
-
-        capped_ttl = min(float(ttl_seconds), float(max_ttl_seconds))
-        expires_at = current + capped_ttl
-        if parent.expires_at is not None:
-            expires_at = min(expires_at, parent.expires_at)
-
-        raw_token = generate_token(derived=True)
-        digest = hash_token(raw_token)
-        token_id = f"tok_{secrets.token_hex(6)}"
-        token_name = name.strip() if name and name.strip() else f"{parent.name}/{token_id}"
-
-        spec = TokenSpec(
-            token_id=token_id,
-            name=token_name,
-            scope=effective_scope,
-            secret_sha256=digest,
-            source="derived",
-            parent_id=parent.id,
-            created_at=current,
-            expires_at=expires_at,
-        )
-        with self._lock:
-            self._prune_unlocked(current)
-            self._tokens[token_id] = spec
-        return raw_token, spec
-
-    def match(
-        self,
-        presented: str,
-        *,
-        now: float | None = None,
-    ) -> TokenSpec | None:
-        """Constant-time scan over active non-expired derived tokens.
-
-        The presented credential is hashed once; every live token's digest is
-        then compared with no early exit.
-        """
-        current = time.time() if now is None else float(now)
-        with self._lock:
-            self._prune_unlocked(current)
-            snapshot = tuple(self._tokens.values())
-
-        digest = _presented_digest(presented)
-        if digest is None:
-            return None
-        matched: TokenSpec | None = None
-        for spec in snapshot:
-            # Derived digests are written by `derive` and already normalized.
-            if secrets.compare_digest(digest, spec.secret_sha256.encode("utf-8")):
-                matched = spec
-        return matched
-
-    def revoke(self, token_id: str) -> list[str]:
-        """Revoke ``token_id`` and recursively revoke every descendant."""
-        with self._lock:
-            revoked: list[str] = []
-            seen: set[str] = set()
-            queue: list[str] = [token_id]
-
-            if token_id in self._tokens:
-                revoked.append(token_id)
-                seen.add(token_id)
-
-            while queue:
-                current_id = queue.pop(0)
-                for tid, spec in list(self._tokens.items()):
-                    if spec.parent_id == current_id and tid not in seen:
-                        seen.add(tid)
-                        revoked.append(tid)
-                        queue.append(tid)
-
-            for tid in revoked:
-                self._tokens.pop(tid, None)
-            return revoked
-
-    def list_active(
-        self,
-        *,
-        owner_id: str | None = None,
-        include_all: bool = False,
-        now: float | None = None,
-    ) -> list[TokenSpec]:
-        """List active non-expired derived tokens, optionally filtered to ``owner_id``'s tree."""
-        current = time.time() if now is None else float(now)
-        with self._lock:
-            self._prune_unlocked(current)
-            snapshot = list(self._tokens.values())
-
-        if include_all or owner_id is None:
-            return snapshot
-
-        # Collect owner_id itself (if present) and all transitive descendants.
-        by_parent: dict[str | None, list[TokenSpec]] = {}
-        by_id: dict[str, TokenSpec] = {}
-        for spec in snapshot:
-            by_id[spec.token_id] = spec
-            by_parent.setdefault(spec.parent_id, []).append(spec)
-
-        owned_ids: set[str] = set()
-        queue: list[str] = [owner_id]
-        if owner_id in by_id:
-            owned_ids.add(owner_id)
-        while queue:
-            cur = queue.pop(0)
-            for child in by_parent.get(cur, ()):
-                if child.token_id not in owned_ids:
-                    owned_ids.add(child.token_id)
-                    queue.append(child.token_id)
-
-        return [spec for spec in snapshot if spec.token_id in owned_ids]
-
-    def is_active(self, token_id: str, *, now: float | None = None) -> bool:
-        """Return ``True`` iff derived ``token_id`` exists and has not expired."""
-        current = time.time() if now is None else float(now)
-        with self._lock:
-            self._prune_unlocked(current)
-            return token_id in self._tokens
-
-    def clear(self) -> None:
-        with self._lock:
-            self._tokens.clear()
 
 
 # --- AuthPolicy & AuthDecision ---------------------------------------------
@@ -1226,13 +1072,13 @@ class AuthPolicy:
         anonymous_scope: ScopeExpr,
         tokens: Sequence[TokenSpec] = (),
         named_sets: Mapping[str, ScopeExpr] | None = None,
-        derived_store: DerivedTokenStore | None = None,
+        auth_db: AuthDB | None = None,
     ) -> None:
         self.anonymous_scope = anonymous_scope
         self.tokens: tuple[TokenSpec, ...] = tuple(tokens)
         self.named_sets: dict[str, ScopeExpr] = dict(named_sets or {})
-        self.derived_store: DerivedTokenStore = (
-            derived_store if derived_store is not None else get_derived_store()
+        self.auth_db: AuthDB = (
+            auth_db if auth_db is not None else get_auth_db()
         )
         # Each static token beside its digest as compared, normalized once
         # here rather than on every request.
@@ -1265,7 +1111,9 @@ class AuthPolicy:
                 if secrets.compare_digest(digest, stored):
                     if not spec.is_expired(now=current):
                         matched_static = spec
-            matched_derived = self.derived_store.match(presented, now=current)
+            matched_db = self.auth_db.match(
+                presented, now=current, named_sets=self.named_sets,
+            )
 
             if matched_static is not None:
                 return Principal(
@@ -1273,23 +1121,28 @@ class AuthPolicy:
                     name=matched_static.name,
                     kind="token",
                     scope=matched_static.scope,
+                    account_id=matched_static.account_id,
+                    source=matched_static.source,
                     parent_id=matched_static.parent_id,
                     expires_at=matched_static.expires_at,
                 )
-            if matched_derived is not None:
+            if matched_db is not None:
                 return Principal(
-                    id=matched_derived.token_id,
-                    name=matched_derived.name,
-                    kind="derived",
-                    scope=matched_derived.scope,
-                    parent_id=matched_derived.parent_id,
-                    expires_at=matched_derived.expires_at,
+                    id=matched_db.token_id,
+                    name=matched_db.name,
+                    kind="derived" if matched_db.source == "derived" else "token",
+                    scope=matched_db.scope,
+                    account_id=matched_db.account_id,
+                    source=matched_db.source,
+                    parent_id=matched_db.parent_id,
+                    expires_at=matched_db.expires_at,
                 )
             return Principal(
                 id="invalid",
                 name="invalid",
                 kind="invalid",
                 scope=EMPTY,
+                account_id="invalid",
             )
 
         return Principal(
@@ -1297,6 +1150,7 @@ class AuthPolicy:
             name="anonymous",
             kind="anonymous",
             scope=self.anonymous_scope,
+            account_id="anonymous",
         )
 
     def any_token_allows(
@@ -1305,12 +1159,14 @@ class AuthPolicy:
         *,
         now: float | None = None,
     ) -> bool:
-        """Return ``True`` if at least one active static or derived token grants ``endpoint``."""
+        """Return ``True`` if at least one active static or DB token grants ``endpoint``."""
         current = time.time() if now is None else float(now)
         for spec in self.tokens:
             if not spec.is_expired(now=current) and spec.scope.matches(endpoint):
                 return True
-        for spec in self.derived_store.list_active(include_all=True, now=current):
+        for spec in self.auth_db.list_active(
+            include_all=True, now=current, named_sets=self.named_sets,
+        ):
             if spec.scope.matches(endpoint):
                 return True
         return False
@@ -1332,7 +1188,7 @@ class AuthPolicy:
                 code=None,
                 message=None,
             )
-        # Authenticated caller (valid static or derived token) whose scope
+        # Authenticated caller (valid static or DB/derived token) whose scope
         # excludes this endpoint.
         if principal.kind in ("token", "derived"):
             return AuthDecision(
@@ -1345,7 +1201,7 @@ class AuthPolicy:
                     f"{endpoint.method} {endpoint.path}"
                 ),
             )
-        # Closed-by-default: when neither anonymous nor any configured/derived
+        # Closed-by-default: when neither anonymous nor any configured/DB
         # token can unlock this endpoint, surface 503 even if an unauthenticated
         # caller sent an unrecognized Bearer header.
         if (
@@ -1360,7 +1216,7 @@ class AuthPolicy:
                     code="admin_disabled",
                     message=(
                         "Admin endpoints require a token "
-                        "(MUSE_TOKEN, auth.token, or tokens.yaml)"
+                        "(MUSE_TOKEN, auth.token, or auth.db)"
                     ),
                 )
             if endpoint.group == "telemetry":
@@ -1371,7 +1227,7 @@ class AuthPolicy:
                     code="dashboard_closed",
                     message=(
                         "Telemetry endpoints require a token "
-                        "(MUSE_TOKEN, auth.token, or tokens.yaml)"
+                        "(MUSE_TOKEN, auth.token, or auth.db)"
                     ),
                 )
             return AuthDecision(
@@ -1413,26 +1269,54 @@ class AuthPolicy:
         )
 
 
-# --- Policy loading & tokens.yaml persistence ------------------------------
+# --- Policy loading, auth.db & optional tokens.yaml persistence ------------
 
-_DEFAULT_DERIVED_STORE = DerivedTokenStore()
+_AUTH_DB_CACHE_LOCK = threading.RLock()
+_AUTH_DB_CACHE: dict[str, AuthDB] = {}
 _TOKENS_FILE_CACHE_LOCK = threading.RLock()
 _TOKENS_FILE_CACHE: dict[str, tuple[tuple | None, dict[str, Any]]] = {}
 # The last policy built and everything it was built from: (inputs, policy).
 _POLICY_CACHE: tuple[tuple, AuthPolicy] | None = None
 
 
-def get_derived_store() -> DerivedTokenStore:
-    """Return the process-wide default :class:`DerivedTokenStore`."""
-    return _DEFAULT_DERIVED_STORE
+def _resolve_auth_db_path() -> Path:
+    raw = config.get("auth.db_path")
+    if raw and str(raw).strip():
+        return Path(str(raw).strip()).expanduser()
+    catalog_dir = Path(config.get("paths.catalog_dir")).expanduser()
+    return catalog_dir / "auth.db"
+
+
+def get_auth_db(*, db_path: str | Path | None = None, create: bool = False) -> AuthDB:
+    """Return the process-cached :class:`AuthDB` for ``db_path`` (or configured path)."""
+    from muse.core.auth_db import AuthDB
+
+    target = Path(db_path).expanduser() if db_path is not None else _resolve_auth_db_path()
+    key = str(target)
+    with _AUTH_DB_CACHE_LOCK:
+        db = _AUTH_DB_CACHE.get(key)
+        if db is None:
+            db = AuthDB(target, create=create)
+            _AUTH_DB_CACHE[key] = db
+        elif create:
+            with db._lock:
+                db._open_locked(create=True)
+        return db
 
 
 def reset_policy_cache() -> None:
-    """Clear the ``tokens.yaml`` identity cache and the built policy (test seam)."""
+    """Clear the ``tokens.yaml`` cache, built policy cache, and close cached ``AuthDB`` handles."""
     global _POLICY_CACHE
     with _TOKENS_FILE_CACHE_LOCK:
         _TOKENS_FILE_CACHE.clear()
         _POLICY_CACHE = None
+    with _AUTH_DB_CACHE_LOCK:
+        for db in _AUTH_DB_CACHE.values():
+            try:
+                db.close()
+            except Exception:
+                pass
+        _AUTH_DB_CACHE.clear()
 
 
 def _resolve_tokens_file_path() -> Path:
@@ -1517,26 +1401,26 @@ def _tokens_file_identity(path: Path) -> tuple | None:
         return None
 
 
-def load_policy(*, derived_store: DerivedTokenStore | None = None) -> AuthPolicy:
-    """The active :class:`AuthPolicy` from env, config, and ``tokens.yaml``.
+def load_policy(*, auth_db: AuthDB | None = None) -> AuthPolicy:
+    """The active :class:`AuthPolicy` from env, config, ``auth.db``, and optional ``tokens.yaml``.
 
     Called on every request, so the built policy is reused until one of its
-    inputs changes: the tokens file's identity, ``auth.token``, or
-    ``auth.anonymous_scope``. Token settings are compared by digest. A
-    policy that fails to build is never cached, so the error repeats until
-    the file is fixed.
+    inputs changes: the tokens file's identity, ``auth.token``,
+    ``auth.anonymous_scope``, or the bound :class:`AuthDB` instance.
+    Token settings are compared by digest. A policy that fails to build is
+    never cached, so the error repeats until the file is fixed.
     """
     global _POLICY_CACHE
     tokens_path = _resolve_tokens_file_path()
     muse_token = (config.get("auth.token") or "").strip()
     anonymous_raw = (config.get("auth.anonymous_scope") or "none").strip()
-    store = derived_store if derived_store is not None else get_derived_store()
+    db = auth_db if auth_db is not None else get_auth_db()
     inputs = (
         str(tokens_path),
         _tokens_file_identity(tokens_path),
         hash_token(muse_token) if muse_token else None,
         anonymous_raw,
-        id(store),
+        id(db),
     )
     cached = _POLICY_CACHE
     if cached is not None and cached[0] == inputs:
@@ -1545,7 +1429,7 @@ def load_policy(*, derived_store: DerivedTokenStore | None = None) -> AuthPolicy
         tokens_path,
         muse_token=muse_token,
         anonymous_raw=anonymous_raw,
-        derived_store=store,
+        auth_db=db,
     )
     _POLICY_CACHE = (inputs, policy)
     return policy
@@ -1556,7 +1440,7 @@ def _build_policy(
     *,
     muse_token: str,
     anonymous_raw: str,
-    derived_store: DerivedTokenStore,
+    auth_db: AuthDB,
 ) -> AuthPolicy:
     file_data = _load_tokens_yaml_cached(tokens_path)
 
@@ -1573,7 +1457,7 @@ def _build_policy(
 
     tokens: list[TokenSpec] = []
 
-    # 1. MUSE_TOKEN / auth.token -> universal * token
+    # 1. MUSE_TOKEN / auth.token -> universal * bootstrap root token
     if muse_token:
         digest = hash_token(muse_token)
         tokens.append(
@@ -1583,10 +1467,11 @@ def _build_policy(
                 scope=UNIVERSAL,
                 secret_sha256=digest,
                 source=_config_source_label("auth.token"),
+                account_id="root",
             )
         )
 
-    # 2. tokens.yaml entries
+    # 2. Optional tokens.yaml entries
     raw_tokens = file_data.get("tokens")
     if raw_tokens is not None:
         if not isinstance(raw_tokens, list):
@@ -1623,6 +1508,8 @@ def _build_policy(
             scope = parse_scope(entry["scope"], named_sets=raw_sets)
             token_name = str(entry.get("name") or entry.get("id") or f"token-{idx}").strip()
             token_id = str(entry["id"]).strip() if entry.get("id") else _stable_token_id(digest)
+            raw_acct = entry.get("account_id") or entry.get("account")
+            account_id = str(raw_acct).strip() if raw_acct else token_id
             expires_at = _parse_timestamp(entry.get("expires_at"))
             created_at = _parse_timestamp(entry.get("created_at"))
             tokens.append(
@@ -1632,6 +1519,7 @@ def _build_policy(
                     scope=scope,
                     secret_sha256=digest,
                     source="file",
+                    account_id=account_id,
                     created_at=created_at,
                     expires_at=expires_at,
                 )
@@ -1647,7 +1535,7 @@ def _build_policy(
         anonymous_scope=anonymous_scope,
         tokens=tokens,
         named_sets=named_sets,
-        derived_store=derived_store,
+        auth_db=auth_db,
     )
 
 

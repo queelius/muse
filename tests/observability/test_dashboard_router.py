@@ -578,12 +578,12 @@ def test_sse_log_ticket_cannot_escalate_beyond_minting_principal_scope(tmp_path,
     import yaml
 
     from muse.core.auth import (
-        DerivedTokenStore,
         hash_token,
         load_policy,
         parse_scope,
         reset_policy_cache,
     )
+    from muse.core.auth_db import AuthDB
     from muse.core.auth_middleware import AuthAdmissionMiddleware, make_admission_check
 
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
@@ -613,6 +613,7 @@ def test_sse_log_ticket_cannot_escalate_beyond_minting_principal_scope(tmp_path,
     router = build_dashboard_router(state)
     app.add_middleware(AuthAdmissionMiddleware, tickets=router.tickets)
     app.include_router(router)
+    auth_db = AuthDB(tmp_path / "auth.db")
     try:
         with TestClient(app) as client:
             r_mint = client.post(
@@ -628,10 +629,9 @@ def test_sse_log_ticket_cannot_escalate_beyond_minting_principal_scope(tmp_path,
             assert r_sse.json()["error"]["code"] == "insufficient_scope"
 
         # Derived telemetry token: ticket works while active, rejected once revoked.
-        derived_store = DerivedTokenStore()
-        policy = load_policy(derived_store=derived_store)
+        policy = load_policy(auth_db=auth_db)
         root_p = policy.authenticate("Bearer root-secret")
-        _, derived_spec = derived_store.derive(root_p, parse_scope("telemetry"))
+        _, derived_spec = auth_db.derive(root_p, parse_scope("telemetry"))
         from muse.core.auth import Principal
 
         dp = Principal(
@@ -639,6 +639,8 @@ def test_sse_log_ticket_cannot_escalate_beyond_minting_principal_scope(tmp_path,
             name=derived_spec.name,
             kind="derived",
             scope=derived_spec.scope,
+            account_id=derived_spec.account_id,
+            source="derived",
             parent_id=derived_spec.parent_id,
             expires_at=derived_spec.expires_at,
         )
@@ -656,11 +658,12 @@ def test_sse_log_ticket_cannot_escalate_beyond_minting_principal_scope(tmp_path,
         }
         assert admission(scope) is None
 
-        derived_store.revoke(derived_spec.token_id)
+        auth_db.revoke(derived_spec.token_id)
         rejected = admission(dict(scope))
         assert rejected is not None
         assert rejected.status_code == 401
     finally:
+        auth_db.close()
         reset_policy_cache()
         state.telemetry_store.close()
 

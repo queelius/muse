@@ -16,14 +16,13 @@ from muse.core.auth import (
     EMPTY,
     TOKEN_PREFIX,
     UNIVERSAL,
-    DerivedTokenStore,
     Endpoint,
     Principal,
     ScopeSyntaxError,
     classify_endpoint,
     endpoint_universe,
     generate_token,
-    get_derived_store,
+    get_auth_db,
     hash_token,
     load_policy,
     parse_scope,
@@ -31,18 +30,18 @@ from muse.core.auth import (
     verify_secret,
     write_token_entry,
 )
+from muse.core.auth_db import AuthDB
 from muse.core.discovery import modality_discovery
 
 
 @pytest.fixture(autouse=True)
 def _clean_auth_and_config(monkeypatch, tmp_path):
-    """Isolate config, env vars, policy cache, and default derived store per test."""
+    """Isolate config, env vars, policy cache, and auth.db per test."""
     for env_key in (
         "MUSE_TOKEN",
-        "MUSE_ADMIN_TOKEN",
-        "MUSE_INFERENCE_TOKEN",
-        "MUSE_TELEMETRY_REQUIRE_AUTH",
-        "MUSE_TOKENS_FILE",
+        "MUSE_ANONYMOUS_SCOPE",
+        "MUSE_AUTH_DB",
+        "MUSE_AUTH_TOKENS_FILE",
         "MUSE_CATALOG_DIR",
         "MUSE_CONFIG",
     ):
@@ -50,11 +49,9 @@ def _clean_auth_and_config(monkeypatch, tmp_path):
     monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
     config.reset_config()
     reset_policy_cache()
-    get_derived_store().clear()
     yield
     config.reset_config()
     reset_policy_cache()
-    get_derived_store().clear()
 
 
 # --- 1. Lazy-import hygiene ------------------------------------------------
@@ -512,17 +509,18 @@ class TestTokenCrypto:
         assert not verify_secret(non_ascii, secret_sha256=digest)
 
 
-# --- 5. DerivedTokenStore attenuation, expiry & recursive revocation -------
+# --- 5. AuthDB derived-token attenuation, expiry & recursive revocation ----
 
 
-class TestDerivedTokenStore:
-    def test_attenuation_cannot_escalate_and_rejects_empty(self):
-        store = DerivedTokenStore()
+class TestDerivedTokensInAuthDB:
+    def test_attenuation_cannot_escalate_and_rejects_empty(self, tmp_path):
+        store = AuthDB(tmp_path / "auth.db")
         parent = Principal(
             id="tok_parent",
             name="voice-parent",
             kind="token",
             scope=parse_scope("modality:audio/speech"),
+            account_id="acct_voice",
         )
 
         # Requesting '*' or 'admin | modality:audio/speech' attenuates to parent.scope!
@@ -535,6 +533,7 @@ class TestDerivedTokenStore:
         )
         assert raw_child.startswith(DERIVED_PREFIX)
         assert spec.parent_id == "tok_parent"
+        assert spec.account_id == "acct_voice"
         assert spec.source == "derived"
         assert spec.secret_sha256 == hash_token(raw_child)
         assert spec.scope.is_subset_of(parent.scope)
@@ -548,9 +547,10 @@ class TestDerivedTokenStore:
 
         # Raw secret is never stored on TokenSpec
         assert raw_child not in repr(spec)
+        store.close()
 
-    def test_ttl_capping_and_expiry_pruning(self):
-        store = DerivedTokenStore()
+    def test_ttl_capping_and_expiry_pruning(self, tmp_path):
+        store = AuthDB(tmp_path / "auth.db")
         parent = Principal(
             id="tok_p",
             name="p",
@@ -591,16 +591,25 @@ class TestDerivedTokenStore:
         # Non-positive TTL rejected
         with pytest.raises(ValueError, match="positive"):
             store.derive(parent, parse_scope("discovery"), ttl_seconds=0, now=1000.0)
+        store.close()
 
-    def test_recursive_revocation_and_owner_listing(self):
-        store = DerivedTokenStore()
-        root = Principal(id="tok_root", name="root", kind="token", scope=UNIVERSAL)
+    def test_recursive_revocation_and_owner_listing(self, tmp_path):
+        store = AuthDB(tmp_path / "auth.db")
+        root = Principal(
+            id="tok_root", name="root", kind="token", scope=UNIVERSAL, account_id="root",
+        )
 
         raw_a, spec_a = store.derive(root, parse_scope("inference | batches"), name="a", now=100.0)
-        p_a = Principal(id=spec_a.token_id, name=spec_a.name, kind="derived", scope=spec_a.scope, parent_id=spec_a.parent_id)
+        p_a = Principal(
+            id=spec_a.token_id, name=spec_a.name, kind="derived", scope=spec_a.scope,
+            account_id=spec_a.account_id, source="derived", parent_id=spec_a.parent_id,
+        )
 
         raw_b, spec_b = store.derive(p_a, parse_scope("inference"), name="b", now=100.0)
-        p_b = Principal(id=spec_b.token_id, name=spec_b.name, kind="derived", scope=spec_b.scope, parent_id=spec_b.parent_id)
+        p_b = Principal(
+            id=spec_b.token_id, name=spec_b.name, kind="derived", scope=spec_b.scope,
+            account_id=spec_b.account_id, source="derived", parent_id=spec_b.parent_id,
+        )
 
         raw_c, spec_c = store.derive(p_b, parse_scope("modality:audio/*"), name="c", now=100.0)
 
@@ -624,10 +633,13 @@ class TestDerivedTokenStore:
 
         # Revoking unknown id returns []
         assert store.revoke("tok_nonexistent") == []
+        store.close()
 
-    def test_thread_safety(self):
-        store = DerivedTokenStore()
-        root = Principal(id="tok_root", name="root", kind="token", scope=UNIVERSAL)
+    def test_thread_safety(self, tmp_path):
+        store = AuthDB(tmp_path / "auth.db")
+        root = Principal(
+            id="tok_root", name="root", kind="token", scope=UNIVERSAL, account_id="root",
+        )
         errors: list[Exception] = []
 
         def worker(idx: int) -> None:
@@ -646,6 +658,7 @@ class TestDerivedTokenStore:
             t.join()
         assert not errors
         assert store.list_active(include_all=True) == []
+        store.close()
 
 
 # --- 6. AuthPolicy authenticate & authorize --------------------------------
@@ -730,8 +743,8 @@ class TestAuthPolicy:
     def test_derived_token_authorizes_via_policy(self, monkeypatch):
         root_secret = generate_token()
         monkeypatch.setenv("MUSE_TOKEN", root_secret)
-        store = DerivedTokenStore()
-        policy = load_policy(derived_store=store)
+        store = get_auth_db(create=True)
+        policy = load_policy(auth_db=store)
 
         parent = policy.authenticate(f"Bearer {root_secret}")
         raw_child, spec = store.derive(

@@ -104,9 +104,12 @@ class LogTicketStore:
         if expires_at is not None and wall_now >= float(expires_at):
             return None
 
-        if policy is not None and getattr(principal, "kind", None) == "derived":
-            derived_store = getattr(policy, "derived_store", None)
-            if derived_store is not None and not derived_store.is_active(
+        if policy is not None and (
+            getattr(principal, "kind", None) == "derived"
+            or getattr(principal, "source", None) in ("db", "derived")
+        ):
+            auth_db = getattr(policy, "auth_db", None)
+            if auth_db is not None and not auth_db.is_active(
                 principal.id, now=wall_now
             ):
                 return None

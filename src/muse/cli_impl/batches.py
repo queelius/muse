@@ -800,7 +800,7 @@ class BatchRunner:
             created_at=_iso_now(),
             created_mono=now_mono,
             created_seq=self._batch_seq,
-            owner_id=getattr(principal, "id", None) if principal is not None else None,
+            owner_id=self._principal_owner_id(principal),
             owner_name=getattr(principal, "name", None) if principal is not None else None,
         )
         self._batches[batch_id] = batch
@@ -808,12 +808,18 @@ class BatchRunner:
         return batch
 
     @staticmethod
-    def _principal_can_access(batch: BatchRecord, principal: Any) -> bool:
+    def _principal_owner_id(principal: Any) -> str | None:
+        if principal is None:
+            return None
+        return getattr(principal, "account_id", None) or getattr(principal, "id", None)
+
+    @classmethod
+    def _principal_can_access(cls, batch: BatchRecord, principal: Any) -> bool:
         if principal is None or batch.owner_id is None:
             return True
         if callable(getattr(principal, "is_universal", None)) and principal.is_universal():
             return True
-        return batch.owner_id == getattr(principal, "id", None)
+        return batch.owner_id == cls._principal_owner_id(principal)
 
     def list_batches(self, *, principal: Any = None) -> dict[str, Any]:
         """List batches newest-first along with aggregate queued/running counts."""

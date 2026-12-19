@@ -119,6 +119,7 @@ def gateway_auth(request: Request) -> dict:
     }
     if principal.kind in ("token", "derived"):
         out["principal"] = principal.name
+        out["account_id"] = principal.account_id
         out["scope"] = principal.scope.raw
     return out
 
