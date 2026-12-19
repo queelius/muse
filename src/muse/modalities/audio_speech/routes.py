@@ -10,7 +10,6 @@ import base64
 import hashlib
 import json
 import logging
-import math
 
 import numpy as np
 from fastapi import APIRouter, File, Form, Response, UploadFile
@@ -76,7 +75,7 @@ class SpeechRequest(BaseModel):
     voice: str | None = None
     response_format: str = Field(default="wav", pattern="^(wav|opus)$")
     stream: bool = False
-    speed: float = 1.0
+    speed: float = Field(default=1.0, ge=0.25, le=4.0, allow_inf_nan=False)
     timestamps: bool = False
     instructions: str | None = Field(
         default=None, max_length=4096,
@@ -213,8 +212,6 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         model = registry.get_or_404(MODALITY, req.model)
 
         capabilities = registry.capabilities(MODALITY, model.model_id)
-        if not math.isfinite(req.speed):
-            return error_response(400, "invalid_parameter", "speed must be a finite number")
         # OpenAI lets a model ignore `speed`, so it is reported, not refused:
         # a model without supports_speed synthesizes at 1.0, X-Muse-Speed
         # states 1.0 and X-Muse-Ignored names `speed`.

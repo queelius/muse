@@ -290,3 +290,38 @@ def test_animation_frames_closed_after_encoding(client_text_only, monkeypatch):
     for frame in produced:
         with pytest.raises(ValueError):
             frame.load()
+
+
+@pytest.mark.parametrize("frames,cap_key", [
+    (4, "min_frames"),
+    (32, "max_frames"),
+])
+def test_frames_outside_model_capability_bounds_is_400(frames, cap_key):
+    backend = RecordingModel()
+    reg = ModalityRegistry()
+    reg.register(MODALITY, backend, manifest={
+        "model_id": "fake-anim",
+        "capabilities": {
+            "min_frames": 8,
+            "max_frames": 24,
+            "default_size": [64, 64],
+        },
+    })
+    client = TestClient(create_app(registry=reg, routers={MODALITY: build_router(reg)}))
+    r = client.post("/v1/images/animations", json={
+        "prompt": "fire", "model": "fake-anim", "frames": frames,
+    })
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "invalid_parameter"
+    assert cap_key in r.json()["error"]["message"]
+    assert backend.last_kwargs is None
+
+
+@pytest.mark.parametrize("bad_seed", [-1, 2**63])
+def test_seed_out_of_bounds_rejected(client_text_only, bad_seed):
+    client, backend = client_text_only
+    r = client.post("/v1/images/animations", json={
+        "prompt": "x", "model": "fake-anim", "seed": bad_seed,
+    })
+    assert r.status_code == 422
+    assert backend.last_kwargs is None

@@ -21,7 +21,13 @@ from pydantic import BaseModel, Field
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
-from muse.modalities._common.fields import FieldError, parse_bounded_size
+from muse.modalities._common.fields import (
+    MAX_SEED,
+    FieldError,
+    check_capability_range,
+    field_error_response,
+    parse_bounded_size,
+)
 from muse.modalities._common.inference import offload_call, produce_each
 from muse.modalities.video_generation.protocol import clip_frame_count
 from muse.modalities.video_generation.codec import (
@@ -59,7 +65,7 @@ class VideoGenerationRequest(BaseModel):
     duration_seconds: float | None = Field(default=None, ge=0.5, le=30.0)
     fps: int | None = Field(default=None, ge=1, le=60)
     size: str | None = Field(default=None, pattern=r"^\d+x\d+$")
-    seed: int | None = None
+    seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
     negative_prompt: str | None = Field(default=None, max_length=4000)
     steps: int | None = Field(default=None, ge=1, le=200)
     guidance: float | None = Field(default=None, ge=0.0, le=20.0)
@@ -93,13 +99,21 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
         model = registry.get_or_404(MODALITY, req.model)
 
         caps = registry.capabilities(MODALITY, model.model_id)
+        try:
+            check_capability_range(
+                caps,
+                field="duration_seconds",
+                value=req.duration_seconds,
+                model_id=model.model_id,
+                min_key="min_duration_seconds",
+                max_key="max_duration_seconds",
+                unit="s",
+            )
+        except FieldError as exc:
+            return field_error_response(exc)
         duration = (req.duration_seconds if req.duration_seconds is not None
                     else caps.get("default_duration_seconds", 5.0))
         fps = req.fps if req.fps is not None else caps.get("default_fps", 8)
-        if type(duration) not in (float, int) or not 0.5 <= duration <= 30:
-            return error_response(422, "invalid_parameter", "duration_seconds must be in [0.5, 30]")
-        if type(fps) is not int or not 1 <= fps <= 60:
-            return error_response(422, "invalid_parameter", "fps must be in [1, 60]")
         size = req.size if req.size is not None else caps.get("default_size", (768, 432))
         try:
             width, height = parse_bounded_size(

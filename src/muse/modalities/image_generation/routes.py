@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
 from muse.modalities._common.fields import (
+    MAX_SEED,
     FieldError,
     check_choice,
     check_length,
@@ -79,7 +80,7 @@ class GenerationRequest(BaseModel):
     guidance: float | None = Field(
         default=None, ge=GUIDANCE_RANGE[0], le=GUIDANCE_RANGE[1],
     )
-    seed: int | None = None
+    seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
     image: str | None = None
     strength: float | None = Field(default=None, ge=0.0, le=1.0)
     lora_scale: float | None = Field(
@@ -104,13 +105,14 @@ class GenerationRequest(BaseModel):
 
 
 def _check_common_fields(
-    *, n: int, response_format: str, steps=None, guidance=None, lora_scale=None,
+    *, n: int, response_format: str, steps=None, guidance=None, seed=None, lora_scale=None,
 ) -> None:
     """The multipart twins of GenerationRequest's range checks."""
     check_range("n", n, 1, MAX_N)
     check_choice("response_format", response_format, RESPONSE_FORMATS)
     check_range("steps", steps, *STEPS_RANGE)
     check_range("guidance", guidance, *GUIDANCE_RANGE)
+    check_range("seed", seed, 0, MAX_SEED)
     check_range("lora_scale", lora_scale, *LORA_SCALE_RANGE)
 
 
@@ -386,7 +388,7 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             check_length("prompt", prompt, 1, MAX_PROMPT_CHARS)
             _check_common_fields(
                 n=n, response_format=response_format, steps=steps,
-                guidance=guidance, lora_scale=lora_scale,
+                guidance=guidance, seed=seed, lora_scale=lora_scale,
             )
         except FieldError as e:
             return field_error_response(e)

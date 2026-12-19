@@ -159,9 +159,10 @@ def _segment_with(
         outputs = model(**inputs)
 
     # post_process_masks reshapes the model's low-resolution masks back
-    # to the original image size. Different transformers versions
-    # expose either an ``original_sizes`` or a ``reshaped_input_sizes``
-    # parameter; we try the common one first.
+    # to the original image size. Sam2Processor takes
+    # (masks, original_sizes, mask_threshold=...) and emits no
+    # reshaped_input_sizes; SamProcessor (SAM1) emits reshaped_input_sizes
+    # and accepts it alongside mask_threshold=... as a keyword argument.
     pred_masks = getattr(outputs, "pred_masks", None)
     iou_scores = getattr(outputs, "iou_scores", None)
     original_sizes = inputs.get("original_sizes") if isinstance(inputs, dict) else getattr(inputs, "original_sizes", None)
@@ -169,15 +170,18 @@ def _segment_with(
 
     masks_list: Any
     if hasattr(processor, "post_process_masks"):
-        try:
+        if reshaped_sizes is not None:
             masks_list = processor.post_process_masks(
                 pred_masks,
                 original_sizes,
-                reshaped_sizes,
+                reshaped_input_sizes=reshaped_sizes,
+                mask_threshold=0.0,
             )
-        except TypeError:
+        else:
             masks_list = processor.post_process_masks(
-                pred_masks, original_sizes,
+                pred_masks,
+                original_sizes,
+                mask_threshold=0.0,
             )
     else:
         masks_list = pred_masks

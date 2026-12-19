@@ -1573,3 +1573,17 @@ def test_strength_without_image_reported_ignored(client_with_capable_model):
         "prompt": "a cat", "model": "fake-i2i-model", "strength": 0.5,
     })
     assert "strength" in r.json()["metadata"]["ignored"]
+
+
+@pytest.mark.parametrize("bad_seed", [-1, 2**63])
+def test_seed_out_of_bounds_rejected_on_generations_and_edits(client, bad_seed):
+    r_gen = client.post("/v1/images/generations", json={"prompt": "x", "seed": bad_seed})
+    assert r_gen.status_code == 422
+
+    r_edit = client.post(
+        "/v1/images/edits",
+        files={"image": ("s.png", _png_bytes(), "image/png")},
+        data={"prompt": "x", "seed": str(bad_seed)},
+    )
+    assert r_edit.status_code == 400
+    assert r_edit.json()["error"]["code"] == "invalid_parameter"

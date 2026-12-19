@@ -399,3 +399,91 @@ def test_segment_with_boxes_required_for_boxes_mode():
             mode="boxes", points=None, boxes=None,
             device="cpu", max_masks=8,
         )
+
+
+def test_post_process_masks_sam2_signature_called_once_without_typeerror():
+    """SAM2 processor omits reshaped_input_sizes; pass mask_threshold=0.0 once."""
+    import inspect
+    import transformers
+
+    arr = np.zeros((8, 8), dtype=bool)
+    arr[1:4, 1:4] = True
+    masks = np.array([[arr]], dtype=bool)
+    scores = np.array([[0.9]], dtype=np.float32)
+    calls = []
+
+    class _Sam2ProcessorStub:
+        def __call__(self, **kw):
+            return {"pixel_values": MagicMock(), "original_sizes": [(8, 8)]}
+
+        def post_process_masks(
+            self,
+            pred_masks,
+            original_sizes,
+            mask_threshold=0.0,
+            binarize=True,
+            **kwargs,
+        ):
+            # Mirror Sam2Processor: fail loudly if None was passed as mask_threshold.
+            if mask_threshold is None:
+                raise TypeError("mask_threshold must be float")
+            inspect.signature(transformers.Sam2Processor.post_process_masks).bind(
+                self, pred_masks, original_sizes,
+                mask_threshold=mask_threshold, binarize=binarize, **kwargs,
+            )
+            calls.append((original_sizes, mask_threshold, kwargs))
+            return [masks[0]]
+
+    proc = _Sam2ProcessorStub()
+    model = _make_model(masks, scores)
+    fake_torch = _patched_torch()
+    with patch.object(sam_mod, "torch", fake_torch):
+        records = _segment_with(
+            model, proc, _FakePILImage((8, 8)),
+            mode="points", points=[[2, 2]], boxes=None,
+            device="cpu", max_masks=4,
+        )
+    assert len(calls) == 1
+    assert calls[0] == ([(8, 8)], 0.0, {})
+    assert len(records) == 1
+
+
+def test_post_process_masks_sam1_signature_passes_reshaped_input_sizes_once():
+    """SAM1 processor emits reshaped_input_sizes and receives it by keyword."""
+    arr = np.zeros((8, 8), dtype=bool)
+    arr[1:4, 1:4] = True
+    masks = np.array([[arr]], dtype=bool)
+    scores = np.array([[0.9]], dtype=np.float32)
+    calls = []
+
+    class _Sam1ProcessorStub:
+        def __call__(self, **kw):
+            return {
+                "pixel_values": MagicMock(),
+                "original_sizes": [(8, 8)],
+                "reshaped_input_sizes": [(8, 8)],
+            }
+
+        def post_process_masks(
+            self,
+            pred_masks,
+            original_sizes,
+            reshaped_input_sizes,
+            mask_threshold=0.0,
+            binarize=True,
+            pad_size=None,
+        ):
+            calls.append((original_sizes, reshaped_input_sizes, mask_threshold))
+            return [masks[0]]
+
+    proc = _Sam1ProcessorStub()
+    model = _make_model(masks, scores)
+    fake_torch = _patched_torch()
+    with patch.object(sam_mod, "torch", fake_torch):
+        records = _segment_with(
+            model, proc, _FakePILImage((8, 8)),
+            mode="points", points=[[2, 2]], boxes=None,
+            device="cpu", max_masks=4,
+        )
+    assert calls == [([(8, 8)], [(8, 8)], 0.0)]
+    assert len(records) == 1

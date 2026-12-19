@@ -21,6 +21,7 @@ from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
 from muse.modalities._common.fields import (
+    MAX_SEED,
     FieldError,
     check_choice,
     check_length,
@@ -69,6 +70,7 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
             check_length("negative_prompt", negative_prompt, 0, 4000)
             check_range("steps", steps, 1, 100)
             check_range("guidance", guidance, 0.0, 20.0)
+            check_range("seed", seed, 0, MAX_SEED)
         except FieldError as e:
             return field_error_response(e)
 

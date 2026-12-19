@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.fields import MAX_SEED, FieldError, check_capability_range
 from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.inference import run_locked
 from muse.modalities.audio_generation.codec import (
@@ -55,7 +56,7 @@ class AudioGenerationRequest(BaseModel):
     # duration outside the model's capabilities.min_duration /
     # max_duration is a 400 that names the bound (Stable Audio: 47s).
     duration: float | None = Field(default=None, ge=0.5, le=240.0)
-    seed: int | None = Field(default=None, ge=0)
+    seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
     response_format: str = Field(default="wav", pattern="^(wav|mp3|opus|flac)$")
     steps: int | None = Field(default=None, ge=1, le=200)
     guidance: float | None = Field(default=None, ge=0.0, le=20.0)
@@ -195,15 +196,18 @@ def _unsupported_request(
     model's declared bounds, lyrics for a model without lyrics, and a
     negative prompt for a model that ignores one are rejected.
     """
-    if req.duration is not None:
-        max_d = capabilities.get("max_duration")
-        min_d = capabilities.get("min_duration")
-        if isinstance(max_d, (int, float)) and req.duration > max_d:
-            return (f"duration {req.duration:g}s exceeds model {model_id!r} "
-                    f"maximum of {max_d:g}s (capabilities.max_duration)")
-        if isinstance(min_d, (int, float)) and req.duration < min_d:
-            return (f"duration {req.duration:g}s is below model {model_id!r} "
-                    f"minimum of {min_d:g}s (capabilities.min_duration)")
+    try:
+        check_capability_range(
+            capabilities,
+            field="duration",
+            value=req.duration,
+            model_id=model_id,
+            min_key="min_duration",
+            max_key="max_duration",
+            unit="s",
+        )
+    except FieldError as exc:
+        return str(exc)
     if req.lyrics and req.lyrics.strip() and not capabilities.get("supports_lyrics", False):
         return (f"model {model_id!r} does not support lyrics "
                 "(capabilities.supports_lyrics is false); omit `lyrics`")

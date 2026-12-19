@@ -30,6 +30,12 @@ from pydantic import BaseModel, Field
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.fields import (
+    MAX_SEED,
+    FieldError,
+    check_range,
+    field_error_response,
+)
 from muse.modalities._common.images import read_and_decode_upload
 from muse.modalities._common.inference import offload_call
 from muse.modalities.model_3d_generation.codec import encode_3d_response
@@ -72,7 +78,7 @@ class _Generation3DRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=4000)
     model: str | None = None
     n: int = Field(default=1, ge=1, le=2)
-    seed: int | None = None
+    seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
     response_format: str = "b64_json"
 
 
@@ -147,6 +153,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                 f"response_format must be 'b64_json' or 'url'; "
                 f"got {response_format!r}",
             )
+        try:
+            check_range("seed", seed, 0, MAX_SEED)
+        except FieldError as e:
+            return field_error_response(e)
 
         # Resolve backend or 404.
         backend = registry.get_or_404(MODALITY, model)

@@ -346,3 +346,15 @@ def test_post_upscale_decodes_and_encodes_off_the_event_loop(client, monkeypatch
     assert r.status_code == 200, r.text
     assert decoded == [False]
     assert encoded == [False, False]
+
+
+@pytest.mark.parametrize("bad_seed", [-1, 2**63])
+def test_post_upscale_seed_out_of_bounds_is_400(client, model, bad_seed):
+    r = client.post(
+        "/v1/images/upscale",
+        files={"image": ("src.png", _png_bytes(16, 16), "image/png")},
+        data={"model": "fake-upscale", "seed": str(bad_seed)},
+    )
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "invalid_parameter"
+    assert model.calls == []

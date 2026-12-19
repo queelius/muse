@@ -660,3 +660,20 @@ def test_image_route_normalizes_mode_keeping_transparency(mode, transparent, exp
     )
     assert r.status_code == 200, r.text
     assert seen == [expected]
+
+
+@pytest.mark.parametrize("bad_seed", [-1, 2**63])
+def test_seed_out_of_bounds_rejected_on_text_and_image_routes(bad_seed):
+    backend = _FakeBackend()
+    client = _client(backend)
+    r_text = client.post("/v1/3d/generations", json={"prompt": "chair", "seed": bad_seed})
+    assert r_text.status_code == 422
+
+    r_img = client.post(
+        "/v1/3d/from-image",
+        files={"image": ("x.png", _valid_png_bytes(), "image/png")},
+        data={"seed": str(bad_seed)},
+    )
+    assert r_img.status_code == 400
+    assert r_img.json()["error"]["code"] == "invalid_parameter"
+    assert backend.text_called == 0 and backend.image_called == 0

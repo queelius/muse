@@ -13,7 +13,13 @@ from pydantic import BaseModel, Field
 
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
-from muse.modalities._common.fields import FieldError, parse_bounded_size
+from muse.modalities._common.fields import (
+    MAX_SEED,
+    FieldError,
+    check_capability_range,
+    field_error_response,
+    parse_bounded_size,
+)
 from muse.modalities._common.images import (
     ImageInputError,
     decode_image_input,
@@ -48,7 +54,7 @@ class AnimationsRequest(BaseModel):
     negative_prompt: str | None = None
     steps: int | None = Field(default=None, ge=1, le=100)
     guidance: float | None = Field(default=None, ge=0.0, le=20.0)
-    seed: int | None = None
+    seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
     image: str | None = None
     strength: float | None = Field(default=None, ge=0.0, le=1.0)
     response_format: str = Field(default="webp", pattern="^(webp|gif|mp4|frames_b64)$")
@@ -62,6 +68,18 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
     async def animations(req: AnimationsRequest):
         model = registry.get_or_404(MODALITY, req.model)
         capabilities = registry.capabilities(MODALITY, model.model_id)
+
+        try:
+            check_capability_range(
+                capabilities,
+                field="frames",
+                value=req.frames,
+                model_id=model.model_id,
+                min_key="min_frames",
+                max_key="max_frames",
+            )
+        except FieldError as exc:
+            return field_error_response(exc)
 
         size = req.size if req.size is not None else capabilities.get("default_size", (512, 512))
         try:

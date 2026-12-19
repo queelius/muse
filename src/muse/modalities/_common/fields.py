@@ -9,9 +9,10 @@ checks identical to their JSON twins: each raises ``FieldError``, which
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
+MAX_SEED = 2**63 - 1
 _WXH_RE = re.compile(r"^(\d+)x(\d+)$")
 
 
@@ -41,6 +42,37 @@ def check_choice(name: str, value: Any, choices: Iterable[Any]) -> None:
     options = list(choices)
     if value not in options:
         raise FieldError(f"{name} must be one of {options}")
+
+
+def check_capability_range(
+    capabilities: Mapping[str, Any],
+    *,
+    field: str,
+    value: int | float | None,
+    model_id: str,
+    min_key: str,
+    max_key: str,
+    unit: str = "",
+) -> None:
+    """Enforce a model's declared ``min_key`` / ``max_key`` capability bounds.
+
+    No-op when ``value`` is None or the capability key is absent or non-numeric.
+    Raises ``FieldError`` naming the model and capability key when out of range.
+    """
+    if value is None:
+        return
+    max_v = capabilities.get(max_key)
+    if isinstance(max_v, (int, float)) and not isinstance(max_v, bool) and value > max_v:
+        raise FieldError(
+            f"{field} {value:g}{unit} exceeds model {model_id!r} "
+            f"maximum of {max_v:g}{unit} (capabilities.{max_key})"
+        )
+    min_v = capabilities.get(min_key)
+    if isinstance(min_v, (int, float)) and not isinstance(min_v, bool) and value < min_v:
+        raise FieldError(
+            f"{field} {value:g}{unit} is below model {model_id!r} "
+            f"minimum of {min_v:g}{unit} (capabilities.{min_key})"
+        )
 
 
 def parse_bounded_size(

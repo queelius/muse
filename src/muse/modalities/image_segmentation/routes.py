@@ -29,6 +29,7 @@ from fastapi import APIRouter, File, Form, UploadFile
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.fields import FieldError, field_error_response
 from muse.modalities._common.images import read_and_decode_upload
 from muse.modalities._common.inference import offload_call
 from muse.modalities.image_segmentation.codec import encode_segmentation
@@ -37,6 +38,8 @@ from muse.modalities.image_segmentation.protocol import CapabilityError
 
 MODALITY = "image/segmentation"
 _SIDE_SETTING = "MUSE_SEGMENTATION_MAX_INPUT_SIDE"
+MAX_POINTS = 256
+MAX_BOXES = 256
 
 
 class _ClientFault(Exception):
@@ -70,46 +73,46 @@ def _max_input_side() -> int:
     return config.get_positive("limits.segmentation_max_input_side")
 
 
-def _parse_points_json(raw: str) -> list[list[int]] | None:
-    """Parse a JSON-encoded list of [x, y] integer pairs.
-
-    Returns None on bad shape or bad JSON; the caller decides the 400
-    message.
-    """
+def _parse_points_json(raw: str) -> list[list[int]]:
+    """Parse a bounded JSON-encoded list of [x, y] integer pairs."""
     try:
         parsed = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
+    except (TypeError, ValueError) as exc:
+        raise FieldError("points must be a JSON list of [x, y] integer pairs") from exc
     if not isinstance(parsed, list) or not parsed:
-        return None
+        raise FieldError("points must be a JSON list of [x, y] integer pairs")
+    if len(parsed) > MAX_POINTS:
+        raise FieldError(f"points accepts at most {MAX_POINTS} entries; got {len(parsed)}")
     out: list[list[int]] = []
     for entry in parsed:
         if not isinstance(entry, (list, tuple)) or len(entry) != 2:
-            return None
+            raise FieldError("points must be a JSON list of [x, y] integer pairs")
         try:
             out.append([int(entry[0]), int(entry[1])])
-        except (TypeError, ValueError):
-            return None
+        except (TypeError, ValueError) as exc:
+            raise FieldError("points must be a JSON list of [x, y] integer pairs") from exc
     return out
 
 
-def _parse_boxes_json(raw: str) -> list[list[int]] | None:
-    """Parse a JSON-encoded list of [x1, y1, x2, y2] integer quads."""
+def _parse_boxes_json(raw: str) -> list[list[int]]:
+    """Parse a bounded JSON-encoded list of [x1, y1, x2, y2] integer quads."""
     try:
         parsed = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
+    except (TypeError, ValueError) as exc:
+        raise FieldError("boxes must be a JSON list of [x1, y1, x2, y2] integer quads") from exc
     if not isinstance(parsed, list) or not parsed:
-        return None
+        raise FieldError("boxes must be a JSON list of [x1, y1, x2, y2] integer quads")
+    if len(parsed) > MAX_BOXES:
+        raise FieldError(f"boxes accepts at most {MAX_BOXES} entries; got {len(parsed)}")
     out: list[list[int]] = []
     for entry in parsed:
         if not isinstance(entry, (list, tuple)) or len(entry) != 4:
-            return None
+            raise FieldError("boxes must be a JSON list of [x1, y1, x2, y2] integer quads")
         try:
             out.append([int(entry[0]), int(entry[1]),
                         int(entry[2]), int(entry[3])])
-        except (TypeError, ValueError):
-            return None
+        except (TypeError, ValueError) as exc:
+            raise FieldError("boxes must be a JSON list of [x1, y1, x2, y2] integer quads") from exc
     return out
 
 
@@ -156,30 +159,23 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
 
         parsed_points: list[list[int]] | None = None
         parsed_boxes: list[list[int]] | None = None
-        if mode == "points":
-            if points is None:
-                return error_response(
-                    400, "invalid_parameter",
-                    "mode='points' requires points (JSON list of [x, y] pairs)",
-                )
-            parsed_points = _parse_points_json(points)
-            if parsed_points is None:
-                return error_response(
-                    400, "invalid_parameter",
-                    "points must be a JSON list of [x, y] integer pairs",
-                )
-        if mode == "boxes":
-            if boxes is None:
-                return error_response(
-                    400, "invalid_parameter",
-                    "mode='boxes' requires boxes (JSON list of [x1, y1, x2, y2] quads)",
-                )
-            parsed_boxes = _parse_boxes_json(boxes)
-            if parsed_boxes is None:
-                return error_response(
-                    400, "invalid_parameter",
-                    "boxes must be a JSON list of [x1, y1, x2, y2] integer quads",
-                )
+        try:
+            if mode == "points":
+                if points is None:
+                    return error_response(
+                        400, "invalid_parameter",
+                        "mode='points' requires points (JSON list of [x, y] pairs)",
+                    )
+                parsed_points = _parse_points_json(points)
+            if mode == "boxes":
+                if boxes is None:
+                    return error_response(
+                        400, "invalid_parameter",
+                        "mode='boxes' requires boxes (JSON list of [x1, y1, x2, y2] quads)",
+                    )
+                parsed_boxes = _parse_boxes_json(boxes)
+        except FieldError as e:
+            return field_error_response(e)
 
         backend = registry.get_or_404(MODALITY, model)
         effective_id = backend.model_id

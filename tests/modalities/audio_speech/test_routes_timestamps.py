@@ -378,13 +378,30 @@ def test_large_timestamps_request_completes(setup_client):
 
 
 @pytest.mark.parametrize("speed", ["NaN", "Infinity", "-Infinity"])
-def test_non_finite_speed_is_400(setup_client, speed):
+def test_non_finite_speed_is_rejected(setup_client, speed):
     model, make = setup_client
     response = make().post("/v1/audio/speech", content=(
         '{"input": "hi", "model": "fake-timed", "timestamps": true, "speed": %s}' % speed),
         headers={"content-type": "application/json"})
-    assert response.status_code == 400
-    assert response.json()["error"]["code"] == "invalid_parameter"
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_request"
+    assert model.calls == []
+
+
+@pytest.mark.parametrize("speed", [0.25, 4.0])
+def test_speed_inclusive_bounds_accepted(setup_client, speed):
+    model, make = setup_client
+    response = post(make(), speed=speed)
+    assert response.status_code == 200
+    assert model.calls[-1][1]["speed"] == speed
+
+
+@pytest.mark.parametrize("speed", [-1.0, 0.0, 0.24, 4.01, 100.0])
+def test_speed_out_of_bounds_rejected_even_without_supports_speed(setup_client, speed):
+    model, make = setup_client
+    response = post(make({"supports_speed": False}), speed=speed)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_request"
     assert model.calls == []
 
 

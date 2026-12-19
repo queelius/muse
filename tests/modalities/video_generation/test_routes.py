@@ -463,3 +463,41 @@ def test_float_frames_use_the_zero_to_one_convention():
 
     dark = np.full((2, 2, 3), 0.25, dtype=np.float32)
     assert to_pil(dark).getpixel((0, 0)) == (63, 63, 63)
+
+
+@pytest.mark.parametrize("duration,cap_key", [
+    (0.5, "min_duration_seconds"),
+    (12.0, "max_duration_seconds"),
+])
+def test_duration_outside_model_capability_bounds_is_400(duration, cap_key):
+    backend = RecordingModel()
+    reg = ModalityRegistry()
+    reg.register(MODALITY, backend, manifest={
+        "model_id": "fake-vid",
+        "capabilities": {
+            "min_duration_seconds": 1.0,
+            "max_duration_seconds": 10.0,
+            "default_duration_seconds": 5.0,
+            "default_fps": 5,
+            "default_size": [64, 64],
+        },
+    })
+    client = TestClient(create_app(registry=reg, routers={MODALITY: build_router(reg)}))
+    r = client.post("/v1/video/generations", json={
+        "prompt": "clouds", "model": "fake-vid", "duration_seconds": duration,
+        "response_format": "frames_b64",
+    })
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "invalid_parameter"
+    assert cap_key in r.json()["error"]["message"]
+    assert backend.last_kwargs is None
+
+
+@pytest.mark.parametrize("bad_seed", [-1, 2**63])
+def test_seed_out_of_bounds_rejected(client_default, bad_seed):
+    client, backend = client_default
+    r = client.post("/v1/video/generations", json={
+        "prompt": "x", "model": "fake-vid", "seed": bad_seed,
+    })
+    assert r.status_code == 422
+    assert backend.last_kwargs is None

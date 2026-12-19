@@ -544,3 +544,13 @@ def test_bundled_audio_generation_flags():
     assert ace["capabilities"]["supports_negative_prompt"] is False
     assert sao["capabilities"]["supports_lyrics"] is False
     assert sao["capabilities"]["supports_negative_prompt"] is True
+
+
+def test_seed_above_int64_max_rejected():
+    backend = _fake_backend()
+    client = _make_client(backend)
+    r = client.post("/v1/audio/music", json={"prompt": "x", "seed": 2**63})
+    assert r.status_code == 422
+    backend.generate.assert_not_called()
+    r_ok = client.post("/v1/audio/music", json={"prompt": "x", "seed": 2**63 - 1})
+    assert r_ok.status_code == 200

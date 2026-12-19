@@ -13,9 +13,16 @@ non-None, so pre-populated mocks survive.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Literal
 
+from muse.core import config
 from muse.core.runtime_helpers import select_device
+from muse.modalities._common.audio_decode import (
+    AudioDecodeError,
+    AudioDecoderUnavailableError,
+    AudioDurationExceededError,
+)
 from muse.modalities.audio_transcription import (
     Segment,
     TranscriptionResult,
@@ -25,12 +32,24 @@ from muse.modalities.audio_transcription import (
 
 logger = logging.getLogger(__name__)
 
+av: Any = None
 torch: Any = None
 WhisperModel: Any = None
 
 
+def _max_duration_seconds() -> float:
+    """Decoded-duration cap per request (MUSE_ASR_MAX_DURATION_SECONDS)."""
+    return float(config.get_positive("limits.asr_max_duration_seconds"))
+
+
 def _ensure_deps() -> None:
-    global torch, WhisperModel
+    global av, torch, WhisperModel
+    if av is None:
+        try:
+            import av as _av
+            av = _av
+        except Exception as e:  # noqa: BLE001
+            logger.debug("FasterWhisperModel PyAV unavailable: %s", e)
     if torch is None:
         try:
             import torch as _t
@@ -43,6 +62,81 @@ def _ensure_deps() -> None:
             WhisperModel = _w
         except Exception as e:  # noqa: BLE001
             logger.debug("FasterWhisperModel faster-whisper unavailable: %s", e)
+
+
+def _check_audio_duration(audio_path: str, max_duration_seconds: float) -> None:
+    """Bound decoded audio duration via PyAV without importing torch/TorchCodec.
+
+    Checks container/stream duration headers first for O(1) rejection, then
+    walks decoded audio frames in O(1) memory so missing or lying headers
+    cannot bypass ``limits.asr_max_duration_seconds``.
+    """
+    if max_duration_seconds <= 0:
+        raise ValueError("max_duration_seconds must be positive")
+    _ensure_deps()
+    if av is None:
+        raise AudioDecoderUnavailableError(
+            "PyAV (av) is not installed; run `muse pull` or "
+            "install `faster-whisper` into this venv"
+        )
+    try:
+        container = av.open(audio_path)
+    except Exception as exc:  # noqa: BLE001
+        raise AudioDecodeError("audio decoder could not open input") from exc
+
+    try:
+        audio_streams = getattr(getattr(container, "streams", None), "audio", None) or ()
+        if not audio_streams:
+            raise AudioDecodeError("audio file contains no audio streams")
+        stream = audio_streams[0]
+        stream_rate = getattr(stream, "rate", None)
+        header_tolerance = 1.0 / float(stream_rate) if stream_rate and stream_rate > 0 else 1.0 / 16000.0
+
+        header_seconds: float | None = None
+        if getattr(stream, "duration", None) is not None and getattr(stream, "time_base", None) is not None:
+            val = float(stream.duration * stream.time_base)
+            if math.isfinite(val) and val >= 0:
+                header_seconds = val
+        if header_seconds is None and getattr(container, "duration", None) is not None:
+            raw_tb = getattr(av, "time_base", None)
+            time_base = float(raw_tb) if isinstance(raw_tb, (int, float)) and raw_tb > 0 else 1_000_000.0
+            val = float(container.duration) / time_base
+            if math.isfinite(val) and val >= 0:
+                header_seconds = val
+        if header_seconds is not None and header_seconds > max_duration_seconds + header_tolerance:
+            raise AudioDurationExceededError(
+                maximum_seconds=max_duration_seconds,
+                actual_seconds=header_seconds,
+            )
+
+        decoded_seconds = 0.0
+        saw_samples = False
+        try:
+            for frame in container.decode(stream):
+                samples = int(getattr(frame, "samples", 0) or 0)
+                if samples <= 0:
+                    continue
+                rate = getattr(frame, "sample_rate", None) or stream_rate
+                if not rate or rate <= 0:
+                    raise AudioDecodeError("audio frame has invalid sample rate")
+                saw_samples = True
+                decoded_seconds += samples / float(rate)
+                if decoded_seconds > max_duration_seconds + 1.0 / float(rate):
+                    raise AudioDurationExceededError(
+                        maximum_seconds=max_duration_seconds,
+                        actual_seconds=decoded_seconds,
+                    )
+        except (AudioDurationExceededError, AudioDecodeError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise AudioDecodeError("audio decoder failed while reading input") from exc
+
+        if not saw_samples:
+            raise AudioDecodeError("audio decoder returned no samples")
+    finally:
+        close = getattr(container, "close", None)
+        if callable(close):
+            close()
 
 
 class FasterWhisperModel:
@@ -95,6 +189,7 @@ class FasterWhisperModel:
         vad_filter: bool = False,
         **_: Any,
     ) -> TranscriptionResult:
+        _check_audio_duration(audio_path, _max_duration_seconds())
         segments_iter, info = self._model.transcribe(
             audio_path,
             task=task,

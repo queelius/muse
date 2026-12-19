@@ -581,3 +581,14 @@ def test_pixelize_sheet_crop_reported_in_json(client):
     body = r.json()
     assert body["size"] == [63, 63]
     assert body["metadata"]["cropped"] == {"from": [64, 64], "to": [63, 63]}
+
+
+@pytest.mark.parametrize("bad_seed", [-1, 2**63])
+def test_autotile_seed_out_of_bounds_is_400(client, bad_seed):
+    r = client.post(
+        "/v1/images/autotile",
+        files={"fill": png(texture(32))},
+        data={"tile_size": "16", "seed": str(bad_seed)},
+    )
+    assert r.status_code == 400
+    assert err(r) == "invalid_parameter"

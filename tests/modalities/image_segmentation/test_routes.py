@@ -573,3 +573,28 @@ def test_backend_value_error_from_encoding_is_a_server_fault(model):
         data={"model": "fake-seg", "mode": "auto"},
     )
     assert r.status_code == 500
+
+
+@pytest.mark.parametrize("mode,field,item,cap_name", [
+    ("points", "points", [1, 2], "MAX_POINTS"),
+    ("boxes", "boxes", [1, 2, 10, 10], "MAX_BOXES"),
+])
+def test_points_and_boxes_count_capped(client, model, mode, field, item, cap_name):
+    from muse.modalities.image_segmentation import routes as seg_routes
+
+    cap = getattr(seg_routes, cap_name)
+    r_ok = client.post(
+        "/v1/images/segment",
+        files={"image": ("src.png", _png_bytes(32, 32), "image/png")},
+        data={"model": "fake-seg", "mode": mode, field: json.dumps([item] * cap)},
+    )
+    assert r_ok.status_code == 200, r_ok.text
+
+    r_over = client.post(
+        "/v1/images/segment",
+        files={"image": ("src.png", _png_bytes(32, 32), "image/png")},
+        data={"model": "fake-seg", "mode": mode, field: json.dumps([item] * (cap + 1))},
+    )
+    assert r_over.status_code == 400
+    assert r_over.json()["error"]["code"] == "invalid_parameter"
+    assert len(model.calls) == 1

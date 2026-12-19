@@ -28,6 +28,12 @@ from fastapi.responses import JSONResponse, Response
 from muse.core import config
 from muse.core.errors import error_response
 from muse.core.registry import ModalityRegistry
+from muse.modalities._common.fields import (
+    MAX_SEED,
+    FieldError,
+    check_range,
+    field_error_response,
+)
 from muse.modalities._common.openapi import media_responses
 from muse.modalities._common.images import (
     read_and_decode_upload,
@@ -227,6 +233,10 @@ def build_router(registry: ModalityRegistry) -> APIRouter:
                                   "base is only used with fill, not with an a2 block")
         if roughness is not None and not 0.0 <= roughness <= 1.0:
             return error_response(400, "invalid_parameter", "roughness must be in [0, 1]")
+        try:
+            check_range("seed", seed, 0, MAX_SEED)
+        except FieldError as e:
+            return field_error_response(e)
         from muse.modalities.image_pixelart.exporters import safe_name
 
         try:
