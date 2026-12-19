@@ -674,3 +674,76 @@ class TestRestartForwardsLogHub:
         mock_restart.assert_called_once()
         _, kwargs = mock_restart.call_args
         assert kwargs["log_hub"] is hub
+
+
+def test_capacity_listener_notifies_directly_without_memory_probe(tmp_path, monkeypatch):
+    """Regression: run_supervisor wires director.capacity_listener directly to
+    state.capacity_notifier.notify without acquiring director.lock or probing
+    NVML/psutil on every release."""
+    import asyncio
+    import muse.cli_impl.supervisor as supervisor
+    from muse.core import config
+
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(tmp_path))
+    monkeypatch.setenv("MUSE_CONFIG", str(tmp_path / "absent-config.yaml"))
+    monkeypatch.setenv("MUSE_TELEMETRY_ENABLED", "false")
+    config.reset_config()
+
+    class _ForbiddenProbe:
+        def gpu_free_gb(self, *_a, **_kw):
+            raise AssertionError("capacity_listener must not probe GPU memory")
+
+        def cpu_free_gb(self, *_a, **_kw):
+            raise AssertionError("capacity_listener must not probe CPU memory")
+
+    class _ForbiddenLock:
+        def __enter__(self):
+            raise AssertionError("capacity_listener must not acquire director.lock")
+
+        def __exit__(self, *args):
+            return False
+
+    director = types.SimpleNamespace(
+        gpu_budget_gb=None,
+        cpu_budget_gb=8.0,
+        gpu_headroom_gb=0.0,
+        cpu_headroom_gb=0.0,
+        capacity_listener=None,
+        lock=_ForbiddenLock(),
+        loaded={},
+        memory_probe=_ForbiddenProbe(),
+    )
+    monitor_thread = MagicMock()
+    monitor_thread.is_alive.return_value = False
+    sweeper_thread = MagicMock()
+    sweeper_thread.is_alive.return_value = False
+    sweeper = MagicMock()
+    sweeper.start.return_value = sweeper_thread
+
+    captured = {}
+
+    def _capture_uvicorn(app, **_kwargs):
+        state = supervisor.get_supervisor_state()
+        captured["state"] = state
+        captured["listener"] = director.capacity_listener
+
+    try:
+        with patch.object(supervisor, "_build_load_director", return_value=director), \
+             patch.object(supervisor, "validate_catalog_at_boot"), \
+             patch.object(supervisor.threading, "Thread", return_value=monitor_thread), \
+             patch.object(supervisor, "IdleSweeper", return_value=sweeper), \
+             patch.object(supervisor, "run_uvicorn", side_effect=_capture_uvicorn):
+            supervisor.run_supervisor(host="127.0.0.1", port=8000, device="cpu")
+    finally:
+        config.reset_config()
+
+    state = captured["state"]
+    listener = captured["listener"]
+    assert listener == state.capacity_notifier.notify
+
+    async def _check_wakeup():
+        with state.capacity_notifier.arm_waiter("m") as handle:
+            listener()
+            assert handle.is_woken
+
+    asyncio.run(_check_wakeup())

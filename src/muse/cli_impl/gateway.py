@@ -1062,7 +1062,10 @@ def build_gateway(
                 _unknown_route_message(request.method, route_path),
             )
         # RequestBodyLimitMiddleware already bounded (and replays) the body.
-        body = await request.body()
+        try:
+            body = await request.body()
+        except StarletteClientDisconnect:
+            return gateway_error(499, "client_disconnected", "the client disconnected")
 
         # A modality may declare a strict parser for its paths (decision's
         # /v1/systemone). It runs on the raw body BEFORE model selection, so
@@ -1972,7 +1975,7 @@ async def _route_via_director_inner(
             logger.warning("gate release failed", exc_info=True)
 
     async def _prepare_and_acquire() -> (
-        Response | tuple[int, dict, list[tuple[bytes, bytes]], int | None, float | None]
+        Response | tuple[int, dict, list[tuple[bytes, bytes]]]
     ):
         nonlocal slot_taken, director_acquired
         # Hot fast path (a resident model with no stamp): the manifest the

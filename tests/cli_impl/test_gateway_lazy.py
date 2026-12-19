@@ -493,9 +493,8 @@ class TestAcquireRelease:
         state.director.acquire.assert_called_once()
 
     def test_body_read_failure_happens_before_any_acquire(self):
-        """L16: a ClientDisconnect while the body is read must never strand
-        a refcount. The proxy reads (and caches) the body before routing,
-        so a disconnect there holds nothing yet."""
+        """L16: a ClientDisconnect while the body is read returns 499
+        client_disconnected and never strands a refcount."""
         state = _make_state_with_director(acquire_port=9001)
         app = build_gateway(state=state)
         client = TestClient(app, raise_server_exceptions=False)
@@ -510,7 +509,8 @@ class TestAcquireRelease:
                 json={"model": "fake-model", "input": "hi"},
             )
 
-        assert r.status_code == 500
+        assert r.status_code == 499
+        assert r.json()["error"]["code"] == "client_disconnected"
         state.director.acquire.assert_not_called()
         state.director.release.assert_not_called()
 

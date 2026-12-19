@@ -12,6 +12,7 @@ ASGI receive channel, whose next message is then `http.disconnect`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Awaitable
 from typing import Any, TypeVar
@@ -57,6 +58,9 @@ async def unless_disconnected(request: Any, work: Awaitable[T]) -> T:
         raise
     finally:
         watcher.cancel()
+        if not watcher.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({watcher})
         if watcher.done() and not watcher.cancelled():
             watcher.exception()  # retrieved, so asyncio does not warn
     if task.done():

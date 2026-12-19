@@ -548,7 +548,9 @@ def sync_profiles_from_sources(
                 for dev, meas in meas_map.items():
                     if not isinstance(meas, Mapping):
                         continue
-                    pool = "cuda" if dev == "cuda" else "cpu"
+                    pool = _profile_pool(dev)
+                    if not pool:
+                        continue
                     entry = data.setdefault(mid, {}).setdefault(pool, {})
                     if "measured_under" in entry:
                         continue
@@ -576,11 +578,17 @@ def sync_profiles_from_sources(
             grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
             for r in rows:
                 mid = r.get("model_id")
-                pool = r.get("pool")
+                pool = _profile_pool(r.get("pool"))
                 status = r.get("status")
-                if not mid or not pool or not isinstance(status, int) or not (200 <= status < 300):
+                if (
+                    not mid
+                    or not pool
+                    or isinstance(status, bool)
+                    or not isinstance(status, int)
+                    or not (200 <= status < 300)
+                ):
                     continue
-                grouped.setdefault((str(mid), str(pool)), []).append(r)
+                grouped.setdefault((str(mid), pool), []).append(r)
 
             for (mid, pool), group in grouped.items():
                 entry = data.setdefault(mid, {}).setdefault(pool, {})

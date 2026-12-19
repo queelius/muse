@@ -550,3 +550,35 @@ async def test_non_cancellable_forward_keeps_refcount_on_client_disconnect():
             await call
     state.director.release.assert_called_once_with("tts-model")
     assert state.concurrency_gate._entered.get("tts-model", 0) == 0
+
+
+async def test_unless_disconnected_settles_watcher_before_next_receive():
+    """Back-to-back unless_disconnected calls (pre-forward -> cancellable forward)
+    must never overlap request.receive() callers on the same tick."""
+    from muse.core.disconnect import unless_disconnected
+
+    active_receives = 0
+    max_concurrent = 0
+    hold = asyncio.Event()
+
+    class ExclusiveReceiveRequest:
+        async def receive(self):
+            nonlocal active_receives, max_concurrent
+            active_receives += 1
+            max_concurrent = max(max_concurrent, active_receives)
+            try:
+                await hold.wait()
+                return {"type": "http.disconnect"}
+            finally:
+                active_receives -= 1
+
+    async def fast_work(value: int) -> int:
+        await asyncio.sleep(0)
+        return value
+
+    request = ExclusiveReceiveRequest()
+    assert await unless_disconnected(request, fast_work(1)) == 1
+    assert active_receives == 0
+    assert await unless_disconnected(request, fast_work(2)) == 2
+    assert active_receives == 0
+    assert max_concurrent == 1

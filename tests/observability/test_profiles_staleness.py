@@ -191,3 +191,51 @@ def test_profile_writes_are_atomic_without_fsync(env, monkeypatch):
     assert prof["hot_samples"] == 2
     assert prof["hot_p50_ms"] == 120.0
     assert prof["actual_vram_gb"] == 4.2
+
+
+def test_sync_profiles_normalizes_multi_gpu_pools(env):
+    """Multi-GPU pool tags (cuda:0, cuda:1) merge into the single 'cuda' bucket."""
+    class _StubTelemetryStore:
+        def recent_requests(self, *, since_ts: float = 0.0, limit: int = 5000):
+            return [
+                {
+                    "model_id": MID,
+                    "pool": "cuda:1",
+                    "status": 200,
+                    "cold": False,
+                    "forward_ms": 140.0,
+                    "peak_vram_gb": 5.0,
+                    "ts": 1_700_000_002.0,
+                },
+                {
+                    "model_id": MID,
+                    "pool": "cuda:0",
+                    "status": 200,
+                    "cold": True,
+                    "load_ms": 1200.0,
+                    "latency_ms": 1350.0,
+                    "peak_vram_gb": 4.5,
+                    "ts": 1_700_000_001.0,
+                },
+            ]
+
+    catalog = {
+        MID: {
+            "measurements": {
+                "cuda:0": {
+                    "weights_bytes": 2 * 1024 ** 3,
+                    "load_seconds": 1.5,
+                },
+            },
+        },
+    }
+    synced = P.sync_profiles_from_sources(
+        catalog=catalog, telemetry_store=_StubTelemetryStore(),
+    )
+    assert set(synced[MID].keys()) == {"cuda"}
+    prof = synced[MID]["cuda"]
+    assert prof["samples"] == 2
+    assert prof["cold_samples"] == 1
+    assert prof["hot_samples"] == 1
+    assert prof["weights_gb"] == 2.0
+    assert prof["peak_vram_gb"] == 4.5

@@ -2937,39 +2937,8 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
 
             state.director = _build_load_director(state)
             # A release-to-zero or completed eviction wakes queued capacity
-            # waiters (with live locality hints).
-            def _on_capacity_change() -> None:
-                loaded_models: list[str] | None = None
-                free_gb: float | None = None
-                director = state.director
-                if director is not None:
-                    try:
-                        with director.lock:
-                            loaded_models = list(director.loaded.keys())
-                        probe = getattr(director, "memory_probe", None)
-                        if probe is not None:
-                            gpu_fn = getattr(probe, "gpu_free_gb", None)
-                            free_gb = None
-                            if callable(gpu_fn):
-                                # A queued model can use whichever card has room.
-                                pools = getattr(director, "gpu_pools", ["cuda"])
-                                readings = [
-                                    gpu_fn() if p == "cuda" else gpu_fn(p)
-                                    for p in pools
-                                ]
-                                readings = [r for r in readings if r is not None]
-                                free_gb = max(readings) if readings else None
-                            if free_gb is None:
-                                cpu_fn = getattr(probe, "cpu_free_gb", None)
-                                free_gb = cpu_fn() if callable(cpu_fn) else None
-                    except Exception:  # noqa: BLE001
-                        pass
-                state.capacity_notifier.notify(
-                    loaded_models=loaded_models,
-                    free_gb=free_gb,
-                )
-
-            state.director.capacity_listener = _on_capacity_change
+            # waiters via broadcast.
+            state.director.capacity_listener = state.capacity_notifier.notify
 
             # Permanent servability validation belongs inside the transaction:
             # malformed catalogs or capacity probes must not strand the singleton
