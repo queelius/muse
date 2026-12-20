@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 
@@ -104,20 +105,47 @@ async def test_a_failing_receive_channel_is_not_a_disconnect():
     assert await unless_disconnected(Broken(), work()) == "done"
 
 
-async def test_outer_cancellation_during_watcher_teardown_is_preserved():
-    teardown_started = asyncio.Event()
-    allow_teardown = asyncio.Event()
-    teardown_finished = asyncio.Event()
+class _SlowTeardownRequest:
+    """receive() pauses in CancelledError teardown until `allow_teardown` is set."""
 
-    class SlowTeardownRequest:
-        async def receive(self):
-            try:
-                await asyncio.Future()
-            except asyncio.CancelledError:
-                teardown_started.set()
-                await allow_teardown.wait()
-                teardown_finished.set()
-                raise
+    def __init__(self):
+        self.teardown_started = asyncio.Event()
+        self.allow_teardown = asyncio.Event()
+        self.teardown_finished = asyncio.Event()
+
+    async def receive(self):
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            self.teardown_started.set()
+            await self.allow_teardown.wait()
+            self.teardown_finished.set()
+            raise
+
+
+async def test_outer_cancellation_during_watcher_teardown_is_preserved():
+    request = _SlowTeardownRequest()
+
+    async def work():
+        return "result-must-not-return"
+
+    task = asyncio.create_task(unless_disconnected(request, work()))
+    await request.teardown_started.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    request.allow_teardown.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert request.teardown_finished.is_set()
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="asyncio.timeout requires Python 3.11+",
+)
+async def test_outer_timeout_during_watcher_teardown_is_preserved():
+    request = _SlowTeardownRequest()
 
     async def work():
         return "result-must-not-return"
@@ -125,17 +153,17 @@ async def test_outer_cancellation_during_watcher_teardown_is_preserved():
     async def runner():
         async with asyncio.timeout(None) as cm:
             async def trigger_cancel():
-                await teardown_started.wait()
+                await request.teardown_started.wait()
                 cm.reschedule(asyncio.get_running_loop().time())
                 await asyncio.sleep(0)
-                allow_teardown.set()
+                request.allow_teardown.set()
 
             helper = asyncio.create_task(trigger_cancel())
             try:
-                return await unless_disconnected(SlowTeardownRequest(), work())
+                return await unless_disconnected(request, work())
             finally:
                 await helper
 
     with pytest.raises(TimeoutError):
         await runner()
-    assert teardown_finished.is_set()
+    assert request.teardown_finished.is_set()
