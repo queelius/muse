@@ -43,7 +43,9 @@ class RedactRequest(BaseModel):
     )
     replacement: str = Field(
         "[{LABEL}]",
-        description="Replacement template ('[{LABEL}]', '[REDACTED]', or 'mask').",
+        # One copy is written per redacted entity, so the template stays short.
+        max_length=256,
+        description="Replacement template ('[{LABEL}]', '[REDACTED]', or 'mask'; at most 256 characters).",
     )
     model: str | None = Field(None, description="Model ID (optional; defaults to first enabled).")
     threshold: float = Field(0.5, ge=0.0, le=1.0, description="Minimum confidence score in [0, 1].")
