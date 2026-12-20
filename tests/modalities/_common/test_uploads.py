@@ -357,3 +357,42 @@ async def test_spooled_upload_writes_the_body_off_the_event_loop(monkeypatch):
     )
     assert got == b"abc"
     assert on_loop == [False]
+
+
+_PLAYLIST = b"#EXTM3U\n#EXT-X-TARGETDURATION:30\n#EXTINF:30,\nclip.wav\n#EXT-X-ENDLIST\n"
+
+
+def test_upload_suffix_keeps_only_media_extensions():
+    assert upload_suffix("clip.M4A") == ".m4a"
+    assert upload_suffix("list.m3u8") == ".wav"
+    assert upload_suffix("list.m3u8", default="") == ""
+
+
+@pytest.mark.parametrize("head", [
+    _PLAYLIST,
+    b"\xef\xbb\xbf\n#extm3u\n",
+    b"ffconcat version 1.0\n",
+    b"<?xml version='1.0'?><MPD>",
+    b"v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\n",
+    b"[playlist]\n",
+])
+async def test_read_upload_refuses_playlists_and_manifests(head):
+    up = _Upload(head)
+    status, err = _error(await read_upload(up, max_bytes=1024, limit="X=1024"))
+    assert status == 415
+    assert err["code"] == "unsupported_media_type"
+    assert up.closed
+
+
+async def test_path_upload_refuses_a_playlist_before_the_decoder(tmp_path, monkeypatch):
+    import tempfile
+    from starlette.datastructures import UploadFile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    upload = UploadFile(io.BytesIO(_PLAYLIST), size=len(_PLAYLIST), filename="x.m3u8")
+    result = await run_on_file_upload(
+        upload, lambda path: pytest.fail("decoder started"),
+        max_bytes=1024, limit="CAP", suffix=upload_suffix(upload.filename),
+    )
+    assert result.status_code == 415
+    assert not list(tmp_path.iterdir())
