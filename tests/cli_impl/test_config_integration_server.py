@@ -202,3 +202,20 @@ def test_dev_console_keeps_access_status_but_omits_query_and_wire_logs():
         "httpcore", logging.DEBUG, __file__, 1, "wire data", (), None,
     )
     assert not _dev_console(wire)
+
+
+def test_access_log_filter_strips_the_query_and_keeps_every_record():
+    import logging
+    from muse.cli import _strip_access_query
+
+    access = logging.getLogger("uvicorn.access").makeRecord(
+        "uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+        ("client", "GET", "/v1/telemetry/logs/music?follow=true&ticket=sensitive", "1.1", 200), None,
+    )
+    assert _strip_access_query(access)
+    assert access.getMessage() == 'client - "GET /v1/telemetry/logs/music HTTP/1.1" 200'
+    other = logging.getLogger("muse").makeRecord(
+        "muse", logging.INFO, __file__, 1, "kept %s", ("as-is?x=1",), None,
+    )
+    assert _strip_access_query(other)
+    assert other.getMessage() == "kept as-is?x=1"
