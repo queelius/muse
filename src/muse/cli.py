@@ -94,11 +94,17 @@ def _version_callback(value: bool) -> bool:
     return value
 
 
-def _dev_console(record: logging.LogRecord) -> bool:
-    """Keep gateway diagnostics, omitting wire chatter and query-string tickets."""
+def _strip_access_query(record: logging.LogRecord) -> bool:
+    """Drop the query string from an access-log line (it may hold a log-stream ticket)."""
     if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
         client, method, path, version, status = record.args
         record.args = (client, method, str(path).partition("?")[0], version, status)
+    return True
+
+
+def _dev_console(record: logging.LogRecord) -> bool:
+    """Keep gateway diagnostics, omitting wire chatter and query-string tickets."""
+    _strip_access_query(record)
     return record.levelno >= logging.WARNING or record.name.startswith(("muse", "uvicorn"))
 
 
@@ -130,6 +136,9 @@ def _root(
         )
     else:
         logging.basicConfig(level=getattr(logging, log_level.value), format="%(message)s")
+    if ctx.invoked_subcommand == "serve":
+        # At every log level, not only DEBUG.
+        logging.getLogger("uvicorn.access").addFilter(_strip_access_query)
 
 
 # Generated client commands ---------------------------------------------------
