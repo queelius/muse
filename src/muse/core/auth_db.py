@@ -819,6 +819,49 @@ class AuthDB:
             ).fetchone()
         return row is not None
 
+    def lineage(
+        self, token_id: str, *, now: float | None = None,
+    ) -> tuple[bool, str | None]:
+        """Walk ``token_id`` up its ``parent_id`` chain inside ``auth.db``.
+
+        Returns ``(all_active, external_parent_id)``. ``all_active`` is False
+        when the token or any stored ancestor is missing, revoked, expired or
+        belongs to a disabled account, or when the chain is longer than 64
+        links. ``external_parent_id`` is the parent of the topmost stored row
+        when that parent is not itself a row here (a static token from
+        ``MUSE_TOKEN`` or ``tokens.yaml``), else ``None``.
+        """
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            conn = self._open_locked(create=False)
+            if conn is None:
+                return False, None
+            rows = conn.execute(
+                """
+                WITH RECURSIVE up(id, parent_id, depth) AS (
+                    SELECT token_id, parent_id, 0 FROM tokens WHERE token_id = ?
+                    UNION ALL
+                    SELECT t.token_id, t.parent_id, up.depth + 1
+                    FROM tokens t JOIN up ON t.token_id = up.parent_id
+                    WHERE up.depth < 64
+                )
+                SELECT up.id, up.parent_id, up.depth,
+                       (t.revoked_at IS NULL
+                        AND a.disabled_at IS NULL
+                        AND (t.expires_at IS NULL OR t.expires_at > ?)) AS active
+                FROM up
+                JOIN tokens t ON t.token_id = up.id
+                JOIN accounts a ON a.id = t.account_id
+                ORDER BY up.depth
+                """,
+                (token_id, current),
+            ).fetchall()
+        if not rows or len(rows) > 64:
+            return False, None
+        all_active = all(bool(row["active"]) for row in rows)
+        top_parent = rows[-1]["parent_id"]
+        return all_active, (str(top_parent) if top_parent else None)
+
     def owns_token(
         self,
         owner_id: str,

@@ -270,6 +270,11 @@ exposes runtime attenuation backed by `AuthDB`:
 3. **Bounded lifetime and inherited account:** `expires_at = min(now + min(ttl_seconds, max_ttl_seconds), parent.expires_at)`
    (`ttl_seconds` defaults to `3600.0`, `0 < ttl_seconds <= 86400.0`), and
    `account_id` is inherited from the parent token.
+4. **Live lineage:** a derived token authenticates only while every ancestor
+   does. Stored ancestors must be unrevoked and unexpired, and a static root
+   (`MUSE_TOKEN` / `auth.token`, or a `tokens.yaml` entry) must still be
+   configured, so replacing or removing a static token also ends the tokens
+   derived from it.
 
 ### Example: deriving and revoking a subagent token
 

@@ -772,6 +772,35 @@ class TestAuthPolicy:
         d_exp = policy.authorize(ep_speak, f"Bearer {raw_child}", now=560.0)
         assert not d_exp.allowed and d_exp.status == 403 and d_exp.code == "invalid_token"
 
+    def test_derived_tokens_end_with_their_static_parent(self, monkeypatch):
+        old_root, new_root = generate_token(), generate_token()
+        monkeypatch.setenv("MUSE_TOKEN", old_root)
+        store = get_auth_db(create=True)
+        policy = load_policy(auth_db=store)
+        ep = classify_endpoint("POST", "/v1/audio/speech")
+
+        parent = policy.authenticate(f"Bearer {old_root}")
+        raw_child, _ = store.derive(parent, parse_scope("inference"), name="child")
+        child = policy.authenticate(f"Bearer {raw_child}")
+        assert child.kind == "derived"
+        raw_grandchild, _ = store.derive(child, parse_scope("inference"), name="grandchild")
+        assert policy.authorize(ep, f"Bearer {raw_grandchild}").allowed
+
+        # Replacing the static root ends every token derived from it.
+        monkeypatch.setenv("MUSE_TOKEN", new_root)
+        reset_policy_cache()
+        rotated = load_policy(auth_db=get_auth_db(create=True))
+        assert rotated.authorize(ep, f"Bearer {new_root}").allowed
+        for raw in (old_root, raw_child, raw_grandchild):
+            denied = rotated.authorize(ep, f"Bearer {raw}")
+            assert not denied.allowed and denied.code == "invalid_token"
+
+        # Restoring it restores them: nothing was revoked in auth.db.
+        monkeypatch.setenv("MUSE_TOKEN", old_root)
+        reset_policy_cache()
+        restored = load_policy(auth_db=get_auth_db(create=True))
+        assert restored.authorize(ep, f"Bearer {raw_grandchild}").allowed
+
 
 # --- 7. load_policy, tokens.yaml caching & write_token_entry ---------------
 

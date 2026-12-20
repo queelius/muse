@@ -1248,6 +1248,23 @@ class AuthPolicy:
                     expires_at=matched_static.expires_at,
                     secret_sha256=matched_static.secret_sha256,
                 )
+            if matched_db is not None and matched_db.parent_id:
+                # A derived token is only as live as the chain it was
+                # attenuated from: every stored ancestor must be active, and
+                # a static root (MUSE_TOKEN, tokens.yaml) must still be
+                # configured and unexpired.
+                chain_active, static_parent = self.auth_db.lineage(
+                    matched_db.token_id, now=current,
+                )
+                if not chain_active or (
+                    static_parent is not None
+                    and static_parent not in {
+                        spec.token_id
+                        for spec in self.active_static_tokens(now=current)
+                    }
+                ):
+                    matched_db = None
+
             if matched_db is not None:
                 return Principal(
                     id=matched_db.token_id,
