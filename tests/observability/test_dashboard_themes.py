@@ -323,3 +323,15 @@ vm.runInContext(process.env.APP_JS_SOURCE, ctx);
         check=False,
     )
     assert res.returncode == 0, res.stderr or res.stdout
+
+
+def test_dashboard_shell_sends_a_strict_content_policy(client):
+    for url in ("/dashboard", "/dashboard/app.js", "/dashboard/themes/dark.css"):
+        response = client.get(url)
+        assert response.status_code == 200, url
+        policy = response.headers["content-security-policy"]
+        assert "default-src 'none'" in policy
+        assert "script-src 'self'" in policy
+        assert "frame-ancestors 'none'" in policy
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers["referrer-policy"] == "no-referrer"
