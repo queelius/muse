@@ -647,3 +647,24 @@ async def test_oversize_http_body_is_a_413_not_a_400():
             await decode_image_input("https://example.com/big.png", max_bytes=10)
     assert info.value.status == 413
     assert info.value.code == "payload_too_large"
+
+
+@pytest.mark.parametrize("raw", [
+    b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\n%%EOF\n",
+    b"P6\n1 1\n255\n\x00\x00\x00",
+])
+def test_formats_outside_the_decode_list_are_unrecognised(raw):
+    from muse.modalities._common.images import ImageDecodeError, _bytes_to_pil
+
+    with pytest.raises(ImageDecodeError, match="unrecognised image format"):
+        _bytes_to_pil(raw)
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF"])
+def test_supported_raster_formats_still_decode(fmt):
+    from PIL import Image
+    from muse.modalities._common.images import _bytes_to_pil
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(buf, format=fmt)
+    assert _bytes_to_pil(buf.getvalue()).size == (8, 8)

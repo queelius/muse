@@ -50,6 +50,10 @@ _DATA_URL_RE = re.compile(
 _ALLOWED_IMAGE_MIME = frozenset({
     "image/png", "image/jpeg", "image/jpg", "image/webp",
 })
+# The Pillow plugins that may decode request bytes; any other format is an
+# unrecognised image. (Multi-picture JPEGs from phone cameras open through the
+# JPEG entry; "MPO" is not a name Pillow accepts here.)
+_ALLOWED_PIL_FORMATS = ("PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF")
 _HTTP_TIMEOUT = 30.0
 
 _BYTES_SETTING = "MUSE_IMAGE_INPUT_MAX_BYTES"
@@ -388,7 +392,7 @@ def _bytes_to_pil(
     from PIL import Image, UnidentifiedImageError
     img = None
     try:
-        img = Image.open(io.BytesIO(raw))
+        img = Image.open(io.BytesIO(raw), formats=_ALLOWED_PIL_FORMATS)
         width, height = img.size
         if max_side is not None and (
             width > max_side or height > max_side
