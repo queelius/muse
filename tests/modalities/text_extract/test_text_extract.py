@@ -307,3 +307,13 @@ def test_gliner_chunking_offset_remapping_and_dedup(monkeypatch: pytest.MonkeyPa
     assert empty_res.metadata["chunks"] == 0
 
 
+
+
+def test_route_redact_bounds_the_replacement_template() -> None:
+    client = _make_client(FakeExtractModel())
+
+    ok = client.post("/v1/text/redact", json={"text": "hello", "replacement": "x" * 256})
+    assert ok.status_code == 200
+    too_long = client.post("/v1/text/redact", json={"text": "hello", "replacement": "x" * 257})
+    assert too_long.status_code == 422
+    assert too_long.json()["error"]["code"] == "invalid_request"
