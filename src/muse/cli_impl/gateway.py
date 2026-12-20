@@ -208,8 +208,10 @@ class RequestBodyLimitMiddleware:
         async def reject(status: int, code: str, message: str) -> None:
             await gateway_error(status, code, message)(scope, receive, send)
 
+        # An HTTP scope always names its method; one without keeps the full limit.
+        method = scope.get("method")
         limit = (
-            self.limit if scope.get("method") in self._BODY_METHODS
+            self.limit if method is None or method in self._BODY_METHODS
             else min(self.limit, self._BODYLESS_LIMIT)
         )
         too_large = f"request body exceeds the configured {limit} byte limit"
