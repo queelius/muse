@@ -251,6 +251,21 @@ class TestAuthWhoami:
 
 
 class TestAuthDerive:
+    def test_derive_bounds_and_sanitises_the_name(self, isolated_policy) -> None:
+        client = isolated_policy["client"]
+        headers = _bearer(isolated_policy["admin_raw"])
+        for name in ("n" * 129, "tab\tname", "esc\x1b[31m"):
+            resp = client.post(
+                "/v1/auth/derive", headers=headers,
+                json={"scope": "discovery", "name": name},
+            )
+            assert resp.status_code == 422, name
+        ok = client.post(
+            "/v1/auth/derive", headers=headers,
+            json={"scope": "discovery", "name": "n" * 128},
+        )
+        assert ok.status_code == 201, ok.text
+
     def test_derive_from_universal_and_use_child(self, isolated_policy) -> None:
         client = isolated_policy["client"]
         resp = client.post(

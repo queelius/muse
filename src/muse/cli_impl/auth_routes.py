@@ -39,7 +39,11 @@ class DeriveTokenRequest(BaseModel):
     """Request body for ``POST /v1/auth/derive``."""
 
     scope: str | list[str]
-    name: str | None = None
+    # Stored in auth.db and printed by `muse auth list`: short, and free of
+    # control characters.
+    name: str | None = Field(
+        default=None, max_length=128, pattern=r"^[^\x00-\x1f\x7f]*$",
+    )
     ttl_seconds: float = Field(
         default=3600.0,
         gt=0.0,
