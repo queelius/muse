@@ -61,6 +61,21 @@ from muse.observability.web_assets import Asset, dashboard_assets
 _TARGET_BUCKET_COUNT = 60
 _SSE_POLL_INTERVAL_SECONDS = 0.25
 
+# The dashboard shell has no inline script or style and loads only its own
+# files, so it can carry a strict policy: same-origin scripts, styles and
+# requests only, no framing and no referrer.
+_SHELL_HEADERS = {
+    "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; "
+        "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+        "form-action 'self'; frame-ancestors 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+
 
 async def _stream_model_logs(hub, model_id: str, request: Request):
     """Yield past + live log lines for one model as SSE-shaped dicts."""
@@ -124,7 +139,7 @@ def build_dashboard_router(
         return Response(
             asset.body,
             media_type=asset.media_type,
-            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+            headers=_SHELL_HEADERS,
         )
 
     @router.get("/dashboard", response_class=HTMLResponse, tags=["Observability"])
