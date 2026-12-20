@@ -98,11 +98,43 @@ async def _close_upload(upload: Any) -> None:
             logger.debug("failed to close upload", exc_info=True)
 
 
-def _upload_error(size: int, max_bytes: int, limit: str, label: str) -> JSONResponse | None:
+# An audio upload must be a media container, not a playlist or manifest that
+# refers to other inputs: HLS (#EXTM3U), ffconcat scripts, DASH / SMIL / IMF
+# (XML), SDP and PLS. Real audio and video containers never start with these
+# bytes.
+_MANIFEST_PREFIXES = (
+    b"#extm3u", b"#ext-x-", b"#extinf", b"ffconcat", b"<", b"v=0", b"[playlist]",
+)
+# Extensions a temp file may keep so decoders can sniff the format. Anything
+# else (.m3u8, .mpd, .ffconcat, .sdp, .avs, .vpy, ...) becomes the default.
+_MEDIA_SUFFIXES = frozenset({
+    ".wav", ".wave", ".mp3", ".mp4", ".m4a", ".m4b", ".aac", ".flac", ".ogg",
+    ".oga", ".opus", ".webm", ".mkv", ".mka", ".mov", ".aif", ".aiff", ".aifc",
+    ".wma", ".amr", ".caf", ".au", ".mpeg", ".mpga", ".mpg", ".3gp", ".ac3",
+    ".w64", ".avi",
+})
+
+
+def looks_like_manifest(head: bytes) -> bool:
+    """True when an upload starts like a playlist or manifest, not media."""
+    sample = head[:64]
+    if sample.startswith(b"\xef\xbb\xbf"):
+        sample = sample[3:]
+    return sample.lstrip().lower().startswith(_MANIFEST_PREFIXES)
+
+
+def _upload_error(
+    size: int, max_bytes: int, limit: str, label: str, *, head: bytes | None = None,
+) -> JSONResponse | None:
     if size == 0:
         return error_response(400, "invalid_parameter", f"{label} is empty")
     if size > max_bytes:
         return error_response(413, "payload_too_large", f"{label} exceeds {limit}")
+    if head is not None and looks_like_manifest(head):
+        return error_response(
+            415, "unsupported_media_type",
+            f"{label} is a playlist or manifest, not audio",
+        )
     return None
 
 
@@ -120,12 +152,16 @@ async def read_upload(
     message (e.g. ``"MUSE_AUDIO_QUALITY_MAX_BYTES=52428800"``).
     """
     data = await read_bounded(upload, max_bytes)
-    return _upload_error(len(data), max_bytes, limit, label) or data
+    return _upload_error(
+        len(data), max_bytes, limit, label, head=data[:64],
+    ) or data
 
 
 def upload_suffix(filename: str | None, default: str = ".wav") -> str:
-    """The upload's extension (so decoders can sniff the format), else `default`."""
-    return Path(filename or "").suffix or default
+    """The upload's extension (so decoders can sniff the format) when it is a
+    known media extension, else `default`. The name is the client's choice."""
+    suffix = Path(filename or "").suffix.lower()
+    return suffix if suffix in _MEDIA_SUFFIXES else default
 
 
 def _unlink_quietly(path: str) -> None:
@@ -154,6 +190,7 @@ async def run_on_file_upload(
         try:
             block = await upload.read(min(_COPY_BLOCK, max_bytes + 1))
             total = len(block)
+            head = block[:64]
             # Small clips fit in one read. An extra byte of space confirms
             # EOF, so we can write and decode them in one thread hop.
             complete = total < _COPY_BLOCK and total == getattr(upload, "size", None)
@@ -172,7 +209,7 @@ async def run_on_file_upload(
         if path is not None:
             _unlink_quietly(path)
         raise
-    error = _upload_error(total, max_bytes, limit, label)
+    error = _upload_error(total, max_bytes, limit, label, head=head)
     if error is not None:
         if path is not None:
             _unlink_quietly(path)
