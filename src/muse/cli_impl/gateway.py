@@ -177,6 +177,11 @@ class RequestBodyLimitMiddleware:
     """
 
     _MIN_BLOCK = 16 * 1024
+    # Only these methods carry payloads. A body sent with any other method
+    # (GET, HEAD, DELETE) is held to a small cap and never counts for much
+    # of the shared upload budget.
+    _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+    _BODYLESS_LIMIT = 64 * 1024
 
     def __init__(self, app: Any, *, limit: int, budget: int | None = None,
                  timeout: float = 60.0, admission: Callable | None = None) -> None:
@@ -203,7 +208,11 @@ class RequestBodyLimitMiddleware:
         async def reject(status: int, code: str, message: str) -> None:
             await gateway_error(status, code, message)(scope, receive, send)
 
-        too_large = f"request body exceeds the configured {self.limit} byte limit"
+        limit = (
+            self.limit if scope.get("method") in self._BODY_METHODS
+            else min(self.limit, self._BODYLESS_LIMIT)
+        )
+        too_large = f"request body exceeds the configured {limit} byte limit"
         for name, value in scope.get("headers", []):
             if name.lower() == b"content-length":
                 try:
@@ -211,7 +220,7 @@ class RequestBodyLimitMiddleware:
                 except ValueError:
                     await reject(400, "invalid_request", "invalid Content-Length")
                     return
-                if declared > self.limit:
+                if declared > limit:
                     await reject(413, "request_too_large", too_large)
                     return
 
@@ -230,7 +239,7 @@ class RequestBodyLimitMiddleware:
                 if not isinstance(chunk, bytes):
                     chunk = bytes(chunk)
                 size = len(chunk)
-                if retained + size > self.limit:
+                if retained + size > limit:
                     return gateway_error(413, "request_too_large", too_large)
                 if size:
                     with self.lock:
