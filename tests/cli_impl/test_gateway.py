@@ -494,6 +494,42 @@ class TestBoundedRequestBody:
         assert sent[0]["status"] == 413
         assert b"request_too_large" in sent[1]["body"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,refused", [
+        ("GET", True), ("HEAD", True), ("DELETE", True),
+        ("POST", False), ("PUT", False), ("PATCH", False),
+    ])
+    async def test_methods_without_payloads_get_a_small_body_cap(self, method, refused):
+        reached = []
+
+        async def downstream(_scope, replay, _send):
+            reached.append(len((await replay())["body"]))
+
+        body = b"x" * (RequestBodyLimitMiddleware._BODYLESS_LIMIT + 1)
+        sent = []
+
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        middleware = RequestBodyLimitMiddleware(downstream, limit=4 * len(body))
+        await middleware(
+            {"type": "http", "method": method, "path": "/health", "headers": []},
+            receive,
+            send,
+        )
+
+        if refused:
+            assert not reached
+            assert sent[0]["status"] == 413
+            assert b"request_too_large" in sent[1]["body"]
+        else:
+            assert reached == [len(body)]
+            assert not sent
+        assert middleware.used == 0
+
 
 class TestBuildGateway:
     def test_returns_fastapi_app(self):
