@@ -59,12 +59,42 @@ def test_worker_health_only_exposes_public_generation(
     call_next = AsyncMock(return_value=Response())
     request = MagicMock()
     request.url.path = "/health"
+    request.scope = {"path": "/health"}
     response = asyncio.run(dispatch(request, call_next))
 
     call_next.assert_awaited_once()
     from muse.cli_impl.worker_identity import generation_id
     assert response.headers["X-Muse-Worker-Generation"] == generation_id("spawn-nonce")
     assert "spawn-nonce" not in response.headers.values()
+
+
+@patch("muse.cli_impl.worker.run_uvicorn")
+@patch("muse.cli_impl.worker.discover_modalities", return_value={})
+def test_worker_access_check_uses_the_routed_path(
+    _mock_discover, mock_run_uvicorn, monkeypatch,
+):
+    monkeypatch.delenv("MUSE_SUPERVISOR_PID", raising=False)
+    monkeypatch.setenv("MUSE_WORKER_NONCE", "spawn-nonce")
+
+    run_worker(host="127.0.0.1", port=9999, models=[], device="cpu")
+
+    app = mock_run_uvicorn.call_args.args[0]
+    dispatch = next(
+        middleware.kwargs["dispatch"]
+        for middleware in app.user_middleware
+        if "dispatch" in middleware.kwargs
+    )
+    call_next = AsyncMock()
+    request = MagicMock()
+    # The URL rebuilt from request headers and the routed path can differ;
+    # only the routed path decides which routes skip the access header.
+    request.url.path = "/health"
+    request.scope = {"path": "/v1/models"}
+    request.headers = {}
+    response = asyncio.run(dispatch(request, call_next))
+
+    call_next.assert_not_awaited()
+    assert response.status_code == 403
 
 
 def _collect_route_paths(app) -> set:

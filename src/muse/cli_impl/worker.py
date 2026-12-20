@@ -32,7 +32,7 @@ from muse.core.catalog import (
 from muse.core.discovery import discover_modalities, light_hooks, modality_dirs
 from muse.core.light import RegistryLightCatalog
 from muse.core.registry import ModalityRegistry
-from muse.core.server import _reclaim_cuda_memory, create_app
+from muse.core.server import _reclaim_cuda_memory, create_app, scope_route_path
 
 log = logging.getLogger(__name__)
 
@@ -345,7 +345,8 @@ def _build_worker_app(
 
         @app.middleware("http")
         async def _authenticate_worker_request(request, call_next):
-            if request.url.path in {"/health", "/_internal/load", "/_internal/unload"}:
+            # Compare the path the router matches, as gateway admission does.
+            if scope_route_path(request.scope) in {"/health", "/_internal/load", "/_internal/unload"}:
                 response = await call_next(request)
                 response.headers[GENERATION_HEADER] = public_generation
                 return response
