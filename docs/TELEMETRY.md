@@ -78,8 +78,7 @@ all diagnostic links and caller `auth`. The data routes share the
   stylesheet, script, theme list and themes for the page.
 - `GET /status` — current inventory (`pools`, `workers`, `models`, `active`,
   `waiting`, `loading`) and five recent events. `?recent=0` omits the tail
-  (max 50). With `server.gpu_claims` on, each GPU pool lists the `claims` of
-  every program on that card. `?model=<id>` scopes `models`, `workers`, and `recent`. Pools,
+  (max 50). `?model=<id>` scopes `models`, `workers`, and `recent`. Pools,
   `loading`, `active`, `waiting` and `dropped_events` remain global. An unknown
   ID returns 404.
 - `GET /snapshot.sqlite` — a [cached SQLite download](#offline-analysis)

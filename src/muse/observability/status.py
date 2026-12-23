@@ -114,10 +114,6 @@ def capture(state: Any, inventory: Inventory, *, recent: int, model: str | None 
             capacity[name]["models"] = sorted(
                 mid for mid, live in loaded.items() if live["pool"] == name
             )
-            # Who else uses the card, when muse shares it (server.gpu_claims).
-            share = getattr(director, "gpu_share", None)
-            if share is not None:
-                capacity[name]["claims"] = share.rows(name)
     gpu_free = next(
         (
             c.get("free_gb")

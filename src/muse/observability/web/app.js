@@ -68,25 +68,6 @@ function formatVram(pools) {
   }).join("\n");
   return {text: memory(totalFree), title};
 }
-// Other programs on the GPU, and everything that waits for room on it.
-function renderClaims(pools) {
-  const claims = gpuPools(pools).flatMap(([pool, facts]) =>
-    (facts.claims || []).filter(c => !c.muse || c.state === "waiting").map(c => [pool, c]));
-  el("sharing").hidden = !claims.length;
-  el("claims").replaceChildren(...claims.map(([pool, c]) => {
-    const row = document.createElement("div");
-    row.className = "row";
-    const name = document.createElement("div");
-    const title = document.createElement("strong");
-    title.textContent = c.name;
-    const meta = document.createElement("small");
-    meta.textContent = [c.state === "waiting" ? "Waiting for" : "Holds",
-      c.whole_card ? "the whole card" : memory(c.gb), "on " + pool.toUpperCase()].join(" ");
-    name.append(title, meta);
-    row.append(name);
-    return row;
-  }));
-}
 function renderActivity(events) {
   const list = el("recent");
   list.replaceChildren();
@@ -136,7 +117,6 @@ function render(data) {
   if (vramDisplay.title) vram.title = vramDisplay.title;
   else vram.removeAttribute("title");
   el("ram").textContent = memory(data.pools?.cpu?.free_gb);
-  renderClaims(data.pools);
   const models = data.models.filter(m => m.loaded || m.queue_depth || data.loading.includes(m.id));
   const list = el("resident");
   const focus = list.contains(document.activeElement) ? document.activeElement.dataset.model : null;

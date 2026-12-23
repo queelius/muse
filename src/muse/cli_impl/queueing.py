@@ -574,11 +574,6 @@ class CapacityNotifier:
         for handle in waiters:
             handle._wake()
 
-    def waiting_models(self) -> set[str]:
-        """Models with at least one request parked here now."""
-        with self._mutex:
-            return {handle.waiter.model_id for handle in self._waiters.values()}
-
     def _remove_waiter(self, handle: WaiterHandle) -> None:
         with self._mutex:
             self._waiters.pop(id(handle), None)

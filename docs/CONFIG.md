@@ -130,65 +130,6 @@ the user session, which `cat
 /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers`
 lists.
 
-#### Sharing a GPU with programs that post claims
-
-Without this, Muse sees only memory that is already in use. It cannot see
-that a job is about to need 8 GB, and the job cannot see that Muse's idle
-models would leave if asked. With `server.gpu_claims: true`
-(`MUSE_GPU_CLAIMS=1`), Muse and other programs post small files that say
-what they hold and what they wait for:
-
-- Muse posts each loaded model at its measured or estimated size. A load
-  that would not fit beside the other programs waits in the normal queue
-  with the retryable error `memory_busy`, which names the holder.
-- Muse unloads idle models when that lets another program in: at once for
-  a more urgent one, after 60 seconds without a request for the others.
-  A request that is running is never stopped. When a more urgent program
-  waits, the models that must leave finish their requests and take no new
-  ones until there is room again.
-- A process that uses CUDA without a claim counts at the memory it uses, plus
-  1 GB. A desktop's memory counts where it is more than the headroom below.
-
-The rank decides who goes first: 10 for game speech, 20 for Muse and other
-services, 30 for jobs. Only CUDA cards are shared this way.
-
-`gpu-claim` is installed with Muse and lets any program take part. It waits
-for room, claims it and then becomes the command, so the claim ends when the
-program does, even after a crash:
-
-```bash
-gpu-claim run --gb 6 --name train.py -- python train.py
-gpu-claim run --whole-card -- ./benchmark
-gpu-claim list
-```
-
-```text
-0 NVIDIA GeForce RTX 3060  11.6 of 12.0 GB free  GPU-5b1e
-  speech  6.5 GB  rank 10  holds for 1 s
-  train.py  6.0 GB  rank 30  waits for 1 s, blocked by work that stays
-```
-
-Claim the most you expect to use. Nothing enforces it, but use above the
-claim is counted. `gpu-claim run` sets `CUDA_VISIBLE_DEVICES` to the card it
-was given. While it waits it can move to another card that has room.
-
-Each card keeps 1 GB free of claims. To change that, for example on a card
-that also drives a display, write `~/.config/gpu-claims.json`:
-
-```json
-{"headroom_gb": 1.0, "cards": {"GPU-5b1e...": 2.0}}
-```
-
-Restart Muse after a change. `gpu-claim` reads the file each time.
-
-A program that holds a whole card and then asks Muse for a model on the
-same card waits for itself. The request ends at
-`server.queue_timeout_seconds`, but a `/v1/batches` step has no deadline.
-Let such a program claim only the memory it needs.
-
-The claims are in `$XDG_RUNTIME_DIR/gpu-claims/`, so programs share only
-when they run as the same user. This has been tested with simulated cards.
-
 ## The config file
 
 - Location: `<catalog_dir>/config.yaml`, where `catalog_dir` is
@@ -279,7 +220,6 @@ A snapshot of the defaults:
 | `server.worker_ready_timeout_seconds` | `MUSE_WORKER_READY_TIMEOUT_SECONDS` | 300.0 (seconds a spawned worker may take to load and pass `/health`: lazy load, admin enable/restart and monitor restart; the director's in-flight wait is this plus 60 s) |
 | `server.device` | `MUSE_DEVICE` | auto (`muse serve --device` overrides) |
 | `server.gpus` | `MUSE_GPUS` | null (every NVIDIA GPU, in index order; see [Choosing GPUs](#choosing-gpus)) |
-| `server.gpu_claims` | `MUSE_GPU_CLAIMS` | false (share cards with other programs; see [Sharing a GPU](#sharing-a-gpu-with-programs-that-post-claims)) |
 | `server.video_cpu_offload` | `MUSE_VIDEO_CPU_OFFLOAD` | null (global override: `model`\|`sequential`\|`off`; unset uses the per-model capability) |
 
 For an editable checkout under a process manager, `server.auto_reload_on_idle`

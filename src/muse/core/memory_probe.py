@@ -477,28 +477,6 @@ def process_tree_gpu_used_bytes(root_pid: int, card: int | str | None = None) ->
     return sum(by_pid.values())
 
 
-def gpu_processes(card: int | str | None = None) -> list[tuple[int, float | None]] | None:
-    """(pid, GiB) for every CUDA process on a card, from any program.
-
-    GiB is None when the driver does not say. None when the query fails.
-    """
-    if not init_pynvml() or pynvml is None:
-        return None
-    chosen = gpu_card(card)
-    if chosen is None:
-        return None
-    try:
-        handle = pynvml.nvmlDeviceGetHandleByIndex(chosen.index)
-        rows = pynvml.nvmlDeviceGetComputeRunningProcesses(handle) or ()
-    except Exception as e:  # noqa: BLE001
-        logger.debug("pynvml process query for device %s failed: %s", chosen.index, e)
-        return None
-    return [
-        (int(row.pid), row.usedGpuMemory / _BYTES_PER_GB if isinstance(row.usedGpuMemory, int) else None)
-        for row in rows
-    ]
-
-
 def process_tree_gpu_used_gb(root_pid: int, card: int | str | None = None) -> float | None:
     """Live NVIDIA VRAM (GiB) held by ``root_pid`` and its descendants."""
     used = process_tree_gpu_used_bytes(root_pid, card=card)
