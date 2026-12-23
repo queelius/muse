@@ -337,6 +337,37 @@ startup and inference can still fail.
   `measurements` across observed-peak writebacks for *different* models
   (and every other catalog RMW), so catalog.json round-trips stay atomic.
 
+### Sharing cards with other programs
+
+`server.gpu_claims` turns this on. Two files hold it:
+
+- `muse/core/gpu_claims.py` has the claim files, the rules and the
+  `gpu-claim` command. It imports only the standard library, because
+  programs that cannot import Muse carry a copy. Every copy must agree with
+  `tests/core/gpu_claims_cases.json`. Change the two together.
+- `muse/cli_impl/gpu_share.py` connects the rules to the load director.
+
+The director treats other programs as a second GPU budget that moves. The
+limit is a total for all of Muse on one card, so residents and loads in
+progress are subtracted from it, as they are from `server.gpu_budget_gb`.
+The director reads it from memory under its own lock. A watcher thread
+refreshes it every second from the files and NVML.
+
+The limit alone cannot stop two programs from taking the same room, so the
+claim itself is taken under a file lock just before the worker starts. If
+another program was faster, the load is refused and the fresh limit is
+stored first, so that the retry waits in the queue and does not loop. For
+the same reason both checks use one place in the queue for all of Muse: the
+time its first waiting load was refused.
+
+A model whose worker does not stop is posted as `stay` for a minute, so that
+another idle model leaves in its place.
+
+Claims carry the supervisor's process number. A claim whose process is gone,
+or whose number now belongs to a newer process, is ignored, so a crash never
+leaves a card locked. If NVML cannot be read, Muse keeps its last limit and
+unloads nothing.
+
 ### Idle eviction
 
 The idle sweeper checks models every 30 seconds by default. It reads

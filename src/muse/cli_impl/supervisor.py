@@ -314,6 +314,9 @@ class SupervisorState:
     worker_operation_generations: dict[str, int] = field(default_factory=dict)
     job_store: Any | None = None
     load_executor: Any | None = None
+    # Claims shared with other GPU programs (server.gpu_claims), else None.
+    gpu_share: Any | None = None
+    gpu_share_thread: "threading.Thread | None" = None
 
 
 def claim_worker_operation(
@@ -2541,6 +2544,7 @@ def build_load_director(
     gpu_affinity_fn: "Callable[[str], str | None] | None" = None,
     gpu_pools: "list[str] | None" = None,
     default_device: str = "auto",
+    gpu_share: Any = None,
 ) -> "Any":
     """Construct a LoadDirector with config-derived budgets/headroom.
 
@@ -2573,6 +2577,7 @@ def build_load_director(
         gpu_pools=gpu_pools if gpu_pools is not None else resolve_gpu_pools(),
         gpu_affinity_fn=gpu_affinity_fn,
         default_device=default_device,
+        gpu_share=gpu_share,
     )
 
 
@@ -2616,9 +2621,11 @@ def _build_load_director(state: SupervisorState) -> "Any":
         # Tests may monkeypatch _MemoryProbeAdapter with a zero-arg fake.
         probe = _MemoryProbeAdapter()
 
+    share = state.gpu_share
     return build_load_director(
-        enable_fn=enable_fn,
-        disable_fn=disable_fn,
+        enable_fn=enable_fn if share is None else share.wrap_enable(enable_fn),
+        disable_fn=disable_fn if share is None else share.wrap_disable(disable_fn),
+        gpu_share=share,
         memory_probe=probe,
         gpu_affinity_fn=gpu_affinity_fn,
         gpu_pools=pools,
@@ -2886,7 +2893,17 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
             card.index, card.name, card.uuid, card.total_gb, card.pool,
         )
 
-    state = SupervisorState(workers=[], device=device)
+    from muse.cli_impl.gpu_share import build_gpu_share
+    from muse.core.gpu_claims import ClaimError
+    try:
+        gpu_share = build_gpu_share(gpus)
+    except ClaimError as exc:
+        logger.error("server.gpu_claims: %s", exc)
+        print(f"error: server.gpu_claims: {exc}", file=sys.stderr)
+        clear_pinned_gpus()
+        return 2
+
+    state = SupervisorState(workers=[], device=device, gpu_share=gpu_share)
     set_supervisor_state(state)
     stop_event = state.stop_event
     supervisor_resource_id: str | None = None
@@ -2958,6 +2975,9 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
             stack.callback(
                 _cleanup_step, "admin job-store shutdown", job_store.shutdown,
             )
+            if gpu_share is not None:
+                # Runs after the workers have stopped and freed the memory.
+                stack.callback(_cleanup_step, "GPU claims cleanup", gpu_share.close)
             stack.callback(_cleanup_step, "worker cleanup", _teardown_workers)
             stack.callback(
                 _cleanup_step,
@@ -3034,6 +3054,17 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
                     extra_clear="idle_sweeper",
                 ),
             )
+            if gpu_share is not None:
+                gpu_share.attach(state.director, sweeper, state.capacity_notifier)
+                gpu_share.tick()  # know the other programs before the first request
+                share_thread = state.gpu_share_thread = gpu_share.start(stop_event)
+                stack.callback(
+                    _cleanup_step, "GPU claims watcher cleanup",
+                    lambda t=share_thread: _join_state_thread(
+                        t, attr="gpu_share_thread", name="GPU claims watcher"),
+                )
+                logger.info("sharing GPUs with other programs (`gpu-claim list` shows who)")
+
             logger.info(
                 "idle sweeper running (interval=%.1fs, default_idle_timeout=%s)",
                 sweep_interval,

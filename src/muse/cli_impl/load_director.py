@@ -292,8 +292,13 @@ class LoadDirector:
         gpu_pools: "list[str] | tuple[str, ...] | None" = None,
         gpu_affinity_fn: Callable[[str], str | None] | None = None,
         default_device: str = "auto",
+        gpu_share: Any = None,
     ):
         self.enable_fn = enable_fn
+        # What other programs leave for muse on each card (cli_impl/gpu_share.py),
+        # or None when muse does not share. Its limit_gb/capacity_gb/holders are
+        # read under self.lock, so they answer from memory and never do I/O.
+        self.gpu_share = gpu_share
         # One accounting pool per NVIDIA card muse uses, in preference order
         # (memory_probe.gpu_pools): ["cuda"] for zero or one card, else
         # ["cuda:0", "cuda:1", ...]. A GPU model is placed on exactly one.
@@ -355,6 +360,9 @@ class LoadDirector:
         # Shared workers restart as a unit. A transition claims every idle
         # sibling before I/O so new requests cannot race the idle check.
         self._worker_transitions: dict[str, object] = {}
+        # Loaded models that must give their memory to another program. They
+        # finish the requests they have and take no new ones (set_draining).
+        self._draining: set[str] = set()
         self.recent_decisions: collections.deque = collections.deque(maxlen=20)
         self.lock = threading.RLock()
         # Monotonic counter bumped under the lock on every memory-mutating
@@ -501,6 +509,32 @@ class LoadDirector:
     def _acquire_or_warmup(
         self, model_id: str, *, manifest: dict, bump_refcount: bool,
     ) -> int:
+        from muse.admin.operations import OperationError
+
+        try:
+            return self._acquire_until_placed(
+                model_id, manifest=manifest, bump_refcount=bump_refcount,
+            )
+        except OperationError as exc:
+            if exc.code == "memory_busy":
+                self._want_shared_gpu(model_id, manifest, exc)
+            raise
+
+    def _want_shared_gpu(self, model_id: str, manifest: dict, refusal: Any) -> None:
+        """Let other programs see that this model waits for GPU memory."""
+        if self.gpu_share is None:
+            return
+        details = getattr(refusal, "details", None) or {}
+        rows = details.get("pools") or [details]
+        pools = [row["pool"] for row in rows if is_gpu_pool(row.get("pool"))]
+        with self.lock:
+            already_loaded = model_id in self.loaded  # refused because it is draining
+        if pools and not already_loaded:
+            self.gpu_share.want(model_id, self._memory_requirement_gb(manifest, model_id), pools)
+
+    def _acquire_until_placed(
+        self, model_id: str, *, manifest: dict, bump_refcount: bool,
+    ) -> int:
         """Shared body for acquire (bump_refcount=True) and warmup (False).
 
         The two operations differ only in:
@@ -620,6 +654,7 @@ class LoadDirector:
                 or model_id in self._failed_rollbacks
                 or model_id in self._evicting
                 or model_id in self._worker_transitions
+                or model_id in self._draining
             ):
                 return None
             entry = self.loaded.get(model_id)
@@ -657,6 +692,22 @@ class LoadDirector:
             entry.last_touched_at = time.monotonic()
             dropped_to_zero = before > 0 and entry.refcount == 0
         if dropped_to_zero:
+            self._fire_capacity_listener()
+
+    def set_draining(self, model_ids: set[str]) -> None:
+        """Replace the set of loaded models that take no new requests.
+
+        A shared worker can only unload a model while its siblings are idle,
+        so models on the same worker are included. Requests already running
+        are left alone. Models that leave the set wake the waiting requests.
+        """
+        with self.lock:
+            chosen = model_ids & self.loaded.keys()
+            ports = {self.loaded[m].worker_port for m in chosen} - {0}
+            draining = chosen | {m for m, e in self.loaded.items() if e.worker_port in ports}
+            released = bool(self._draining - draining)
+            self._draining = draining
+        if released:
             self._fire_capacity_listener()
 
     def allow_model(self, model_id: str) -> None:
@@ -1480,6 +1531,16 @@ class LoadDirector:
                     retryable=True,
                 )
             entry = self.loaded.get(model_id)
+            if entry is not None and model_id in self._draining:
+                from muse.admin.operations import OperationError
+                raise OperationError(
+                    "memory_busy",
+                    f"model {model_id!r} is making room for another program"
+                    f"{self._held_by(entry.pool)}",
+                    status=503,
+                    retryable=True,
+                    details={"pool": entry.pool},
+                )
             if entry is not None:
                 if bump_refcount:
                     entry.refcount += 1
@@ -1639,10 +1700,12 @@ class LoadDirector:
             evictable = sum(entry.memory_gb for entry in idle_entries)
             has_evictable = bool(idle_entries)
             budget, headroom = self._pool_limits(pool)
+            limit = self._share_limit(pool)
             budget_can_fit = True
-            if budget is not None:
-                # Mirror _pressure_victim_locked: only a configured budget
-                # proves evicting every idle model is futile.
+            if budget is not None or limit is not None:
+                # Mirror _pressure_victim_locked: only a configured budget or
+                # other programs' claims prove evicting every idle model is
+                # futile.
                 busy_gb = sum(
                     entry.memory_gb for entry in self.loaded.values()
                     if entry.pool == pool and entry.worker_port in busy_ports
@@ -1656,7 +1719,12 @@ class LoadDirector:
                     r.memory_gb for r in self._evicting.values() if r.pool == pool
                 )
                 protected = busy_gb + blocked_idle_gb + evicting_gb
-                budget_can_fit = max(0.0, budget - protected - headroom) - reserved >= memory_gb
+                if budget is not None:
+                    budget_can_fit = (
+                        max(0.0, budget - protected - headroom) - reserved >= memory_gb
+                    )
+                if limit is not None:
+                    budget_can_fit = budget_can_fit and limit - protected - reserved >= memory_gb
             rows.append((pool, effective, evictable, hard, has_evictable, budget_can_fit))
 
         # Prefer cards whose static estimates already cover the shortfall.
@@ -1718,11 +1786,14 @@ class LoadDirector:
             code, cause = "model_too_large_for_device", "exceeds every card's capacity"
         elif transient:
             code, cause = "memory_busy", "active requests, loads or unloads hold the memory"
+        elif self.gpu_share is not None:
+            code, cause = "memory_busy", "other programs hold the memory"
         else:
             code, cause = "insufficient_memory", "memory is held outside muse's idle models"
         raise OperationError(
             code,
-            f"cannot fit {model_id!r} ({memory_gb:.2f} GB) on any GPU ({cause}): {details}",
+            f"cannot fit {model_id!r} ({memory_gb:.2f} GB) on any GPU ({cause}): {details}"
+            + ("" if permanent else "".join(self._held_by(pool) for pool in pools)),
             status=503,
             retryable=code == "memory_busy",
             details={
@@ -2044,7 +2115,9 @@ class LoadDirector:
         # permanently inflate this model's recorded peak. Skipping just loses
         # one self-heal opportunity, exactly when it cannot be measured
         # cleanly. observed_peak swallows non-positive values internally.
-        if solo_load and free_after_gb is not None:
+        # Beside other programs the delta may be theirs, so it proves nothing.
+        shared = self.gpu_share is not None and is_gpu_pool(claim.pool)
+        if solo_load and free_after_gb is not None and not shared:
             observed_bytes = int((free_before_gb - free_after_gb) * 1024**3)
             try:
                 self.observed_peak(
@@ -2178,6 +2251,25 @@ class LoadDirector:
                     },
                 )
             shortfall = max(shortfall, needed + self._resident_for_pool(pool) - budget)
+        limit = self._share_limit(pool)
+        if limit is not None:
+            evicting = sum(r.memory_gb for r in self._evicting.values() if r.pool == pool)
+            if limit - (failed + busy + evicting) - reserved < required_gb:
+                raise OperationError(
+                    "memory_busy",
+                    f"cannot fit {model_id!r} on {device} beside other programs"
+                    f"{self._held_by(pool)}",
+                    status=503, retryable=True,
+                    details={
+                        "pool": pool,
+                        "required_gb": round(required_gb, 2),
+                        "limit_gb": round(limit, 2),
+                        "busy_gb": round(busy + evicting, 2),
+                        "reserved_gb": round(reserved, 2),
+                    },
+                )
+            shortfall = max(
+                shortfall, required_gb + reserved + self._resident_for_pool(pool) - limit)
 
         if candidates:
             return self._choose_victim(candidates, shortfall)
@@ -2194,13 +2286,16 @@ class LoadDirector:
         )
         if transient:
             code, cause = "memory_busy", "active requests, loads or unloads hold the rest"
+        elif limit is not None:
+            code, cause = "memory_busy", "other programs hold the memory"
         else:
             code, cause = "insufficient_memory", "memory is held outside muse's idle models"
         raise OperationError(
             code,
             f"cannot fit {model_id!r} on {device}: shortfall {shortfall:.2f} GB; "
-            f"no evictable {pool} candidates remain ({cause})",
-            status=503, retryable=transient,
+            f"no evictable {pool} candidates remain ({cause})"
+            + ("" if limit is None else self._held_by(pool)),
+            status=503, retryable=code == "memory_busy",
             details={
                 "pool": pool,
                 "required_gb": round(required_gb, 2),
@@ -2380,6 +2475,12 @@ class LoadDirector:
                         and budget - self._resident_for_pool(target_pool) - headroom
                         < required_gb + reserved_after_shutdown
                     )
+                    limit = self._share_limit(target_pool)
+                    needs_budget_slot = needs_budget_slot or (
+                        limit is not None
+                        and limit - self._resident_for_pool(target_pool)
+                        < required_gb + reserved_after_shutdown
+                    )
                 if fits_after_shutdown:
                     freed_this_round = shortfall_gb - cumulative_freed_gb
                 elif needs_budget_slot:
@@ -2518,11 +2619,13 @@ class LoadDirector:
         """
         pool = self._resolve_pool_device(device)
         if is_gpu_pool(pool):
-            return available_capacity_gb(
+            capacity = available_capacity_gb(
                 live_free_gb=self._gpu_reading("gpu_total_gb", pool),
                 budget_gb=self.gpu_budget_gb,
                 headroom_gb=self.gpu_headroom_gb,
             )
+            shared = None if self.gpu_share is None else self.gpu_share.capacity_gb(pool)
+            return min((gb for gb in (capacity, shared) if gb is not None), default=None)
         return available_capacity_gb(
             live_free_gb=optional_probe_gb(self.memory_probe, "cpu_total_gb"),
             budget_gb=self.cpu_budget_gb,
@@ -2576,6 +2679,20 @@ class LoadDirector:
             return self.gpu_budget_gb, self.gpu_headroom_gb
         return self.cpu_budget_gb, self.cpu_headroom_gb
 
+    def _share_limit(self, pool: str) -> float | None:
+        """The most muse may hold on a card beside other programs, if known.
+
+        A total for all of muse, like a configured budget, but it moves with
+        the other programs' claims."""
+        if self.gpu_share is None or not is_gpu_pool(pool):
+            return None
+        return self.gpu_share.limit_gb(pool)
+
+    def _held_by(self, pool: str) -> str:
+        """"; <pool> is shared with ..." for error messages, or nothing."""
+        names = "" if self.gpu_share is None else self.gpu_share.holders(pool)
+        return f"; {pool} is shared with {names}" if names else ""
+
     def _remaining_budget(self, pool: str, budget: float | None) -> float | None:
         return None if budget is None else max(0.0, budget - self._resident_for_pool(pool))
 
@@ -2583,17 +2700,24 @@ class LoadDirector:
         """Snapshot admission accounting without probing hardware under the lock."""
         with self.lock:
             budget, headroom = self._pool_limits(pool)
+            remaining = self._remaining_budget(pool, budget)
+            limit = self._share_limit(pool)
+            if limit is not None:
+                # Readers subtract headroom from this. The limit already
+                # leaves room of its own, so add it back.
+                shared = max(0.0, limit - self._resident_for_pool(pool)) + headroom
+                remaining = shared if remaining is None else min(remaining, shared)
             return PoolSnapshot(
                 budget_gb=budget, headroom_gb=headroom,
-                remaining_gb=self._remaining_budget(pool, budget),
+                remaining_gb=remaining,
                 reserved_gb=self._reserved_for_pool(pool),
             )
 
     def _available_for_device(self, device: str) -> tuple[float, float]:
         """Return (free_before_gb, available_gb).
 
-        available_gb = min(live_free, remaining_budget) - headroom. A
-        configured budget is a total Muse working-set cap, so same-pool
+        available_gb = min(live_free, remaining_budget) - headroom, and no
+        more than other programs' claims leave to muse. A configured budget is a total Muse working-set cap, so same-pool
         residents are debited before admission; in-flight reservations are
         debited by the decision caller. Negative values are clamped to 0.
         """
@@ -2607,4 +2731,8 @@ class LoadDirector:
         )
         # `_free_for_device` always returns a numeric conservative fallback,
         # so the shared helper cannot return None here.
-        return free, float(available or 0.0)
+        available = float(available or 0.0)
+        limit = self._share_limit(pool)
+        if limit is not None:
+            available = min(available, max(0.0, limit - self._resident_for_pool(pool)))
+        return free, available

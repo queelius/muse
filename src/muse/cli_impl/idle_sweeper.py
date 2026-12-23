@@ -195,6 +195,13 @@ class IdleSweeper:
                 skipped.append((entry.model_id, "busy"))
         return released, skipped
 
+    def unload_now(self, model_id: str, *, idle_seconds: float, reason: str) -> bool:
+        """Unload one model if it has been idle that long. False if it stays."""
+        with self.director.lock:
+            entry = self.director.loaded.get(model_id)
+        return entry is not None and self._evict_candidate(
+            entry, idle_seconds, reason=reason) is not None
+
     def start(self) -> threading.Thread:
         """Start the sweeper thread (daemon=True). Returns the Thread."""
         thread = threading.Thread(

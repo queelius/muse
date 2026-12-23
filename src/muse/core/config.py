@@ -267,6 +267,10 @@ SETTINGS: list[Setting] = [
             "NVIDIA GPUs muse may use, in preference order: comma-separated indices "
             "or UUIDs as `nvidia-smi -L` prints them (e.g. 1,0 or GPU-...). "
             "Unset uses every NVIDIA GPU in index order."),
+    Setting("server.gpu_claims", "MUSE_GPU_CLAIMS",
+            "bool", False, "server",
+            "Share the GPUs with other programs that post claims (`gpu-claim list`): "
+            "wait for memory they hold, and unload idle models when they need room."),
     Setting("server.video_cpu_offload", "MUSE_VIDEO_CPU_OFFLOAD",
             "opt_str", None, "server",
             "Global override for video CPU offload mode (model|sequential|off); unset uses the per-model capability.",
