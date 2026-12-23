@@ -108,6 +108,7 @@ dev = ["pytest", "pytest-cov", "pytest-asyncio", "pytest-timeout", "packaging>=2
 
 [project.scripts]
 muse = "muse.cli:main"
+gpu-claim = "muse.core.gpu_claims:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
