@@ -47,9 +47,12 @@ class _ListRow:
     # Installed immutable commit (catalog `revision`); None when not pulled
     # or when the model has no weights revision (local files, weightless).
     revision: Optional[str] = None
+    # Local load-blocker or supervisor servability failure for an enabled,
+    # unloaded catalog row (e.g., missing model files or worker interpreter).
+    unservable_reason: Optional[str] = None
 
     def as_json(self) -> dict:
-        return {
+        out = {
             "id": self.id,
             "modality": self.modality,
             "status": self.status,
@@ -61,6 +64,9 @@ class _ListRow:
             "memory_display": self.mem_str,
             "revision": self.revision,
         }
+        if self.unservable_reason is not None:
+            out["unservable_reason"] = self.unservable_reason
+        return out
 
 
 # Indirection seams: tests monkeypatch these symbols on the module to
@@ -106,6 +112,29 @@ def _director_loaded_ids() -> set[str]:
         return set(director.loaded)
 
 
+def _supervisor_unservable_reasons() -> dict[str, str]:
+    """Live supervisor unservable stamps, if running in-process."""
+    from muse.cli_impl.supervisor import get_supervisor_state
+
+    state = get_supervisor_state()
+    if state is None:
+        return {}
+    lock = getattr(state, "lock", None)
+    if lock is not None:
+        with lock:
+            return dict(getattr(state, "unservable_reasons", {}) or {})
+    return dict(getattr(state, "unservable_reasons", {}) or {})
+
+
+def _load_blocker_for_row(model_id: str, catalog_entry: dict | None) -> str | None:
+    """Return a local load blocker for a pulled catalog row, if any."""
+    if not isinstance(catalog_entry, dict):
+        return None
+    from muse.core.catalog import model_load_blocker
+
+    return model_load_blocker(model_id, catalog_entry)
+
+
 def _classify_pulled(
     model_id: str,
     *,
@@ -144,7 +173,16 @@ def build_rows() -> list[_ListRow]:
     curated_entries = _load_curated_entries()
     catalog_data = _read_catalog_data()
     director_loaded = _director_loaded_ids()
+    supervisor_unservable = _supervisor_unservable_reasons()
     auto_cuda = _host_auto_cuda_once()
+
+    def _row_unservable_reason(model_id: str, status: str) -> str | None:
+        if status != STATUS_ENABLED_UNLOADED:
+            return None
+        return (
+            _load_blocker_for_row(model_id, catalog_data.get(model_id))
+            or supervisor_unservable.get(model_id)
+        )
 
     rows: list[_ListRow] = []
     seen: set[str] = set()
@@ -172,6 +210,7 @@ def build_rows() -> list[_ListRow]:
             mem_gb=mem_gb,
             mem_device=mem_device,
             revision=_installed_revision(catalog_data, model_id, status),
+            unservable_reason=_row_unservable_reason(model_id, status),
         ))
 
     # 2. Curated entries not already covered above (resolver-pulled
@@ -179,6 +218,7 @@ def build_rows() -> list[_ListRow]:
     for cid, c in curated_entries.items():
         if cid in seen:
             continue
+        seen.add(cid)
         if _is_pulled_for_row(cid):
             status = _classify_pulled(
                 cid, director_loaded_ids=director_loaded,
@@ -197,6 +237,39 @@ def build_rows() -> list[_ListRow]:
             mem_gb=mem_gb,
             mem_device=mem_device,
             revision=_installed_revision(catalog_data, cid, status),
+            unservable_reason=_row_unservable_reason(cid, status),
+        ))
+
+    # 3. Orphaned catalog entries (recorded in catalog.json, but no longer
+    #    discoverable via bundled scripts, valid persisted manifests, or
+    #    curated entries). Surface them with their load blocker rather than
+    #    hiding phantom entries from operators.
+    for mid, cat_entry in catalog_data.items():
+        if mid in seen or not isinstance(cat_entry, dict):
+            continue
+        seen.add(mid)
+        status = _classify_pulled(mid, director_loaded_ids=director_loaded)
+        stored = cat_entry.get("manifest") if isinstance(cat_entry.get("manifest"), dict) else {}
+        caps = stored.get("capabilities") if isinstance(stored.get("capabilities"), dict) else {}
+        modality = (
+            stored.get("modality") if isinstance(stored.get("modality"), str) else None
+        ) or (
+            cat_entry.get("modality") if isinstance(cat_entry.get("modality"), str) else "?"
+        )
+        description = stored.get("description") if isinstance(stored.get("description"), str) else ""
+        mem_str, mem_gb, mem_device = _model_memory_display(
+            caps, cat_entry, auto_cuda=auto_cuda,
+        )
+        rows.append(_ListRow(
+            id=mid,
+            modality=modality,
+            status=status,
+            description=description,
+            mem_str=mem_str,
+            mem_gb=mem_gb,
+            mem_device=mem_device,
+            revision=_installed_revision(catalog_data, mid, status),
+            unservable_reason=_row_unservable_reason(mid, status),
         ))
 
     return rows

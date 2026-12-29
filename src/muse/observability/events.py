@@ -8,7 +8,7 @@ EVENT_COLUMNS: tuple[str, ...] = (
     "status", "reason", "cold_load_seconds", "stream", "free_vram_gb",
     "free_ram_gb", "gpu_used_gb", "loaded_count", "in_flight_count", "modality",
     "request_id", "cold", "load_ms", "forward_ms", "peak_vram_gb",
-    "evicted_models",
+    "evicted_models", "error_code",
 )
 _FIELD_COLUMNS = frozenset(EVENT_COLUMNS) - {"ts", "type"}
 # Fields accepted by TelemetryRecorder.record() for in-process flush consumers

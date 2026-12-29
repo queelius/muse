@@ -57,7 +57,7 @@ def export(source: Path, status: dict) -> bytes:
                 [dict(pool=pool, **usage) for pool, usage in status["pools"].items()],
             )
             db.execute("""CREATE TABLE events AS
-                SELECT ts, type, request_id, model_id, modality, pool, gb, status, reason,
+                SELECT ts, type, request_id, model_id, modality, pool, gb, status, error_code, reason,
                        cold_load_seconds, cold, stream, latency_ms, queued_ms, load_ms,
                        forward_ms, peak_vram_gb, evicted_models
                 FROM live.events WHERE type <> 'sample' AND ts BETWEEN ? AND ?

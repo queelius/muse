@@ -351,8 +351,141 @@ class TestRequestTelemetry:
         assert response.status_code == 503
         fields = [fields for event, fields in captured if event == "request"][0]
         assert fields["status"] == 503
+        assert fields["error_code"] == "queue_timeout"
         assert fields["queued_ms"] >= 15.0
         assert fields["forward_ms"] == 0.0
+
+    def test_failed_requests_record_structured_error_codes(self, monkeypatch):
+        """Gateway and worker structured error envelopes persist error_code."""
+        captured = _capture_records(monkeypatch)
+        state = _make_state_with_director(acquire_port=9001)
+        client = TestClient(build_gateway(state=state))
+
+        # 1. Gateway 404 model_not_found
+        with patch("muse.cli_impl.gateway.get_manifest", side_effect=KeyError("missing")):
+            r = client.post("/v1/chat/completions", json={"model": "missing", "messages": []})
+        assert r.status_code == 404
+        assert captured[-1][1]["status"] == 404
+        assert captured[-1][1]["error_code"] == "model_not_found"
+
+        # 2. Gateway 503 model_load_failed (unmapped director failure)
+        state.director.acquire.side_effect = RuntimeError("unexpected load crash")
+        with _patch_get_manifest(manifest=_CHAT_MANIFEST):
+            r = client.post("/v1/chat/completions", json={"model": "fake-model", "messages": []})
+        assert r.status_code == 503
+        assert captured[-1][1]["status"] == 503
+        assert captured[-1][1]["error_code"] == "model_load_failed"
+        state.director.acquire.side_effect = None
+
+        # 3. Worker-forwarded 503 cuda_oom, 422 invalid_request, 500 internal_error,
+        #    and FastAPI-wrapped {"detail": {"error": {"code": ...}}}
+        import json as _json
+
+        worker_cases = [
+            (503, {"error": {"code": "cuda_oom", "message": "GPU OOM secret=abc"}}, "cuda_oom"),
+            (422, {"error": {"code": "invalid_request", "message": "bad field"}}, "invalid_request"),
+            (500, {"error": {"code": "internal_error", "message": "boom"}}, "internal_error"),
+            (404, {"detail": {"error": {"code": "model_not_found", "message": "gone"}}}, "model_not_found"),
+            (200, {"error": {"code": "ignored_on_2xx"}, "ok": True}, None),
+        ]
+        for status_code, body, expected_code in worker_cases:
+            raw_body = _json.dumps(body).encode()
+            with _patch_get_manifest(manifest=_CHAT_MANIFEST), patch(
+                "muse.cli_impl.gateway.httpx.AsyncClient"
+            ) as mock_cls:
+                mock_client = _wire_async_client_json(
+                    mock_cls,
+                    response_status=status_code,
+                    response_body=raw_body,
+                )
+                mock_resp = mock_client.stream.return_value.__aenter__.return_value
+
+                async def _aiter_raw(chunk_size=None, _payload=raw_body):
+                    yield _payload
+
+                mock_resp.aiter_raw = _aiter_raw
+                r = client.post(
+                    "/v1/chat/completions",
+                    json={"model": "fake-model", "messages": []},
+                )
+            assert r.status_code == status_code
+            assert r.json() == body
+            assert captured[-1][1]["status"] == status_code
+            assert captured[-1][1]["error_code"] == expected_code
+
+    def test_error_code_extraction_skips_streaming_large_and_secret_payloads(self):
+        import json as _json
+        from fastapi.responses import Response, StreamingResponse
+        from muse.cli_impl.gateway import _extract_error_code
+
+        # Non-int / mock statuses degrade safely instead of raising TypeError.
+        assert _extract_error_code(MagicMock(), MagicMock()) is None
+        assert _extract_error_code(MagicMock(), True) is None
+
+        # Streaming responses are never read or buffered.
+        async def _never_read():
+            raise AssertionError("stream must not be iterated")
+            yield b""
+
+        stream_resp = StreamingResponse(_never_read(), status_code=500, media_type="application/json")
+        assert _extract_error_code(stream_resp, 500) is None
+
+        # Oversized buffered error bodies are skipped.
+        big_body = _json.dumps({"error": {"code": "cuda_oom", "pad": "x" * 70000}}).encode()
+        big_resp = Response(content=big_body, status_code=503, media_type="application/json")
+        assert _extract_error_code(big_resp, 503) is None
+
+        # Non-JSON and compressed bodies are skipped.
+        html_resp = Response(
+            content=b'{"error":{"code":"cuda_oom"}}', status_code=503, media_type="text/html",
+        )
+        assert _extract_error_code(html_resp, 503) is None
+        gz_resp = Response(
+            content=b'{"error":{"code":"cuda_oom"}}',
+            status_code=503,
+            media_type="application/json",
+            headers={"Content-Encoding": "gzip"},
+        )
+        assert _extract_error_code(gz_resp, 503) is None
+
+        # Secret/free-text values in error.code are rejected by sanitizer.
+        for bad_code in (
+            "Bearer sk-live-secret-token",
+            "line1\nline2",
+            "a" * 65,
+            "123_starts_with_digit",
+            "",
+            42,
+        ):
+            bad_resp = Response(
+                content=_json.dumps({"error": {"code": bad_code, "message": "secret"}}).encode(),
+                status_code=500,
+                media_type="application/json",
+            )
+            assert _extract_error_code(bad_resp, 500) is None
+
+    def test_cancelled_request_records_client_disconnected_error_code(self, monkeypatch):
+        import asyncio
+        from muse.cli_impl.gateway import _route_via_director
+
+        captured = _capture_records(monkeypatch)
+        state = _make_state_with_director(acquire_port=9001)
+
+        async def _cancel(*_a, **_kw):
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr("muse.cli_impl.gateway._route_via_director_inner", _cancel)
+
+        async def _run():
+            with pytest.raises(asyncio.CancelledError):
+                await _route_via_director(
+                    MagicMock(), "v1/chat/completions", "fake-model", state, None,
+                )
+
+        asyncio.run(_run())
+        assert len(captured) == 1
+        assert captured[0][1]["status"] == 499
+        assert captured[0][1]["error_code"] == "client_disconnected"
 
     def test_coalesced_cold_load_waiter_records_queued_ms(self, monkeypatch):
         import asyncio

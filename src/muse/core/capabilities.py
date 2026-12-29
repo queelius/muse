@@ -546,7 +546,8 @@ def _logistics_lines(doc: dict) -> list[str]:
     log = server.get("logistics")
     models = [m for m in (doc.get("models") or []) if isinstance(m, dict)]
     warm = [m for m in models if m.get("loaded")]
-    if not log and not warm:
+    unservable = [m for m in models if m.get("unservable_reason")]
+    if not log and not warm and not unservable:
         return []
     out = ["### Live Status & Scheduling", ""]
     if isinstance(log, Mapping):
@@ -583,29 +584,37 @@ def _logistics_lines(doc: dict) -> list[str]:
         in_flight = log.get("in_flight_loads") or []
         if in_flight:
             out.append("- Loading right now: " + ", ".join(sorted(map(str, in_flight))))
-    if warm:
-        warm_parts = []
-        for m in sorted(warm, key=lambda x: str(x.get("id"))):
-            tags = []
-            if m.get("pool"):
-                tags.append(str(m["pool"]))
-            if isinstance(m.get("memory_gb"), (int, float)) and m["memory_gb"] > 0:
-                tags.append(f"{m['memory_gb']:g} GiB")
-            if isinstance(m.get("queue_depth"), int) and m["queue_depth"] > 0:
-                tags.append(f"queue={m['queue_depth']}")
-            warm_parts.append(f"{m['id']}" + (f" [{', '.join(tags)}]" if tags else ""))
-        out.append("- Warm now: " + ", ".join(warm_parts))
-    else:
-        out.append("- Warm now: none in this selection")
-    policy = log.get("eviction_policy") if isinstance(log, Mapping) else None
-    if policy == "fewest":
-        out.append("- The `fewest` policy uses size estimates to unload fewer idle models.")
-    elif policy == "lru":
-        out.append("- The `lru` policy unloads the least recently used idle model first.")
-    out.append(
-        "- A loaded model can have a queue. RAM and VRAM have separate budgets. "
-        "Free memory also reflects other processes."
-    )
+    if log or warm:
+        if warm:
+            warm_parts = []
+            for m in sorted(warm, key=lambda x: str(x.get("id"))):
+                tags = []
+                if m.get("pool"):
+                    tags.append(str(m["pool"]))
+                if isinstance(m.get("memory_gb"), (int, float)) and m["memory_gb"] > 0:
+                    tags.append(f"{m['memory_gb']:g} GiB")
+                if isinstance(m.get("queue_depth"), int) and m["queue_depth"] > 0:
+                    tags.append(f"queue={m['queue_depth']}")
+                warm_parts.append(f"{m['id']}" + (f" [{', '.join(tags)}]" if tags else ""))
+            out.append("- Warm now: " + ", ".join(warm_parts))
+        else:
+            out.append("- Warm now: none in this selection")
+    if unservable:
+        unservable_parts = [
+            f"{m['id']} ({_one_line(str(m['unservable_reason']).split(';')[0], 80)})"
+            for m in sorted(unservable, key=lambda x: str(x.get("id")))
+        ]
+        out.append("- Unservable (cannot serve requests): " + ", ".join(unservable_parts))
+    if log or warm:
+        policy = log.get("eviction_policy") if isinstance(log, Mapping) else None
+        if policy == "fewest":
+            out.append("- The `fewest` policy uses size estimates to unload fewer idle models.")
+        elif policy == "lru":
+            out.append("- The `lru` policy unloads the least recently used idle model first.")
+        out.append(
+            "- A loaded model can have a queue. RAM and VRAM have separate budgets. "
+            "Free memory also reflects other processes."
+        )
     out.append("")
     return out
 

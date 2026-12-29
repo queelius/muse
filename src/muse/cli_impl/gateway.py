@@ -134,8 +134,10 @@ logger = logging.getLogger(__name__)
 
 _MB = 1024 * 1024
 _MAX_BUFFERED_WORKER_RESPONSE_BYTES = 1 * _MB
+_MAX_ERROR_CODE_INSPECT_BYTES = 64 * 1024
 _WORKER_RESPONSE_CHUNK_BYTES = 64 * 1024
 _MAX_MODEL_ID_CHARS = 512
+_ERROR_CODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _HOP_BY_HOP_HEADERS = frozenset({
     "connection",
     "keep-alive",
@@ -1774,6 +1776,64 @@ def _snapshot_trace_pool_and_solo_gpu(
     return pool, solo_gpu
 
 
+def _sanitize_error_code(raw: Any) -> str | None:
+    """Keep only bounded machine-readable error codes; never persist free text."""
+    if not isinstance(raw, str):
+        return None
+    code = raw.strip()
+    if not code or not _ERROR_CODE_RE.fullmatch(code):
+        return None
+    return code
+
+
+def _extract_error_code(response: Response | None, status: Any) -> str | None:
+    """Extract ``error.code`` from a small buffered JSON error response.
+
+    Never reads or buffers streaming responses, compressed bodies, non-JSON
+    payloads, or bodies over ``_MAX_ERROR_CODE_INSPECT_BYTES``, and never
+    returns free-form message text.
+    """
+    if (
+        response is None
+        or isinstance(status, bool)
+        or not isinstance(status, int)
+        or status < 400
+    ):
+        return None
+    if isinstance(response, StreamingResponse):
+        return None
+    body = getattr(response, "body", None)
+    if (
+        not isinstance(body, (bytes, bytearray, memoryview))
+        or len(body) == 0
+        or len(body) > _MAX_ERROR_CODE_INSPECT_BYTES
+    ):
+        return None
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        encoding = str(headers.get("content-encoding") or "").strip().lower()
+        if encoding and encoding != "identity":
+            return None
+        content_type = str(headers.get("content-type") or "").strip().lower()
+        if content_type and "json" not in content_type:
+            return None
+    try:
+        payload = json.loads(bytes(body))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw_code: Any = None
+    err = payload.get("error")
+    if isinstance(err, dict):
+        raw_code = err.get("code")
+    else:
+        detail = payload.get("detail")
+        if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
+            raw_code = detail["error"].get("code")
+    return _sanitize_error_code(raw_code)
+
+
 async def _route_via_director(
     request: Request,
     full_path: str,
@@ -1793,6 +1853,7 @@ async def _route_via_director(
     trace, trace_token = begin_request_trace(model_id, modality)
     response: Response | None = None
     raised_status: int | None = None
+    raised_error_code: str | None = None
     finished = False
     deferred = False
     vram_tracker = _start_vram_tracking(state, trace.request_id) if persist else None
@@ -1810,19 +1871,25 @@ async def _route_via_director(
         peak_vram_gb = _finish_vram_tracking(
             vram_tracker, trace.request_id, pool=pool,
         )
+        status = (
+            getattr(response, "status_code", None)
+            if response is not None else raised_status
+        )
+        error_code = (
+            _extract_error_code(response, status)
+            if response is not None else raised_error_code
+        )
         fields = trace.record_fields(
-            status=(
-                getattr(response, "status_code", None)
-                if response is not None else raised_status
-            ),
+            status=status,
+            error_code=error_code,
             stream=is_stream,
             peak_vram_gb=peak_vram_gb,
         )
         if pool and not fields.get("pool"):
             fields["pool"] = pool
         logger.debug(
-            "request=%(request_id)s model=%(model_id)s status=%(status)s cold=%(cold)s "
-            "queue=%(queued_ms).1fms load=%(load_ms).1fms total=%(latency_ms).1fms",
+            "request=%(request_id)s model=%(model_id)s status=%(status)s error_code=%(error_code)s "
+            "cold=%(cold)s queue=%(queued_ms).1fms load=%(load_ms).1fms total=%(latency_ms).1fms",
             fields,
         )
         # Durable model-profile updates run off the event loop via the
@@ -1847,9 +1914,11 @@ async def _route_via_director(
         return response
     except asyncio.CancelledError:
         raised_status = 499
+        raised_error_code = "client_disconnected"
         raise
     except BaseException:
         raised_status = 500
+        raised_error_code = "internal_error"
         raise
     finally:
         if not deferred:
