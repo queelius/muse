@@ -2,7 +2,7 @@
    (themes/<id>.css), which sets the custom properties used here. */
 * { box-sizing:border-box }
 body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui,sans-serif }
-main { width:min(800px,92%); margin:clamp(24px,9vh,100px) auto }
+main { width:min(920px,92%); margin:clamp(24px,9vh,100px) auto }
 header,footer,.row,.actions { display:flex; align-items:center; flex-wrap:wrap; gap:12px }
 header { margin-bottom:24px }
 h1,h2,dl,dd { margin:0 }
@@ -18,8 +18,34 @@ button,input,select { border:1px solid var(--border-strong); border-radius:7px; 
   background:var(--field); color:inherit; font:inherit; font-size:13px }
 button,select { cursor:pointer }
 button:hover,select:hover { border-color:var(--accent) }
+button:disabled { opacity:.55; cursor:default }
+button:disabled:hover { border-color:var(--border-strong) }
 :focus-visible { outline:2px solid var(--accent); outline-offset:2px }
 input { min-width:0; max-width:70% }
+.tabs { display:flex; gap:8px; margin-bottom:20px; border-bottom:1px solid var(--border); padding-bottom:10px }
+[hidden] { display:none }
+.tab { background:var(--surface); border-color:var(--border); color:var(--text-muted) }
+.tab[aria-selected="true"] { background:var(--field); border-color:var(--accent); color:var(--text); font-weight:600 }
+.weights-bar { display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px }
+.weights-bar input { flex:1; min-width:180px; max-width:none }
+#weights-note { margin:0 0 12px; min-height:1.2em }
+#weights-note.error { color:var(--danger) }
+.inline-meta { display:inline; margin-left:8px; font-weight:400 }
+.table-wrap { overflow-x:auto; background:var(--surface); border:1px solid var(--border); border-radius:12px; margin-bottom:20px }
+.empty-note { padding:14px 16px; color:var(--text-muted); font-size:13px }
+table { width:100%; border-collapse:collapse; font-size:13px; font-variant-numeric:tabular-nums }
+th,td { padding:10px 12px; text-align:left; border-top:1px solid var(--border); vertical-align:top }
+thead th { border-top:0; color:var(--text-muted); font-weight:600; white-space:nowrap }
+.num { text-align:right; white-space:nowrap }
+.mono { font-family:ui-monospace,monospace; font-size:12px; overflow-wrap:anywhere }
+.muted { color:var(--text-muted) }
+.name-cell { display:flex; align-items:center; flex-wrap:wrap; gap:6px }
+tr.stale td { color:var(--text-muted) }
+.badge { display:inline-block; padding:1px 7px; border-radius:999px; font-size:11px; font-weight:600;
+  line-height:1.5; white-space:nowrap; background:var(--bg); border:1px solid var(--border-strong); color:var(--text-muted) }
+.badge-ok { border-color:var(--accent); color:var(--accent) }
+.badge-danger { border-color:var(--danger); color:var(--danger) }
+.badge-info { border-color:var(--border-strong); color:var(--text) }
 dl { display:grid; grid-template-columns:repeat(4,1fr); gap:16px; padding:20px;
   background:var(--surface); border:1px solid var(--border); border-radius:12px }
 dd { font-size:23px; font-variant-numeric:tabular-nums }

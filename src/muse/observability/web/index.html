@@ -19,7 +19,11 @@
   <input type="password" id="token" aria-label="Muse token" placeholder="Muse token" required>
   <button>Connect</button><p>Saved in this tab only.</p>
 </form>
-<section id="summary" hidden>
+<nav id="tabs" class="tabs" role="tablist" aria-label="Dashboard views" hidden>
+  <button type="button" id="tab-status" class="tab" role="tab" aria-selected="true" aria-controls="summary">Status</button>
+  <button type="button" id="tab-weights" class="tab" role="tab" aria-selected="false" aria-controls="weights-panel">Weights</button>
+</nav>
+<section id="summary" role="tabpanel" aria-labelledby="tab-status" hidden>
   <dl>
     <div><dt>Active requests</dt><dd id="active"></dd></div>
     <div><dt>Waiting for a slot</dt><dd id="waiting"></dd></div>
@@ -30,6 +34,20 @@
   <div id="resident"></div>
   <h2>Recent activity</h2>
   <ol id="recent"></ol>
+</section>
+<section id="weights-panel" role="tabpanel" aria-labelledby="tab-weights" hidden>
+  <div class="weights-bar">
+    <input type="search" id="weights-filter" aria-label="Filter weights" placeholder="Filter by name, format, provenance, path...">
+    <button type="button" id="weights-refresh">Refresh</button>
+    <button type="button" id="weights-verify" title="Compute and verify SHA-256 digests on disk">Verify SHA-256</button>
+  </div>
+  <small id="weights-note" role="status"></small>
+  <div id="weights-content" hidden>
+    <h2>Roots</h2>
+    <div id="weights-roots" class="table-wrap"></div>
+    <h2>Weights <small id="weights-count" class="inline-meta"></small></h2>
+    <div id="weights-list" class="table-wrap"></div>
+  </div>
 </section>
 <footer>
   <a href="llms.txt">Agent guide</a><a href="v1/capabilities">Capabilities</a><a href="docs">API docs</a>
