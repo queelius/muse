@@ -631,7 +631,7 @@ _MISSING = object()
 
 
 class Config:
-    """Layered config resolver: override arg > env (live) > file (cached) > default.
+    """Layered config resolver: override arg > process override > env (live) > file (cached) > default.
 
     The env var is re-read live on every `get` call so tests (and operators)
     that change the environment after construction see the new value. The
@@ -710,7 +710,9 @@ class Config:
         return self.file_values().get(group, {}).get(leaf, _MISSING)
 
     def _resolve(self, setting: Setting) -> tuple[str, Any]:
-        """Return (origin, raw value) by env > file > default precedence."""
+        """Return (origin, raw value) by process override > env > file > default precedence."""
+        if setting.key in _PROCESS_OVERRIDES:
+            return "override", _PROCESS_OVERRIDES[setting.key]
         env_raw = os.environ.get(setting.env)
         if env_raw is not None:
             return "env", env_raw
@@ -727,8 +729,8 @@ class Config:
         if override is not None:
             return self._coerce_lenient(setting, override, "override")
         origin, raw = self._resolve(setting)
-        if origin == "env":
-            return self._coerce_lenient(setting, raw, "env")
+        if origin in ("override", "env"):
+            return self._coerce_lenient(setting, raw, origin)
         if origin == "file":
             if raw is None:
                 # yaml null: str(None) would be the literal "None", which
@@ -785,6 +787,7 @@ class Config:
 
 
 _CONFIG: Config | None = None
+_PROCESS_OVERRIDES: dict[str, Any] = {}
 
 
 def get_config() -> Config:
@@ -802,6 +805,32 @@ def validated_config() -> Config:
 def reset_config() -> None:
     global _CONFIG
     _CONFIG = None
+
+
+@contextlib.contextmanager
+def process_override(key: str, value: Any):
+    """Temporarily override one registered setting for this process without touching disk.
+
+    Takes precedence over environment variables and ``config.yaml`` (matching
+    ``CLI flag > env > file > default``) and persists across :func:`reset_config`
+    until the context exits.
+    """
+    setting = SETTINGS_BY_KEY[key]
+    coerced = coerce(setting, value)
+    with _CONFIG_THREAD_LOCK:
+        had_prev = key in _PROCESS_OVERRIDES
+        prev = _PROCESS_OVERRIDES.get(key)
+        _PROCESS_OVERRIDES[key] = coerced
+        reset_config()
+    try:
+        yield coerced
+    finally:
+        with _CONFIG_THREAD_LOCK:
+            if had_prev:
+                _PROCESS_OVERRIDES[key] = prev
+            else:
+                _PROCESS_OVERRIDES.pop(key, None)
+            reset_config()
 
 
 def get(key: str, override: Any | None = None) -> Any:

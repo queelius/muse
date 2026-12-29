@@ -72,6 +72,10 @@ export MUSE_TOKEN="$(openssl rand -hex 32)"
 muse serve --host 127.0.0.1 --port 6873
 ```
 
+For quick local-only development without tokens, `muse serve --dev` disables
+authentication for that process (`auth.anonymous_scope=*`, without modifying
+`config.yaml`); do not use `--dev` on untrusted networks.
+
 ```bash
 export MUSE_TOKEN=...  # the same value
 muse pull kokoro-82m
@@ -443,7 +447,7 @@ read the local SQLite store.
 
 | Command | Description |
 |---|---|
-| `muse serve` | start the HTTP gateway and load models on demand |
+| `muse serve [--dev]` | start the HTTP gateway and load models on demand (`--dev` disables auth for that process) |
 | `muse pull <model-id-or-uri>` | download weights, install deps and run the probe (accepts a bundled id or a resolver URI like `hf://org/repo@variant` or `github://owner/repo/pkg`; a failed probe exits 1 and leaves the model disabled; `--no-probe` opts out; `--id` names the catalog entry for a URI; `--revision <commit, tag or branch>` installs the commit it resolves to for `hf://` and `github://`; `--modality <tag>` picks the modality when the repo's Hub metadata does not decide it, since muse never guesses from repo names) |
 | `muse search <query> [--modality M]` | search Hugging Face via the available modality plugins |
 | `muse models list [--modality X]` | list known and pulled models with five-state status (enabled_loaded / enabled_unloaded / disabled / recommended / available) |

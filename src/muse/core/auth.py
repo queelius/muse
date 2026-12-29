@@ -1570,12 +1570,14 @@ def load_policy(*, auth_db: AuthDB | None = None) -> AuthPolicy:
     tokens_path = _resolve_tokens_file_path()
     muse_token = (config.get("auth.token") or "").strip()
     anonymous_raw = (config.get("auth.anonymous_scope") or "none").strip()
+    anonymous_overridden = config.source("auth.anonymous_scope") == "override"
     db = auth_db if auth_db is not None else get_auth_db()
     inputs = (
         str(tokens_path),
         _tokens_file_identity(tokens_path),
         hash_token(muse_token) if muse_token else None,
         anonymous_raw,
+        anonymous_overridden,
         id(db),
     )
     cached = _POLICY_CACHE
@@ -1585,6 +1587,7 @@ def load_policy(*, auth_db: AuthDB | None = None) -> AuthPolicy:
         tokens_path,
         muse_token=muse_token,
         anonymous_raw=anonymous_raw,
+        anonymous_overridden=anonymous_overridden,
         auth_db=db,
     )
     _POLICY_CACHE = (inputs, policy)
@@ -1596,6 +1599,7 @@ def _build_policy(
     *,
     muse_token: str,
     anonymous_raw: str,
+    anonymous_overridden: bool = False,
     auth_db: AuthDB,
 ) -> AuthPolicy:
     file_data = _load_tokens_yaml_cached(tokens_path)
@@ -1681,8 +1685,12 @@ def _build_policy(
                 )
             )
 
-    # 3. anonymous_scope: closed-by-default ("none") unless explicitly granted
-    if "anonymous" in file_data and file_data["anonymous"] is not None:
+    # 3. anonymous_scope: process-level CLI override (e.g. `muse serve --dev`)
+    #    beats tokens.yaml; otherwise tokens.yaml overrides auth.anonymous_scope,
+    #    defaulting to closed-by-default ("none").
+    if anonymous_overridden:
+        anonymous_scope = parse_scope(anonymous_raw or "none", named_sets=raw_sets)
+    elif "anonymous" in file_data and file_data["anonymous"] is not None:
         anonymous_scope = parse_scope(file_data["anonymous"], named_sets=raw_sets)
     else:
         anonymous_scope = parse_scope(anonymous_raw or "none", named_sets=raw_sets)

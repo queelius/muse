@@ -162,6 +162,23 @@ dashboard all read `MUSE_TOKEN`.
 | `auth.db_path` / `MUSE_AUTH_DB` | Path to the `0600` SQLite WAL store (default `<catalog_dir>/auth.db`). |
 | `auth.tokens_file` / `MUSE_AUTH_TOKENS_FILE` | Optional YAML policy file for `anonymous`, `sets`, and static tokens (default `<catalog_dir>/tokens.yaml`). |
 
+### Local development mode (`muse serve --dev`)
+
+For quick local-only development without managing tokens, pass `--dev` to
+`muse serve`:
+
+```bash
+muse serve --dev
+```
+
+`--dev` overrides `auth.anonymous_scope` to `*` for that server process only
+(without modifying `config.yaml` or `tokens.yaml`), granting unauthenticated
+access to discovery, telemetry, inference, and admin endpoints, and logs a
+prominent startup warning (plus an extra danger warning when binding to a
+non-loopback host such as `0.0.0.0` or `::`). Without `--dev`, Muse remains
+closed-by-default (`auth.anonymous_scope: none`, `127.0.0.1`). Do not use
+`--dev` on untrusted networks.
+
 ### Durable accounts and tokens (`<catalog_dir>/auth.db`)
 
 `src/muse/core/auth_db.py` persists accounts, CLI-minted tokens, and

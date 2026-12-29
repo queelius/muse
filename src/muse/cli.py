@@ -193,6 +193,53 @@ def _warn_if_no_auth_configured() -> None:
         )
 
 
+def _is_loopback_host(host: str) -> bool:
+    """Return True if ``host`` names a loopback interface (localhost, 127.0.0.0/8, ::1)."""
+    import ipaddress
+
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if cleaned == "localhost" or cleaned.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _warn_dev_mode(bind_host: str, bind_port: int) -> None:
+    """Log a prominent startup warning banner when ``--dev`` disables auth."""
+    if _is_loopback_host(bind_host):
+        log.warning(
+            "\n"
+            "========================================================================\n"
+            "  WARNING: --dev mode enabled (auth.anonymous_scope=*)\n"
+            "  Authentication is DISABLED for this server process. Any local caller\n"
+            "  can access discovery, telemetry, inference, and admin endpoints on\n"
+            "  %s:%s without a token. Do NOT use --dev in production.\n"
+            "========================================================================",
+            bind_host,
+            bind_port,
+        )
+    else:
+        log.warning(
+            "\n"
+            "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
+            "  DANGER: --dev mode enabled on NON-LOOPBACK host %s:%s!\n"
+            "  Authentication is DISABLED (auth.anonymous_scope=*). ANYONE who can\n"
+            "  reach %s:%s over the network has FULL UNRESTRICTED access to\n"
+            "  discovery, telemetry, inference, and admin endpoints (including\n"
+            "  pulling models and changing config) without a token!\n"
+            "  Bind to 127.0.0.1 or configure MUSE_TOKEN instead.\n"
+            "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
+            bind_host,
+            bind_port,
+            bind_host,
+            bind_port,
+        )
+
+
 @app.command("serve")
 def serve(
     host: Annotated[Optional[str], typer.Option(
@@ -208,8 +255,18 @@ def serve(
             "default: $MUSE_DEVICE or config server.device, else auto",
         ),
     ] = None,
+    dev: Annotated[
+        bool,
+        typer.Option(
+            "--dev",
+            help="Development mode: disable authentication for this process "
+            "(sets auth.anonymous_scope=* without modifying config.yaml). "
+            "Do NOT use on untrusted networks.",
+        ),
+    ] = False,
 ) -> None:
     """Start the HTTP gateway and load models into workers on demand."""
+    import contextlib
     from muse.cli_impl.serve import run_serve
     from muse.core import config
     try:
@@ -220,16 +277,26 @@ def serve(
     except config.ConfigError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from exc
-    _warn_if_no_auth_configured()
-    try:
-        rc = run_serve(
-            host=bind_host,
-            port=bind_port,
-            device=effective_device,
-        )
-    except config.ConfigError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(2) from exc
+
+    dev_ctx = (
+        config.process_override("auth.anonymous_scope", "*")
+        if dev
+        else contextlib.nullcontext()
+    )
+    with dev_ctx:
+        if dev:
+            _warn_dev_mode(bind_host, bind_port)
+        else:
+            _warn_if_no_auth_configured()
+        try:
+            rc = run_serve(
+                host=bind_host,
+                port=bind_port,
+                device=effective_device,
+            )
+        except config.ConfigError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from exc
     raise typer.Exit(rc or 0)
 
 
