@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from muse.core.hf_plugin_helpers import hf_has_task, hf_tags
+from muse.core.hf_plugin_helpers import hf_architectures, hf_has_task, hf_tags
 from muse.modalities._common.hf_plugin_helpers import (
     has_sibling,
     simple_plugin,
@@ -25,6 +25,12 @@ _RUNTIME_PATH = (
     ":SentenceTransformerModel"
 )
 _PIP_EXTRAS = ("torch>=2.1.0", "sentence-transformers>=5.0.0")
+_ST_MARKER_FILES = (
+    "sentence_transformers_config.json",
+    "config_sentence_transformers.json",
+    "sentence_bert_config.json",
+    "modules.json",
+)
 
 
 def _is_reranker(info: Any) -> bool:
@@ -45,10 +51,11 @@ def _is_reranker(info: Any) -> bool:
 def _sniff(info: Any) -> bool:
     if _is_reranker(info):
         return False
-    return (
-        "sentence-transformers" in hf_tags(info)
-        or has_sibling(info, "sentence_transformers_config.json")
-    )
+    if "sentence-transformers" in hf_tags(info):
+        return True
+    if any(a.endswith("ForSequenceClassification") for a in hf_architectures(info)):
+        return False
+    return any(has_sibling(info, name) for name in _ST_MARKER_FILES)
 
 
 HF_PLUGIN = simple_plugin(

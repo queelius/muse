@@ -44,13 +44,27 @@ _PIP_EXTRAS: tuple[str, ...] = ()
 
 # VLM detection constants
 _VLM_MULTI_IMAGE_MODEL_TYPES = frozenset({
-    "idefics3", "smolvlm", "qwen2_vl", "pixtral", "llava_next", "minicpmv",
+    "idefics3",
+    "smolvlm",
+    "qwen2_vl",
+    "qwen2_5_vl",
+    "qwen3_vl",
+    "qwen3_5",
+    "pixtral",
+    "llava_next",
+    "minicpmv",
 })
 _VLM_SINGLE_IMAGE_MODEL_TYPES = frozenset({"llava"})
 _VLM_RUNTIME_PATH = (
     "muse.modalities.chat_completion.runtimes.transformers_vlm:HFVisionLanguageModel"
 )
-_VLM_PIP_EXTRAS = ("torch>=2.1.0", "transformers>=4.46.0", "accelerate", "Pillow")
+_VLM_PIP_EXTRAS = (
+    "torch>=2.1.0",
+    "torchvision",
+    "transformers>=4.46.0",
+    "accelerate",
+    "Pillow",
+)
 
 
 def _extract_variant(gguf_filename: str) -> str:

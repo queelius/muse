@@ -128,6 +128,24 @@
   capabilities:
     memory_gb: 9.5
 
+- id: gemma-4-12b-qat-q4
+  uri: hf://google/gemma-4-12B-it-qat-q4_0-gguf@q4_0
+  revision: 29d097773436b69ff9feafd636ab4cf873786537
+  modality: chat/completion
+  size_gb: 6.5
+  description: "Gemma 4 12B instruct QAT (Q4_0): official Google quantization-aware 12 GB GPU tier"
+  summary: "Official quantization-aware Gemma 4 12B chat model; leaner on a 12 GB GPU than Q4_K_M"
+  strengths:
+    - "Official Google QAT Q4_0 checkpoint (~6.5 GB on disk, ~8.2 GB VRAM)"
+    - "Strong general chat and reasoning with tool calls"
+    - "Apache 2.0"
+  limits:
+    - "Text only in muse: the GGUF runtime takes no image input"
+    - "Needs a 12 GB GPU, leaving modest headroom for other models"
+  quality_tier: best
+  capabilities:
+    memory_gb: 8.2
+
 # Borrowed Stars v2.1 NPC dialogue GGUFs (small, fast, multi-slot llama-server).
 - id: borrowed-stars-npc-qwen3.5-0.8b
   uri: hf://queelius/borrowed-stars-npc-qwen3.5-0.8b-32k-GGUF@q4_k_m
@@ -259,6 +277,94 @@
     supports_multi_image: true
     supports_tools: false
 
+- id: qwen3-vl-2b-instruct
+  uri: hf://Qwen/Qwen3-VL-2B-Instruct
+  revision: 89644892e4d85e24eaac8bacfd4f463576704203
+  modality: chat/completion
+  size_gb: 4.0
+  description: "Qwen3-VL-2B-Instruct: compact late-2026 VLM with strong OCR and visual reasoning, ~4.5 GB VRAM, Apache 2.0"
+  summary: "Compact Qwen3 vision-language model for captions, OCR, charts and screenshots on 6-12 GB GPUs"
+  strengths:
+    - "Direct upgrade over Qwen2-VL-2B with better OCR, charts and UI reading"
+    - "Multi-image input; fits comfortably in ~4.5 GB VRAM"
+    - "Apache 2.0"
+  limits:
+    - "2B parameters: weaker complex visual reasoning than qwen3-vl-4b-instruct"
+    - "No tool calling"
+  quality_tier: good
+  capabilities:
+    memory_gb: 4.5
+    device: auto
+    supports_vision: true
+    supports_multi_image: true
+    supports_tools: false
+
+- id: qwen3-vl-4b-instruct
+  uri: hf://Qwen/Qwen3-VL-4B-Instruct
+  revision: ebb281ec70b05090aa6165b016eac8ec08e71b17
+  modality: chat/completion
+  size_gb: 8.3
+  description: "Qwen3-VL-4B-Instruct: strongest curated VLM fitting a 12 GB GPU natively, Apache 2.0"
+  summary: "High-accuracy vision-language model for documents, screenshots, diagrams and multi-image analysis on 12 GB GPUs"
+  strengths:
+    - "Fits a 12 GB GPU natively (~9.2 GB VRAM), unlike 7B VLMs"
+    - "Strong OCR, chart/UI comprehension and multi-image reasoning"
+    - "Apache 2.0"
+  limits:
+    - "Uses ~9.2 GB VRAM, leaving limited room for concurrent GPU models on a 12 GB card"
+    - "No tool calling"
+  quality_tier: best
+  capabilities:
+    memory_gb: 9.2
+    device: cuda
+    supports_vision: true
+    supports_multi_image: true
+    supports_tools: false
+
+- id: lightonocr-3-0.8b
+  uri: hf://lightonai/LightOnOCR-3-0.8B
+  revision: 36d8636925327c671bd8e479c517a004f7566bd9
+  modality: chat/completion
+  size_gb: 1.6
+  description: "LightOnOCR-3 0.8B: compact grounded document-OCR VLM (~2.2 GB VRAM), Apache 2.0"
+  summary: "Fast document-page OCR vision model that converts page images, tables and math to clean Markdown"
+  strengths:
+    - "Compact ~1.6 GB weights (~2.2 GB VRAM); native Transformers architecture"
+    - "Purpose-built for dense document pages, tables and layout-preserving Markdown"
+    - "Apache 2.0"
+  limits:
+    - "Specialized for document OCR rather than open-ended chat or general image Q&A"
+    - "No tool calling"
+  quality_tier: good
+  capabilities:
+    memory_gb: 2.2
+    device: auto
+    supports_vision: true
+    supports_multi_image: true
+    supports_tools: false
+
+- id: granite-docling-258m
+  uri: hf://ibm-granite/granite-docling-258M
+  revision: cfc93c2fafd4b19bc7ea2f4206d4579d0ab9de6a
+  modality: chat/completion
+  size_gb: 0.48
+  description: "IBM Granite Docling 258M: ultra-light document and table conversion VLM (~1.0 GB), Apache 2.0"
+  summary: "Tiny document-conversion vision model for turning pages, tables, code and equations into structured markup"
+  strengths:
+    - "Only 258M parameters (~1.0 GB VRAM/RAM); fast on small GPUs or CPU"
+    - "Trained for structured document conversion (tables, formulas, layouts)"
+    - "Apache 2.0"
+  limits:
+    - "Document-conversion specialist; not a general-purpose visual chat model"
+    - "No tool calling"
+  quality_tier: good
+  capabilities:
+    memory_gb: 1.0
+    device: auto
+    supports_vision: true
+    supports_multi_image: true
+    supports_tools: false
+
 # ---------- embedding/text ----------
 
 - id: all-minilm-l6-v2
@@ -297,6 +403,24 @@
   quality_tier: good
   capabilities:
     memory_gb: 1.5
+
+- id: qwen3-embedding-4b
+  uri: hf://Qwen/Qwen3-Embedding-4B
+  revision: 5cf2132abc99cad020ac570b19d031efec650f2b
+  modality: embedding/text
+  size_gb: 7.5
+  description: "Qwen3-Embedding 4B: 2560 dims (matryoshka), 32K context, top MTEB open embedder fitting 12 GB, Apache 2.0"
+  summary: "Top-tier multilingual retrieval embeddings for high-recall semantic search on a 12 GB GPU"
+  strengths:
+    - "2560 dims with matryoshka truncation; 32K+ context across 100+ languages"
+    - "Strongest open-weight retrieval accuracy fitting a 12 GB GPU (~8.5 GB VRAM)"
+    - "Apache 2.0"
+  limits:
+    - "Heavy (~7.5 GB weights, ~8.5 GB VRAM): use qwen3-embedding-0.6b or bge-m3 for lighter workloads"
+    - "Queries work best with an instruction prefix"
+  quality_tier: best
+  capabilities:
+    memory_gb: 8.5
 
 # Multilingual heavyweight: dense + sparse + multi-vector retrieval,
 # 100+ languages, 8192 ctx. The go-to multilingual embedder.
@@ -352,6 +476,9 @@
   bundled: true
 
 - id: qwen3-tts-1.7b-voicedesign
+  bundled: true
+
+- id: qwen3-tts-1.7b-base
   bundled: true
 
 - id: qwen3-tts-0.6b-base
@@ -599,6 +726,29 @@
     supports_segment_timestamps: false
     supports_translation: false
 
+- id: qwen3-asr-0.6b
+  uri: hf://Qwen/Qwen3-ASR-0.6B-hf
+  revision: 7f1569a48a89f3e3f4dc3a5c9d28bddd903bc76c
+  modality: audio/transcription
+  size_gb: 1.46
+  description: "Qwen3 ASR 0.6B: fast lightweight multilingual transcripts (~2 GB VRAM), Apache 2.0"
+  summary: "Lighter, faster Qwen3 transcripts only; no word or segment times (use /v1/audio/alignments)"
+  strengths:
+    - "Compact ~1.5 GB weights (~2 GB VRAM), multilingual across 30 languages"
+    - "Faster and easier to co-reside on a 12 GB GPU than qwen3-asr-1.7b"
+    - "Apache 2.0"
+  limits:
+    - "No word or segment times; use /v1/audio/alignments"
+    - "Slightly higher error rate than qwen3-asr-1.7b on difficult accents or noise"
+    - "No translation; up to 300 seconds of audio per request"
+  quality_tier: good
+  capabilities:
+    device: auto
+    memory_gb: 2.0
+    supports_word_timestamps: false
+    supports_segment_timestamps: false
+    supports_translation: false
+
 - id: whisper-base
   uri: hf://Systran/faster-whisper-base
   revision: ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66
@@ -668,6 +818,26 @@
 
 - id: deberta-v3-base-zeroshot-v2.0
   bundled: true
+
+- id: deberta-v3-large-zeroshot
+  uri: hf://MoritzLaurer/DeBERTa-v3-large-mnli-fever-anli-ling-wanli
+  revision: b3546ea6b0346eb6f8d5d68b13c7dc6d0376b3d7
+  modality: text/classification
+  size_gb: 0.81
+  description: "DeBERTa-v3-large NLI zero-shot: 435M, trained on MNLI/FEVER/ANLI/LingNLI/WANLI, MIT"
+  summary: "Highest-accuracy English zero-shot classification with custom labels"
+  strengths:
+    - "Strongest curated English zero-shot NLI accuracy (~1.5 GB VRAM/RAM)"
+    - "Trained across five NLI benchmarks (MNLI, FEVER, ANLI, LingNLI, WANLI)"
+    - "MIT"
+  limits:
+    - "English only (use mdeberta-v3-base-mnli-xnli for other languages)"
+    - "One NLI pass per label: slower with many candidate labels"
+  quality_tier: best
+  capabilities:
+    supports_classification: false
+    supports_zero_shot: true
+    memory_gb: 1.5
 
 # Multilingual sentiment alternative. 8 languages.
 - id: twitter-xlm-roberta-base-sentiment
@@ -1057,7 +1227,7 @@
   modality: image/cv
   size_gb: 0.17
   description: "RT-DETR v2 ResNet-50: ~170MB, improved real-time detection, Apache 2.0"
-  summary: "Most accurate curated COCO object detector at real-time speed"
+  summary: "Fast real-time COCO object detector"
   strengths:
     - "Improved accuracy over RT-DETR v1 at similar speed"
     - "Apache 2.0"
@@ -1067,6 +1237,23 @@
   capabilities:
     supports_detection: true
     memory_gb: 0.6
+
+- id: rtdetr-v2-r101vd
+  uri: hf://PekingU/rtdetr_v2_r101vd
+  revision: 2c5dbbd2d4d8c8814827a3b42737ba1afce3cf2a
+  modality: image/cv
+  size_gb: 0.29
+  description: "RT-DETR v2 ResNet-101: ~290MB, highest-accuracy real-time COCO detection, Apache 2.0"
+  summary: "Most accurate curated COCO object detector with ResNet-101 backbone"
+  strengths:
+    - "Higher detection accuracy than RT-DETR v2 R50 while still lightweight (~0.9 GB)"
+    - "Apache 2.0"
+  limits:
+    - "COCO classes only; no text prompts"
+  quality_tier: best
+  capabilities:
+    supports_detection: true
+    memory_gb: 0.9
 
 # Top-quality Depth-Anything V2. License is CC-BY-NC-4.0
 # (NON-COMMERCIAL): like nougat, pull explicitly; not for commercial use.
@@ -1316,6 +1503,26 @@
     image_size: 256
     memory_gb: 1.0
 
+- id: siglip2-so400m-384
+  uri: hf://google/siglip2-so400m-patch14-384
+  revision: e8e487298228002f3d8a82e0cd5c8ea9c567f57f
+  modality: image/embedding
+  size_gb: 4.23
+  description: "SigLIP2 SO400M 384px: 1152-dim high-res joint image-text embeddings, Apache 2.0"
+  summary: "High-resolution image and text embeddings in one space, for fine-grained text-to-image search"
+  strengths:
+    - "384 px input preserves finer detail and small text than siglip2-base (256 px)"
+    - "1152 dims across shared image and text towers"
+    - "Apache 2.0"
+  limits:
+    - "Heavier (~4.5 GB VRAM) and slower than siglip2-base"
+  quality_tier: best
+  capabilities:
+    supports_text_embeddings_too: true
+    dimensions: 1152
+    image_size: 384
+    memory_gb: 4.5
+
 # Larger DINOv2 steps, same family as the bundled small. Image-only
 # (self-supervised features); no text tower.
 - id: dinov2-base
@@ -1358,6 +1565,35 @@
     memory_gb: 1.5
     # Written explicitly: these used to be inferred from the repo name.
     supports_text_embeddings_too: false
+
+# ---------- image/matting (background removal / foreground matting) ----------
+
+- id: birefnet-lite
+  bundled: true
+
+- id: birefnet
+  uri: hf://ZhengPeng7/BiRefNet
+  revision: ee8863f3d5a45cee9a24359528309b5b8b8ced06
+  modality: image/matting
+  size_gb: 0.41
+  description: "BiRefNet: full-capacity high-res neural foreground matting and background removal, MIT"
+  summary: "Highest-quality neural RGBA foreground extraction for complex edges, hair, foliage and scenes"
+  strengths:
+    - "Higher detail and edge fidelity than birefnet-lite at ~2 GB VRAM"
+    - "Smooth 1024x1024 alpha mattes with defringe and hard-alpha options"
+    - "MIT"
+  limits:
+    - "Runs remote code (pinned revision)"
+    - "Slower than birefnet-lite and sprite-matte, especially on CPU"
+  quality_tier: best
+  capabilities:
+    device: auto
+    trust_remote_code: true
+    memory_gb: 2.0
+    input_size: 1024
+    supports_defringe: true
+    supports_hard_alpha: true
+    supports_crop: true
 
 # ---------- image/upscale (super-resolution) ----------
 

@@ -66,9 +66,16 @@ def _sniff(info: Any) -> bool:
     return has_translation or architecture  # (c)
 
 
-def _marian_pair(repo_id: str, revision: str | None) -> tuple[str, str] | None:
+def _marian_pair(
+    repo_id: str, revision: str | None, info: Any = None,
+) -> tuple[str, str] | None:
     """The fixed (source, target) pair a Marian tokenizer config declares."""
-    config = read_repo_json(repo_id, "tokenizer_config.json", revision=revision) or {}
+    config: dict[str, Any] | None = None
+    if info is not None and getattr(info, "_is_local", False) is True:
+        local_json = getattr(info, "_local_json", None) or {}
+        config = local_json.get("tokenizer_config.json") or {}
+    else:
+        config = read_repo_json(repo_id, "tokenizer_config.json", revision=revision) or {}
     src, tgt = config.get("source_lang"), config.get("target_lang")
     if isinstance(src, str) and src and isinstance(tgt, str) and tgt:
         return src, tgt
@@ -81,7 +88,7 @@ def _capabilities(repo_id: str, info: Any, revision: str | None) -> dict[str, An
         # Without a declared pair the runtime refuses to load an opus-mt
         # model, so a pull without one fails at its probe, naming the
         # missing source_language / target_language.
-        pair = _marian_pair(repo_id, revision)
+        pair = _marian_pair(repo_id, revision, info)
         if pair is not None:
             capabilities["source_language"], capabilities["target_language"] = pair
     return capabilities

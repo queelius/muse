@@ -84,12 +84,45 @@ def _qwen_info(repo='Qwen/Qwen3-ASR-1.7B-hf', files=None):
 
 
 def test_qwen_exact_repo_and_required_files():
-    for repo in ['Qwen/Qwen3-ASR-1.7B-hf', 'qwen/QWEN3-asr-1.7b-HF']:
+    for repo in [
+        'Qwen/Qwen3-ASR-1.7B-hf',
+        'qwen/QWEN3-asr-1.7b-HF',
+        'Qwen/Qwen3-ASR-0.6B-hf',
+        'qwen/qwen3-asr-0.6b-hf',
+    ]:
         assert HF_PLUGIN['sniff'](_qwen_info(repo))
-    for repo in ['Qwen/Qwen3-ASR-0.6B-hf', 'other/Qwen3-ASR-1.7B-hf', 'Qwen/Qwen3-ASR-1.7B']:
+    for repo in [
+        'other/Qwen3-ASR-1.7B-hf',
+        'Qwen/Qwen3-ASR-1.7B',
+        'Qwen/Qwen3-ASR-0.6B',
+        'Qwen/Qwen3-ASR-3B-hf',
+    ]:
         assert not HF_PLUGIN['sniff'](_qwen_info(repo))
     for missing in QWEN_FILES:
         assert not HF_PLUGIN['sniff'](_qwen_info(files=[f for f in QWEN_FILES if f != missing]))
+
+
+def test_qwen_0_6b_manifest_and_memory():
+    resolved = HF_PLUGIN['resolve']('Qwen/Qwen3-ASR-0.6B-hf', None, _qwen_info('Qwen/Qwen3-ASR-0.6B-hf'))
+    assert resolved.backend_path == 'muse.modalities.audio_transcription.runtimes.qwen3_asr:Qwen3ASRRuntime'
+    assert resolved.manifest['model_id'] == 'qwen3-asr-0.6b-hf'
+    assert resolved.manifest['capabilities']['memory_gb'] == 2.0
+
+
+def test_sniff_true_on_local_ct2_whisper_config_without_tags():
+    from types import SimpleNamespace
+
+    info = SimpleNamespace(
+        id="local/faster-whisper-large-v3-turbo-ct2",
+        siblings=[
+            SimpleNamespace(rfilename="model.bin"),
+            SimpleNamespace(rfilename="config.json"),
+            SimpleNamespace(rfilename="vocabulary.json"),
+        ],
+        tags=[],
+        config={"alignment_heads": [[0, 1], [2, 3]]},
+    )
+    assert HF_PLUGIN["sniff"](info) is True
 
 
 def test_qwen_manifest_and_pinned_download(monkeypatch, tmp_path):

@@ -17,6 +17,7 @@ from huggingface_hub import HfApi, snapshot_download
 
 from muse.core.resolvers import ResolvedModel, ResolverError, SearchResult, hf_commit_revision
 from muse.core.hf_plugin_helpers import (
+    hf_config,
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
@@ -28,7 +29,10 @@ _PIP_EXTRAS = ("faster-whisper>=1.0.0",)
 _SYSTEM_PACKAGES = ("ffmpeg",)
 
 
-_QWEN_REPO = "qwen/qwen3-asr-1.7b-hf"
+_QWEN_REPOS = {
+    "qwen/qwen3-asr-1.7b-hf": ("Qwen3 ASR 1.7B", 5.0),
+    "qwen/qwen3-asr-0.6b-hf": ("Qwen3 ASR 0.6B", 2.0),
+}
 _QWEN_RUNTIME = "muse.modalities.audio_transcription.runtimes.qwen3_asr:Qwen3ASRRuntime"
 _QWEN_EXTRAS = ("torch>=2.11", "torchcodec>=0.12", "transformers>=5.13.0")
 _QWEN_REQUIRED = (
@@ -39,7 +43,7 @@ _QWEN_REQUIRED = (
 
 
 def _is_qwen(repo_id: str) -> bool:
-    return isinstance(repo_id, str) and repo_id.lower() == _QWEN_REPO
+    return isinstance(repo_id, str) and repo_id.lower() in _QWEN_REPOS
 
 
 def _qwen_shape(info) -> bool:
@@ -50,17 +54,18 @@ def _qwen_shape(info) -> bool:
 def _resolve_qwen(repo_id: str, info) -> ResolvedModel:
     if not _qwen_shape(info):
         raise ResolverError(f"unsupported Qwen3-ASR checkpoint shape for {repo_id!r}")
+    label, memory_gb = _QWEN_REPOS[repo_id.lower()]
     revision = hf_commit_revision(info)
     manifest = {
         "model_id": hf_model_id(repo_id),
         "modality": "audio/transcription",
         "hf_repo": repo_id,
-        "description": f"Qwen3 ASR 1.7B transcription: {repo_id}",
+        "description": f"{label} transcription: {repo_id}",
         "license": hf_repo_license(info),
         "pip_extras": list(_QWEN_EXTRAS),
         "system_packages": ["ffmpeg"],
         "capabilities": {
-            "device": "auto", "memory_gb": 5.0,
+            "device": "auto", "memory_gb": memory_gb,
             "supports_word_timestamps": False,
             "supports_segment_timestamps": False,
             "supports_translation": False,
@@ -79,15 +84,24 @@ def _resolve_qwen(repo_id: str, info) -> ResolvedModel:
     return ResolvedModel(manifest=manifest, backend_path=_QWEN_RUNTIME, download=_download)
 
 
-def _looks_like_ct2(siblings: list[str], tags: list[str]) -> bool:
+def _looks_like_ct2(siblings: list[str], tags: list[str], config: dict | None = None) -> bool:
     names = {Path(f).name for f in siblings}
     has_ct2_shape = (
         "model.bin" in names
         and "config.json" in names
-        and ("vocabulary.txt" in names or "tokenizer.json" in names)
+        and (
+            "vocabulary.txt" in names
+            or "vocabulary.json" in names
+            or "tokenizer.json" in names
+        )
     )
-    has_asr_tag = "automatic-speech-recognition" in tags
-    return has_ct2_shape and has_asr_tag
+    if not has_ct2_shape:
+        return False
+    if "automatic-speech-recognition" in tags:
+        return True
+    # Local CTranslate2 Whisper directories carry no Hub tags, but their
+    # config.json uniquely declares Whisper `alignment_heads`.
+    return isinstance(config, dict) and isinstance(config.get("alignment_heads"), list)
 
 
 def _sniff(info) -> bool:
@@ -95,7 +109,8 @@ def _sniff(info) -> bool:
         return _qwen_shape(info)
     siblings = [s.rfilename for s in getattr(info, "siblings", [])]
     tags = getattr(info, "tags", None) or []
-    return _looks_like_ct2(siblings, tags)
+    cfg = hf_config(info)
+    return _looks_like_ct2(siblings, tags, dict(cfg) if cfg else None)
 
 
 def _resolve(repo_id: str, variant: str | None, info) -> ResolvedModel:

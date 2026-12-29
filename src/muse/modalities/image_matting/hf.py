@@ -31,6 +31,8 @@ _PIP_EXTRAS = (
     "Pillow>=10.0",
     "numpy",
     "einops",
+    "timm",
+    "kornia",
 )
 _ARCHITECTURES = frozenset({"birefnet"})
 _capabilities = {
