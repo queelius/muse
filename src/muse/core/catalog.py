@@ -429,14 +429,16 @@ def _validate_model_provenance(
     effective_local_dir: str | None = None
     if entry_data.get("storage_mode") == "external":
         effective_local_dir = _resolve_external_local_dir(model_id, entry_data)
-    elif str(entry_data.get("source", "")).startswith("file://") and entry.modality == "chat/completion":
-        from muse.core.gguf import gguf_generation
+    elif str(entry_data.get("source", "")).startswith("file://"):
+        from muse.core.weight_inventory import files_generation
 
         receipt = entry_data.get("artifact_provenance")
         local_dir = entry_data.get("local_dir")
-        if not isinstance(local_dir, str) or Path(local_dir).name != gguf_generation(receipt):
+        expected = files_generation(receipt) if isinstance(receipt, list) else None
+        if not isinstance(local_dir, str) or not expected or Path(local_dir).name != expected:
+            label = "local GGUF" if entry.modality == "chat/completion" else "local model"
             raise RuntimeError(
-                f"local GGUF {model_id!r} needs an immutable snapshot; re-run `muse pull {model_id}`"
+                f"{label} {model_id!r} needs an immutable snapshot; re-run `muse pull {model_id}`"
             )
     try:
         LoraBaseSnapshot.from_manifest(manifest)

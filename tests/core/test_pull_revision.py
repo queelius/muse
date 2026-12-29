@@ -118,7 +118,7 @@ def test_describe_lists_cli_option_names():
     assert HFResolver(plugins=[]).describe() == {
         "scheme": "hf", "options": ["modality", "revision", "base"],
     }
-    assert FileResolver().describe() == {"scheme": "file", "options": ["modality"]}
+    assert FileResolver().describe() == {"scheme": "file", "options": ["modality", "base"]}
 
 
 def test_builtin_providers_describes_both():

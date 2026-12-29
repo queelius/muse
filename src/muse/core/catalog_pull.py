@@ -1373,7 +1373,12 @@ def _pull_resolved_transaction(
                     raise ResolverError(
                         f"--in-place requires local file receipts; got none for {uri!r}"
                     )
-                local_dir = Path(file_items[0]["path"]).parent
+                source_dir = getattr(resolved, "source_dir", None)
+                local_dir = (
+                    Path(source_dir)
+                    if source_dir is not None
+                    else Path(file_items[0]["path"]).parent
+                )
             else:
                 with _hf_quiet_if_needed():
                     local_dir = resolved.download(weights_cache)

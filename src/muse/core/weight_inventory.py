@@ -395,6 +395,43 @@ def files_generation(
     return hashlib.sha256(json.dumps(tuples, separators=(",", ":")).encode()).hexdigest()
 
 
+def _hf_snapshot_blobs_root(resolved_dir: Path) -> Path | None:
+    """Return the real sibling ``blobs/`` dir when ``resolved_dir`` is an HF snapshot."""
+    parts = resolved_dir.parts
+    for idx in range(len(parts) - 2):
+        if (
+            parts[idx].startswith("models--")
+            and parts[idx + 1] == "snapshots"
+            and _COMMIT_RE.fullmatch(parts[idx + 2])
+        ):
+            blobs = Path(*parts[: idx + 1]) / "blobs"
+            try:
+                binfo = blobs.lstat()
+            except OSError:
+                return None
+            if not stat.S_ISLNK(binfo.st_mode) and stat.S_ISDIR(binfo.st_mode):
+                return blobs.resolve()
+            return None
+    return None
+
+
+def _is_within_allowed_roots(resolved_path: Path, resolved_root: Path) -> bool:
+    """True when ``resolved_path`` lies inside ``resolved_root`` or its HF snapshot ``blobs/``."""
+    try:
+        resolved_path.relative_to(resolved_root)
+        return True
+    except ValueError:
+        pass
+    blobs_root = _hf_snapshot_blobs_root(resolved_root)
+    if blobs_root is not None:
+        try:
+            resolved_path.relative_to(blobs_root)
+            return True
+        except ValueError:
+            pass
+    return False
+
+
 def hash_regular_file(
     path: Path,
     *,
@@ -403,7 +440,8 @@ def hash_regular_file(
     """Hash one regular file safely, returning ``(sha256_hex, size_bytes, stat_result)``.
 
     Refuses symlinks unless ``allow_within_root`` is supplied and the symlink
-    resolves to a regular file strictly inside ``allow_within_root``.
+    resolves to a regular file strictly inside ``allow_within_root`` (or the
+    sibling ``blobs/`` directory of a Hugging Face cache snapshot).
     """
     target = path
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
@@ -418,13 +456,20 @@ def hash_regular_file(
     if stat.S_ISLNK(linfo.st_mode):
         if allow_within_root is None:
             raise OSError(f"refusing symlink file: {path}")
-        resolved = path.resolve()
-        try:
-            resolved.relative_to(allow_within_root.resolve())
-        except ValueError as exc:
+        resolved = path.resolve(strict=True)
+        resolved_root = allow_within_root.resolve()
+        if not _is_within_allowed_roots(resolved, resolved_root):
             raise OSError(
                 f"refusing symlink {path} escaping root {allow_within_root}"
-            ) from exc
+            )
+        target = resolved
+    elif allow_within_root is not None:
+        resolved = path.resolve(strict=True)
+        resolved_root = allow_within_root.resolve()
+        if not _is_within_allowed_roots(resolved, resolved_root):
+            raise OSError(
+                f"refusing path {path} escaping root {allow_within_root}"
+            )
         target = resolved
 
     h = hashlib.sha256()
@@ -458,7 +503,8 @@ def _stat_file_safely(
             return None
         try:
             resolved = path.resolve(strict=True)
-            resolved.relative_to(resolved_root)
+            if not _is_within_allowed_roots(resolved, resolved_root):
+                return None
             rinfo = resolved.lstat()
         except (OSError, ValueError):
             return None
@@ -466,6 +512,13 @@ def _stat_file_safely(
             return rinfo, resolved
         return None
     if stat.S_ISREG(info.st_mode):
+        if resolved_root is not None:
+            try:
+                resolved = path.resolve(strict=True)
+                if not _is_within_allowed_roots(resolved, resolved_root):
+                    return None
+            except (OSError, ValueError):
+                return None
         return info, path
     return None
 

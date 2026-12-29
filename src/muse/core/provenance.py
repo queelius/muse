@@ -133,7 +133,7 @@ def model_revision(model_id: str, entry: Mapping, manifest: Mapping,
         receipt = entry.get("artifact_provenance")
         digest = gguf_generation(receipt)
         storage_mode = entry.get("storage_mode")
-        # Managed local-GGUF copies live under `<weights>/local-gguf/<digest>`;
+        # Managed local copies live under `<weights>/local-{gguf,dir}/<digest>`;
         # explicit external entries are verified against their SHA-256 receipt
         # in place without relying on the directory basename.
         if digest and (
@@ -147,13 +147,17 @@ def model_revision(model_id: str, entry: Mapping, manifest: Mapping,
                 for row in receipt
             ]
             wprov = entry.get("weight_provenance")
-            git_commit = None
+            commit = None
             if isinstance(wprov, Mapping):
-                git_commit = _hex40(wprov.get("commit")) or _hex40(wprov.get("git_commit"))
-                git_repo = _str(wprov.get("repo")) or _str(wprov.get("git_repo"))
-                if git_commit:
-                    shards.append(ArtifactComponent("code", git_repo or "git", git_commit))
-            return ModelRevision(model_id, git_commit, tuple(shards), digest[:16])
+                commit = _hex40(wprov.get("commit")) or _hex40(wprov.get("git_commit"))
+                repo_ref = _str(wprov.get("repo")) or _str(wprov.get("git_repo"))
+                if commit:
+                    role = "weights" if wprov.get("kind") == "hf" else "code"
+                    shards.append(ArtifactComponent(role, repo_ref or "git", commit))
+            base = _base_component(manifest)
+            if base is not None:
+                shards.append(base)
+            return ModelRevision(model_id, commit, tuple(shards), digest[:16])
     primary = _primary(entry, manifest)
     repo = _str(entry.get("hf_repo")) or _str(manifest.get("hf_repo")) or ""
     components: list[ArtifactComponent] = []

@@ -421,3 +421,275 @@ def test_curated_borrowed_stars_v21_entries():
         assert entry.size_gb == size_gb
         assert entry.quality_tier == "good"
         assert entry.capabilities == caps
+
+
+# ---------------------------------------------------------------------------
+# Local non-GGUF artifact directories (safetensors, LoRA, diffusers, HF layout)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_local_safetensors_dir_auto_sniff_embedding(tmp_path):
+    """A sentence-transformers directory auto-sniffs as embedding/text without --modality."""
+    model_dir = tmp_path / "BGE_Small_Local"
+    model_dir.mkdir()
+    (model_dir / "sentence_transformers_config.json").write_text("{}", encoding="utf-8")
+    (model_dir / "config.json").write_text('{"model_type": "bert"}', encoding="utf-8")
+    weights = model_dir / "model.safetensors"
+    weights.write_bytes(b"SAFETENSORS-EMBED-BYTES")
+
+    rm = resolve(f"file://{model_dir}")
+    assert rm.manifest["modality"] == "embedding/text"
+    assert rm.manifest["model_id"] == "bge-small-local"
+    assert rm.manifest["hf_repo"] == ""
+    assert "revision" not in rm.manifest
+    assert rm.backend_path == (
+        "muse.modalities.embedding_text.runtimes.sentence_transformers"
+        ":SentenceTransformerModel"
+    )
+    assert rm.source_dir == model_dir.resolve()
+    by_name = {item["filename"]: item for item in rm.artifact_provenance}
+    assert set(by_name) == {
+        "config.json",
+        "model.safetensors",
+        "sentence_transformers_config.json",
+    }
+    assert by_name["model.safetensors"]["sha256"] == hashlib.sha256(
+        b"SAFETENSORS-EMBED-BYTES"
+    ).hexdigest()
+
+    # Managed download (in_place=False) stages under weights/local-dir/<digest>.
+    staged = rm.download(tmp_path / "weights")
+    assert staged.parent == tmp_path / "weights" / "local-dir"
+    assert len(staged.name) == 64
+    assert (staged / "model.safetensors").read_bytes() == b"SAFETENSORS-EMBED-BYTES"
+    assert (staged / "config.json").read_text(encoding="utf-8") == '{"model_type": "bert"}'
+
+
+def test_resolve_local_utmos_auto_sniff_and_generic_explicit_modality(tmp_path):
+    """UTMOS sniffs as audio/quality; generic safetensors asks for --modality and works when given."""
+    utmos_dir = tmp_path / "utmos-local"
+    utmos_dir.mkdir()
+    (utmos_dir / "utmos_state_dict.pt").write_bytes(b"UTMOS-PT-BYTES")
+
+    rm_utmos = resolve(f"file://{utmos_dir}")
+    assert rm_utmos.manifest["modality"] == "audio/quality"
+    assert rm_utmos.backend_path == "muse.modalities.audio_quality.runtimes.utmos:UTMOSRuntime"
+    assert rm_utmos.source_dir == utmos_dir.resolve()
+
+    # Generic safetensors + config.json cannot be sniffed -> actionable error naming --modality.
+    generic_dir = tmp_path / "audiobox-local"
+    generic_dir.mkdir()
+    (generic_dir / "config.json").write_text("{}", encoding="utf-8")
+    (generic_dir / "model.safetensors").write_bytes(b"AUDIOBOX-BYTES")
+
+    with pytest.raises(ResolverError, match=r"--modality <tag>"):
+        resolve(f"file://{generic_dir}")
+
+    rm_explicit = resolve(f"file://{generic_dir}", modality="audio/quality")
+    assert rm_explicit.manifest["modality"] == "audio/quality"
+    assert rm_explicit.backend_path == (
+        "muse.modalities.audio_quality.runtimes.audiobox_aesthetics"
+        ":AudioboxAestheticsRuntime"
+    )
+    assert rm_explicit.manifest["hf_repo"] == ""
+    assert "revision" not in rm_explicit.manifest
+
+
+def test_resolve_local_nested_diffusers_dir_preserves_subdirs_and_source_dir(tmp_path):
+    """Nested directories (e.g. a_unet/model.safetensors) keep source_dir at the root."""
+    diff_dir = tmp_path / "sdxl-local"
+    unet_dir = diff_dir / "a_unet"
+    unet_dir.mkdir(parents=True)
+    (diff_dir / "model_index.json").write_text(
+        '{"_class_name": "StableDiffusionXLPipeline"}', encoding="utf-8",
+    )
+    (unet_dir / "model.safetensors").write_bytes(b"UNET-WEIGHTS-DATA")
+    (unet_dir / "config.json").write_text('{"in_channels": 4}', encoding="utf-8")
+
+    rm = resolve(f"file://{diff_dir}", modality="image/generation")
+    assert rm.manifest["modality"] == "image/generation"
+    assert rm.source_dir == diff_dir.resolve()
+    filenames = [item["filename"] for item in rm.artifact_provenance]
+    # First entry is alphabetically under a_unet/, proving source_dir is critical!
+    assert filenames[0] == "a_unet/config.json"
+    assert "a_unet/model.safetensors" in filenames
+    assert "model_index.json" in filenames
+
+    staged = rm.download(tmp_path / "weights")
+    assert staged.parent == tmp_path / "weights" / "local-dir"
+    assert (staged / "a_unet" / "model.safetensors").read_bytes() == b"UNET-WEIGHTS-DATA"
+    assert (staged / "model_index.json").exists()
+
+    # --base is refused on a full diffusers pipeline.
+    from muse.core.resolvers import UnsupportedOptionError
+
+    with pytest.raises(UnsupportedOptionError, match="--base"):
+        resolve(f"file://{diff_dir}", modality="image/generation", base_override="sdxl-base")
+
+
+def test_resolve_local_lora_dir_and_reject_base_on_non_lora(tmp_path, monkeypatch):
+    """Local LoRA adapter directory resolves with --modality image/generation --base <pulled-id>."""
+    from muse.core.catalog_store import _reset_read_catalog_cache, _write_catalog
+    from muse.core.resolvers import UnsupportedOptionError
+
+    catalog_dir = tmp_path / "catalog"
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(catalog_dir))
+    _reset_read_catalog_cache()
+
+    base_snap = catalog_dir / "weights" / "models--org--sdxl-base" / "snapshots" / ("a" * 40)
+    base_snap.mkdir(parents=True)
+    _write_catalog({
+        "sdxl-base": {
+            "pulled_at": "2026-12-29T00:00:00+00:00",
+            "hf_repo": "org/sdxl-base",
+            "revision": "a" * 40,
+            "local_dir": str(base_snap),
+            "venv_path": str(catalog_dir / "venvs" / "sdxl-base"),
+            "python_path": str(catalog_dir / "venvs" / "sdxl-base" / "bin" / "python"),
+            "enabled": True,
+            "source": "hf://org/sdxl-base",
+            "manifest": {
+                "model_id": "sdxl-base",
+                "modality": "image/generation",
+                "hf_repo": "org/sdxl-base",
+                "revision": "a" * 40,
+                "backend_path": (
+                    "muse.modalities.image_generation.runtimes.diffusers"
+                    ":DiffusersText2ImageModel"
+                ),
+                "capabilities": {},
+            },
+        }
+    })
+
+    lora_dir = tmp_path / "my-style-lora"
+    lora_dir.mkdir()
+    (lora_dir / "adapter_config.json").write_text('{"r": 16}', encoding="utf-8")
+    (lora_dir / "adapter_model.safetensors").write_bytes(b"LORA-ADAPTER-BYTES")
+
+    rm = resolve(
+        f"file://{lora_dir}", modality="image/generation", base_override="sdxl-base",
+    )
+    assert rm.manifest["modality"] == "image/generation"
+    assert rm.manifest["hf_repo"] == ""
+    assert rm.manifest["capabilities"]["lora_adapter"] is True
+    assert rm.manifest["capabilities"]["base_model"] == "sdxl-base"
+    assert rm.source_dir == lora_dir.resolve()
+
+    # Non-LoRA embedder rejects --base.
+    emb_dir = tmp_path / "emb-dir"
+    emb_dir.mkdir()
+    (emb_dir / "sentence_transformers_config.json").write_text("{}", encoding="utf-8")
+    (emb_dir / "model.safetensors").write_bytes(b"EMB-BYTES")
+    with pytest.raises(UnsupportedOptionError, match="--base"):
+        resolve(f"file://{emb_dir}", base_override="sdxl-base")
+
+
+def test_resolve_local_hf_snapshot_allows_blobs_symlink_and_rejects_escape(tmp_path):
+    """HF cache snapshots with relative symlinks to ../../blobs/<sha> resolve cleanly;
+    symlinks escaping the snapshot + blobs root are rejected."""
+    import os
+
+    commit = "e" * 40
+    repo_dir = tmp_path / "models--org--demo-embed"
+    blobs = repo_dir / "blobs"
+    snap_dir = repo_dir / "snapshots" / commit
+    blobs.mkdir(parents=True)
+    snap_dir.mkdir(parents=True)
+
+    weight_bytes = b"HF-SNAPSHOT-BLOB-WEIGHTS"
+    blob_file = blobs / hashlib.sha256(weight_bytes).hexdigest()
+    blob_file.write_bytes(weight_bytes)
+
+    (snap_dir / "sentence_transformers_config.json").write_text("{}", encoding="utf-8")
+    (snap_dir / "config.json").write_text('{"model_type": "bert"}', encoding="utf-8")
+    (snap_dir / "model.safetensors").symlink_to(os.path.relpath(blob_file, snap_dir))
+
+    # .no_exist sentinel dir is skipped cleanly.
+    no_exist = snap_dir / ".no_exist"
+    no_exist.mkdir()
+    (no_exist / "ghost.safetensors").write_bytes(b"")
+
+    rm = resolve(f"file://{snap_dir}")
+    assert rm.manifest["model_id"] == "demo-embed"
+    assert rm.manifest["modality"] == "embedding/text"
+    assert rm.manifest["hf_repo"] == ""
+    assert "revision" not in rm.manifest
+    assert rm.source_dir == snap_dir.resolve()
+    assert rm.weight_provenance == {
+        "kind": "hf",
+        "repo": "org/demo-embed",
+        "commit": commit,
+    }
+    by_name = {item["filename"]: item for item in rm.artifact_provenance}
+    assert by_name["model.safetensors"]["sha256"] == hashlib.sha256(weight_bytes).hexdigest()
+
+    # Now add a symlink escaping outside the snapshot and blobs dir -> MUST reject!
+    outside = tmp_path / "secret.safetensors"
+    outside.write_bytes(b"OUTSIDE-SECRET")
+    (snap_dir / "escape.safetensors").symlink_to(outside)
+    with pytest.raises(ResolverError, match="escaping"):
+        resolve(f"file://{snap_dir}")
+
+
+def test_managed_pull_of_nested_local_dir_and_purge(tmp_path, monkeypatch):
+    """Pulling a local non-GGUF directory with in_place=False stages a verified
+    copy under weights/local-dir/<digest>, passes load blocker & storage doctor,
+    and purge removes the managed copy while keeping the source intact."""
+    from muse.core import catalog, catalog_pull
+    from muse.core.catalog_remove import remove
+    from muse.core.catalog_store import _read_catalog, _reset_read_catalog_cache
+    from muse.core.provenance import model_revision
+    from muse.core.storage import inspect_storage
+    from muse.core.weight_inventory import files_generation
+
+    catalog_dir = tmp_path / "catalog"
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(catalog_dir))
+    config.reset_config()
+    _reset_read_catalog_cache()
+
+    src_dir = tmp_path / "sdxl-managed"
+    unet_dir = src_dir / "unet"
+    unet_dir.mkdir(parents=True)
+    (src_dir / "model_index.json").write_text(
+        '{"_class_name": "StableDiffusionXLPipeline"}', encoding="utf-8",
+    )
+    (unet_dir / "model.safetensors").write_bytes(b"MANAGED-UNET-BYTES")
+
+    def _fake_ensure_venv(venv_path, creator=None):
+        (venv_path / "bin").mkdir(parents=True, exist_ok=True)
+        py = venv_path / "bin" / "python"
+        py.write_text("#!/bin/sh\n", encoding="utf-8")
+        py.chmod(0o755)
+
+    with (
+        patch.object(catalog_pull, "ensure_venv", side_effect=_fake_ensure_venv),
+        patch.object(catalog_pull, "install_into_venv"),
+        patch.object(catalog_pull, "install_python_sources"),
+        patch.object(catalog_pull, "dedupe_after_install"),
+        patch.object(catalog_pull, "_run_automatic_storage_maintenance"),
+    ):
+        pulled_id = catalog_pull.pull(
+            f"file://{src_dir}", modality="image/generation", in_place=False,
+        )
+
+    assert pulled_id == "sdxl-managed"
+    cat = _read_catalog()
+    entry = cat[pulled_id]
+    assert "storage_mode" not in entry
+    local_dir = Path(entry["local_dir"])
+    assert local_dir.parent == catalog_dir / "weights" / "local-dir"
+    assert local_dir.name == files_generation(entry["artifact_provenance"])
+    assert (local_dir / "unet" / "model.safetensors").read_bytes() == b"MANAGED-UNET-BYTES"
+
+    assert catalog.model_load_blocker(pulled_id, entry) is None
+    rev = model_revision(pulled_id, entry, entry["manifest"])
+    assert rev.artifacts_digest == local_dir.name[:16]
+
+    report = inspect_storage(include_shared=False)
+    assert report.weights_references_safe is True
+    assert report.issues == ()
+
+    remove(pulled_id, purge=True)
+    assert not local_dir.exists()
+    assert (unet_dir / "model.safetensors").exists()

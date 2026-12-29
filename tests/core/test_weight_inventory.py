@@ -614,6 +614,176 @@ def test_in_place_rejected_for_non_file_uri():
         catalog_pull.pull("hf://org/repo", in_place=True)
 
 
+def test_in_place_local_directories_nested_lora_and_hf_snapshot(tmp_path, monkeypatch):
+    """End-to-end external serving for non-GGUF local directories:
+    - Auto-sniffed safetensors dir (embedding/text) pulled --in-place.
+    - Nested diffusers dir (a_unet/model.safetensors + model_index.json) keeps
+      local_dir at the artifact root, verifies nested files, and rejects tampering.
+    - Local LoRA adapter dir pulled with --modality image/generation --base <id> --in-place.
+    - Local HF snapshot dir with internal ../../blobs/<sha> symlinks pulled --in-place.
+    - `inspect_storage()` stays clean and `remove(..., purge=True)` preserves all external files."""
+    from muse.core.catalog_store import _write_catalog
+    from muse.core.resolvers import builtin_providers
+
+    builtin_providers()
+    catalog_dir = tmp_path / "muse-catalog"
+    models_root = tmp_path / "local-models"
+    models_root.mkdir()
+
+    monkeypatch.setenv("MUSE_CATALOG_DIR", str(catalog_dir))
+    monkeypatch.setenv("MUSE_WEIGHT_ROOTS", str(models_root))
+    config.reset_config()
+    _reset_read_catalog_cache()
+
+    # Pre-seed an HF-pulled base model in catalog so LoRA --base pinning works offline.
+    base_commit = "a" * 40
+    base_snap = catalog_dir / "weights" / "models--org--sdxl-base" / "snapshots" / base_commit
+    base_venv = catalog_dir / "venvs" / "sdxl-base"
+    base_snap.mkdir(parents=True)
+    _fake_ensure_venv(base_venv)
+    _write_catalog({
+        "sdxl-base": {
+            "pulled_at": "2026-12-29T00:00:00+00:00",
+            "hf_repo": "org/sdxl-base",
+            "revision": base_commit,
+            "local_dir": str(base_snap),
+            "venv_path": str(base_venv),
+            "python_path": str(base_venv / "bin" / "python"),
+            "enabled": True,
+            "source": "hf://org/sdxl-base",
+            "manifest": {
+                "model_id": "sdxl-base",
+                "modality": "image/generation",
+                "hf_repo": "org/sdxl-base",
+                "revision": base_commit,
+                "backend_path": (
+                    "muse.modalities.image_generation.runtimes.diffusers"
+                    ":DiffusersText2ImageModel"
+                ),
+                "capabilities": {},
+            },
+        }
+    })
+
+    # 1. Auto-sniffed safetensors directory (embedding/text)
+    emb_dir = models_root / "bge-local"
+    emb_dir.mkdir()
+    (emb_dir / "sentence_transformers_config.json").write_text("{}", encoding="utf-8")
+    (emb_dir / "config.json").write_text('{"model_type": "bert"}', encoding="utf-8")
+    (emb_dir / "model.safetensors").write_bytes(b"LOCAL-EMBED-WEIGHTS")
+
+    # 2. Nested diffusers directory (first file alphabetically is inside a_unet/)
+    diff_dir = models_root / "sdxl-nested"
+    unet_dir = diff_dir / "a_unet"
+    unet_dir.mkdir(parents=True)
+    (diff_dir / "model_index.json").write_text(
+        '{"_class_name": "StableDiffusionXLPipeline"}', encoding="utf-8",
+    )
+    unet_weights = unet_dir / "model.safetensors"
+    unet_weights.write_bytes(b"NESTED-UNET-WEIGHTS")
+
+    # 3. Local LoRA adapter directory
+    lora_dir = models_root / "pixel-lora"
+    lora_dir.mkdir()
+    (lora_dir / "adapter_config.json").write_text('{"r": 16}', encoding="utf-8")
+    lora_weights = lora_dir / "adapter_model.safetensors"
+    lora_weights.write_bytes(b"LOCAL-LORA-WEIGHTS")
+
+    # 4. Local HF snapshot directory with internal relative symlinks to ../../blobs/<sha>
+    hf_commit = "f" * 40
+    hf_repo = models_root / "models--org--audiobox-local"
+    blobs = hf_repo / "blobs"
+    snap_dir = hf_repo / "snapshots" / hf_commit
+    blobs.mkdir(parents=True)
+    snap_dir.mkdir(parents=True)
+    blob_bytes = b"HF-AUDIOBOX-BLOB-BYTES"
+    blob_file = blobs / _sha256(blob_bytes)
+    blob_file.write_bytes(blob_bytes)
+    (snap_dir / "config.json").write_text("{}", encoding="utf-8")
+    (snap_dir / "model.safetensors").symlink_to(os.path.relpath(blob_file, snap_dir))
+
+    with (
+        patch.object(catalog_pull, "ensure_venv", side_effect=_fake_ensure_venv),
+        patch.object(catalog_pull, "install_into_venv"),
+        patch.object(catalog_pull, "install_python_sources"),
+        patch.object(catalog_pull, "dedupe_after_install"),
+        patch.object(catalog_pull, "_run_automatic_storage_maintenance"),
+    ):
+        emb_id = catalog_pull.pull(f"file://{emb_dir}", in_place=True)
+        diff_id = catalog_pull.pull(
+            f"file://{diff_dir}", modality="image/generation", in_place=True,
+        )
+        lora_id = catalog_pull.pull(
+            f"file://{lora_dir}",
+            modality="image/generation",
+            base_override="sdxl-base",
+            in_place=True,
+        )
+        hf_id = catalog_pull.pull(
+            f"file://{snap_dir}", modality="audio/quality", in_place=True,
+        )
+
+    assert emb_id == "bge-local"
+    assert diff_id == "sdxl-nested"
+    assert lora_id == "pixel-lora"
+    assert hf_id == "audiobox-local"
+
+    cat = _read_catalog()
+
+    # Nested diffusers directory MUST record the artifact root, NOT a_unet/!
+    assert cat[diff_id]["local_dir"] == str(diff_dir.resolve())
+    assert cat[diff_id]["storage_mode"] == "external"
+    assert cat[emb_id]["local_dir"] == str(emb_dir.resolve())
+    assert cat[lora_id]["local_dir"] == str(lora_dir.resolve())
+    assert cat[lora_id]["base_override"] == "sdxl-base"
+    assert cat[hf_id]["local_dir"] == str(snap_dir.resolve())
+
+    # Nothing copied into Muse's managed local-dir store!
+    assert not (catalog_dir / "weights" / "local-dir").exists()
+
+    # Cold-load blockers pass cleanly for all four external directories.
+    for mid in (emb_id, diff_id, lora_id, hf_id):
+        assert catalog.model_load_blocker(mid, cat[mid]) is None
+
+    # Provenance surfaces HF snapshot commit + SHA-256 digest and LoRA base component.
+    hf_rev = model_revision(hf_id, cat[hf_id], cat[hf_id]["manifest"])
+    assert hf_rev.revision == hf_commit
+    assert hf_rev.artifacts_digest == files_generation(cat[hf_id]["artifact_provenance"])[:16]
+
+    lora_rev = model_revision(lora_id, cat[lora_id], cat[lora_id]["manifest"])
+    assert any(c.role == "base" and c.revision == base_commit for c in lora_rev.components)
+
+    # Storage report stays completely clean.
+    report = inspect_storage(include_shared=False)
+    assert report.weights_references_safe is True
+    assert report.issues == ()
+    assert set(report.external_models) == {emb_id, diff_id, lora_id, hf_id}
+
+    # Tampering a nested file (a_unet/model.safetensors) with the SAME byte length
+    # is caught by SHA-256 verification!
+    tampered = b"NESTED-UNET-TAMPER!"
+    assert len(tampered) == len(b"NESTED-UNET-WEIGHTS")
+    tmp_swap = unet_dir / ".swap"
+    tmp_swap.write_bytes(tampered)
+    tmp_swap.replace(unet_weights)
+    blocker = catalog.model_load_blocker(diff_id, cat[diff_id])
+    assert blocker is not None
+    assert "does not match its SHA-256 receipt" in blocker
+
+    # `remove(..., purge=True)` removes Muse's venv while preserving external directories!
+    for mid, preserved_file in (
+        (emb_id, emb_dir / "model.safetensors"),
+        (diff_id, unet_weights),
+        (lora_id, lora_weights),
+        (hf_id, blob_file),
+    ):
+        venv_path = Path(cat[mid]["venv_path"])
+        assert venv_path.exists()
+        remove(mid, purge=True)
+        assert not venv_path.exists()
+        assert preserved_file.exists()
+
+
 # ---------------------------------------------------------------------------
 # Offline CLI & generated admin operation handlers
 # ---------------------------------------------------------------------------

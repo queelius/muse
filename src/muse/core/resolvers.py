@@ -119,6 +119,9 @@ class ResolvedModel:
         repo. Pull uses it to seed only those files from the shared HF cache.
       - notices: plain sentences the pull logs before it installs anything
         (for example that a package's code will be executed).
+      - source_dir: for local directory resolvers, the resolved artifact root
+        directory so `--in-place` records the root even when files live in
+        nested subdirectories (e.g. `unet/model.safetensors`).
     """
     manifest: dict
     backend_path: str
@@ -127,6 +130,7 @@ class ResolvedModel:
     allow_patterns: tuple[str, ...] | None = None
     notices: tuple[str, ...] = ()
     weight_provenance: dict[str, Any] | None = None
+    source_dir: Path | None = None
 
 
 @dataclass
