@@ -1,6 +1,6 @@
 """FastAPI gateway: proxy requests by model-id to the right worker.
 
-The gateway is the user-facing process (port 8000 by default). Workers
+The gateway is the user-facing process (port 6873 by default). Workers
 live on internal ports (9001+). The gateway:
   1. Routes requests via state.director.acquire(model_id, manifest=...).
      The director may load the model on demand if it isn't currently

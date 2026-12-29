@@ -131,7 +131,7 @@ class TestServerUrlResolution:
     def test_default_is_localhost(self, monkeypatch):
         monkeypatch.delenv("MUSE_SERVER", raising=False)
         c = MuseClient()
-        assert c.server_url == "http://localhost:8000"
+        assert c.server_url == "http://localhost:6873"
 
     def test_token_passes_through_to_admin_and_inference(self, monkeypatch):
         monkeypatch.delenv("MUSE_TOKEN", raising=False)

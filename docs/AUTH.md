@@ -308,7 +308,7 @@ Example `201 Created` response:
 
 ```bash
 set -euo pipefail
-base=${MUSE_SERVER:-http://127.0.0.1:8000}
+base=${MUSE_SERVER:-http://127.0.0.1:6873}
 
 # 1. Inspect caller identity and evaluated permissions
 curl -fsS "$base/v1/auth/whoami" \

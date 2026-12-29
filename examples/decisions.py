@@ -15,7 +15,7 @@ import sys
 
 import httpx
 
-SERVER = os.environ.get("MUSE_SERVER", "http://localhost:8000").rstrip("/")
+SERVER = os.environ.get("MUSE_SERVER", "http://localhost:6873").rstrip("/")
 
 
 def main(model: str) -> None:

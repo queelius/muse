@@ -269,7 +269,7 @@ def main(argv=None) -> int:
     source.add_argument("--lexicon")
     ap.add_argument("--target", type=_target, action="append")
     ap.add_argument("--voices", help="comma-separated voices for the default Kokoro model")
-    ap.add_argument("--server", default=os.environ.get("MUSE_SERVER", "http://localhost:8000"))
+    ap.add_argument("--server", default=os.environ.get("MUSE_SERVER", "http://localhost:6873"))
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
     if args.target and args.voices:

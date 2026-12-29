@@ -164,7 +164,7 @@ Use curl and the SQLite CLI on a trusted connection. Send
 `-H "Authorization: Bearer $MUSE_TOKEN"` (or a token covering `telemetry`).
 
 ```bash
-base=${MUSE_SERVER:-http://127.0.0.1:8000}
+base=${MUSE_SERVER:-http://127.0.0.1:6873}
 curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" "$base/snapshot.sqlite" -o snapshot.sqlite
 sqlite3 -readonly snapshot.sqlite 'SELECT key, value FROM metadata'
 sqlite3 -readonly snapshot.sqlite '
@@ -277,9 +277,9 @@ a queryable VRAM history after the fact.
 For a remote node, either point the projected CLI directly at `--server` or run locally over SSH:
 
 ```bash
-muse status --server http://<node>:8000
-muse telemetry report --window 7d --server http://<node>:8000
-muse telemetry snapshot ./snapshot.sqlite --server http://<node>:8000
+muse status --server http://<node>:6873
+muse telemetry report --window 7d --server http://<node>:6873
+muse telemetry snapshot ./snapshot.sqlite --server http://<node>:6873
 ```
 
 Then copy the exported file through the deployment's normal secure channel.

@@ -14,7 +14,7 @@ python scripts/preflight.py
 pytest -m "not slow" -q
 pytest tests/modalities/audio_speech/ -q
 pytest tests/ -q
-MUSE_TOKEN="$(openssl rand -hex 32)" muse serve --host 127.0.0.1 --port 8000
+MUSE_TOKEN="$(openssl rand -hex 32)" muse serve --host 127.0.0.1 --port 6873
 ```
 
 The editable install matches CI’s CPU stack. Preflight checks dependency drift and runs the release gate. The fast pytest lane excludes subprocess-heavy tests; run the full suite before broad runtime or supervisor changes. Integration tests require `MUSE_REMOTE_SERVER` and a reachable Muse instance.

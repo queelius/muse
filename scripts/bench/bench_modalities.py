@@ -5,7 +5,7 @@
 Models not enabled on the target are skipped (recorded, not fatal).
 
   python -m scripts.bench.bench_modalities \
-      --server http://192.168.0.204:8000 \
+      --server http://192.168.0.204:6873 \
       --md docs/benchmarks/2026-07-08-modalities.md \
       --json docs/benchmarks/2026-07-08-modalities.json
 """
@@ -79,7 +79,7 @@ def _bench_case(base, fn, reps) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--server", default="http://192.168.0.204:8000")
+    ap.add_argument("--server", default="http://192.168.0.204:6873")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--json", dest="json_path", default=None)
     ap.add_argument("--md", dest="md_path", default=None)

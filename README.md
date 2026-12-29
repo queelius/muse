@@ -65,11 +65,11 @@ Install the system dependency `espeak-ng` for Kokoro. Muse is
 closed-by-default (`127.0.0.1`, `auth.anonymous_scope: none`), so start a
 local server with a bearer token (`MUSE_TOKEN`), then pull the model
 through it from a second terminal. The CLI reads `MUSE_TOKEN`, and
-`MUSE_SERVER` when the server is not at `http://127.0.0.1:8000`.
+`MUSE_SERVER` when the server is not at `http://127.0.0.1:6873`.
 
 ```bash
 export MUSE_TOKEN="$(openssl rand -hex 32)"
-muse serve --host 127.0.0.1 --port 8000
+muse serve --host 127.0.0.1 --port 6873
 ```
 
 ```bash
@@ -82,7 +82,7 @@ Without a running server, it says which URL it tried and exits 1.
 
 From this checkout, `make start-dev` runs Muse on loopback with debug
 logs in your terminal. Press Ctrl+C to stop. If a service already uses
-port 8000, try `make start-dev PORT=8001` and `make health PORT=8001`.
+port 6873, try `make start-dev PORT=6874` and `make health PORT=6874`.
 Run `make` to list shortcuts.
 
 In a second terminal, check the gateway with `make health` and `make llms`
@@ -90,9 +90,9 @@ or use curl. Discovery does not start a worker. The first inference
 request loads the selected model.
 
 ```bash
-curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" http://127.0.0.1:8000/llms.txt
-curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" 'http://127.0.0.1:8000/v1/capabilities?modality=audio/speech'
-curl -fsS http://127.0.0.1:8000/v1/audio/speech \
+curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" http://127.0.0.1:6873/llms.txt
+curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" 'http://127.0.0.1:6873/v1/capabilities?modality=audio/speech'
+curl -fsS http://127.0.0.1:6873/v1/audio/speech \
   -H "Authorization: Bearer $MUSE_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"input":"Hello world","model":"kokoro-82m","voice":"af_heart"}' \
@@ -107,19 +107,19 @@ token from `muse auth mint`) with proxied requests.
 
 ```bash
 # Embeddings (accepts single string or list)
-curl -fsS -X POST http://localhost:8000/v1/embeddings \
+curl -fsS -X POST http://localhost:6873/v1/embeddings \
   -H "Content-Type: application/json" \
   -d '{"input":"hello world","model":"all-minilm-l6-v2"}'
 
 # Image embeddings (input is data: URL or http(s):// URL; mirrors /v1/embeddings)
 IMG_B64=$(base64 -w0 cat.png)
-curl -fsS -X POST http://localhost:8000/v1/images/embeddings \
+curl -fsS -X POST http://localhost:6873/v1/images/embeddings \
   -H "Content-Type: application/json" \
   -d "{\"input\":\"data:image/png;base64,${IMG_B64}\",\"model\":\"dinov2-small\"}"
 
 # Audio embeddings (multipart upload; one or more `file` parts; mirrors /v1/embeddings envelope)
 # The bundled MERT default is CC-BY-NC-4.0 and restricted to non-commercial use.
-curl -fsS -X POST http://localhost:8000/v1/audio/embeddings \
+curl -fsS -X POST http://localhost:6873/v1/audio/embeddings \
   -F "file=@clip.wav" \
   -F "model=mert-v1-95m"
 
@@ -130,26 +130,26 @@ curl -fsS -X POST http://localhost:8000/v1/audio/embeddings \
 # The decoded-duration cap defaults to 600 seconds
 # (MUSE_AUDIO_QUALITY_MAX_DURATION_SECONDS).
 muse pull utmos
-curl -fsS -X POST http://localhost:8000/v1/audio/quality \
+curl -fsS -X POST http://localhost:6873/v1/audio/quality \
   -F "file=@narration.wav" \
   -F "model=utmos"
 
 # Forced alignment: timestamp a trusted transcript without running ASR.
 # `language` accepts a supported name or common code and may be omitted.
 muse pull qwen3-forced-aligner-0.6b
-curl -fsS -X POST http://localhost:8000/v1/audio/alignments \
+curl -fsS -X POST http://localhost:6873/v1/audio/alignments \
   -F "file=@narration.wav" \
   -F "text=Once upon a time, there was a curious fox." \
   -F "language=en" \
   -F "model=qwen3-forced-aligner-0.6b"
 
 # Chat (OpenAI-compatible incl. tools and streaming)
-curl -fsS -X POST http://localhost:8000/v1/chat/completions \
+curl -fsS -X POST http://localhost:6873/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"qwen3.5-4b-q4","messages":[{"role":"user","content":"Capital of France?"}]}'
 
 # Rerank documents with a Cohere-compatible request
-curl -fsS -X POST http://localhost:8000/v1/rerank \
+curl -fsS -X POST http://localhost:6873/v1/rerank \
   -H "Content-Type: application/json" \
   -d '{
     "query": "what is muse?",
@@ -164,7 +164,7 @@ curl -fsS -X POST http://localhost:8000/v1/rerank \
   }'
 
 # Summarize text with a Cohere-compatible request
-curl -fsS -X POST http://localhost:8000/v1/summarize \
+curl -fsS -X POST http://localhost:6873/v1/summarize \
   -H "Content-Type: application/json" \
   -d '{
     "text": "muse is a model-agnostic multi-modality generation server. It hosts text, image, audio, and video models behind a unified HTTP API that mirrors OpenAI where possible.",
@@ -174,27 +174,27 @@ curl -fsS -X POST http://localhost:8000/v1/summarize \
   }'
 
 # Music generation (capability-gated; default model: stable-audio-open-1.0)
-curl -fsS -X POST http://localhost:8000/v1/audio/music \
+curl -fsS -X POST http://localhost:6873/v1/audio/music \
   -H "Content-Type: application/json" \
   -d '{"prompt":"ambient piano with light rain","model":"stable-audio-open-1.0","duration":10.0}' \
   --output music.wav
 
 # Sound effects generation (same model, different intent)
-curl -fsS -X POST http://localhost:8000/v1/audio/sfx \
+curl -fsS -X POST http://localhost:6873/v1/audio/sfx \
   -H "Content-Type: application/json" \
   -d '{"prompt":"footsteps on gravel","model":"stable-audio-open-1.0","duration":3.0}' \
   --output footsteps.wav
 
 # Full song with lyrics (ACE-Step; GPU-required, 48kHz stereo).
 # Omit "lyrics" (or leave it empty) for an instrumental backing track.
-curl -fsS -X POST http://localhost:8000/v1/audio/music \
+curl -fsS -X POST http://localhost:6873/v1/audio/music \
   -H "Content-Type: application/json" \
   -d '{"prompt":"dreamy synthpop, female vocal","model":"ace-step-v1-3.5b","duration":120.0,"lyrics":"[verse]\nneon rain on empty streets\n[chorus]\nwe are electric"}' \
   --output song.wav
 
 # Image inpainting (multipart: image + mask + prompt)
 # White mask pixels are regenerated; black pixels are kept.
-curl -fsS -X POST http://localhost:8000/v1/images/edits \
+curl -fsS -X POST http://localhost:6873/v1/images/edits \
   -F "image=@scene.png" \
   -F "mask=@mask.png" \
   -F "prompt=add a moon to the sky" \
@@ -204,7 +204,7 @@ curl -fsS -X POST http://localhost:8000/v1/images/edits \
 
 # Reference-image edit (multipart: 1-4 image[] parts, no mask; FLUX.2 klein).
 # Same request shape as OpenAI gpt-image edits; size/quality/output_format work too.
-curl -fsS -X POST http://localhost:8000/v1/images/edits \
+curl -fsS -X POST http://localhost:6873/v1/images/edits \
   -F "image[]=@character-front.png" \
   -F "image[]=@character-side.png" \
   -F "prompt=the same character, now reading in a library" \
@@ -213,14 +213,14 @@ curl -fsS -X POST http://localhost:8000/v1/images/edits \
   -F "quality=medium"
 
 # Image variations (multipart: image only, no prompt)
-curl -fsS -X POST http://localhost:8000/v1/images/variations \
+curl -fsS -X POST http://localhost:6873/v1/images/variations \
   -F "image=@scene.png" \
   -F "model=sd-turbo" \
   -F "size=512x512" \
   -F "n=2"
 
 # Image upscale (multipart: 4x super-resolution; SD x4 supports scale=4 only)
-curl -fsS -X POST http://localhost:8000/v1/images/upscale \
+curl -fsS -X POST http://localhost:6873/v1/images/upscale \
   -F "image=@source.png" \
   -F "model=stable-diffusion-x4-upscaler" \
   -F "scale=4" \
@@ -231,7 +231,7 @@ curl -fsS -X POST http://localhost:8000/v1/images/upscale \
 # Raster-to-SVG vectorization. Raw SVG output is convenient for Manim;
 # use response_format=json to also receive dimensions, seed, and usage.
 muse pull starvector-1b-im2svg
-curl -fsS -X POST http://localhost:8000/v1/images/vectorize \
+curl -fsS -X POST http://localhost:6873/v1/images/vectorize \
   -F "image=@diagram.png" \
   -F "model=starvector-1b-im2svg" \
   -F "response_format=svg" \
@@ -239,21 +239,21 @@ curl -fsS -X POST http://localhost:8000/v1/images/vectorize \
 
 # Image segmentation (multipart: SAM-2 promptable masks)
 # Mode 1: automatic (sweep grid of point prompts internally)
-curl -fsS -X POST http://localhost:8000/v1/images/segment \
+curl -fsS -X POST http://localhost:6873/v1/images/segment \
   -F "image=@scene.png" \
   -F "model=sam2-hiera-tiny" \
   -F "mode=auto" \
   -F "max_masks=8"
 
 # Mode 2: foreground click points
-curl -fsS -X POST http://localhost:8000/v1/images/segment \
+curl -fsS -X POST http://localhost:6873/v1/images/segment \
   -F "image=@scene.png" \
   -F "model=sam2-hiera-tiny" \
   -F "mode=points" \
   -F 'points=[[150, 200]]'
 
 # Mode 3: bounding boxes
-curl -fsS -X POST http://localhost:8000/v1/images/segment \
+curl -fsS -X POST http://localhost:6873/v1/images/segment \
   -F "image=@scene.png" \
   -F "model=sam2-hiera-tiny" \
   -F "mode=boxes" \
@@ -261,7 +261,7 @@ curl -fsS -X POST http://localhost:8000/v1/images/segment \
   -F "mask_format=rle"
 
 # Video generation. This example decodes the default MP4 response.
-curl -fsS -X POST http://localhost:8000/v1/video/generations \
+curl -fsS -X POST http://localhost:6873/v1/video/generations \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "a flag waving in the wind",
@@ -300,7 +300,7 @@ Send `pronunciations` separately from display `input`, using whole-word `term`
 or character `spans` targets with `respell` or supported `ipa` replacements.
 
 ```bash
-curl -fsS http://localhost:8000/v1/audio/speech \
+curl -fsS http://localhost:6873/v1/audio/speech \
   -H 'Content-Type: application/json' \
   -d '{"model":"kokoro-82m","voice":"af_heart","input":"Superposition adds waves.","timestamps":true,"pronunciations":[{"term":"superposition","ipa":"ˌsupɚpəzˈɪʃən"}]}'
 ```
@@ -348,7 +348,7 @@ import os
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://127.0.0.1:8000/v1",
+    base_url="http://127.0.0.1:6873/v1",
     api_key=os.environ["MUSE_TOKEN"],
 )
 answer = client.chat.completions.create(
@@ -493,7 +493,7 @@ headroom falls below the configured limits. See
 On Linux with systemd, choose the address and port, install once, then start.
 
 ```bash
-make config HOST=127.0.0.1 PORT=8000
+make config HOST=127.0.0.1 PORT=6873
 make service-install
 make start
 make status
@@ -650,7 +650,7 @@ Configure the bearer token before starting the server.
 
 ```bash
 export MUSE_TOKEN="$(openssl rand -hex 32)"  # or any non-empty value
-muse serve  # binds 127.0.0.1:8000 with admin, discovery, inference and telemetry active
+muse serve  # binds 127.0.0.1:6873 with admin, discovery, inference and telemetry active
 ```
 
 Without a token covering `admin`, requests to `/v1/admin/*` return
@@ -663,19 +663,19 @@ TOKEN="$MUSE_TOKEN"
 H="Authorization: Bearer $TOKEN"
 
 # enable a pulled model (worker spawns or joins existing venv-group)
-curl -fsS -X POST -H "$H" http://localhost:8000/v1/admin/models/kokoro-82m/enable
+curl -fsS -X POST -H "$H" http://localhost:6873/v1/admin/models/kokoro-82m/enable
 
 # Set JOB_ID to the job_id from the response before polling
-curl -fsS -H "$H" "http://localhost:8000/v1/admin/jobs/$JOB_ID"
+curl -fsS -H "$H" "http://localhost:6873/v1/admin/jobs/$JOB_ID"
 
 # disable a loaded model (sync)
-curl -fsS -X POST -H "$H" http://localhost:8000/v1/admin/models/kokoro-82m/disable
+curl -fsS -X POST -H "$H" http://localhost:6873/v1/admin/models/kokoro-82m/disable
 
 # live status (models, workers, pools, recent events)
-curl -fsS -H "$H" "http://localhost:8000/status?model=kokoro-82m"
+curl -fsS -H "$H" "http://localhost:6873/status?model=kokoro-82m"
 
 # full node status
-curl -fsS -H "$H" http://localhost:8000/status
+curl -fsS -H "$H" http://localhost:6873/status
 ```
 
 Python (use the AdminClient):
@@ -765,7 +765,7 @@ dashboard and telemetry routes. See
 ```bash
 export MUSE_TOKEN="$(openssl rand -hex 32)"
 muse serve
-# open http://localhost:8000/dashboard and paste the token in
+# open http://localhost:6873/dashboard and paste the token in
 ```
 
 For a trusted loopback-only server, anonymous read-only telemetry can be
@@ -798,7 +798,7 @@ muse mcp                                  # stdio mode
 muse mcp --http --port 8088               # Streamable HTTP, requires MUSE_TOKEN (or --token)
 muse mcp --filter inference               # only inference tools (no admin)
 muse mcp --filter admin                   # only admin tools (control panel)
-muse mcp --server http://other:8000       # connect to a remote muse server
+muse mcp --server http://other:6873       # connect to a remote muse server
 ```
 
 Set `MUSE_TOKEN` in the MCP process environment (or pass `--token`). The
@@ -814,7 +814,7 @@ Claude Desktop config (`~/Library/Application Support/Claude/claude_desktop_conf
       "command": "uvx",
       "args": ["--from", "museq[mcp]>=0.70", "muse", "mcp"],
       "env": {
-        "MUSE_SERVER": "http://localhost:8000",
+        "MUSE_SERVER": "http://localhost:6873",
         "MUSE_MCP_OUTPUT_DIR": "/Users/you/muse-output",
         "MUSE_TOKEN": "your-muse-token-here"
       }

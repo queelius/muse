@@ -1,7 +1,7 @@
 """Shared fixtures for opt-in integration tests against a real muse server.
 
 How to run:
-    MUSE_REMOTE_SERVER=http://192.168.0.225:8000 pytest tests/integration/
+    MUSE_REMOTE_SERVER=http://192.168.0.225:6873 pytest tests/integration/
 
 Default (no env var): all integration tests are skipped. They never run
 in CI unless CI explicitly sets MUSE_REMOTE_SERVER.

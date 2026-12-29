@@ -51,7 +51,7 @@ scripts on the next lookup, so you do not need to restart `muse serve`.
 
 ```bash
 export MUSE_TOKEN="$(openssl rand -hex 32)"
-muse serve --host 127.0.0.1 --port 8000
+muse serve --host 127.0.0.1 --port 6873
 ```
 
 From a second terminal with the same `MUSE_TOKEN`, pull the script, check
@@ -61,8 +61,8 @@ the model ID, and send a request.
 export MUSE_TOKEN=...  # same value as the server
 muse pull text-stats-demo
 curl -fsS -H "Authorization: Bearer $MUSE_TOKEN" \
-  'http://127.0.0.1:8000/v1/capabilities?model=text-stats-demo'
-curl -fsS http://127.0.0.1:8000/v1/embeddings \
+  'http://127.0.0.1:6873/v1/capabilities?model=text-stats-demo'
+curl -fsS http://127.0.0.1:6873/v1/embeddings \
   -H "Authorization: Bearer $MUSE_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"model":"text-stats-demo","input":"Muse 12"}'

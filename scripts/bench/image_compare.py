@@ -266,7 +266,7 @@ def main(argv=None) -> int:
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--cases")
     src.add_argument("--from-visuals")
-    ap.add_argument("--muse", default=os.environ.get("MUSE_SERVER", "http://localhost:8000"))
+    ap.add_argument("--muse", default=os.environ.get("MUSE_SERVER", "http://localhost:6873"))
     ap.add_argument("--model", action="append", default=[])
     ap.add_argument("--openai", metavar="MODEL")
     ap.add_argument("--out", required=True)

@@ -12,7 +12,7 @@ These commands assume a running local gateway with `MUSE_TOKEN` set (see
 request (or use a scoped token; see [auth](AUTH.md)).
 
 ```bash
-export MUSE=${MUSE_SERVER:-http://127.0.0.1:8000}
+export MUSE=${MUSE_SERVER:-http://127.0.0.1:6873}
 export MUSE_TOKEN=...  # same token configured for `muse serve`
 set -o pipefail
 muse pull pixel-tools

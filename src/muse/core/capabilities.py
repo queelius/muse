@@ -696,7 +696,7 @@ def render_llms_txt(
     links = server.get("links") or LINKS
     auth = server.get("auth") or {}
     mcp = server.get("mcp") or {}
-    base = (mcp.get("env") or {}).get(MCP_SERVER_ENV) or "http://host:8000"
+    base = (mcp.get("env") or {}).get(MCP_SERVER_ENV) or "http://host:6873"
     install = mcp.get("install") or MCP_INSTALL
     caps = links["capabilities"]
     llms_url = links.get("llms_txt", "/llms.txt")

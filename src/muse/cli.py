@@ -5,7 +5,7 @@ bridge), `auth` (local token tools) and the hidden `_worker` /
 `_probe_worker` subprocess entry points. Every other command is generated
 from the operation table (`muse.cli_impl.http_projection`) and is a client
 of a running `muse serve`: it sends one HTTP request to `MUSE_SERVER`
-(default http://localhost:8000) with `MUSE_TOKEN` as the bearer.
+(default http://localhost:6873) with `MUSE_TOKEN` as the bearer.
 
 Generation endpoints are plain HTTP (curl, the OpenAI SDK, or `muse mcp`).
 Heavy imports (torch, diffusers) are kept out of this module so
@@ -199,7 +199,7 @@ def serve(
         help="Bind address ($MUSE_HOST or server.host, default 127.0.0.1)",
     )] = None,
     port: Annotated[Optional[int], typer.Option(
-        min=1, max=65535, help="Bind port ($MUSE_PORT or server.port, default 8000)",
+        min=1, max=65535, help="Bind port ($MUSE_PORT or server.port, default 6873)",
     )] = None,
     device: Annotated[
         Optional[Device],
@@ -247,7 +247,7 @@ def mcp(
     ] = 8088,
     server: Annotated[
         Optional[str],
-        typer.Option(help="muse server URL (default: $MUSE_SERVER or http://localhost:8000)"),
+        typer.Option(help="muse server URL (default: $MUSE_SERVER or http://localhost:6873)"),
     ] = None,
     token: Annotated[
         Optional[str],

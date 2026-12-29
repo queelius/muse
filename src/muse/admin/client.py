@@ -16,7 +16,7 @@ Model and job ids are percent-encoded into the URL path, so ids holding
 Server resolution:
   1. constructor `base_url=` arg
   2. MUSE_SERVER env var
-  3. http://localhost:8000
+  3. http://localhost:6873
 
 The `wait` helper polls `/jobs/{id}` until the job lands in done/failed.
 """

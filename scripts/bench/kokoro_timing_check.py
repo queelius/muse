@@ -175,7 +175,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--beats', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--server', default=os.environ.get('MUSE_SERVER', 'http://localhost:8000'))
+    parser.add_argument('--server', default=os.environ.get('MUSE_SERVER', 'http://localhost:6873'))
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
     parser.add_argument('--analyze-only', action='store_true')
     args = parser.parse_args()

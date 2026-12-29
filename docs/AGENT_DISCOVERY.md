@@ -13,7 +13,7 @@ a second terminal (see [Quick start](../README.md#quick-start)).
 
 ```bash
 export MUSE_TOKEN="$(openssl rand -hex 32)"
-muse serve --host 127.0.0.1 --port 8000
+muse serve --host 127.0.0.1 --port 6873
 ```
 
 In another terminal with the same `MUSE_TOKEN`, pull a model and use Bash,
@@ -25,7 +25,7 @@ set -euo pipefail
 export MUSE_TOKEN=...  # same value as the server
 muse pull kokoro-82m
 
-base=${MUSE_SERVER:-http://127.0.0.1:8000}
+base=${MUSE_SERVER:-http://127.0.0.1:6873}
 auth=(-H "Authorization: Bearer $MUSE_TOKEN")
 curl -fsS "${auth[@]}" "$base/llms.txt?modality=audio/speech"
 doc=$(curl -fsS "${auth[@]}" "$base/v1/capabilities?model=kokoro-82m")
@@ -316,7 +316,7 @@ Register the local bridge against a gateway that allows inference from
 this client. Copy the command from its `/llms.txt`. For example,
 
 ```bash
-claude mcp add muse -e MUSE_SERVER=http://127.0.0.1:8000 -e MUSE_TOKEN=<token> -- uvx --from "museq[mcp]>=0.70" muse mcp
+claude mcp add muse -e MUSE_SERVER=http://127.0.0.1:6873 -e MUSE_TOKEN=<token> -- uvx --from "museq[mcp]>=0.70" muse mcp
 ```
 
 `server.mcp.install` sets the server's minor release as a minimum client

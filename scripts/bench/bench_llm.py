@@ -6,7 +6,7 @@ Both servers must already be running and the target models pulled/
 available. Run from the repo root:
 
   python -m scripts.bench.bench_llm \
-      --muse http://localhost:8000 --muse-model qwen2.5-3b-instruct-gguf-q4-k-m \
+      --muse http://localhost:6873 --muse-model qwen2.5-3b-instruct-gguf-q4-k-m \
       --ollama http://localhost:11434 --ollama-model qwen2.5:3b-instruct \
       --md docs/benchmarks/2026-07-08-llm.md \
       --json docs/benchmarks/2026-07-08-llm.json
@@ -233,7 +233,7 @@ def scenario_gateway_split(muse: MuseClient, worker_port: int, reps):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--muse", default="http://localhost:8000")
+    ap.add_argument("--muse", default="http://localhost:6873")
     ap.add_argument("--muse-model", required=True)
     ap.add_argument("--ollama", default="http://localhost:11434")
     ap.add_argument("--ollama-model", default="qwen2.5:3b-instruct")

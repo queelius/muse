@@ -37,7 +37,7 @@ def test_service_lifecycle(make, tmp_path):
     calls = tmp_path / "calls"
     assert "make service-install" in make("start", ok=False)
     assert not unit.exists()
-    assert "8000" in make("config")
+    assert "6873" in make("config")
     assert not (tmp_path / "custom.yaml").exists()
 
     make("config", "HOST=127.0.0.1", "PORT=8100")
@@ -80,8 +80,8 @@ def test_probe_port_override_is_temporary(make, tmp_path):
     make("llms", extra_env={"PORT": "9999"})
     assert (tmp_path / "calls").read_text().splitlines() == [
         "-fsS http://127.0.0.1:8200/llms.txt",
-        "-fsS http://127.0.0.1:8000/llms.txt",
-        "-fsS http://127.0.0.1:8000/llms.txt",
+        "-fsS http://127.0.0.1:6873/llms.txt",
+        "-fsS http://127.0.0.1:6873/llms.txt",
     ]
 
 

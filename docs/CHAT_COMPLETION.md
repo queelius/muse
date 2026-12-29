@@ -218,7 +218,7 @@ works against muse with no modifications:
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="not-used")
+client = OpenAI(base_url="http://localhost:6873/v1", api_key="not-used")
 
 resp = client.chat.completions.create(
     model="qwen3.5-4b-q4",
@@ -251,7 +251,7 @@ import base64
 from pathlib import Path
 from openai import OpenAI
 
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="not-used")
+client = OpenAI(base_url="http://localhost:6873/v1", api_key="not-used")
 data = base64.b64encode(Path("cat.png").read_bytes()).decode("ascii")
 result = client.chat.completions.create(model="smolvlm-instruct", messages=[{
     "role": "user",

@@ -231,7 +231,7 @@ class TestTokenResolution:
     def test_base_url_default(self, monkeypatch):
         monkeypatch.delenv("MUSE_SERVER", raising=False)
         c = AdminClient()
-        assert c.base_url == "http://localhost:8000"
+        assert c.base_url == "http://localhost:6873"
 
 
 class TestTokenAndPathHygiene:

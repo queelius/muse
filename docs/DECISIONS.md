@@ -220,7 +220,7 @@ questions or answers.
 ## Calling the routes
 
 ```bash
-curl -fsS http://127.0.0.1:8000/v1/systemone -H 'content-type: application/json' -d '{
+curl -fsS http://127.0.0.1:6873/v1/systemone -H 'content-type: application/json' -d '{
   "model": "decima-base", "state": "Our checkout is down",
   "questions": {"urgent": {"type": "noul", "instructions": "This needs action now."}}}'
 ```
@@ -245,7 +245,7 @@ Muse does not claim:
 
 ## Live verification
 
-Live tests are opt-in: `MUSE_REMOTE_SERVER=http://host:8000 pytest
+Live tests are opt-in: `MUSE_REMOTE_SERVER=http://host:6873 pytest
 tests/integration/test_remote_decisions.py`. Set
 `MUSE_DECISION_MODEL_IDS` to choose which models to test.
 

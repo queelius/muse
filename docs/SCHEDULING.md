@@ -216,7 +216,7 @@ downloads, encodes or re-uploads intermediate audio, image or video.
 
 ```bash
 set -euo pipefail
-base=${MUSE_SERVER:-http://127.0.0.1:8000}
+base=${MUSE_SERVER:-http://127.0.0.1:6873}
 auth=(-H "Authorization: Bearer $MUSE_TOKEN")
 
 # 1. Submit a multi-step DAG with server-side binary chaining

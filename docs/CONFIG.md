@@ -198,7 +198,7 @@ A snapshot of the defaults:
 | key | env | default |
 |---|---|---|
 | `server.host` | `MUSE_HOST` | `127.0.0.1` (`muse serve --host` overrides) |
-| `server.port` | `MUSE_PORT` | 8000 (1–65535, `muse serve --port` overrides) |
+| `server.port` | `MUSE_PORT` | 6873 (1–65535, `muse serve --port` overrides) |
 | `server.idle_sweep_interval_seconds` | `MUSE_IDLE_SWEEP_INTERVAL_SECONDS` | 30.0 |
 | `server.upload_budget_mb` | `MUSE_UPLOAD_BUDGET_MB` | 256 (MiB combined inbound body buffer) |
 | `server.upload_timeout_seconds` | `MUSE_UPLOAD_TIMEOUT_SECONDS` | 60.0 (seconds to receive one body) |
@@ -234,7 +234,7 @@ Try `fewest` when a large intermittent request would otherwise unload several
 small models you use frequently.
 
 ```bash
-MUSE_EVICTION_POLICY=fewest muse serve --host 127.0.0.1 --port 8000
+MUSE_EVICTION_POLICY=fewest muse serve --host 127.0.0.1 --port 6873
 ```
 
 The supervisor reads this setting at startup and reports it at
@@ -256,7 +256,7 @@ operate independently. See the [workload comparison](benchmarks/2026-12-12-resid
 
 | key | env | default |
 |---|---|---|
-| `client.server_url` | `MUSE_SERVER` | http://localhost:8000 |
+| `client.server_url` | `MUSE_SERVER` | http://localhost:6873 |
 
 #### Access to the gateway
 

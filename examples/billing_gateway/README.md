@@ -11,7 +11,7 @@ A minimal, standalone reference service that sits in front of a pure **Muse** se
 
 ```bash
 cd examples/billing_gateway
-MUSE_UPSTREAM_URL=http://127.0.0.1:8000 \
+MUSE_UPSTREAM_URL=http://127.0.0.1:6873 \
   uvicorn app:app --host 127.0.0.1 --port 8080
 ```
 

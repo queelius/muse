@@ -1,6 +1,6 @@
 """Shared uvicorn construction for the supervisor gateway and workers.
 
-Both `muse serve` (the supervisor's gateway on port 8000) and each
+Both `muse serve` (the supervisor's gateway on port 6873) and each
 per-model worker run a FastAPI app under uvicorn. Historically both
 called ``uvicorn.run(app, host=..., port=...)`` directly, which builds a
 ``uvicorn.Config`` with ``timeout_graceful_shutdown=None``.

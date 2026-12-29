@@ -2,7 +2,7 @@
 # scripts/bench/pixel_compare.py
 """Contact sheet for muse pixel-art assets: generate, pixelize, autotile.
 
-  python scripts/bench/pixel_compare.py --server http://localhost:8000 \
+  python scripts/bench/pixel_compare.py --server http://localhost:6873 \
       --cases scripts/bench/pixel_cases.yaml --out /tmp/pixel
 
 Case file: YAML or JSON list of cases, each with `id` and `kind`:
@@ -381,7 +381,7 @@ def write_index(results: list[dict], out_dir) -> Path:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--server", default=os.environ.get("MUSE_SERVER", "http://localhost:8000"))
+    ap.add_argument("--server", default=os.environ.get("MUSE_SERVER", "http://localhost:6873"))
     ap.add_argument("--cases", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int)

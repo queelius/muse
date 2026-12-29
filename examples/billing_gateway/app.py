@@ -6,7 +6,7 @@ and reads Muse's ``X-Muse-*`` metering headers to charge accurate compute cost.
 
 Run locally:
     cd examples/billing_gateway
-    MUSE_UPSTREAM_URL=http://127.0.0.1:8000 uvicorn app:app --host 127.0.0.1 --port 8080
+    MUSE_UPSTREAM_URL=http://127.0.0.1:6873 uvicorn app:app --host 127.0.0.1 --port 8080
 """
 from __future__ import annotations
 
@@ -136,7 +136,7 @@ def create_gateway_app(
     upstream = (
         upstream_url
         or os.environ.get("MUSE_UPSTREAM_URL")
-        or "http://127.0.0.1:8000"
+        or "http://127.0.0.1:6873"
     ).rstrip("/")
     resolved_upstream_token = (
         upstream_token

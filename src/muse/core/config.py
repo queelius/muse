@@ -185,7 +185,7 @@ SETTINGS: list[Setting] = [
     # --- server ---
     Setting("server.host", "MUSE_HOST", "str", "127.0.0.1", "server",
             "Gateway bind address. Use 0.0.0.0 to listen on all interfaces."),
-    Setting("server.port", "MUSE_PORT", "int", 8000, "server",
+    Setting("server.port", "MUSE_PORT", "int", 6873, "server",
             "Gateway TCP port.", minimum=1, maximum=65535),
     Setting("server.idle_sweep_interval_seconds", "MUSE_IDLE_SWEEP_INTERVAL_SECONDS",
             "float", 30.0, "server", "Seconds between idle-eviction sweeps.",
@@ -310,7 +310,7 @@ SETTINGS: list[Setting] = [
             "Scope expression granted to unauthenticated callers (default: none — closed-by-default)."),
     # --- client ---
     Setting("client.server_url", "MUSE_SERVER",
-            "str", "http://localhost:8000", "client",
+            "str", "http://localhost:6873", "client",
             "Base URL the CLI, admin client and MCP bridge target."),
     # --- paths (bootstrap: catalog_dir/config_file resolve env+default only) ---
     Setting("paths.catalog_dir", "MUSE_CATALOG_DIR",

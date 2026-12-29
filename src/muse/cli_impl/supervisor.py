@@ -3122,7 +3122,7 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
             # run_uvicorn sets a BOUNDED timeout_graceful_shutdown so the first
             # Ctrl-C exits within a fixed window even when a connection lingers
             # (SSE stream / long inference / idle keep-alive). uvicorn.run's
-            # default (None) waits forever, stranding port 8000 and forcing the
+            # default (None) waits forever, stranding port 6873 and forcing the
             # operator to kill the process before restarting.
             run_uvicorn(
                 app, host=host, port=port, shutdown_event=stop_event,
