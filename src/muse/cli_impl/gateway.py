@@ -1786,14 +1786,19 @@ def _sanitize_error_code(raw: Any) -> str | None:
     return code
 
 
-def _extract_error_code(response: Response | None, status: int | None) -> str | None:
+def _extract_error_code(response: Response | None, status: Any) -> str | None:
     """Extract ``error.code`` from a small buffered JSON error response.
 
     Never reads or buffers streaming responses, compressed bodies, non-JSON
     payloads, or bodies over ``_MAX_ERROR_CODE_INSPECT_BYTES``, and never
     returns free-form message text.
     """
-    if response is None or status is None or status < 400:
+    if (
+        response is None
+        or isinstance(status, bool)
+        or not isinstance(status, int)
+        or status < 400
+    ):
         return None
     if isinstance(response, StreamingResponse):
         return None

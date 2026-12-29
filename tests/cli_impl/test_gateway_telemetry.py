@@ -418,6 +418,10 @@ class TestRequestTelemetry:
         from fastapi.responses import Response, StreamingResponse
         from muse.cli_impl.gateway import _extract_error_code
 
+        # Non-int / mock statuses degrade safely instead of raising TypeError.
+        assert _extract_error_code(MagicMock(), MagicMock()) is None
+        assert _extract_error_code(MagicMock(), True) is None
+
         # Streaming responses are never read or buffered.
         async def _never_read():
             raise AssertionError("stream must not be iterated")
