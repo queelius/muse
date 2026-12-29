@@ -192,8 +192,9 @@ def execute_operation(
             typer.echo(f"error: {op.operation_id} requires a live server (cannot use --offline)",
                        err=True)
             return 2
-        emit_result(op, _run_offline_operation(op, values), as_json=as_json)
-        return 0
+        payload = _run_offline_operation(op, values)
+        emit_result(op, payload, as_json=as_json)
+        return op.exit_code(payload) if op.exit_code is not None else 0
 
     base, bearer = _resolve_server_and_token(server, token)
     wait = op.timeout if timeout is None else timeout
@@ -338,7 +339,98 @@ def _check_output(output: Path | None, op: OperationSpec, force: bool) -> None:
 
 
 def _run_offline_operation(op: OperationSpec, values: dict[str, Any]) -> dict[str, Any]:
-    """Run an offline-capable telemetry read against the local telemetry.db."""
+    """Run an offline-capable telemetry or weight-inventory operation locally."""
+    if op.operation_id == "weights_list":
+        from muse.core.weight_inventory import default_cache_path, locate_weights
+
+        snap = locate_weights(
+            values.get("roots"),
+            query=values.get("query"),
+            sha256=values.get("sha256"),
+            manifest=values.get("manifest"),
+            format=values.get("format"),
+            verify=bool(values.get("verify", False)),
+            include_incomplete=bool(values.get("include_incomplete", True)),
+            refresh=bool(values.get("refresh", True)),
+            cache_path=default_cache_path(),
+        )
+        return snap.to_dict()
+    if op.operation_id == "weights_verify":
+        from muse.core.weight_inventory import (
+            SIDECAR_FILENAMES,
+            SIDECAR_SUFFIX,
+            default_cache_path,
+            locate_weights,
+        )
+
+        target_path = Path(str(values["target"])).expanduser()
+        cache_path = default_cache_path()
+        is_manifest = target_path.is_file() and (
+            target_path.name in SIDECAR_FILENAMES
+            or target_path.name.endswith(SIDECAR_SUFFIX)
+            or target_path.suffix.lower() == ".json"
+        )
+        if is_manifest:
+            search_roots = (
+                values["roots"] if values.get("roots") is not None else str(target_path.parent)
+            )
+            snap = locate_weights(
+                search_roots,
+                manifest=target_path,
+                verify=True,
+                include_incomplete=True,
+                include_stale=True,
+                cache_path=cache_path,
+            )
+        elif target_path.is_file():
+            snap = locate_weights(
+                str(target_path.parent),
+                query=target_path.name,
+                verify=True,
+                include_incomplete=True,
+                include_stale=False,
+                cache_path=cache_path,
+            )
+        elif target_path.is_dir():
+            snap = locate_weights(
+                str(target_path),
+                verify=True,
+                include_incomplete=True,
+                include_stale=False,
+                cache_path=cache_path,
+            )
+        else:
+            raise ValueError(f"target does not exist: {target_path}")
+        ok = bool(snap.candidates) and all(
+            c.complete and c.verification in ("verified", "stat_matched")
+            for c in snap.candidates
+            if not c.stale
+        ) and any(not c.stale for c in snap.candidates)
+        return {"ok": ok, "target": str(target_path), **snap.to_dict()}
+    if op.operation_id == "weights_manifest":
+        from muse.core.weight_inventory import create_manifest
+
+        try:
+            manifest, sidecar_path = create_manifest(
+                str(values["target"]),
+                name=values.get("name"),
+                git_dir=values.get("git_dir"),
+                base_model=values.get("base_model"),
+                recipe=values.get("recipe"),
+                write_sidecar=bool(values.get("write", False)),
+            )
+        except FileNotFoundError as exc:
+            raise ValueError(str(exc)) from exc
+        return {
+            "name": manifest["name"],
+            "format": manifest["format"],
+            "set_digest": manifest.get("set_digest"),
+            "files": manifest["files"],
+            "provenance": manifest.get("provenance"),
+            "sidecar_path": str(sidecar_path) if sidecar_path else None,
+            "manifest": manifest,
+        }
+
     from muse.cli_impl.telemetry import _existing_store
     from muse.observability.events import decode_evicted_models
 
@@ -628,7 +720,7 @@ def _signature(op: OperationSpec) -> inspect.Signature:
             bool, typer.Option("--force", help="Overwrite an existing output file.")]))
     if op.offline_capable:
         params.append(_option("cli_offline", False, Annotated[bool, typer.Option(
-            "--offline", help="Read the local telemetry SQLite store instead of the server.")]))
+            "--offline", help="Run locally against local files/stores without contacting a server.")]))
     params.extend([
         _option("cli_server", None, Annotated[Optional[str], typer.Option(
             "--server", help="Muse server base URL (default: MUSE_SERVER / config).")]),

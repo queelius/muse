@@ -257,6 +257,10 @@ ADMIN_OPS: tuple[OperationSpec, ...] = (
                       description="Resolver URIs: the repo's modality tag when Hub metadata lacks it."),
             ParamSpec("revision", "body", "str",
                       description="A commit, tag or branch; resolved to one commit and recorded."),
+            _flag(
+                "in_place",
+                "Local file:// URIs: register external weights read-only without copying into Muse's store.",
+            ),
         ),
         privilege="admin",
         job=True,
@@ -288,6 +292,107 @@ ADMIN_OPS: tuple[OperationSpec, ...] = (
             "results", ("uri", "size_gb:gb", "downloads", "license", "description"),
             empty="no results",
         ),)),
+    ),
+    # --- weights (Linux-native multiparty weight inventory) ------------------
+    OperationSpec(
+        operation_id="weights_list",
+        cli_path=("weights", "list"),
+        method="GET",
+        path="/v1/admin/weights",
+        summary="Discover and inspect weight artifact sets across configured filesystem roots",
+        description=(
+            "Scans configured paths.weight_roots (or paths.gguf_dir, or explicit roots) "
+            "read-only using registered adapters (Linux filesystem + Ollama). Keeps "
+            "completeness separate from SHA-256 verification and retains cached entries "
+            "as stale when a root is unavailable or unmounted."
+        ),
+        params=(
+            ParamSpec("query", "query", "str", positional=True,
+                      description="Substring filter over name, path, format, digest or provenance."),
+            ParamSpec("roots", "query", "str",
+                      description="Colon-separated search roots overriding paths.weight_roots."),
+            ParamSpec("format", "query", "str",
+                      description="Only this format (e.g. gguf, gguf_projector, safetensors, lora_adapter)."),
+            ParamSpec("sha256", "query", "str",
+                      description="Match file or set SHA-256 hex prefix."),
+            ParamSpec("manifest", "query", "str",
+                      description="Path to a portable JSON weight manifest to locate across roots."),
+            _flag("verify", "Compute and verify SHA-256 digests on disk.", "query"),
+            ParamSpec("include_incomplete", "query", "bool", default=True,
+                      description="Include incomplete shard sets in results."),
+            ParamSpec("refresh", "query", "bool", default=True,
+                      description="Rescan roots on disk (false reads cached observations)."),
+        ),
+        privilege="admin",
+        offline_capable=True,
+        timeout=600.0,
+        render=RenderSpec(tables=(
+            TableSpec("roots", ("status", "configured_path", "candidate_count", "error"),
+                      title="Roots", empty="no roots configured"),
+            TableSpec("candidates", ("name", "format", "complete", "verification",
+                                     "total_bytes:bytes", "stale", "directory"),
+                      title="Weights", empty="no weights found"),
+        )),
+    ),
+    OperationSpec(
+        operation_id="weights_verify",
+        cli_path=("weights", "verify"),
+        method="POST",
+        path="/v1/admin/weights/verify",
+        summary="Verify completeness and SHA-256 integrity of a weight file, directory or manifest",
+        description=(
+            "Hashes files at target (or searches roots when target is a JSON manifest) "
+            "and reports verified, mismatch or partial status. Exits 1 on mismatch or incomplete."
+        ),
+        params=(
+            ParamSpec("target", "body", "str", required=True, positional=True,
+                      description="Path to a weight file/directory or a JSON weight manifest."),
+            ParamSpec("roots", "body", "str",
+                      description="Colon-separated search roots when verifying a manifest across roots."),
+        ),
+        privilege="admin",
+        offline_capable=True,
+        exit_code=lambda body: 0 if body.get("ok") else 1,
+        timeout=3600.0,
+        render=RenderSpec(
+            fields=("ok", "target"),
+            tables=(TableSpec("candidates", ("name", "format", "complete", "verification",
+                                             "total_bytes:bytes", "directory"),
+                              empty="no matching candidates"),),
+        ),
+    ),
+    OperationSpec(
+        operation_id="weights_manifest",
+        cli_path=("weights", "manifest"),
+        method="POST",
+        path="/v1/admin/weights/manifest",
+        summary="Hash a weight set and produce a portable SHA-256 + Git provenance manifest",
+        description=(
+            "Computes SHA-256 digests and sizes for a weight file or directory, "
+            "attaches optional Git commit/repo provenance, and optionally writes "
+            "an open-ended sidecar .muse-weights.json file."
+        ),
+        params=(
+            ParamSpec("target", "body", "str", required=True, positional=True,
+                      description="Path to a local weight file or artifact directory."),
+            ParamSpec("name", "body", "str",
+                      description="Human-friendly artifact name (defaults to file/dir stem)."),
+            ParamSpec("git_dir", "body", "str",
+                      description="Git repository directory to record commit/remote provenance from."),
+            ParamSpec("base_model", "body", "str",
+                      description="Base model identifier or revision."),
+            ParamSpec("recipe", "body", "str",
+                      description="Training recipe, quantization note or run identifier."),
+            _flag("write", "Write an optional sidecar <name>.muse-weights.json beside the weights."),
+        ),
+        privilege="admin",
+        offline_capable=True,
+        timeout=3600.0,
+        render=RenderSpec(
+            fields=("name", "format", "set_digest", "sidecar_path"),
+            tables=(TableSpec("files", ("filename", "role", "size_bytes:bytes", "sha256"),
+                              empty="no files"),),
+        ),
     ),
     # --- config -------------------------------------------------------------
     OperationSpec(

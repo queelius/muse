@@ -105,6 +105,9 @@ class StorageReport:
     # Catalog models whose weights live in the shared HF cache, which other
     # tools may change or delete; a re-pull moves them into Muse's store.
     shared_hf_models: tuple[str, ...] = ()
+    # Catalog models explicitly registered with storage_mode="external":
+    # Muse serves them read-only and never mutates, dedupes, or prunes them.
+    external_models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -456,6 +459,7 @@ class _ReferenceAudit:
     weights_references_safe: bool
     shared_repo_refs: frozenset[Path]
     shared_hf_models: tuple[str, ...]
+    external_models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -505,6 +509,7 @@ def _audit_catalog_references(
     weights_references_safe = True
     shared_repo_refs: set[Path] = set()
     shared_hf_models: list[str] = []
+    external_models: list[str] = []
 
     for model_id, entry in sorted(catalog.items()):
         raw_venv = entry.get("venv_path") if isinstance(entry, dict) else None
@@ -551,6 +556,10 @@ def _audit_catalog_references(
                 issues.append(StorageIssue(
                     "unsafe-reference", model_id, raw_weights_path, str(exc),
                 ))
+        elif isinstance(entry, dict) and entry.get("storage_mode") == "external":
+            # Explicitly unowned external weights: valid outside Muse's
+            # managed store, never pruned/deduped, never blocks managed GC.
+            external_models.append(model_id)
         else:
             try:
                 _owned_weights_purge_path(
@@ -577,6 +586,7 @@ def _audit_catalog_references(
         weights_references_safe=weights_references_safe,
         shared_repo_refs=frozenset(shared_repo_refs),
         shared_hf_models=tuple(shared_hf_models),
+        external_models=tuple(external_models),
     )
 
 
@@ -857,6 +867,7 @@ def inspect_storage(*, include_shared: bool = True) -> StorageReport:
         pip_cache=pip_cache,
         pip_cache_bytes=pip_cache_bytes,
         shared_hf_models=audit.shared_hf_models,
+        external_models=audit.external_models,
     )
 
 

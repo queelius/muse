@@ -217,6 +217,14 @@ def _remove_locked(model_id: str, *, purge: bool = False) -> None:
                     model_id=model_id,
                     root_label="local",
                 )
+            elif local_dir and entry.get("storage_mode") == "external":
+                # External weights are owned by the user/filesystem, not Muse.
+                # Purge removes Muse's own venv while leaving external weights intact.
+                logger.info(
+                    "preserving external weights for model %s at %s",
+                    model_id,
+                    local_dir,
+                )
             elif local_dir:
                 weights_target = _owned_weights_purge_path(
                     local_dir,

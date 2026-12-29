@@ -68,6 +68,7 @@ def _subapp(name: str, help: str) -> typer.Typer:
 
 _GROUPS = {
     "models": "manage the model catalog",
+    "weights": "inspect, verify, and manifest weights across local filesystem roots",
     "config": "inspect and edit the server's config.yaml",
     "doctor": "diagnose the server's storage and owned runtime resources",
     "storage": "inspect and reclaim Muse-owned disk space",

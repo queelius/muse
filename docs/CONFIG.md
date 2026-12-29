@@ -277,6 +277,7 @@ the effective mode (`none`, `bearer`, or `disabled`) for each surface.
 | `paths.models_dir` | `MUSE_MODELS_DIR` | null |
 | `paths.modalities_dir` | `MUSE_MODALITIES_DIR` | null |
 | `paths.gguf_dir` | `MUSE_GGUF_DIR` | ~/.muse/gguf (local `file://` resolver) |
+| `paths.weight_roots` | `MUSE_WEIGHT_ROOTS` | `""` (colon-separated roots for the weight inventory; empty falls back to `paths.gguf_dir`) |
 | `paths.config_file` | `MUSE_CONFIG` | null (-> catalog_dir/config.yaml) |
 
 ### Managed llama-server

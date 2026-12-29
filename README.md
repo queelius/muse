@@ -622,6 +622,9 @@ follows the job's log and exits with its status.
 | `POST /v1/admin/models/release-idle` | `muse models release-idle` | Unload every model that has no request in flight, now |
 | `POST /v1/admin/models/pull` | `muse pull` | Download weights and install dependencies for a model, as a job |
 | `GET /v1/admin/search` | `muse search` | Search resolvers (Hugging Face or a local GGUF dir) for pullable models |
+| `GET /v1/admin/weights` | `muse weights list` | Discover and inspect weight artifact sets across configured filesystem roots |
+| `POST /v1/admin/weights/verify` | `muse weights verify` | Verify completeness and SHA-256 integrity of a weight file, directory or manifest |
+| `POST /v1/admin/weights/manifest` | `muse weights manifest` | Hash a weight set and produce a portable SHA-256 + Git provenance manifest |
 | `GET /v1/admin/config/path` | `muse config path` | Print the server's config.yaml path |
 | `GET /v1/admin/config` | `muse config show` | Show every setting's value and source (env, file or default) |
 | `POST /v1/admin/config/generate` | `muse config generate` | Write a fully commented config.yaml template to the config path |

@@ -126,6 +126,7 @@ class ResolvedModel:
     artifact_provenance: tuple[dict[str, Any], ...] = ()
     allow_patterns: tuple[str, ...] | None = None
     notices: tuple[str, ...] = ()
+    weight_provenance: dict[str, Any] | None = None
 
 
 @dataclass

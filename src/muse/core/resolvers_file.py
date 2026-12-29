@@ -16,7 +16,6 @@ import tempfile
 from pathlib import Path
 from typing import Any, BinaryIO, Iterable
 
-from muse.core import config
 from muse.core.gguf import gguf_generation, gguf_shard_files, is_model_weights
 from muse.core.resolvers import (
     ResolvedModel,
@@ -112,6 +111,83 @@ def _resolve_shard_paths(directory: Path, filename: str) -> tuple[Path, ...]:
     return tuple(shard_paths)
 
 
+def _has_gguf_magic(path: Path) -> bool:
+    """Return True if regular non-symlink ``path`` starts with the 4-byte GGUF magic header."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return False
+            return fh.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def _read_sidecar_provenance(directory: Path, filenames: tuple[str, ...]) -> dict[str, Any] | None:
+    """Return provenance metadata from an optional sidecar manifest covering ``filenames``."""
+    from muse.core.weight_inventory import SIDECAR_FILENAMES, SIDECAR_SUFFIX, _read_json_file
+
+    want = set(filenames)
+    try:
+        children = sorted(directory.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    for child in children:
+        if not (child.name in SIDECAR_FILENAMES or child.name.endswith(SIDECAR_SUFFIX)):
+            continue
+        parsed = _read_json_file(child)
+        if not parsed or not isinstance(parsed.get("files"), list):
+            continue
+        listed = {
+            item.get("filename")
+            for item in parsed["files"]
+            if isinstance(item, dict) and isinstance(item.get("filename"), str)
+        }
+        if want <= listed and isinstance(parsed.get("provenance"), dict):
+            prov = dict(parsed["provenance"])
+            prov.setdefault("manifest_path", str(child.resolve()))
+            return prov
+    return None
+
+
+def _locate_from_manifest(manifest_path: Path) -> tuple[tuple[Path, ...], dict[str, Any] | None, str | None]:
+    """Resolve GGUF shards declared by a portable sidecar manifest file."""
+    from muse.core.weight_inventory import load_manifest
+
+    try:
+        data, resolved_mpath = load_manifest(manifest_path)
+    except ValueError as exc:
+        raise ResolverError(str(exc)) from None
+
+    directory = manifest_path.parent
+    weight_paths: list[Path] = []
+    for item in data["files"]:
+        role = item.get("role", "weights")
+        if role != "weights":
+            continue
+        fname = item["filename"]
+        if not isinstance(fname, str) or "/" in fname or "\\" in fname or fname in (".", ".."):
+            raise ResolverError(f"unsafe filename in weight manifest: {fname!r}")
+        cand = directory / fname
+        info = _lstat_no_symlink(cand, label="weight file")
+        if not stat.S_ISREG(info.st_mode):
+            raise ResolverError(f"weight file is not a regular file: {cand}")
+        weight_paths.append(cand)
+    if not weight_paths:
+        raise ResolverError(f"weight manifest {manifest_path} lists no weight files")
+
+    raw_prov = data.get("provenance")
+    weight_prov: dict[str, Any] | None = dict(raw_prov) if isinstance(raw_prov, dict) else {}
+    if resolved_mpath:
+        weight_prov["manifest_path"] = resolved_mpath
+    name = data.get("name") if isinstance(data.get("name"), str) else None
+    return tuple(weight_paths), (weight_prov or None), name
+
+
 def _locate_gguf_shards(target: Path) -> tuple[Path, ...]:
     """Locate and validate the GGUF file (or split-shard set) at ``target``."""
     info = _lstat_no_symlink(target)
@@ -149,6 +225,10 @@ def _locate_gguf_shards(target: Path) -> tuple[Path, ...]:
     if not stat.S_ISREG(info.st_mode):
         raise ResolverError(f"not a regular file or directory: {target}")
     if target.suffix.lower() != ".gguf":
+        # Allow extensionless GGUF blobs (e.g. Ollama `blobs/sha256-<hex>`)
+        # when the file carries the canonical 4-byte `GGUF` magic header.
+        if _has_gguf_magic(target):
+            return (target,)
         raise ResolverError(f"not a .gguf file: {target}")
     if not is_model_weights(target.name):
         raise ResolverError(
@@ -211,10 +291,21 @@ class FileResolver(Resolver):
             )
 
         target = _parse_file_uri(uri)
-        shard_paths = _locate_gguf_shards(target)
+        from muse.core.weight_inventory import SIDECAR_FILENAMES, SIDECAR_SUFFIX
+
+        weight_provenance: dict[str, Any] | None = None
+        explicit_name: str | None = None
+        if target.name in SIDECAR_FILENAMES or target.name.endswith(SIDECAR_SUFFIX):
+            _lstat_no_symlink(target, label="manifest")
+            shard_paths, weight_provenance, explicit_name = _locate_from_manifest(target)
+        else:
+            shard_paths = _locate_gguf_shards(target)
+            weight_provenance = _read_sidecar_provenance(
+                shard_paths[0].parent, tuple(p.name for p in shard_paths),
+            )
         primary = shard_paths[0]
         provenance = tuple(_file_receipt(path) for path in shard_paths)
-        slug = _slugify_stem(primary.stem)
+        slug = _slugify_stem(explicit_name or primary.stem)
 
         capabilities: dict[str, Any] = {
             "gguf_file": primary.name,
@@ -266,75 +357,82 @@ class FileResolver(Resolver):
             backend_path=_RUNTIME_PATH,
             download=_download,
             artifact_provenance=provenance,
+            weight_provenance=weight_provenance,
         )
 
     def search(self, query: str, **filters: Any) -> Iterable[SearchResult]:
+        from muse.core.weight_inventory import configured_weight_roots
+
         modality = filters.get("modality")
         if modality is not None and modality != "chat/completion":
             return ()
         limit = filters.get("limit")
-        gguf_dir = Path(config.get("paths.gguf_dir")).expanduser()
-        if not gguf_dir.exists() or not gguf_dir.is_dir():
+        search_roots = [
+            r for r in configured_weight_roots()
+            if r.exists() and r.is_dir()
+        ]
+        if not search_roots:
             return ()
 
         needle = (query or "").lower()
         seen_sets: set[tuple[Path, tuple[str, ...]]] = set()
         results: list[SearchResult] = []
 
-        for root, dirs, files in os.walk(gguf_dir, followlinks=False):
-            dirs.sort()
-            root_path = Path(root)
-            for name in sorted(files):
-                if not is_model_weights(name):
-                    continue
-                candidate = root_path / name
-                try:
-                    info = candidate.lstat()
-                except OSError:
-                    continue
-                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-                    continue
-                try:
-                    shards = gguf_shard_files(name)
-                except ValueError:
-                    continue
-                key = (root_path, shards)
-                if key in seen_sets:
-                    continue
-                seen_sets.add(key)
-
-                primary = root_path / shards[0]
-                rel = str(primary.relative_to(gguf_dir))
-                if needle and needle not in rel.lower():
-                    continue
-
-                total_bytes = 0
-                all_present = True
-                for shard_name in shards:
-                    sp = root_path / shard_name
+        for gguf_dir in search_roots:
+            for root, dirs, files in os.walk(gguf_dir, followlinks=False):
+                dirs.sort()
+                root_path = Path(root)
+                for name in sorted(files):
+                    if not is_model_weights(name):
+                        continue
+                    candidate = root_path / name
                     try:
-                        sinfo = sp.lstat()
+                        info = candidate.lstat()
                     except OSError:
-                        all_present = False
-                        break
-                    if stat.S_ISLNK(sinfo.st_mode) or not stat.S_ISREG(sinfo.st_mode):
-                        all_present = False
-                        break
-                    total_bytes += sinfo.st_size
-                if not all_present:
-                    continue
+                        continue
+                    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                        continue
+                    try:
+                        shards = gguf_shard_files(name)
+                    except ValueError:
+                        continue
+                    key = (root_path, shards)
+                    if key in seen_sets:
+                        continue
+                    seen_sets.add(key)
 
-                results.append(
-                    SearchResult(
-                        uri=f"file://{primary}",
-                        model_id=_slugify_stem(primary.stem),
-                        modality="chat/completion",
-                        size_gb=round(total_bytes / 1e9, 3),
-                        description=f"Local GGUF: {primary.name}",
+                    primary = root_path / shards[0]
+                    rel = str(primary.relative_to(gguf_dir))
+                    if needle and needle not in rel.lower():
+                        continue
+
+                    total_bytes = 0
+                    all_present = True
+                    for shard_name in shards:
+                        sp = root_path / shard_name
+                        try:
+                            sinfo = sp.lstat()
+                        except OSError:
+                            all_present = False
+                            break
+                        if stat.S_ISLNK(sinfo.st_mode) or not stat.S_ISREG(sinfo.st_mode):
+                            all_present = False
+                            break
+                        total_bytes += sinfo.st_size
+                    if not all_present:
+                        continue
+
+                    results.append(
+                        SearchResult(
+                            uri=f"file://{primary}",
+                            model_id=_slugify_stem(primary.stem),
+                            modality="chat/completion",
+                            size_gb=round(total_bytes / 1e9, 3),
+                            description=f"Local GGUF: {primary.name}",
+                        )
                     )
-                )
-                if isinstance(limit, int) and limit > 0 and len(results) >= limit:
-                    return results
+                    if isinstance(limit, int) and limit > 0 and len(results) >= limit:
+                        return results
 
         return results
 

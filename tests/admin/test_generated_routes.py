@@ -255,7 +255,7 @@ def test_job_route_runs_the_handler_and_records_log_and_result(monkeypatch, capl
     assert job["log_lines"][:2] == ["step one", "stage marker"]
     assert job["result"] == {"model_id": "x", "returncode": 0}
     assert seen == {"identifier": "hf://a/b", "no_probe": True, "base": None, "id": None,
-                    "modality": None, "revision": "main"}
+                    "modality": None, "revision": "main", "in_place": False}
 
 
 def test_job_with_nonzero_returncode_fails(monkeypatch):

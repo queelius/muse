@@ -363,7 +363,7 @@ def _validate_code_receipt_item(item: dict, *, path: str) -> None:
         )
 
 
-_FILE_RECEIPT_KEYS = frozenset({"kind", "path", "filename", "sha256", "size_bytes"})
+_FILE_RECEIPT_KEYS = frozenset({"kind", "path", "filename", "sha256", "size_bytes", "role"})
 
 
 def _validate_file_receipt_item(item: dict, *, path: str) -> None:
@@ -377,6 +377,8 @@ def _validate_file_receipt_item(item: dict, *, path: str) -> None:
             raise _CatalogSchemaError(
                 f"{path}.{field_name} must be a non-empty string"
             )
+    if "role" in item and (not isinstance(item["role"], str) or not item["role"]):
+        raise _CatalogSchemaError(f"{path}.role must be a non-empty string")
     digest = item.get("sha256")
     if not isinstance(digest, str) or SHA256_HEX_RE.fullmatch(digest) is None:
         raise _CatalogSchemaError(
@@ -508,6 +510,12 @@ def _validate_catalog_entry(
             )
     if "weights" in entry and entry["weights"] != "none":
         raise _CatalogSchemaError(f"{path}.weights must be \"none\" when present")
+    if "storage_mode" in entry and entry["storage_mode"] not in {"managed", "external"}:
+        raise _CatalogSchemaError(
+            f"{path}.storage_mode must be 'managed' or 'external'"
+        )
+    if "weight_provenance" in entry and not isinstance(entry["weight_provenance"], dict):
+        raise _CatalogSchemaError(f"{path}.weight_provenance must be an object")
     if "measurements" in entry:
         _validate_measurements(entry["measurements"], path=f"{path}.measurements")
     if "artifact_provenance" in entry:

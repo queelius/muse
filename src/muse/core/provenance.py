@@ -132,10 +132,28 @@ def model_revision(model_id: str, entry: Mapping, manifest: Mapping,
     if str(entry.get("source", "")).startswith("file://"):
         receipt = entry.get("artifact_provenance")
         digest = gguf_generation(receipt)
-        # A historical path may still be hardlinked to a mutable source.
-        if digest and str(entry.get("local_dir", "")).rsplit("/", 1)[-1] == digest:
-            shards = tuple(ArtifactComponent("weights", row["filename"], row["sha256"]) for row in receipt)
-            return ModelRevision(model_id, None, shards, digest[:16])
+        storage_mode = entry.get("storage_mode")
+        # Managed local-GGUF copies live under `<weights>/local-gguf/<digest>`;
+        # explicit external entries are verified against their SHA-256 receipt
+        # in place without relying on the directory basename.
+        if digest and (
+            storage_mode == "external"
+            or str(entry.get("local_dir", "")).rsplit("/", 1)[-1] == digest
+        ):
+            shards = [
+                ArtifactComponent(
+                    str(row.get("role") or "weights"), row["filename"], row["sha256"],
+                )
+                for row in receipt
+            ]
+            wprov = entry.get("weight_provenance")
+            git_commit = None
+            if isinstance(wprov, Mapping):
+                git_commit = _hex40(wprov.get("commit")) or _hex40(wprov.get("git_commit"))
+                git_repo = _str(wprov.get("repo")) or _str(wprov.get("git_repo"))
+                if git_commit:
+                    shards.append(ArtifactComponent("code", git_repo or "git", git_commit))
+            return ModelRevision(model_id, git_commit, tuple(shards), digest[:16])
     primary = _primary(entry, manifest)
     repo = _str(entry.get("hf_repo")) or _str(manifest.get("hf_repo")) or ""
     components: list[ArtifactComponent] = []

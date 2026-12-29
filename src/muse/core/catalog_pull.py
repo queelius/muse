@@ -369,6 +369,7 @@ def pull(
     model_id: str | None = None,
     modality: str | None = None,
     revision: str | None = None,
+    in_place: bool = False,
 ) -> str:
     """Pull a model and return the catalog id it was installed under.
 
@@ -425,10 +426,15 @@ def pull(
                 f"not {identifier!r}"
             )
 
+    if in_place and not identifier.startswith("file://"):
+        raise PullOptionError(
+            f"--in-place only applies to local file:// URIs, not {identifier!r}"
+        )
+
     if model_id is not None:
         return _pull_uri_as(
             identifier, model_id, base_override=base_override, modality=modality,
-            revision=revision,
+            revision=revision, in_place=in_place,
         )
 
     curated = find_curated(identifier)
@@ -490,7 +496,7 @@ def pull(
                 modality = _persisted_modality(existing_source_id, identifier)
             return _pull_via_resolver(
                 identifier, base_override=base_override, modality_override=modality,
-                revision_override=revision,
+                revision_override=revision, in_place=in_place,
             )
 
     # Bare id: a bundled script OR a resolver-pulled model (whose persisted
@@ -527,6 +533,7 @@ def pull(
                 modality_override=_persisted_modality(identifier, source_uri),
                 revision_override=revision or existing.get("revision"),
                 code_revision_override=existing.get("code_revision"),
+                in_place=(existing.get("storage_mode") == "external"),
             )
 
     if base_override:
@@ -557,6 +564,7 @@ def _pull_uri_as(
     uri: str, model_id: str, *, base_override: str | None,
     modality: str | None = None,
     revision: str | None = None,
+    in_place: bool = False,
 ) -> str:
     """`pull(uri, model_id=...)`: install a resolver URI under an explicit id."""
     if "://" not in uri:
@@ -579,6 +587,7 @@ def _pull_uri_as(
             uri,
             model_id_override=model_id,
             base_override=base_override,
+            in_place=in_place,
             **_curated_resolver_kwargs(uri_curated, modality, revision),
         )
 
@@ -1094,6 +1103,7 @@ def _pull_via_resolver(
     reviewed_by: str | None = None,
     code_revision_override: str | None = None,
     allow_source_change: bool = False,
+    in_place: bool = False,
     _resolved: object | None = None,
 ) -> str:
     """Pull a model via a resolver URI (e.g. hf://unsloth/Qwen3.5-9B-GGUF@q4_k_m).
@@ -1185,6 +1195,7 @@ def _pull_via_resolver(
                 reviewed_by=reviewed_by,
                 code_revision_override=code_revision_override,
                 allow_source_change=allow_source_change,
+                in_place=in_place,
                 _resolved=resolved,
             )
 
@@ -1261,6 +1272,7 @@ def _pull_via_resolver(
             effective_base_override=effective_base_override,
             resolved=resolved,
             venv_path=tx.path,
+            in_place=in_place,
         )
         tx.commit()
     dedupe_after_install(venv_path)
@@ -1275,6 +1287,7 @@ def _pull_resolved_transaction(
     effective_base_override: str | None,
     resolved: Any,
     venv_path: Path,
+    in_place: bool = False,
 ) -> None:
     """Build and register one resolved model inside a venv transaction."""
 
@@ -1351,6 +1364,16 @@ def _pull_resolved_transaction(
         try:
             if weightless:
                 local_dir = _ensure_weightless_local_dir(model_id)
+            elif in_place:
+                file_items = [
+                    item for item in artifact_provenance
+                    if item.get("kind") == "file" and isinstance(item.get("path"), str)
+                ]
+                if not file_items:
+                    raise ResolverError(
+                        f"--in-place requires local file receipts; got none for {uri!r}"
+                    )
+                local_dir = Path(file_items[0]["path"]).parent
             else:
                 with _hf_quiet_if_needed():
                     local_dir = resolved.download(weights_cache)
@@ -1358,6 +1381,7 @@ def _pull_resolved_transaction(
             if seeded:
                 drop_unused_seeds(seeded)
         validate_snapshot_code(Path(local_dir), manifest.get("capabilities") or {})
+        weight_provenance = getattr(resolved, "weight_provenance", None)
         # Commit the reference before releasing the storage lock; see the
         # bundled path above for the cleaner race this prevents.
         with _CATALOG_WRITE_LOCK:
@@ -1371,6 +1395,10 @@ def _pull_resolved_transaction(
                 "source": uri,
                 "manifest": manifest,
             }
+            if in_place:
+                entry["storage_mode"] = "external"
+            if isinstance(weight_provenance, Mapping) and weight_provenance:
+                entry["weight_provenance"] = copy.deepcopy(dict(weight_provenance))
             if weightless:
                 entry["weights"] = WEIGHTLESS
             if hf_repo:
@@ -1390,6 +1418,10 @@ def _pull_resolved_transaction(
                 catalog.get(model_id),
             )
             _write_catalog(catalog)
-        from muse.core.weights_dedupe import dedupe_weights_after_pull
-        dedupe_weights_after_pull(Path(local_dir))
+        if not in_place:
+            from muse.core.weights_dedupe import dedupe_weights_after_pull
+            dedupe_weights_after_pull(Path(local_dir))
+        if artifact_provenance:
+            from muse.core.weight_inventory import record_verified_hashes
+            record_verified_hashes(artifact_provenance, local_dir=Path(local_dir))
     _reset_known_models_cache()

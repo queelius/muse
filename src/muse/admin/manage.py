@@ -151,6 +151,8 @@ def models_info(*, model_id: str) -> dict:
         "pip_extras": list(entry.pip_extras),
         "venv_path": catalog_entry.get("venv_path"),
         "local_dir": catalog_entry.get("local_dir"),
+        "storage_mode": catalog_entry.get("storage_mode", "managed") if catalog_entry else None,
+        "weight_provenance": catalog_entry.get("weight_provenance"),
     }
 
 
@@ -296,7 +298,7 @@ def models_release_idle() -> dict:
 
 def pull_precheck(
     *, identifier: str, modality: str | None = None, id: str | None = None,  # noqa: A002
-    revision: str | None = None, **_: Any,
+    revision: str | None = None, in_place: bool = False, **_: Any,
 ) -> None:
     from muse.core.catalog_pull import PullOptionError, validate_pull_modality
     from muse.core.catalog_store import _validate_model_id_for_fs
@@ -305,6 +307,8 @@ def pull_precheck(
                         ("revision", revision)):
         if value is not None and value.startswith("-"):
             raise _bad(f"`{name}` must not start with '-'")
+    if in_place and not identifier.startswith("file://"):
+        raise _bad("`in_place` only applies to local file:// URIs")
     for name, value in (("modality", modality), ("id", id)):
         if value is not None and "://" not in identifier:
             raise _bad(f"`{name}` only applies to resolver URIs (hf://..., file://..., github://...)")
@@ -332,7 +336,7 @@ def pull_precheck(
 def pull(
     ctx: JobContext, *, identifier: str, no_probe: bool = False, base: str | None = None,
     id: str | None = None, modality: str | None = None,  # noqa: A002
-    revision: str | None = None,
+    revision: str | None = None, in_place: bool = False,
 ) -> dict:
     """Pull, then probe (unless ``no_probe``); a failed probe disables the model."""
     from muse.core.catalog import _read_catalog, pull as catalog_pull
@@ -353,6 +357,7 @@ def pull(
             identifier, base_override=base, model_id=id,
             **({"modality": modality} if modality is not None else {}),
             **({"revision": revision} if revision is not None else {}),
+            **({"in_place": True} if in_place else {}),
         )
     except (KeyError, ModelIdConflictError, ModelInUseError, PullOptionError, RevisionError,
             UnsupportedOptionError) as exc:
@@ -695,6 +700,7 @@ def doctor_storage() -> dict:
             "huggingface_bytes": report.shared_hf_bytes,
             "huggingface_catalog_referenced_bytes": report.shared_hf_referenced_bytes,
             "huggingface_dependent_models": list(report.shared_hf_models),
+            "external_models": list(report.external_models),
             "pip_cache": str(report.pip_cache) if report.pip_cache else None,
             "pip_bytes": report.pip_cache_bytes,
         },
@@ -972,6 +978,137 @@ def jobs_get(*, job_id: str) -> dict:
     return job.to_dict()
 
 
+# --- weights ------------------------------------------------------------------
+
+
+def weights_list(
+    *,
+    query: str | None = None,
+    roots: str | None = None,
+    format: str | None = None,  # noqa: A002
+    sha256: str | None = None,
+    manifest: str | None = None,
+    verify: bool = False,
+    include_incomplete: bool = True,
+    refresh: bool = True,
+) -> dict:
+    from muse.core.weight_inventory import default_cache_path, locate_weights
+
+    try:
+        snap = locate_weights(
+            roots,
+            query=query,
+            sha256=sha256,
+            manifest=manifest,
+            format=format,
+            verify=verify,
+            include_incomplete=include_incomplete,
+            refresh=refresh,
+            cache_path=default_cache_path(),
+        )
+    except ValueError as exc:
+        raise _bad(str(exc)) from exc
+    return snap.to_dict()
+
+
+def weights_verify(*, target: str, roots: str | None = None) -> dict:
+    from muse.core.weight_inventory import (
+        SIDECAR_FILENAMES,
+        SIDECAR_SUFFIX,
+        default_cache_path,
+        locate_weights,
+    )
+
+    target_path = Path(target).expanduser()
+    cache_path = default_cache_path()
+    is_manifest = (
+        target_path.is_file()
+        and (
+            target_path.name in SIDECAR_FILENAMES
+            or target_path.name.endswith(SIDECAR_SUFFIX)
+            or target_path.suffix.lower() == ".json"
+        )
+    )
+    try:
+        if is_manifest:
+            search_roots = roots if roots is not None else str(target_path.parent)
+            snap = locate_weights(
+                search_roots,
+                manifest=target_path,
+                verify=True,
+                include_incomplete=True,
+                include_stale=True,
+                cache_path=cache_path,
+            )
+        elif target_path.is_file():
+            snap = locate_weights(
+                str(target_path.parent),
+                query=target_path.name,
+                verify=True,
+                include_incomplete=True,
+                include_stale=False,
+                cache_path=cache_path,
+            )
+        elif target_path.is_dir():
+            snap = locate_weights(
+                str(target_path),
+                verify=True,
+                include_incomplete=True,
+                include_stale=False,
+                cache_path=cache_path,
+            )
+        else:
+            raise _bad(f"target does not exist: {target_path}")
+    except ValueError as exc:
+        raise _bad(str(exc)) from exc
+
+    ok = bool(snap.candidates) and all(
+        c.complete and c.verification in ("verified", "stat_matched")
+        for c in snap.candidates
+        if not c.stale
+    ) and any(not c.stale for c in snap.candidates)
+    return {
+        "ok": ok,
+        "target": str(target_path),
+        **snap.to_dict(),
+    }
+
+
+def weights_manifest(
+    *,
+    target: str,
+    name: str | None = None,
+    git_dir: str | None = None,
+    base_model: str | None = None,
+    recipe: str | None = None,
+    write: bool = False,
+) -> dict:
+    from muse.core.weight_inventory import create_manifest
+
+    try:
+        manifest, sidecar_path = create_manifest(
+            target,
+            name=name,
+            git_dir=git_dir,
+            base_model=base_model,
+            recipe=recipe,
+            write_sidecar=write,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise _bad(str(exc)) from exc
+    except OSError as exc:
+        raise OperationError("manifest_failed", str(exc), status=500) from exc
+    return {
+        "name": manifest["name"],
+        "format": manifest["format"],
+        "set_digest": manifest.get("set_digest"),
+        "files": manifest["files"],
+        "provenance": manifest.get("provenance"),
+        "sidecar_path": str(sidecar_path) if sidecar_path else None,
+        "manifest": manifest,
+    }
+
+
 # --- the binding --------------------------------------------------------------
 
 HANDLERS: dict[str, Callable[..., Any]] = {
@@ -988,6 +1125,9 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "models_release_idle": models_release_idle,
     "pull": pull,
     "search": search,
+    "weights_list": weights_list,
+    "weights_verify": weights_verify,
+    "weights_manifest": weights_manifest,
     "config_path": config_path,
     "config_show": config_show,
     "config_generate": config_generate,

@@ -327,6 +327,10 @@ SETTINGS: list[Setting] = [
     Setting("paths.gguf_dir", "MUSE_GGUF_DIR",
             "str", "~/.muse/gguf", "paths",
             "Local drop-in directory scanned by the file:// GGUF resolver."),
+    Setting("paths.weight_roots", "MUSE_WEIGHT_ROOTS",
+            "str", "", "paths",
+            "Colon-separated recursive search roots for the Linux-native weight inventory "
+            "(empty falls back to paths.gguf_dir)."),
     # --- llama_server ---
     Setting("llama_server.binary_path", "MUSE_LLAMA_SERVER_BINARY",
             "opt_str", None, "llama_server",

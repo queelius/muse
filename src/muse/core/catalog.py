@@ -375,11 +375,61 @@ def _validate_resolver_catalog_provenance(
         )
 
 
+def _resolve_external_local_dir(model_id: str, entry_data: dict) -> str:
+    """Verify an external model's weights on disk, relocating via weight_roots if moved.
+
+    When ``local_dir`` still contains files whose bytes changed, fail loudly
+    rather than silently switching revisions. Only when the original location
+    is missing/unavailable do we search configured ``paths.weight_roots`` for
+    a SHA-256-verified copy matching the exact receipt.
+    """
+    from muse.core.weight_inventory import (
+        default_cache_path,
+        relocate_external_receipt,
+        verify_external_file_receipt,
+    )
+
+    local_dir = entry_data.get("local_dir")
+    if not isinstance(local_dir, str) or not local_dir:
+        raise RuntimeError(f"external model {model_id!r} has no local_dir")
+    receipt = entry_data.get("artifact_provenance")
+    cache_path = default_cache_path()
+    if isinstance(receipt, list) and any(
+        isinstance(item, dict) and item.get("kind") == "file" for item in receipt
+    ):
+        ok, err = verify_external_file_receipt(
+            Path(local_dir), receipt, cache_path=cache_path,
+        )
+        if ok:
+            return local_dir
+        # If the directory or expected file vanished (e.g. moved to another disk),
+        # look for an exact SHA-256-verified copy across configured weight_roots.
+        if err and ("unavailable" in err or "missing external weight file" in err):
+            relocated = relocate_external_receipt(receipt, cache_path=cache_path)
+            if relocated is not None:
+                return str(relocated)
+        raise RuntimeError(
+            f"external weights for {model_id!r} failed verification: {err}"
+        )
+    if not Path(local_dir).expanduser().exists():
+        raise RuntimeError(
+            f"external weights directory for {model_id!r} is missing: {local_dir}"
+        )
+    return local_dir
+
+
 def _validate_model_provenance(
     model_id: str, entry: CatalogEntry, entry_data: dict, manifest: dict,
-) -> None:
-    """One artifact policy for loader execution and serve preflight."""
-    if str(entry_data.get("source", "")).startswith("file://") and entry.modality == "chat/completion":
+) -> str | None:
+    """One artifact policy for loader execution and serve preflight.
+
+    Returns an effective ``local_dir`` override when an external model was
+    relocated to a SHA-256-verified copy in ``paths.weight_roots``.
+    """
+    effective_local_dir: str | None = None
+    if entry_data.get("storage_mode") == "external":
+        effective_local_dir = _resolve_external_local_dir(model_id, entry_data)
+    elif str(entry_data.get("source", "")).startswith("file://") and entry.modality == "chat/completion":
         from muse.core.gguf import gguf_generation
 
         receipt = entry_data.get("artifact_provenance")
@@ -397,6 +447,7 @@ def _validate_model_provenance(
     _validate_bundled_catalog_provenance(model_id, entry, entry_data)
     if is_package_entry(entry_data):
         verify_installed(model_id, manifest, entry_data)
+    return effective_local_dir
 
 
 def _stat_if_present(path: str) -> os.stat_result | None:
@@ -429,14 +480,14 @@ def model_load_blocker(model_id: str, entry_data: dict) -> str | None:
     try:
         manifest = get_manifest(model_id)
         entry = known_models()[model_id]
-        _validate_model_provenance(model_id, entry, entry_data, manifest)
+        resolved_local_dir = _validate_model_provenance(model_id, entry, entry_data, manifest)
     except KeyError:
         return f"model {model_id!r} is not discoverable; re-run `muse pull {model_id}`"
     except (RuntimeError, ValueError, OSError) as exc:
         return str(exc)
 
     try:
-        local_dir = entry_data.get("local_dir")
+        local_dir = resolved_local_dir or entry_data.get("local_dir")
         local_stat = _stat_if_present(local_dir) if local_dir else None
         if local_stat is None or not stat.S_ISDIR(local_stat.st_mode):
             return f"model files are missing; re-run `muse pull {model_id}`"
@@ -477,7 +528,8 @@ def load_backend(model_id: str, **kwargs) -> Any:
     catalog = _read_catalog()
     entry_data = catalog[model_id]
     manifest = get_manifest(model_id)
-    _validate_model_provenance(model_id, entry, entry_data, manifest)
+    resolved_local_dir = _validate_model_provenance(model_id, entry, entry_data, manifest)
+    effective_local_dir = resolved_local_dir or entry_data["local_dir"]
     # Callers may opt out of publisher code. Enabling it or choosing its
     # source always requires the corresponding approved manifest values.
     if kwargs.get("trust_remote_code", False) is not False and (
@@ -491,7 +543,7 @@ def load_backend(model_id: str, **kwargs) -> Any:
         raise ValueError("revision must match the reviewed model manifest")
     from muse.core.remote_code import validate_snapshot_code
 
-    validate_snapshot_code(Path(entry_data["local_dir"]), entry.extra)
+    validate_snapshot_code(Path(effective_local_dir), entry.extra)
     module_path, class_name = entry.backend_path.split(":", 1)
     try:
         module = _import_backend_module(module_path)
@@ -507,7 +559,7 @@ def load_backend(model_id: str, **kwargs) -> Any:
             f"{entry.backend_path!r}; remove and re-pull it: "
             f"`muse models remove {model_id}` then `muse pull {source}`"
         ) from exc
-    local_dir = entry_data["local_dir"]
+    local_dir = effective_local_dir
     # entry.extra holds capabilities from either the bundled MANIFEST
     # (read live from source by known_models() each call) or the persisted
     # manifest in catalog.json (resolver-pulled). Reading from entry here
