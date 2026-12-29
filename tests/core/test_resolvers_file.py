@@ -693,3 +693,109 @@ def test_managed_pull_of_nested_local_dir_and_purge(tmp_path, monkeypatch):
     remove(pulled_id, purge=True)
     assert not local_dir.exists()
     assert (unet_dir / "model.safetensors").exists()
+
+
+def test_resolve_local_hf_snapshot_allows_shared_hub_blobs_and_rejects_escape(tmp_path):
+    """Deduplicated HF hubs store blobs under `<hub>/blobs/<2hex>/<sha>`;
+    snapshots linking there resolve cleanly while escapes outside still fail."""
+    import os
+
+    commit = "f" * 40
+    hub_root = tmp_path / "hub"
+    shared_blob_dir = hub_root / "blobs" / "ab"
+    snap_dir = hub_root / "models--deepdml--faster-whisper-large-v3-turbo-ct2" / "snapshots" / commit
+    shared_blob_dir.mkdir(parents=True)
+    snap_dir.mkdir(parents=True)
+
+    weight_bytes = b"CT2-WHISPER-WEIGHTS"
+    blob_file = shared_blob_dir / hashlib.sha256(weight_bytes).hexdigest()
+    blob_file.write_bytes(weight_bytes)
+
+    (snap_dir / "config.json").write_text('{"alignment_heads": [[0, 1]]}', encoding="utf-8")
+    (snap_dir / "vocabulary.json").write_text('{"a": 1}', encoding="utf-8")
+    (snap_dir / "model.bin").symlink_to(os.path.relpath(blob_file, snap_dir))
+
+    rm = resolve(f"file://{snap_dir}")
+    assert rm.manifest["model_id"] == "faster-whisper-large-v3-turbo-ct2"
+    assert rm.manifest["modality"] == "audio/transcription"
+    assert rm.backend_path.endswith(":FasterWhisperModel")
+    assert rm.weight_provenance == {
+        "kind": "hf",
+        "repo": "deepdml/faster-whisper-large-v3-turbo-ct2",
+        "commit": commit,
+    }
+
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"SECRET")
+    (snap_dir / "escape.bin").symlink_to(outside)
+    with pytest.raises(ResolverError, match="escaping"):
+        resolve(f"file://{snap_dir}")
+
+
+def test_resolve_local_dirs_auto_sniff_st_nli_qwen3_tts_and_readme_frontmatter(tmp_path):
+    """Local sentence-transformers (config_sentence_transformers.json + README),
+    DeBERTa NLI, Qwen3-TTS, Klein diffusers, and Marian dirs resolve offline."""
+    # 1. Sentence-Transformers with config_sentence_transformers.json + README frontmatter
+    st_dir = tmp_path / "all-MiniLM-L6-v2"
+    st_dir.mkdir()
+    (st_dir / "config.json").write_text('{"model_type": "bert", "architectures": ["BertModel"]}', encoding="utf-8")
+    (st_dir / "config_sentence_transformers.json").write_text("{}", encoding="utf-8")
+    (st_dir / "README.md").write_text(
+        "---\nlicense: apache-2.0\nlibrary_name: sentence-transformers\npipeline_tag: sentence-similarity\n---\n# Model\n",
+        encoding="utf-8",
+    )
+    (st_dir / "model.safetensors").write_bytes(b"ST-BYTES")
+    rm_st = resolve(f"file://{st_dir}")
+    assert rm_st.manifest["modality"] == "embedding/text"
+    assert rm_st.manifest["license"] == "apache-2.0"
+
+    # 2. Tagless local DeBERTa NLI zero-shot
+    nli_dir = tmp_path / "deberta-v3-large-nli"
+    nli_dir.mkdir()
+    (nli_dir / "config.json").write_text(
+        '{"model_type": "deberta-v2", "architectures": ["DebertaV2ForSequenceClassification"], '
+        '"id2label": {"0": "entailment", "1": "neutral", "2": "contradiction"}}',
+        encoding="utf-8",
+    )
+    (nli_dir / "model.safetensors").write_bytes(b"NLI-BYTES")
+    rm_nli = resolve(f"file://{nli_dir}")
+    assert rm_nli.manifest["modality"] == "text/classification"
+    assert rm_nli.backend_path.endswith(":HFZeroShotPipeline")
+    assert rm_nli.manifest["capabilities"]["supports_zero_shot"] is True
+
+    # 3. Local Qwen3-TTS Base directory
+    tts_dir = tmp_path / "Qwen3-TTS-12Hz-1.7B-Base"
+    tts_dir.mkdir()
+    (tts_dir / "config.json").write_text(
+        '{"model_type": "qwen3_tts", "tts_model_type": "base"}', encoding="utf-8",
+    )
+    (tts_dir / "model.safetensors").write_bytes(b"TTS-BYTES")
+    rm_tts = resolve(f"file://{tts_dir}")
+    assert rm_tts.manifest["modality"] == "audio/speech"
+    assert rm_tts.backend_path.endswith(":Qwen3TTSRuntime")
+    assert rm_tts.manifest["capabilities"]["mode"] == "clone"
+
+    # 4. Local Flux2KleinPipeline dir resolves distilled presets offline (no Hub call)
+    klein_dir = tmp_path / "flux2-klein-local"
+    klein_dir.mkdir()
+    (klein_dir / "model_index.json").write_text(
+        '{"_class_name": "Flux2KleinPipeline", "is_distilled": true}', encoding="utf-8",
+    )
+    (klein_dir / "weights.safetensors").write_bytes(b"KLEIN-BYTES")
+    rm_klein = resolve(f"file://{klein_dir}", modality="image/generation")
+    assert rm_klein.backend_path.endswith(":DiffusersReferenceModel")
+    assert rm_klein.manifest["capabilities"]["default_steps"] == 4
+    assert rm_klein.manifest["capabilities"]["supports_guidance"] is False
+
+    # 5. Local Marian dir reads source_lang / target_lang offline (no Hub call)
+    marian_dir = tmp_path / "opus-en-es-local"
+    marian_dir.mkdir()
+    (marian_dir / "config.json").write_text('{"model_type": "marian"}', encoding="utf-8")
+    (marian_dir / "tokenizer_config.json").write_text(
+        '{"source_lang": "en", "target_lang": "es"}', encoding="utf-8",
+    )
+    (marian_dir / "model.safetensors").write_bytes(b"MARIAN-BYTES")
+    rm_tr = resolve(f"file://{marian_dir}")
+    assert rm_tr.manifest["modality"] == "text/translation"
+    assert rm_tr.manifest["capabilities"]["source_language"] == "en"
+    assert rm_tr.manifest["capabilities"]["target_language"] == "es"

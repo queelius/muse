@@ -66,6 +66,8 @@ def test_plugin_metadata_and_priority():
     assert "Pillow>=10.0" in plugin["pip_extras"]
     assert "numpy" in plugin["pip_extras"]
     assert "einops" in plugin["pip_extras"]
+    assert "timm" in plugin["pip_extras"]
+    assert "kornia" in plugin["pip_extras"]
 
 
 def test_sniff_matches_the_birefnet_architecture():

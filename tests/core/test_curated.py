@@ -554,3 +554,41 @@ def test_curated_klein_pixel_walk_entry():
     # Plain LoRA (no alpha keys, no rsLoRA metadata): weight 1.0 is the card's.
     assert "lora_scale_factor" not in caps
     assert "sheet=4x4" in " ".join((entry.summary or "", *entry.strengths, *entry.limits))
+
+
+def test_load_curated_includes_late_2026_12gb_upgrades():
+    """Late-2026 12 GB-fit curated additions across chat, VLM, ASR, TTS,
+    embeddings, classification, CV, and matting."""
+    by_id = {e.id: e for e in load_curated()}
+    expected_uri = {
+        "gemma-4-12b-qat-q4": "chat/completion",
+        "qwen3-vl-2b-instruct": "chat/completion",
+        "qwen3-vl-4b-instruct": "chat/completion",
+        "lightonocr-3-0.8b": "chat/completion",
+        "granite-docling-258m": "chat/completion",
+        "qwen3-embedding-4b": "embedding/text",
+        "qwen3-asr-0.6b": "audio/transcription",
+        "deberta-v3-large-zeroshot": "text/classification",
+        "rtdetr-v2-r101vd": "image/cv",
+        "siglip2-so400m-384": "image/embedding",
+        "birefnet": "image/matting",
+    }
+    for cid, modality in expected_uri.items():
+        assert cid in by_id, f"missing curated entry {cid!r}"
+        e = by_id[cid]
+        assert e.modality == modality
+        assert e.uri and e.uri.startswith("hf://")
+        assert e.revision and len(e.revision) == 40
+        assert e.capabilities.get("memory_gb") is not None
+
+    for bundled_id in ("qwen3-tts-1.7b-base", "birefnet-lite"):
+        assert bundled_id in by_id
+        assert by_id[bundled_id].bundled is True
+        assert by_id[bundled_id].uri is None
+
+    # Spot-check key capabilities
+    assert by_id["qwen3-vl-4b-instruct"].capabilities["supports_vision"] is True
+    assert by_id["siglip2-so400m-384"].capabilities["dimensions"] == 1152
+    assert by_id["siglip2-so400m-384"].capabilities["image_size"] == 384
+    assert by_id["deberta-v3-large-zeroshot"].capabilities["supports_zero_shot"] is True
+    assert by_id["birefnet"].capabilities["trust_remote_code"] is True

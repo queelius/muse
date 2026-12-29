@@ -225,3 +225,24 @@ def test_sniff_excludes_vision_encoder_decoder_ocr_repos():
     with patch.object(resolver._api, "repo_info", return_value=dual_ocr):
         resolved = resolver.resolve("hf://org/ocr-model")
     assert resolved.manifest["modality"] == "image/ocr"
+
+
+@pytest.mark.parametrize("model_type", ["qwen2_5_vl", "qwen3_vl", "qwen3_5"])
+def test_vlm_sniff_and_resolve_modern_qwen_model_types(model_type):
+    from types import SimpleNamespace
+
+    info = SimpleNamespace(
+        id="Qwen/Qwen3-VL-4B-Instruct",
+        sha="a" * 40,
+        tags=[],
+        pipeline_tag=None,
+        siblings=[SimpleNamespace(rfilename="config.json"), SimpleNamespace(rfilename="model.safetensors")],
+        config={"model_type": model_type},
+        card_data=SimpleNamespace(license="apache-2.0"),
+    )
+    assert HF_PLUGIN["sniff"](info) is True
+    resolved = HF_PLUGIN["resolve"]("Qwen/Qwen3-VL-4B-Instruct", None, info)
+    assert resolved.backend_path.endswith(":HFVisionLanguageModel")
+    assert resolved.manifest["capabilities"]["supports_vision"] is True
+    assert resolved.manifest["capabilities"]["supports_multi_image"] is True
+    assert "torchvision" in resolved.manifest["pip_extras"]

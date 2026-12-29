@@ -395,24 +395,41 @@ def files_generation(
     return hashlib.sha256(json.dumps(tuples, separators=(",", ":")).encode()).hexdigest()
 
 
-def _hf_snapshot_blobs_root(resolved_dir: Path) -> Path | None:
-    """Return the real sibling ``blobs/`` dir when ``resolved_dir`` is an HF snapshot."""
+def _hf_snapshot_blobs_roots(resolved_dir: Path) -> tuple[Path, ...]:
+    """Return allowed ``blobs/`` roots for an HF cache snapshot directory.
+
+    Supports both standard per-repo ``models--<org>--<repo>/blobs/`` and
+    deduplicated hub-level ``<hub>/blobs/`` stores. Only real (non-symlink)
+    directories are returned.
+    """
     parts = resolved_dir.parts
+    roots: list[Path] = []
     for idx in range(len(parts) - 2):
         if (
             parts[idx].startswith("models--")
             and parts[idx + 1] == "snapshots"
             and _COMMIT_RE.fullmatch(parts[idx + 2])
         ):
-            blobs = Path(*parts[: idx + 1]) / "blobs"
-            try:
-                binfo = blobs.lstat()
-            except OSError:
-                return None
-            if not stat.S_ISLNK(binfo.st_mode) and stat.S_ISDIR(binfo.st_mode):
-                return blobs.resolve()
-            return None
-    return None
+            candidates = [Path(*parts[: idx + 1]) / "blobs"]
+            if idx > 0:
+                candidates.append(Path(*parts[:idx]) / "blobs")
+            for blobs in candidates:
+                try:
+                    binfo = blobs.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISLNK(binfo.st_mode) and stat.S_ISDIR(binfo.st_mode):
+                    resolved_blobs = blobs.resolve()
+                    if resolved_blobs not in roots:
+                        roots.append(resolved_blobs)
+            break
+    return tuple(roots)
+
+
+def _hf_snapshot_blobs_root(resolved_dir: Path) -> Path | None:
+    """Return the primary sibling ``blobs/`` dir when ``resolved_dir`` is an HF snapshot."""
+    roots = _hf_snapshot_blobs_roots(resolved_dir)
+    return roots[0] if roots else None
 
 
 def _is_within_allowed_roots(resolved_path: Path, resolved_root: Path) -> bool:
@@ -422,13 +439,12 @@ def _is_within_allowed_roots(resolved_path: Path, resolved_root: Path) -> bool:
         return True
     except ValueError:
         pass
-    blobs_root = _hf_snapshot_blobs_root(resolved_root)
-    if blobs_root is not None:
+    for blobs_root in _hf_snapshot_blobs_roots(resolved_root):
         try:
             resolved_path.relative_to(blobs_root)
             return True
         except ValueError:
-            pass
+            continue
     return False
 
 

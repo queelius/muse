@@ -33,6 +33,7 @@ from muse.core.resolvers import (
 )
 from muse.core.hf_plugin_helpers import (
     diffusers_pipeline_class,
+    hf_config,
     hf_model_id,
     hf_repo_license,
     hf_tag_search,
@@ -118,12 +119,18 @@ _KLEIN_PRESET_KEYS = (
 )
 
 
-def _klein_distilled(repo_id: str, revision: str | None) -> bool:
+def _klein_distilled(repo_id: str, revision: str | None, info: Any = None) -> bool:
     """The pipeline's `is_distilled` flag from the repo's model_index.json.
 
     diffusers' Flux2KleinPipeline registers `is_distilled` (default False)
     and itself skips CFG when it is set, so muse follows the same flag.
     """
+    if info is not None:
+        diffusers_cfg = hf_config(info).get("diffusers")
+        if isinstance(diffusers_cfg, dict) and "is_distilled" in diffusers_cfg:
+            return diffusers_cfg.get("is_distilled") is True
+        if getattr(info, "_is_local", False) is True:
+            return False
     index = read_repo_json(repo_id, "model_index.json", revision=revision) or {}
     return index.get("is_distilled") is True
 
@@ -454,7 +461,7 @@ def _resolve(
     is_klein = diffusers_pipeline_class(info) == _KLEIN_PIPELINE_CLASS
     if is_klein:
         capabilities = _klein_capabilities(
-            distilled=_klein_distilled(repo_id, revision),
+            distilled=_klein_distilled(repo_id, revision, info),
         )
         runtime_path = _REFERENCE_RUNTIME_PATH
         pip_extras = _KLEIN_PIP_EXTRAS

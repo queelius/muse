@@ -72,6 +72,12 @@ _PLUGIN_CASES = (
         files=("utmos_state_dict.pt",),
     ),
     _case(
+        "muse.modalities.audio_speech.hf",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        files=("config.json", "model.safetensors", "speech_tokenizer/model.safetensors"),
+        config={"model_type": "qwen3_tts", "tts_model_type": "base"},
+    ),
+    _case(
         "muse.modalities.audio_transcription.hf",
         "Systran/faster-whisper-tiny",
         files=("model.bin", "config.json", "tokenizer.json"),

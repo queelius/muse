@@ -21,7 +21,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from muse.core.hf_plugin_helpers import hf_has_task, hf_tags
+from muse.core.hf_plugin_helpers import (
+    hf_architectures,
+    hf_config,
+    hf_has_task,
+    hf_tags,
+)
 from muse.modalities._common.hf_plugin_helpers import (
     simple_plugin,
     transformers_patterns,
@@ -39,9 +44,27 @@ _ZERO_SHOT_RUNTIME = (
 _PIP_EXTRAS = ("transformers>=4.36.0", "torch>=2.1.0")
 
 
+def _local_nli_from_config(info: Any) -> bool:
+    """True for a local (tagless) sequence-classification dir whose config.json
+    declares NLI labels (entailment + contradiction)."""
+    if getattr(info, "_is_local", False) is not True:
+        return False
+    if hf_has_task(info, "text-classification"):
+        return False
+    if not any(a.endswith("ForSequenceClassification") for a in hf_architectures(info)):
+        return False
+    id2label = hf_config(info).get("id2label")
+    if not isinstance(id2label, dict):
+        return False
+    labels = {str(v).strip().lower() for v in id2label.values()}
+    return "entailment" in labels and "contradiction" in labels
+
+
 def _is_zero_shot(info: Any) -> bool:
-    """True when the repo declares the zero-shot-classification task."""
-    return hf_has_task(info, "zero-shot-classification")
+    """True when the repo declares the zero-shot-classification task (or is a
+    local tagless NLI checkpoint whose config.json declares entailment +
+    contradiction labels)."""
+    return hf_has_task(info, "zero-shot-classification") or _local_nli_from_config(info)
 
 
 def _sniff(info: Any) -> bool:

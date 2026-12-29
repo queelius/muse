@@ -46,9 +46,13 @@ _MULTI_DASH_RE = re.compile(r"-{2,}")
 _LOCAL_MODEL_WEIGHT_EXTS = (".safetensors", ".pt", ".pth", ".onnx")
 _LOCAL_MODEL_MARKER_FILES = frozenset({
     "adapter_config.json",
+    "config_sentence_transformers.json",
     "model_index.json",
+    "modules.json",
+    "sentence_bert_config.json",
     "sentence_transformers_config.json",
 })
+_MAX_README_BYTES = 256 * 1024
 
 
 def _slugify_stem(stem: str) -> str:
@@ -305,11 +309,11 @@ def _is_within_any(path: Path, roots: tuple[Path, ...]) -> bool:
 
 def _allowed_dir_roots(resolved_root: Path) -> tuple[Path, ...]:
     """Return allowed symlink target roots for a local model directory."""
-    from muse.core.weight_inventory import _hf_snapshot_blobs_root
+    from muse.core.weight_inventory import _hf_snapshot_blobs_roots
 
-    blobs_root = _hf_snapshot_blobs_root(resolved_root)
-    if blobs_root is not None:
-        return (resolved_root, blobs_root)
+    blobs_roots = _hf_snapshot_blobs_roots(resolved_root)
+    if blobs_roots:
+        return (resolved_root, *blobs_roots)
     return (resolved_root,)
 
 
@@ -548,6 +552,72 @@ def _read_dir_sidecar(
     return None, None
 
 
+def _read_local_readme_frontmatter(
+    path: Path,
+    allowed_roots: tuple[Path, ...],
+) -> dict[str, Any] | None:
+    """Safely parse bounded YAML frontmatter from a local ``README.md`` file."""
+    try:
+        linfo = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(linfo.st_mode):
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError as exc:
+            raise ResolverError(f"cannot resolve symlink {path}: {exc}") from None
+        if not _is_within_any(resolved, allowed_roots):
+            raise ResolverError(f"refusing symlink escaping model directory: {path}")
+        open_target = resolved
+    else:
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError:
+            return None
+        if not _is_within_any(resolved, allowed_roots):
+            raise ResolverError(f"refusing path escaping model directory: {path}")
+        open_target = resolved
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(open_target, flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            finfo = os.fstat(fh.fileno())
+            if not stat.S_ISREG(finfo.st_mode):
+                return None
+            raw = fh.read(_MAX_README_BYTES)
+    except OSError:
+        return None
+
+    try:
+        text = raw.decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+    if not text.startswith("---"):
+        return None
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    end_idx: int | None = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() in ("---", "..."):
+            end_idx = i
+            break
+    if end_idx is None:
+        return None
+    frontmatter_text = "\n".join(lines[1:end_idx])
+    try:
+        import yaml
+
+        parsed = yaml.safe_load(frontmatter_text)
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _build_local_model_info(
     resolved_root: Path,
     allowed_roots: tuple[Path, ...],
@@ -559,21 +629,46 @@ def _build_local_model_info(
     config_json = _read_local_json(resolved_root / "config.json", allowed_roots)
     model_index_json = _read_local_json(resolved_root / "model_index.json", allowed_roots)
     adapter_config_json = _read_local_json(resolved_root / "adapter_config.json", allowed_roots)
+    tokenizer_config_json = _read_local_json(
+        resolved_root / "tokenizer_config.json", allowed_roots,
+    )
+    readme_fm = _read_local_readme_frontmatter(resolved_root / "README.md", allowed_roots)
 
     config_summary: dict[str, Any] = dict(config_json) if isinstance(config_json, dict) else {}
     tags: list[str] = []
+    pipeline_tag: str | None = None
+    card_data: Any = None
+
+    if isinstance(readme_fm, dict):
+        pt = readme_fm.get("pipeline_tag")
+        if isinstance(pt, str) and pt.strip():
+            pipeline_tag = pt.strip()
+        raw_tags = readme_fm.get("tags")
+        if isinstance(raw_tags, list):
+            for t in raw_tags:
+                if isinstance(t, str) and t.strip() and t.strip() not in tags:
+                    tags.append(t.strip())
+        lib_name = readme_fm.get("library_name")
+        if isinstance(lib_name, str) and lib_name.strip() and lib_name.strip() not in tags:
+            tags.append(lib_name.strip())
+        lic = readme_fm.get("license")
+        if isinstance(lic, str) and lic.strip():
+            card_data = SimpleNamespace(license=lic.strip())
 
     if isinstance(model_index_json, dict):
         config_summary["diffusers"] = dict(model_index_json)
         cls_name = model_index_json.get("_class_name")
         if isinstance(cls_name, str) and cls_name:
-            tags.append(f"diffusers:{cls_name}")
+            tag = f"diffusers:{cls_name}"
+            if tag not in tags:
+                tags.append(tag)
 
     has_adapter_cfg = "adapter_config.json" in set(rel_files) or isinstance(
         adapter_config_json, dict
     )
     if has_adapter_cfg:
-        tags.append("lora")
+        if "lora" not in tags:
+            tags.append("lora")
         if isinstance(adapter_config_json, dict):
             base_path = adapter_config_json.get("base_model_name_or_path")
             if (
@@ -581,16 +676,28 @@ def _build_local_model_info(
                 and base_path
                 and not base_path.startswith(("/", "."))
             ):
-                tags.append(f"base_model:adapter:{base_path}")
+                base_tag = f"base_model:adapter:{base_path}"
+                if base_tag not in tags:
+                    tags.append(base_tag)
+
+    local_json: dict[str, dict[str, Any]] = {}
+    if isinstance(config_json, dict):
+        local_json["config.json"] = dict(config_json)
+    if isinstance(model_index_json, dict):
+        local_json["model_index.json"] = dict(model_index_json)
+    if isinstance(tokenizer_config_json, dict):
+        local_json["tokenizer_config.json"] = dict(tokenizer_config_json)
 
     return SimpleNamespace(
         id=repo_hint or resolved_root.name,
         sha=None,
         tags=tags,
-        pipeline_tag=None,
+        pipeline_tag=pipeline_tag,
         siblings=[SimpleNamespace(rfilename=rel) for rel in rel_files],
         config=config_summary,
-        card_data=None,
+        card_data=card_data,
+        _is_local=True,
+        _local_json=local_json,
     )
 
 

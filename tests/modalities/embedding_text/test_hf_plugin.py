@@ -34,8 +34,20 @@ def test_sniff_true_on_sentence_transformers_tag():
 
 
 def test_sniff_true_on_st_config_file():
-    info = _fake_info(siblings=["sentence_transformers_config.json"])
-    assert HF_PLUGIN["sniff"](info) is True
+    for marker in (
+        "sentence_transformers_config.json",
+        "config_sentence_transformers.json",
+        "sentence_bert_config.json",
+        "modules.json",
+    ):
+        info = _fake_info(siblings=[marker])
+        assert HF_PLUGIN["sniff"](info) is True, marker
+
+
+def test_sniff_false_on_sequence_classification_with_marker_file():
+    info = _fake_info(siblings=["modules.json"])
+    info.config = {"architectures": ["DebertaV2ForSequenceClassification"]}
+    assert HF_PLUGIN["sniff"](info) is False
 
 
 def test_sniff_false_on_random_repo():

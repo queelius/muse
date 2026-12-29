@@ -142,3 +142,29 @@ def test_sniff_excludes_cross_encoder_and_text_ranking():
     assert HF_PLUGIN["sniff"](
         _fake_info(tags=["text-classification", "text-ranking"])
     ) is False
+
+
+def test_local_tagless_nli_config_dispatches_to_zero_shot():
+    """A local (tagless) sequence-classification directory whose config.json
+    declares entailment + contradiction labels resolves to HFZeroShotPipeline."""
+    from types import SimpleNamespace
+
+    info = SimpleNamespace(
+        id="local/deberta-nli",
+        sha=None,
+        tags=[],
+        pipeline_tag=None,
+        siblings=[SimpleNamespace(rfilename="config.json"), SimpleNamespace(rfilename="model.safetensors")],
+        config={
+            "model_type": "deberta-v2",
+            "architectures": ["DebertaV2ForSequenceClassification"],
+            "id2label": {"0": "entailment", "1": "neutral", "2": "contradiction"},
+        },
+        card_data=None,
+        _is_local=True,
+    )
+    assert HF_PLUGIN["sniff"](info) is True
+    result = HF_PLUGIN["resolve"]("local/deberta-nli", None, info)
+    assert "HFZeroShotPipeline" in result.backend_path
+    assert result.manifest["capabilities"]["supports_zero_shot"] is True
+    assert result.manifest["capabilities"]["supports_classification"] is False

@@ -27,6 +27,22 @@ from muse.modalities.audio_speech.runtimes import qwen3_tts as rt
 
 DESIGN_ID = "qwen3-tts-1.7b-voicedesign"
 BASE_ID = "qwen3-tts-0.6b-base"
+BASE_1_7B_ID = "qwen3-tts-1.7b-base"
+
+
+def test_qwen3_tts_1_7b_base_bundled_script_manifest():
+    from muse.models import qwen3_tts_1_7b_base
+
+    m = qwen3_tts_1_7b_base.MANIFEST
+    assert m["model_id"] == BASE_1_7B_ID
+    assert m["modality"] == "audio/speech"
+    assert m["hf_repo"] == "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+    assert m["revision"] == "fd4b254389122332181a7c3db7f27e918eec64e3"
+    assert m["capabilities"]["mode"] == "clone"
+    assert m["capabilities"]["supports_saved_voices"] is True
+    assert m["capabilities"]["voice_cloning"] is True
+    assert m["capabilities"]["memory_gb"] == 4.5
+    assert qwen3_tts_1_7b_base.Model is rt.Qwen3TTSRuntime
 
 
 class FakeQwenTTS:
