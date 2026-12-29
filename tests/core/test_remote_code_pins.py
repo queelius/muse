@@ -36,6 +36,7 @@ def test_curated_remote_code_models_have_reviewed_commit_pins():
     assert set(remote_code) == {
         "nomic-embed-text-v1.5",
         "jina-reranker-v2-base-multilingual",
+        "birefnet",
     }
     for model_id, entry in remote_code.items():
         assert _COMMIT_RE.fullmatch(entry.revision or ""), model_id
