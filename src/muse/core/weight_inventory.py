@@ -1052,6 +1052,11 @@ def _scan_directory(
     candidates: list[WeightCandidate] = []
     claimed: set[str] = set()
     hf_prov = _infer_hf_provenance(directory)
+    dir_display_name = (
+        hf_prov.repo
+        if hf_prov.kind == "hf" and hf_prov.repo and directory.name == hf_prov.commit
+        else directory.name
+    )
 
     # 1. Optional sidecar manifests.
     for fname in sorted(reg_files):
@@ -1220,8 +1225,8 @@ def _scan_directory(
             set_digest = files_generation(obs_list)
             candidates.append(
                 WeightCandidate(
-                    id=_candidate_id(directory, directory.name, "lora_adapter", set_digest),
-                    name=directory.name,
+                    id=_candidate_id(directory, dir_display_name, "lora_adapter", set_digest),
+                    name=dir_display_name,
                     format="lora_adapter",
                     root=root_label,
                     directory=str(directory),
@@ -1343,8 +1348,8 @@ def _scan_directory(
         )
         candidates.append(
             WeightCandidate(
-                id=_candidate_id(directory, directory.name, "safetensors", set_digest),
-                name=directory.name,
+                id=_candidate_id(directory, dir_display_name, "safetensors", set_digest),
+                name=dir_display_name,
                 format="safetensors",
                 root=root_label,
                 directory=str(directory),
@@ -1413,8 +1418,8 @@ def _scan_directory(
         set_digest = files_generation(obs_list)
         candidates.append(
             WeightCandidate(
-                id=_candidate_id(directory, directory.name, "safetensors", set_digest),
-                name=directory.name,
+                id=_candidate_id(directory, dir_display_name, "safetensors", set_digest),
+                name=dir_display_name,
                 format="safetensors",
                 root=root_label,
                 directory=str(directory),
@@ -1749,7 +1754,7 @@ class FilesystemAdapter:
                 dirnames[:] = []
                 continue
             visited_dirs.add(dir_key)
-            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+            dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".no_exist"))
             try:
                 found = _scan_directory(
                     cur_dir,

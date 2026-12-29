@@ -268,16 +268,84 @@ def test_discovers_projectors_safetensors_loras_hf_and_sidecars(tmp_path):
     assert by_name["my-lora"].complete is True
     assert by_name["my-lora"].provenance.base_model == "org/base-xl"
 
-    assert by_name[commit].format == "safetensors"
-    assert by_name[commit].complete is True
-    assert by_name[commit].provenance.kind == "hf"
-    assert by_name[commit].provenance.repo == "org/demo"
-    assert by_name[commit].provenance.commit == commit
+    assert commit not in by_name
+    assert by_name["org/demo"].format == "safetensors"
+    assert by_name["org/demo"].complete is True
+    assert by_name["org/demo"].provenance.kind == "hf"
+    assert by_name["org/demo"].provenance.repo == "org/demo"
+    assert by_name["org/demo"].provenance.commit == commit
 
     assert by_name["custom-ft-v1"].complete is True
     assert by_name["custom-ft-v1"].verification == "verified"
     assert by_name["custom-ft-v1"].provenance.recipe == "dpo-epoch3"
     assert by_name["custom-ft-v1"].provenance.extra["team"] == "shellgate"
+
+
+def test_hf_skips_no_exist_sentinels_and_names_snapshot_dirs_friendly(tmp_path):
+    """HF `.no_exist` marker dirs are skipped; snapshot root dirs use repo name
+    while component subdirs (e.g. `speech_tokenizer`, `unet`) keep their names."""
+    root = tmp_path / "hf-cache"
+    commit = "c" * 40
+    repo_dir = root / "models--Qwen--Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+
+    # Empty 0-byte sentinel files created by huggingface_hub under .no_exist/
+    no_exist_dir = repo_dir / ".no_exist" / commit
+    no_exist_dir.mkdir(parents=True)
+    (no_exist_dir / "model.safetensors").write_bytes(b"")
+    (no_exist_dir / "ghost.gguf").write_bytes(b"")
+    (no_exist_dir / "config.json").write_bytes(b"")
+
+    # Real snapshot root (indexed safetensors) + nested component subdir.
+    snap_dir = repo_dir / "snapshots" / commit
+    sub_dir = snap_dir / "speech_tokenizer"
+    sub_dir.mkdir(parents=True)
+    (snap_dir / "config.json").write_text("{}", encoding="utf-8")
+    (snap_dir / "model-00001-of-00001.safetensors").write_bytes(b"main-weights")
+    (snap_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model-00001-of-00001.safetensors"}}),
+        encoding="utf-8",
+    )
+    (sub_dir / "config.json").write_text("{}", encoding="utf-8")
+    (sub_dir / "model.safetensors").write_bytes(b"tokenizer-weights")
+
+    # Separate HF repo whose snapshot root is a LoRA adapter.
+    lora_commit = "d" * 40
+    lora_snap = root / "models--org--demo-lora" / "snapshots" / lora_commit
+    lora_snap.mkdir(parents=True)
+    (lora_snap / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "org/base"}),
+        encoding="utf-8",
+    )
+    (lora_snap / "adapter_model.safetensors").write_bytes(b"lora-bytes")
+
+    snap = scan_roots([root])
+    by_name = {c.name: c for c in snap.candidates}
+
+    assert set(by_name) == {
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        "speech_tokenizer",
+        "org/demo-lora",
+    }
+    assert commit not in by_name
+    assert lora_commit not in by_name
+    assert all(".no_exist" not in c.directory for c in snap.candidates)
+
+    main = by_name["Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"]
+    assert main.provenance.kind == "hf"
+    assert main.provenance.repo == "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+    assert main.provenance.commit == commit
+
+    tok = by_name["speech_tokenizer"]
+    assert tok.provenance.kind == "hf"
+    assert tok.provenance.repo == "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+    assert tok.provenance.commit == commit
+
+    lora = by_name["org/demo-lora"]
+    assert lora.format == "lora_adapter"
+    assert lora.provenance.kind == "hf"
+    assert lora.provenance.repo == "org/demo-lora"
+    assert lora.provenance.commit == lora_commit
+    assert lora.provenance.base_model == "org/base"
 
 
 def test_manifest_detects_git_commit_and_finds_renamed_copy_by_sha256(tmp_path):
