@@ -372,3 +372,45 @@ def test_last_costs_matches_multi_gpu_cuda_pools(store):
     assert store.last_costs("m", "cuda") == expected_gpu
     assert store.last_costs("m", "cuda:1") == expected_gpu
     assert store.last_costs("m", "cpu") == {"last_cold_load_seconds": None, "last_forward_ms": 99.0}
+
+
+def test_store_persists_and_migrates_error_code(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "legacy-no-error-code.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE events (ts REAL NOT NULL, type TEXT NOT NULL, "
+        "model_id TEXT, status INTEGER, request_id TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO events (ts, type, model_id, status, request_id) "
+        "VALUES (10.0, 'request', 'm', 503, 'legacy-req')"
+    )
+    conn.commit()
+    conn.close()
+
+    with TelemetryStore(path) as migrated:
+        info = {
+            row[1]: row[2]
+            for row in migrated._conn.execute("PRAGMA table_info(events)")
+        }
+        assert info["error_code"] == "TEXT"
+        migrated.insert_many([
+            event_to_row(
+                "request", 20.0, request_id="oom-req", model_id="m",
+                modality="audio/generation", status=503, error_code="cuda_oom",
+            ),
+            event_to_row(
+                "request", 30.0, request_id="ok-req", model_id="m",
+                modality="audio/generation", status=200,
+            ),
+        ])
+        errors = migrated.recent_requests(since_ts=0.0, limit=10, errors_only=True)
+        assert [(r["request_id"], r["error_code"]) for r in errors] == [
+            ("oom-req", "cuda_oom"),
+            ("legacy-req", None),
+        ]
+        recent = migrated.recent_events(limit=3)
+        by_id = {r["request_id"]: r["error_code"] for r in recent}
+        assert by_id == {"ok-req": None, "oom-req": "cuda_oom", "legacy-req": None}

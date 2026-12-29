@@ -415,3 +415,47 @@ def test_runtime_falls_back_to_default_sample_rate_when_pipe_missing_attr():
         )
         out = rt.generate("hello")
     assert out.sample_rate == 22050
+
+
+def test_generate_releases_cuda_cache_after_inference():
+    """CUDA caching-allocator memory is released after inference (including errors)."""
+    import weakref
+
+    class _PipeResult:
+        def __init__(self, arr):
+            self.audios = [arr]
+
+    arr = np.zeros(4410, dtype=np.float32)
+    refs: list[weakref.ReferenceType[_PipeResult]] = []
+    alive_at_empty_cache: list[bool] = []
+
+    def _run_pipe(**_kwargs):
+        obj = _PipeResult(arr)
+        refs.append(weakref.ref(obj))
+        return obj
+
+    rt, fake_pipe, _, fake_torch = _patched_runtime(device="cuda")
+    fake_torch.cuda.is_available.return_value = True
+    fake_torch.cuda.empty_cache.side_effect = lambda: alive_at_empty_cache.append(
+        bool(refs) and refs[-1]() is not None
+    )
+    fake_pipe.side_effect = _run_pipe
+
+    out = rt.generate("rain on tin roof")
+    assert isinstance(out, AudioGenerationResult)
+    fake_torch.cuda.empty_cache.assert_called_once()
+    assert alive_at_empty_cache == [False]
+
+    # Also verify empty_cache runs in finally when inference raises.
+    fake_torch.cuda.empty_cache.reset_mock()
+    fake_pipe.side_effect = RuntimeError("pipeline boom")
+    with pytest.raises(RuntimeError, match="pipeline boom"):
+        rt.generate("boom")
+    fake_torch.cuda.empty_cache.assert_called_once()
+
+
+def test_generate_skips_cuda_empty_cache_when_cuda_unavailable():
+    rt, _, _, fake_torch = _patched_runtime(device="cpu")
+    fake_torch.cuda.is_available.return_value = False
+    rt.generate("ambient")
+    fake_torch.cuda.empty_cache.assert_not_called()

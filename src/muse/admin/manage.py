@@ -85,7 +85,12 @@ def models_list(
 
 def models_info(*, model_id: str) -> dict:
     from muse.admin.model_rows import _model_memory_display
-    from muse.core.catalog import _read_catalog, get_manifest, known_models
+    from muse.core.catalog import (
+        _read_catalog,
+        get_manifest,
+        known_models,
+        model_load_blocker,
+    )
     from muse.core.curated import load_curated
 
     known = known_models()
@@ -113,7 +118,8 @@ def models_info(*, model_id: str) -> dict:
     except KeyError:
         manifest = {}
     memory_display, memory_gb, pool = _model_memory_display(entry.extra, catalog_entry)
-    director = getattr(get_supervisor_state(), "director", None)
+    state = get_supervisor_state()
+    director = getattr(state, "director", None)
     live = None
     if director is not None:
         with director.lock:
@@ -125,6 +131,13 @@ def models_info(*, model_id: str) -> dict:
                     "active_requests": loaded.refcount,
                     "memory_gb": loaded.memory_gb,
                 }
+    enabled = bool(catalog_entry.get("enabled", True)) if catalog_entry else False
+    unservable_reason = None
+    if catalog_entry and enabled and live is None:
+        unservable_reason = model_load_blocker(model_id, catalog_entry)
+        if unservable_reason is None and state is not None:
+            with state.lock:
+                unservable_reason = getattr(state, "unservable_reasons", {}).get(model_id)
     return {
         "model_id": model_id,
         "source": "bundled" if entry.bundled else "catalog",
@@ -134,9 +147,10 @@ def models_info(*, model_id: str) -> dict:
         "hf_repo": entry.hf_repo or None,
         "weights": manifest.get("weights"),
         "pulled": bool(catalog_entry),
-        "enabled": bool(catalog_entry.get("enabled", True)) if catalog_entry else False,
+        "enabled": enabled,
         "loaded": live is not None,
         "live": live,
+        "unservable_reason": unservable_reason,
         "revision": catalog_entry.get("revision"),
         "device_override": catalog_entry.get("device_override"),
         "gpu_layers_override": catalog_entry.get("gpu_layers_override"),

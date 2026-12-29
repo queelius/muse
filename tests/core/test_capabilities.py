@@ -731,3 +731,18 @@ def test_llms_txt_renders_full_operator_note():
     text = render_llms_txt(doc, modality="audio/speech")
     assert "Operator note: " + " ".join(note.split()) in text
     assert "Operator opinion" not in text
+
+
+def test_llms_txt_index_surfaces_unservable_models_without_hiding_them():
+    """The short /llms.txt index flags unservable models up front in Live Status
+    so agents do not mistake phantom catalog rows for ready models."""
+    models = [
+        (_facts("healthy-tts"), _state()),
+        (_facts("phantom-tts"), _state(
+            unservable_reason="model files are missing; re-run `muse pull phantom-tts`",
+        )),
+    ]
+    text = render_llms_txt(_doc(models))
+    assert "Models: healthy-tts, phantom-tts" in text
+    assert "### Live Status & Scheduling" in text
+    assert "- Unservable (cannot serve requests): phantom-tts (model files are missing)" in text

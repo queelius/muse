@@ -48,6 +48,32 @@ def _ensure_deps() -> None:
             )
 
 
+def _release_cuda_cache() -> None:
+    """Return idle PyTorch CUDA caching-allocator blocks to the driver.
+
+    Diffusion + VAE decoding allocates large transient activation buffers that
+    PyTorch's caching allocator otherwise holds indefinitely (~10 GB reserved
+    after a ~5.8 GB generation), blocking smaller models from coexisting on
+    the same GPU without evicting this worker.
+    """
+    import muse.modalities.audio_generation.runtimes.stable_audio as _mod
+
+    _torch = _mod.torch
+    cuda = getattr(_torch, "cuda", None) if _torch is not None else None
+    if cuda is None:
+        return
+    is_available = getattr(cuda, "is_available", None)
+    empty_cache = getattr(cuda, "empty_cache", None)
+    if callable(is_available) and is_available() and callable(empty_cache):
+        try:
+            empty_cache()
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "StableAudioRuntime: torch.cuda.empty_cache() failed",
+                exc_info=True,
+            )
+
+
 def _normalize_pipeline_output(audio: Any) -> tuple[np.ndarray, int]:
     """Normalize StableAudioPipeline output to (samples,) or (samples, channels).
 
@@ -142,6 +168,10 @@ class StableAudioRuntime:
             "loading StableAudioPipeline from %s (model_id=%s, device=%s, dtype=%s)",
             src, model_id, self._device, dtype,
         )
+        # Keep torch_dtype= here: diffusers>=0.27.0 (including 0.34-0.36)
+        # parses torch_dtype via **kwargs in DiffusionPipeline.from_pretrained
+        # and silently ignores an unrecognized dtype= kwarg, which would load
+        # weights in fp32 and double VRAM.
         self._pipe = StableAudioPipeline.from_pretrained(
             src,
             torch_dtype=torch_dtype,
@@ -188,24 +218,37 @@ class StableAudioRuntime:
         if gen is not None:
             call_kwargs["generator"] = gen
 
-        out = self._pipe(**call_kwargs)
-        audios = getattr(out, "audios", None)
-        if audios is None:
-            # Some pipeline variants return a tuple.
-            audios = out[0] if isinstance(out, (list, tuple)) else out
-        if isinstance(audios, (list, tuple)):
-            audio = audios[0]
-        else:
-            audio = audios
-            # The real diffusers StableAudioPipeline (output_type="pt")
-            # returns a bare (batch, channels, samples) tensor/ndarray, not a
-            # list. Strip the leading batch dim so _normalize_pipeline_output
-            # sees (channels, samples); otherwise the 3-D array raises. The
-            # mock-as-list tests never exercised this path (H2).
-            if getattr(audio, "ndim", None) == 3:
-                audio = audio[0]
+        out: Any = None
+        audios: Any = None
+        audio: Any = None
+        try:
+            out = self._pipe(**call_kwargs)
+            audios = getattr(out, "audios", None)
+            if audios is None:
+                # Some pipeline variants return a tuple.
+                audios = out[0] if isinstance(out, (list, tuple)) else out
+            if isinstance(audios, (list, tuple)):
+                audio = audios[0]
+            else:
+                audio = audios
+                # The real diffusers StableAudioPipeline (output_type="pt")
+                # returns a bare (batch, channels, samples) tensor/ndarray, not a
+                # list. Strip the leading batch dim so _normalize_pipeline_output
+                # sees (channels, samples); otherwise the 3-D array raises. The
+                # mock-as-list tests never exercised this path (H2).
+                if getattr(audio, "ndim", None) == 3:
+                    audio = audio[0]
 
-        normalized, channels = _normalize_pipeline_output(audio)
+            normalized, channels = _normalize_pipeline_output(audio)
+        finally:
+            # Drop pipeline tensor references before emptying the CUDA cache so
+            # reserved activation blocks are actually returned to the driver.
+            out = None
+            audios = None
+            audio = None
+            gen = None
+            call_kwargs.pop("generator", None)
+            _release_cuda_cache()
         sample_rate = getattr(
             self._pipe, "sample_rate", self._default_sample_rate,
         )

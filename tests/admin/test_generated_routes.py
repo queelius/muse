@@ -376,6 +376,49 @@ def test_models_list_sums_enabled_memory(client):
     assert body["enabled"] == {"models": 1, "loaded": 0, "gpu_gb": 0, "cpu_gb": 1.5}
 
 
+def test_models_list_and_info_surface_unservable_reason_for_phantom_entry(client, tmp_path):
+    import sys
+
+    weights_dir = tmp_path / "healthy-weights"
+    weights_dir.mkdir()
+    rev = "a" * 40
+    receipt = [{"repo_id": "org/repo", "revision": rev, "subdir": "."}]
+    healthy = _entry(
+        "healthy", "audio/speech", enabled=True,
+        local_dir=str(weights_dir),
+        python_path=sys.executable,
+        revision=rev,
+        artifact_provenance=receipt,
+        capabilities={"memory_gb": 1.0, "device": "cpu"},
+    )
+    healthy["manifest"]["revision"] = rev
+    healthy["manifest"]["artifact_provenance"] = list(receipt)
+
+    phantom = _entry(
+        "phantom", "audio/speech", enabled=True,
+        local_dir=str(tmp_path / "missing-weights"),
+        python_path=str(tmp_path / "missing-venv" / "bin" / "python"),
+        capabilities={"memory_gb": 1.0, "device": "cpu"},
+    )
+    _seed({"healthy": healthy, "phantom": phantom})
+
+    rows = {
+        r["id"]: r
+        for r in client.get(
+            "/v1/admin/models", headers=HEADERS, params={"installed": "true"},
+        ).json()["models"]
+    }
+    assert rows["healthy"]["status"] == "enabled_unloaded"
+    assert "unservable_reason" not in rows["healthy"]
+    assert rows["phantom"]["status"] == "enabled_unloaded"
+    assert "model files are missing" in rows["phantom"]["unservable_reason"]
+
+    healthy_info = client.get("/v1/admin/models/healthy", headers=HEADERS).json()
+    assert healthy_info["unservable_reason"] is None
+    phantom_info = client.get("/v1/admin/models/phantom", headers=HEADERS).json()
+    assert "model files are missing" in phantom_info["unservable_reason"]
+
+
 def test_remove_unknown_is_404(client):
     assert client.delete("/v1/admin/models/nope", headers=HEADERS).status_code == 404
 

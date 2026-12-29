@@ -33,6 +33,7 @@ _COLUMN_TYPES: dict[str, str] = {
     "forward_ms": "REAL",
     "peak_vram_gb": "REAL",
     "evicted_models": "TEXT",
+    "error_code": "TEXT",
 }
 
 _COLUMN_LIST = ", ".join(EVENT_COLUMNS)
@@ -384,8 +385,8 @@ class TelemetryStore:
         with self._lock:
             return self._fetch_dicts_locked(
                 f"""
-                SELECT ts, type, model_id, pool, modality, status, latency_ms, forward_ms,
-                       cold_load_seconds, reason, request_id
+                SELECT ts, type, model_id, pool, modality, status, error_code,
+                       latency_ms, forward_ms, cold_load_seconds, reason, request_id
                 FROM events WHERE type <> 'sample' {scope}
                 ORDER BY ts DESC, rowid DESC LIMIT :limit
                 """,
@@ -422,7 +423,7 @@ class TelemetryStore:
         sql = f"""
             SELECT ts, request_id, modality, model_id, pool, cold, latency_ms,
                    load_ms, forward_ms, queued_ms, peak_vram_gb,
-                   evicted_models, status, stream
+                   evicted_models, status, error_code, stream
             FROM events
             WHERE {' AND '.join(clauses)}
             ORDER BY ts DESC, rowid DESC

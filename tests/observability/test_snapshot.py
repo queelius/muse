@@ -127,3 +127,22 @@ def test_failed_refresh_preserves_last_complete_export():
     cache.build = fail
     cache.refresh(cache.image)
     assert cache.download(None).body == b"good"
+
+
+def test_snapshot_exports_request_error_code(client_with_token, tmp_path):
+    client = client_with_token
+    store = client.state_ref.telemetry_store
+    now = time.time()
+    store.insert_many([
+        event_to_row(
+            "request", now - 5, model_id="m", status=503, error_code="queue_timeout",
+        ),
+    ])
+    r = client.get("/snapshot.sqlite", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200
+    db_path = tmp_path / "err-snap.sqlite"
+    db_path.write_bytes(r.content)
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT status, error_code FROM requests").fetchall() == [
+            (503, "queue_timeout"),
+        ]

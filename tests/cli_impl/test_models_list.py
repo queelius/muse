@@ -322,3 +322,47 @@ def test_row_json_shape():
         "id": "x", "modality": "m", "status": "available", "description": "d",
         "memory": None, "memory_display": "-", "revision": None,
     }
+
+
+def test_build_rows_surfaces_load_blocker_and_orphans(monkeypatch):
+    """Enabled unloaded models with load blockers keep status='enabled_unloaded'
+    (non-breaking) while surfacing unservable_reason; orphaned catalog rows are
+    also surfaced instead of disappearing."""
+    from muse.admin import model_rows as ml
+
+    fake_known = {
+        "healthy": _FakeKnown("healthy", "audio/speech", "ok"),
+        "phantom": _FakeKnown("phantom", "audio/speech", "missing files"),
+    }
+    fake_catalog = {
+        "healthy": {"enabled": True, "local_dir": "/ok", "python_path": "/ok/python"},
+        "phantom": {"enabled": True, "local_dir": "/gone", "python_path": "/gone/python"},
+        "orphan": {"enabled": True, "modality": "audio/transcription", "local_dir": "/gone"},
+    }
+    blockers = {
+        "healthy": None,
+        "phantom": "model files are missing; re-run `muse pull phantom`",
+        "orphan": "model 'orphan' is not discoverable; re-run `muse pull orphan`",
+    }
+
+    monkeypatch.setattr(ml, "_load_known_models", lambda: fake_known)
+    monkeypatch.setattr(ml, "_load_curated_entries", lambda: {})
+    monkeypatch.setattr(ml, "_read_catalog_data", lambda: fake_catalog)
+    monkeypatch.setattr(ml, "_is_pulled_for_row", lambda mid: mid in fake_catalog)
+    monkeypatch.setattr(ml, "_is_enabled_for_row", lambda mid: True)
+    monkeypatch.setattr(ml, "_director_loaded_ids", lambda: set())
+    monkeypatch.setattr(ml, "_supervisor_unservable_reasons", lambda: {})
+    monkeypatch.setattr(ml, "_load_blocker_for_row", lambda mid, _entry: blockers.get(mid))
+
+    rows = {r.id: r for r in ml.build_rows()}
+    assert rows["healthy"].status == "enabled_unloaded"
+    assert rows["healthy"].unservable_reason is None
+    assert "unservable_reason" not in rows["healthy"].as_json()
+
+    assert rows["phantom"].status == "enabled_unloaded"
+    assert rows["phantom"].unservable_reason == blockers["phantom"]
+    assert rows["phantom"].as_json()["unservable_reason"] == blockers["phantom"]
+
+    assert rows["orphan"].status == "enabled_unloaded"
+    assert rows["orphan"].modality == "audio/transcription"
+    assert rows["orphan"].unservable_reason == blockers["orphan"]

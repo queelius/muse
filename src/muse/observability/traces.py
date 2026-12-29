@@ -87,6 +87,7 @@ class RequestTrace:
         status: int | None,
         stream: bool,
         peak_vram_gb: float | None,
+        error_code: str | None = None,
         ended_at: float | None = None,
     ) -> dict[str, Any]:
         now = time.monotonic() if ended_at is None else ended_at
@@ -106,6 +107,7 @@ class RequestTrace:
                 ),
                 "pool": self.pool,
                 "status": status,
+                "error_code": error_code,
                 "stream": stream,
             }
 

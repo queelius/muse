@@ -152,7 +152,7 @@ TELEMETRY_TRACES_OP = OperationSpec(
     render=RenderSpec(tables=(TableSpec(
         "rows",
         ("ts:utc", "modality", "model_id", "cold", "latency_ms:ms", "load_ms:ms", "forward_ms:ms",
-         "queued_ms:ms", "peak_vram_gb:gb", "evicted_models", "status"),
+         "queued_ms:ms", "peak_vram_gb:gb", "evicted_models", "status", "error_code"),
         empty="no request traces in this window",
     ),)),
 )
