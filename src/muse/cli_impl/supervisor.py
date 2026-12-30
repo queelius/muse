@@ -86,8 +86,8 @@ _SUPERVISOR_PID_ENV = "MUSE_SUPERVISOR_PID"
 _WORKER_NONCE_ENV = "MUSE_WORKER_NONCE"
 # Secrets a worker never needs. Workers run third-party model code
 # (trust_remote_code models, arbitrary pip_extras), so the admin bearer
-# token stays in the supervisor.
-_WORKER_SECRET_ENV = config.SENSITIVE_ENV
+# token and Rackmutt lease secret stay in the supervisor.
+_WORKER_SECRET_ENV = frozenset(config.SENSITIVE_ENV) | {"RACKMUTT_LEASE_KEY"}
 _WORKER_LOG_READ_BYTES = 16 * 1024
 _WORKER_LOG_LINE_BYTES = 64 * 1024
 _WORKER_LOG_TRUNCATION = b"...[truncated]\n"
@@ -271,6 +271,7 @@ class SupervisorState:
     monitor_thread: "threading.Thread | None" = None
     idle_sweeper: "IdleSweeper | None" = None
     idle_sweeper_thread: "threading.Thread | None" = None
+    lease_manager: "Any | None" = None
     auto_reload_thread: "threading.Thread | None" = None
     reload_requested: bool = False
     # Observability. Both are None unless `telemetry.enabled` is
@@ -2541,6 +2542,7 @@ def build_load_director(
     gpu_affinity_fn: "Callable[[str], str | None] | None" = None,
     gpu_pools: "list[str] | None" = None,
     default_device: str = "auto",
+    gpu_lease_manager: "Any | None" = None,
 ) -> "Any":
     """Construct a LoadDirector with config-derived budgets/headroom.
 
@@ -2573,6 +2575,7 @@ def build_load_director(
         gpu_pools=gpu_pools if gpu_pools is not None else resolve_gpu_pools(),
         gpu_affinity_fn=gpu_affinity_fn,
         default_device=default_device,
+        gpu_lease_manager=gpu_lease_manager,
     )
 
 
@@ -2623,6 +2626,7 @@ def _build_load_director(state: SupervisorState) -> "Any":
         gpu_affinity_fn=gpu_affinity_fn,
         gpu_pools=pools,
         default_device=state.device,
+        gpu_lease_manager=state.lease_manager,
     )
 
 
@@ -2958,6 +2962,15 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
             stack.callback(
                 _cleanup_step, "admin job-store shutdown", job_store.shutdown,
             )
+            from muse.cli_impl.rackmutt_lease import RackmuttLeaseManager
+
+            lease_manager = RackmuttLeaseManager(cards=gpus, stop_event=stop_event)
+            state.lease_manager = lease_manager
+            # Registered before worker cleanup (LIFO) so GPU workers exit
+            # and free VRAM before Rackmutt leases are released.
+            stack.callback(
+                _cleanup_step, "rackmutt lease release", lease_manager.close,
+            )
             stack.callback(_cleanup_step, "worker cleanup", _teardown_workers)
             stack.callback(
                 _cleanup_step,
@@ -2969,6 +2982,12 @@ def run_supervisor(*, host: str, port: int, device: str) -> int:
             # A release-to-zero or completed eviction wakes queued capacity
             # waiters via broadcast.
             state.director.capacity_listener = state.capacity_notifier.notify
+            # The lease renewer starts lazily on first acquired GPU lease;
+            # stopping it here (before worker teardown in LIFO order) ensures
+            # no renewal runs while workers are shutting down.
+            stack.callback(
+                _cleanup_step, "rackmutt lease renewer cleanup", lease_manager.stop,
+            )
 
             # Permanent servability validation belongs inside the transaction:
             # malformed catalogs or capacity probes must not strand the singleton

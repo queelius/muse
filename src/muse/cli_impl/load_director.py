@@ -292,6 +292,7 @@ class LoadDirector:
         gpu_pools: "list[str] | tuple[str, ...] | None" = None,
         gpu_affinity_fn: Callable[[str], str | None] | None = None,
         default_device: str = "auto",
+        gpu_lease_manager: Any | None = None,
     ):
         self.enable_fn = enable_fn
         # One accounting pool per NVIDIA card muse uses, in preference order
@@ -386,6 +387,16 @@ class LoadDirector:
         # capacity-waiters wake and re-decide. Never allowed to raise into
         # the caller (wrapped at each call site).
         self.capacity_listener: Callable[[], None] | None = None
+
+        # Optional fail-open Rackmutt GPU lease manager. Tracks per-GPU
+        # pending cold-load pins under self.lock so concurrent acquires and
+        # LRU pressure evictions never release or flap an active GPU lease.
+        self.gpu_lease_manager = gpu_lease_manager
+        self._pending_gpu_acquires: dict[str, int] = {}
+        if gpu_lease_manager is not None:
+            attach = getattr(gpu_lease_manager, "attach_active_pools_fn", None)
+            if callable(attach):
+                attach(self.active_gpu_pools)
 
     @staticmethod
     def _validate_capacity_knob(
@@ -522,88 +533,109 @@ class LoadDirector:
         # memory pressure. Re-decide is the correct recovery.
         excluded_gpu_pools: set[str] = set()
         failed_gpu_pools: dict[str, Exception] = {}
-        while True:
-            decision = self._decide(
-                model_id,
-                manifest=manifest,
-                bump_refcount=bump_refcount,
-                excluded_gpu_pools=excluded_gpu_pools,
-                failed_gpu_pools=failed_gpu_pools,
-            )
-            phase = decision[0]
+        attempted_lease_pools: set[str] = set()
+        pinned_gpu_pools: set[str] = set()
+        try:
+            while True:
+                decision = self._decide(
+                    model_id,
+                    manifest=manifest,
+                    bump_refcount=bump_refcount,
+                    excluded_gpu_pools=excluded_gpu_pools,
+                    failed_gpu_pools=failed_gpu_pools,
+                    attempted_lease_pools=attempted_lease_pools,
+                    pinned_gpu_pools=pinned_gpu_pools,
+                )
+                phase = decision[0]
 
-            if phase == "hot":
-                # _decide returns the port read under the same lock that
-                # classified the entry as loaded. No TOCTOU window: an
-                # eviction cannot race between classification and read
-                # because both happen inside the lock.
-                return decision[1]
+                if phase == "hot":
+                    # _decide returns the port read under the same lock that
+                    # classified the entry as loaded. No TOCTOU window: an
+                    # eviction cannot race between classification and read
+                    # because both happen inside the lock.
+                    return decision[1]
 
-            if phase == "wait":
-                # We did not own the load; another thread did. Wait for
-                # its Event to fire and then re-decide.
-                #
-                # Bounded wait instead of unbounded wait().
-                # If the winner is killed non-cooperatively (SIGKILL/OOM
-                # during wait_for_ready), _abort/set() never
-                # runs. With no timeout, every waiter blocks forever.
-                # With a timeout, the waiter wakes and re-enters _decide:
-                # if the winner succeeded the model will be hot; if the
-                # winner failed there will be no LoadEntry and this
-                # thread becomes the new winner. This breaks the permanent
-                # hang without introducing a tight spin loop because each
-                # iteration is bounded by self.inflight_wait_timeout_seconds.
-                claim = decision[1]
-                self._wait_for_in_flight(model_id, claim)
-                excluded_gpu_pools.clear()
-                failed_gpu_pools.clear()
-                # Loop and re-decide. Either the entry is now hot (winner
-                # succeeded) or it's still cold (winner raised or was
-                # killed without calling _abort) and this thread will
-                # become the new winner.
-                continue
+                if phase == "wait":
+                    # We did not own the load; another thread did. Wait for
+                    # its Event to fire and then re-decide.
+                    #
+                    # Bounded wait instead of unbounded wait().
+                    # If the winner is killed non-cooperatively (SIGKILL/OOM
+                    # during wait_for_ready), _abort/set() never
+                    # runs. With no timeout, every waiter blocks forever.
+                    # With a timeout, the waiter wakes and re-enters _decide:
+                    # if the winner succeeded the model will be hot; if the
+                    # winner failed there will be no LoadEntry and this
+                    # thread becomes the new winner. This breaks the permanent
+                    # hang without introducing a tight spin loop because each
+                    # iteration is bounded by self.inflight_wait_timeout_seconds.
+                    claim = decision[1]
+                    self._wait_for_in_flight(model_id, claim)
+                    excluded_gpu_pools.clear()
+                    failed_gpu_pools.clear()
+                    # Loop and re-decide. Either the entry is now hot (winner
+                    # succeeded) or it's still cold (winner raised or was
+                    # killed without calling _abort) and this thread will
+                    # become the new winner.
+                    continue
 
-            if phase == "evict_and_retry":
-                # Run eviction outside the lock so concurrent acquires
-                # for already-loaded models can hot-acquire during the
-                # disable_fn + memory-release-poll window. Eviction
-                # raises OperationError(503) if it can't free enough.
-                from muse.admin.operations import OperationError
+                if phase == "acquire_lease":
+                    lease_pool = decision[1]
+                    attempted_lease_pools.add(lease_pool)
+                    self._ensure_gpu_lease(lease_pool)
+                    continue
 
-                _, shortfall_gb, device, required_gb = decision
-                try:
-                    self._evict_lru_until_fits(
-                        model_id=model_id,
-                        shortfall_gb=shortfall_gb,
-                        device=device,
-                        required_gb=required_gb,
-                    )
-                except OperationError as exc:
-                    target_pool = self._resolve_pool_device(device)
-                    if (
-                        len(self.gpu_pools) > 1
-                        and target_pool in self.gpu_pools
-                        and exc.code in ("memory_busy", "insufficient_memory")
-                    ):
-                        excluded_gpu_pools.add(target_pool)
-                        failed_gpu_pools[target_pool] = exc
-                        continue
-                    raise
-                # Re-enter the decision phase. State may have changed:
-                # another thread may have loaded our model, or evicted
-                # additional models, or grown the memory pressure.
-                continue
+                if phase == "evict_and_retry":
+                    # Run eviction outside the lock so concurrent acquires
+                    # for already-loaded models can hot-acquire during the
+                    # disable_fn + memory-release-poll window. Eviction
+                    # raises OperationError(503) if it can't free enough.
+                    from muse.admin.operations import OperationError
 
-            # phase == "load": this thread won the singleton race.
-            # The Event is already in self.in_flight_loads under our name.
-            # Run the (long) load phase outside the lock, then commit.
-            initial_refcount = 1 if bump_refcount else 0
-            return self._load_and_commit(
-                model_id,
-                manifest=manifest,
-                claim=decision[1],
-                initial_refcount=initial_refcount,
-            )
+                    _, shortfall_gb, device, required_gb = decision
+                    try:
+                        self._evict_lru_until_fits(
+                            model_id=model_id,
+                            shortfall_gb=shortfall_gb,
+                            device=device,
+                            required_gb=required_gb,
+                        )
+                    except OperationError as exc:
+                        target_pool = self._resolve_pool_device(device)
+                        if (
+                            len(self.gpu_pools) > 1
+                            and target_pool in self.gpu_pools
+                            and exc.code in ("memory_busy", "insufficient_memory")
+                        ):
+                            excluded_gpu_pools.add(target_pool)
+                            failed_gpu_pools[target_pool] = exc
+                            continue
+                        raise
+                    # Re-enter the decision phase. State may have changed:
+                    # another thread may have loaded our model, or evicted
+                    # additional models, or grown the memory pressure.
+                    continue
+
+                # phase == "load": this thread won the singleton race.
+                # The Event is already in self.in_flight_loads under our name.
+                # Run the (long) load phase outside the lock, then commit.
+                initial_refcount = 1 if bump_refcount else 0
+                return self._load_and_commit(
+                    model_id,
+                    manifest=manifest,
+                    claim=decision[1],
+                    initial_refcount=initial_refcount,
+                )
+        finally:
+            if pinned_gpu_pools:
+                with self.lock:
+                    for pool in pinned_gpu_pools:
+                        remaining = self._pending_gpu_acquires.get(pool, 0) - 1
+                        if remaining > 0:
+                            self._pending_gpu_acquires[pool] = remaining
+                        else:
+                            self._pending_gpu_acquires.pop(pool, None)
+                self._sync_gpu_leases()
 
     def try_acquire_loaded(self, model_id: str) -> int | None:
         """The gateway's hot fast path: bump a resident entry, never load.
@@ -1013,6 +1045,8 @@ class LoadDirector:
                 )
             except Exception:  # noqa: BLE001
                 pass
+            if is_gpu_pool(evicted_entry.pool):
+                self._sync_gpu_leases()
         if notify:
             self._fire_capacity_listener()
         return True
@@ -1139,7 +1173,9 @@ class LoadDirector:
                 pool=pool,
             )
             self._inflight_epoch += 1
-            return True
+        if is_gpu_pool(pool):
+            self._ensure_gpu_lease(pool)
+        return True
 
     @staticmethod
     def _catalog_enabled(model_id: str) -> bool:
@@ -1149,6 +1185,61 @@ class LoadDirector:
         except Exception:  # noqa: BLE001
             return False
         return not isinstance(entry, dict) or bool(entry.get("enabled", True))
+
+    def active_gpu_pools(self) -> set[str]:
+        """GPU pools with at least one loaded, loading, evicting, or pinned model."""
+        with self.lock:
+            pools: set[str] = set()
+            for entry in self.loaded.values():
+                if is_gpu_pool(entry.pool):
+                    pools.add(entry.pool)
+            for rec in self.in_flight_loads.values():
+                if is_gpu_pool(rec.pool):
+                    pools.add(rec.pool)
+            for ev in self._evicting.values():
+                if ev.pool is not None and is_gpu_pool(ev.pool):
+                    pools.add(ev.pool)
+            for pool, count in self._pending_gpu_acquires.items():
+                if count > 0 and is_gpu_pool(pool):
+                    pools.add(pool)
+            return pools
+
+    def _ensure_gpu_lease(self, pool: str) -> None:
+        """Best-effort, fail-open GPU lease acquisition outside self.lock."""
+        manager = self.gpu_lease_manager
+        if manager is None or not is_gpu_pool(pool):
+            return
+        try:
+            manager.ensure_lease(pool)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "gpu lease acquire raised for %s; continuing fail-open",
+                pool,
+                exc_info=True,
+            )
+
+    def _sync_gpu_leases(self) -> None:
+        """Best-effort release of leases on GPUs that now have zero Muse models."""
+        manager = self.gpu_lease_manager
+        if manager is None:
+            return
+        try:
+            manager.release_unused(self.active_gpu_pools())
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "gpu lease release sync raised; continuing fail-open",
+                exc_info=True,
+            )
+
+    def _pin_gpu_pool_locked(self, pool: str, pinned_gpu_pools: set[str]) -> None:
+        """Keep ``pool`` marked active while a cold acquire or eviction runs."""
+        if (
+            self.gpu_lease_manager is not None
+            and is_gpu_pool(pool)
+            and pool not in pinned_gpu_pools
+        ):
+            self._pending_gpu_acquires[pool] = self._pending_gpu_acquires.get(pool, 0) + 1
+            pinned_gpu_pools.add(pool)
 
     def _fire_capacity_listener(self) -> None:
         """Fire capacity_listener, if set, swallowing any exception.
@@ -1362,6 +1453,8 @@ class LoadDirector:
         bump_refcount: bool = True,
         excluded_gpu_pools: set[str] | frozenset[str] = frozenset(),
         failed_gpu_pools: dict[str, Exception] | None = None,
+        attempted_lease_pools: set[str] | frozenset[str] = frozenset(),
+        pinned_gpu_pools: set[str] | None = None,
     ) -> tuple:
         """Prepare native placement unlocked, then recheck before admission."""
         affinity = None
@@ -1372,6 +1465,8 @@ class LoadDirector:
             gpu_affinity=affinity,
             excluded_gpu_pools=excluded_gpu_pools,
             failed_gpu_pools=failed_gpu_pools,
+            attempted_lease_pools=attempted_lease_pools,
+            pinned_gpu_pools=pinned_gpu_pools,
         )
         if decision[0] != "prepare_native":
             return decision
@@ -1397,6 +1492,8 @@ class LoadDirector:
                 gpu_affinity=affinity,
                 excluded_gpu_pools=excluded_gpu_pools,
                 failed_gpu_pools=failed_gpu_pools,
+                attempted_lease_pools=attempted_lease_pools,
+                pinned_gpu_pools=pinned_gpu_pools,
             )
         except OperationError as exc:
             if exc.code == "model_placement_changed":
@@ -1412,6 +1509,8 @@ class LoadDirector:
         placement_error: Exception | None = None, gpu_affinity: str | None = None,
         excluded_gpu_pools: set[str] | frozenset[str] = frozenset(),
         failed_gpu_pools: dict[str, Exception] | None = None,
+        attempted_lease_pools: set[str] | frozenset[str] = frozenset(),
+        pinned_gpu_pools: set[str] | None = None,
     ) -> tuple:
         """Classify current ownership and admit only under the lock.
 
@@ -1526,8 +1625,15 @@ class LoadDirector:
                     [gpu_affinity] if gpu_affinity in self.gpu_pools else self.gpu_pools,
                     excluded_pools=excluded_gpu_pools,
                     failed_pools=failed_gpu_pools or {},
+                    attempted_lease_pools=attempted_lease_pools,
                 )
+                if choice[0] == "acquire_lease":
+                    if pinned_gpu_pools is not None:
+                        self._pin_gpu_pool_locked(choice[1], pinned_gpu_pools)
+                    return ("acquire_lease", choice[1])
                 if choice[0] == "evict":
+                    if pinned_gpu_pools is not None:
+                        self._pin_gpu_pool_locked(choice[1], pinned_gpu_pools)
                     return ("evict_and_retry", choice[2], choice[1], memory_gb)
                 pool = device = choice[1]
 
@@ -1554,6 +1660,19 @@ class LoadDirector:
                         "capacity_gb": round(hard_capacity_gb, 2),
                     },
                 )
+
+            # Acquire a Rackmutt GPU lease (if configured and not yet held)
+            # BEFORE checking live free VRAM so Rackmutt can preempt any
+            # conflicting batch job and free VRAM before admission probes it.
+            if (
+                self.gpu_lease_manager is not None
+                and is_gpu_pool(pool)
+                and pool not in attempted_lease_pools
+                and not self.gpu_lease_manager.has_lease(pool)
+            ):
+                if pinned_gpu_pools is not None:
+                    self._pin_gpu_pool_locked(pool, pinned_gpu_pools)
+                return ("acquire_lease", pool)
 
             _, available_gb = self._available_for_device(device)
             # Debit same-pool loads that are claimed but not yet resident.
@@ -1582,6 +1701,8 @@ class LoadDirector:
                 # if eviction fails (503), there's nothing to clean up;
                 # if eviction succeeds, the retry will re-decide and
                 # claim the slot then.
+                if pinned_gpu_pools is not None:
+                    self._pin_gpu_pool_locked(pool, pinned_gpu_pools)
                 return ("evict_and_retry", shortfall_gb, device, memory_gb)
 
             # Claim ownership of the load, reserving its memory + pool so
@@ -1606,6 +1727,7 @@ class LoadDirector:
         *,
         excluded_pools: set[str] | frozenset[str] = frozenset(),
         failed_pools: dict[str, Exception] | None = None,
+        attempted_lease_pools: set[str] | frozenset[str] = frozenset(),
     ) -> tuple:
         """Pick the card for a GPU load. Callers hold self.lock.
 
@@ -1682,6 +1804,20 @@ class LoadDirector:
                 and (hard is None or memory_gb <= hard)
             ):
                 return ("evict", pool, memory_gb - effective)
+
+        # Before failing on external memory pressure, try acquiring a
+        # Rackmutt GPU lease on a candidate card that can fit the model so
+        # Rackmutt can preempt conflicting batch jobs and free VRAM.
+        if self.gpu_lease_manager is not None:
+            for pool, _effective, _evictable, hard, _has_evictable, budget_can_fit in rows:
+                if (
+                    pool not in excluded_pools
+                    and pool not in attempted_lease_pools
+                    and budget_can_fit
+                    and (hard is None or memory_gb <= hard)
+                    and not self.gpu_lease_manager.has_lease(pool)
+                ):
+                    return ("acquire_lease", pool)
 
         transient = (
             any(
@@ -1774,6 +1910,8 @@ class LoadDirector:
         if reclaimed:
             claim.event.set()
             self._fire_capacity_listener()
+            if is_gpu_pool(claim.pool):
+                self._sync_gpu_leases()
             logger.warning("reclaimed abandoned in-flight load for %r", model_id)
             return
 
@@ -2083,6 +2221,8 @@ class LoadDirector:
         # An aborted load frees its reservation -- capacity may
         # now fit a parked waiter; wake them to re-decide.
         self._fire_capacity_listener()
+        if rec is not None and is_gpu_pool(rec.pool):
+            self._sync_gpu_leases()
 
     # ------------------------------------------------------------------
     # Eviction
