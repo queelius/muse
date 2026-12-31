@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import click
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -233,5 +234,7 @@ def test_is_loopback_host(host: str, expected: bool) -> None:
 def test_serve_cli_help_documents_dev_flag() -> None:
     result = CliRunner().invoke(app, ["serve", "--help"])
     assert result.exit_code == 0, result.output
-    assert "--dev" in result.output
-    assert "auth.anonymous_scope=*" in result.output
+    # GitHub Actions makes Typer color its help, which splits option names.
+    output = click.unstyle(result.output)
+    assert "--dev" in output
+    assert "auth.anonymous_scope=*" in output
