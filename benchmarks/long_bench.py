@@ -5,9 +5,9 @@ Measures wall-clock time, audio duration, and RTF (Real-Time Factor)
 for both non-streaming and streaming endpoints.
 
 Usage:
-    python benchmarks/long_bench.py http://gpu-box:8000
-    python benchmarks/long_bench.py http://localhost:8000
-    python benchmarks/long_bench.py http://localhost:8000 --streaming
+    python benchmarks/long_bench.py http://gpu-box:6873
+    python benchmarks/long_bench.py http://localhost:6873
+    python benchmarks/long_bench.py http://localhost:6873 --streaming
 """
 
 import argparse
@@ -262,7 +262,7 @@ def audio_duration_from_pcm(pcm_bytes):
 
 def main():
     parser = argparse.ArgumentParser(description="Benchmark narro TTS server (~5 min speech)")
-    parser.add_argument("server_url", help="Server URL (e.g. http://localhost:8000)")
+    parser.add_argument("server_url", help="Server URL (e.g. http://localhost:6873)")
     parser.add_argument("--streaming", action="store_true", help="Also run streaming benchmark")
     parser.add_argument("--save", action="store_true", help="Save output audio to benchmarks/")
     args = parser.parse_args()
