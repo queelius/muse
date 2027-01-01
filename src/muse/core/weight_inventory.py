@@ -31,6 +31,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 from muse.core import securefs
 from muse.core.gguf import gguf_shard_files, is_model_weights
@@ -49,6 +50,12 @@ _SAFETENSORS_SHARD_RE = re.compile(
 )
 _HF_SNAPSHOT_RE = re.compile(
     r"(?:^|/)models--(?P<org>[^/]+)--(?P<repo>[^/]+)/snapshots/(?P<commit>[0-9a-f]{40})(?:/|$)"
+)
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_URL_HOST_RE = re.compile(r"(?:[\w.-]+|\[[0-9A-Fa-f:.]+\])(?::\d+)?")
+# ``[user@]host:path``, the short SSH form that Git accepts.
+_SCP_ADDRESS_RE = re.compile(
+    r"(?:(?P<user>[^@/]*)@)?(?P<host>[\w.-]+|\[[0-9A-Fa-f:.]+\]):(?P<path>.+)"
 )
 _AUX_CONFIG_FILES = frozenset({
     "config.json",
@@ -70,6 +77,57 @@ _AUX_TOKENIZER_FILES = frozenset({
 # ---------------------------------------------------------------------------
 # Public data structures (artifact-agnostic)
 # ---------------------------------------------------------------------------
+
+
+def clean_repo_address(raw: Any) -> str | None:
+    """Return a repository address without credentials, or None if unsure.
+
+    Manifests are meant to be shared, so a login or a query string in a Git
+    remote must not reach them. The login name ``git`` is kept for SSH, where
+    it is part of the ordinary address. Anything ambiguous is dropped.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or not text.isprintable():
+        return None
+    if _URL_SCHEME_RE.match(text):
+        try:
+            parts = urlsplit(text)
+        except ValueError:
+            return None
+        login, _, host = parts.netloc.rpartition("@")
+        # An "@" past the host means the login held a "/", "?" or "#", so the
+        # parsed host is really a piece of the login.
+        if "@" in parts.path + parts.query + parts.fragment:
+            return None
+        if host and _URL_HOST_RE.fullmatch(host) is None:
+            return None
+        if not host and (login or parts.scheme != "file"):
+            return None
+        keep = "git@" if login == "git" and "ssh" in parts.scheme else ""
+        return f"{parts.scheme}://{keep}{host}{parts.path}"
+    if any(mark in text for mark in ("://", "::", "?", "#")):
+        return None
+    short = _SCP_ADDRESS_RE.fullmatch(text)
+    if short is not None:
+        if "@" in short["path"]:
+            return None
+        keep = "git@" if short["user"] == "git" else ""
+        return f"{keep}{short['host']}:{short['path']}"
+    # A local path or a plain name such as ``github.com/owner/repo``.
+    return None if "@" in text else text
+
+
+def clean_provenance(prov: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy provenance metadata with its repository address cleaned."""
+    out = dict(prov)
+    for key in ("git_repo", "repo"):
+        if key in out:
+            address = clean_repo_address(out.pop(key))
+            if address is not None:
+                out[key] = address
+    return out
 
 
 @dataclass(frozen=True)
@@ -136,6 +194,10 @@ class ProvenanceRecord:
     base_model: str | None = None
     recipe: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # Records also come from sidecars, the cache and adapters.
+        object.__setattr__(self, "repo", clean_repo_address(self.repo))
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -764,7 +826,7 @@ def _infer_hf_provenance(directory: Path) -> ProvenanceRecord:
 
 
 def _detect_git_provenance(git_dir: Path | None) -> tuple[str | None, str | None]:
-    """Best-effort read of (commit, remote_url) from a Git checkout."""
+    """Best-effort read of (commit, credential-free remote address) from a Git checkout."""
     if git_dir is None:
         return None, None
     cwd = git_dir if git_dir.is_dir() else git_dir.parent
@@ -786,8 +848,8 @@ def _detect_git_provenance(git_dir: Path | None) -> tuple[str | None, str | None
             timeout=5,
             check=False,
         )
-        repo = remote_proc.stdout.strip() if remote_proc.returncode == 0 else None
-        return commit, (repo or None)
+        repo = remote_proc.stdout if remote_proc.returncode == 0 else None
+        return commit, clean_repo_address(repo)
     except (OSError, subprocess.SubprocessError):
         return None, None
 
@@ -934,6 +996,7 @@ def create_manifest(
         for k, v in extra.items():
             if k not in provenance:
                 provenance[k] = v
+    provenance = clean_provenance(provenance)
 
     manifest: dict[str, Any] = {
         "schema_version": MANIFEST_SCHEMA_VERSION,

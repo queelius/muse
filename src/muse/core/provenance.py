@@ -149,6 +149,9 @@ def model_revision(model_id: str, entry: Mapping, manifest: Mapping,
             wprov = entry.get("weight_provenance")
             commit = None
             if isinstance(wprov, Mapping):
+                from muse.core.weight_inventory import clean_provenance
+
+                wprov = clean_provenance(wprov)
                 commit = _hex40(wprov.get("commit")) or _hex40(wprov.get("git_commit"))
                 repo_ref = _str(wprov.get("repo")) or _str(wprov.get("git_repo"))
                 if commit:
