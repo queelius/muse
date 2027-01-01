@@ -92,6 +92,7 @@ def models_info(*, model_id: str) -> dict:
         model_load_blocker,
     )
     from muse.core.curated import load_curated
+    from muse.core.weight_inventory import clean_provenance
 
     known = known_models()
     if model_id not in known:
@@ -138,6 +139,7 @@ def models_info(*, model_id: str) -> dict:
         if unservable_reason is None and state is not None:
             with state.lock:
                 unservable_reason = getattr(state, "unservable_reasons", {}).get(model_id)
+    weight_provenance = catalog_entry.get("weight_provenance")
     return {
         "model_id": model_id,
         "source": "bundled" if entry.bundled else "catalog",
@@ -166,7 +168,10 @@ def models_info(*, model_id: str) -> dict:
         "venv_path": catalog_entry.get("venv_path"),
         "local_dir": catalog_entry.get("local_dir"),
         "storage_mode": catalog_entry.get("storage_mode", "managed") if catalog_entry else None,
-        "weight_provenance": catalog_entry.get("weight_provenance"),
+        "weight_provenance": (
+            clean_provenance(weight_provenance)
+            if isinstance(weight_provenance, dict) else None
+        ),
     }
 
 

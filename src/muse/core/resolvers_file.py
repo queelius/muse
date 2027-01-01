@@ -150,7 +150,12 @@ def _has_gguf_magic(path: Path) -> bool:
 
 def _read_sidecar_provenance(directory: Path, filenames: tuple[str, ...]) -> dict[str, Any] | None:
     """Return provenance metadata from an optional sidecar manifest covering ``filenames``."""
-    from muse.core.weight_inventory import SIDECAR_FILENAMES, SIDECAR_SUFFIX, _read_json_file
+    from muse.core.weight_inventory import (
+        SIDECAR_FILENAMES,
+        SIDECAR_SUFFIX,
+        _read_json_file,
+        clean_provenance,
+    )
 
     want = set(filenames)
     try:
@@ -169,7 +174,7 @@ def _read_sidecar_provenance(directory: Path, filenames: tuple[str, ...]) -> dic
             if isinstance(item, dict) and isinstance(item.get("filename"), str)
         }
         if want <= listed and isinstance(parsed.get("provenance"), dict):
-            prov = dict(parsed["provenance"])
+            prov = clean_provenance(parsed["provenance"])
             prov.setdefault("manifest_path", str(child.resolve()))
             return prov
     return None
@@ -177,7 +182,7 @@ def _read_sidecar_provenance(directory: Path, filenames: tuple[str, ...]) -> dic
 
 def _locate_from_manifest(manifest_path: Path) -> tuple[tuple[Path, ...], dict[str, Any] | None, str | None]:
     """Resolve GGUF shards declared by a portable sidecar manifest file."""
-    from muse.core.weight_inventory import load_manifest
+    from muse.core.weight_inventory import clean_provenance, load_manifest
 
     try:
         data, resolved_mpath = load_manifest(manifest_path)
@@ -202,7 +207,7 @@ def _locate_from_manifest(manifest_path: Path) -> tuple[tuple[Path, ...], dict[s
         raise ResolverError(f"weight manifest {manifest_path} lists no weight files")
 
     raw_prov = data.get("provenance")
-    weight_prov: dict[str, Any] | None = dict(raw_prov) if isinstance(raw_prov, dict) else {}
+    weight_prov: dict[str, Any] | None = clean_provenance(raw_prov) if isinstance(raw_prov, dict) else {}
     if resolved_mpath:
         weight_prov["manifest_path"] = resolved_mpath
     name = data.get("name") if isinstance(data.get("name"), str) else None
@@ -526,7 +531,12 @@ def _read_dir_sidecar(
     filenames: set[str],
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Return ``(provenance_dict, optional_name)`` from a sidecar covering ``directory``."""
-    from muse.core.weight_inventory import SIDECAR_FILENAMES, SIDECAR_SUFFIX, _read_json_file
+    from muse.core.weight_inventory import (
+        SIDECAR_FILENAMES,
+        SIDECAR_SUFFIX,
+        _read_json_file,
+        clean_provenance,
+    )
 
     try:
         children = sorted(directory.iterdir(), key=lambda p: p.name)
@@ -545,7 +555,7 @@ def _read_dir_sidecar(
         }
         if listed and listed <= filenames:
             raw_prov = parsed.get("provenance")
-            prov = dict(raw_prov) if isinstance(raw_prov, dict) else {}
+            prov = clean_provenance(raw_prov) if isinstance(raw_prov, dict) else {}
             prov.setdefault("manifest_path", str(child.resolve()))
             name = parsed.get("name") if isinstance(parsed.get("name"), str) else None
             return (prov or None), name
